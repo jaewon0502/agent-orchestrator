@@ -14,6 +14,7 @@ pub(crate) mod card_spec;
 pub mod diagnosis;
 mod diff;
 pub mod doctor;
+pub(crate) mod event_log;
 mod feed;
 mod orchestration;
 pub mod peek;

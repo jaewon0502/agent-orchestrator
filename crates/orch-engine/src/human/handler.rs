@@ -42,13 +42,14 @@ use orch_contract::text::strip_terminal_controls;
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice,
     ApprovalMode, AttachmentIn, Blueprint, BlueprintRef, Briefing, CliDetect, ConfirmState,
-    DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
-    LandingTarget, LeaseState, Locale, LoginState, MessageKey, MessageRef, Milestone,
-    PersonalSkill, PlanPreview, PromoteStep, RoleRouteView, RouteOption, RunMode, Scalar,
-    SettingChange, SettingsView, TargetRef, TextOrigin, TodoItem, TodoKind, UxEvent, UxEventBody,
-    Violation,
+    DetectReport, DisplayText, DockerDetect, DoctorReport, EventPage, FolderInfo, FolderKind,
+    JudgeDiversity, LandingTarget, LeaseState, Locale, LoginState, MessageKey, MessageRef,
+    Milestone, PersonalSkill, PlanPreview, PromoteStep, RoleRouteView, RouteOption, RunMode,
+    Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, TodoItem, TodoKind, UxEvent,
+    UxEventBody, Violation,
 };
 use orch_store::Connection;
+use orch_store::read::{EventFilter, LEVELS};
 use serde_json::{Map, Value};
 
 mod accepted;
@@ -116,7 +117,6 @@ use crate::state::StatePaths;
 use crate::uxview::briefing::{
     DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
-use crate::uxview::card_spec;
 use crate::uxview::diagnosis::{load_diagnosis, route_option};
 use crate::uxview::doctor::load_last_report as load_doctor_report;
 use crate::uxview::peek::PeekStore;
@@ -125,6 +125,7 @@ use crate::uxview::settings::{
     setting_change, settings_view, subscription_vendors,
 };
 use crate::uxview::{Catchup, EngineFacts, Feed, HEARTBEAT_S, PendingApply, SnapshotError};
+use crate::uxview::{card_spec, event_log};
 
 /// How long an action waits for the manager thread (the reference's `HUMAN_TIMEOUT_S`).
 pub const HUMAN_WAIT: Duration = Duration::from_secs(4);
@@ -3894,6 +3895,38 @@ fn parse_card_spec_args(args: &Map<String, Value>) -> Result<(Kind, &str), WireE
     Ok((kind, id))
 }
 
+/// `events{goal_id?, card_id?, level?, before?, limit?}`.
+fn parse_events_args(args: &Map<String, Value>) -> Result<(EventFilter<'_>, usize), WireError> {
+    let bad = || WireError::new(ErrorCode::BadRequest);
+    let mut filter = EventFilter::default();
+    let mut limit = EventPage::ROWS_MAX;
+    for (key, value) in args {
+        let id = |kind| {
+            let id = value.as_str().ok_or_else(bad)?;
+            parse_canonical_id(id, Some(kind)).map_err(|_| bad())?;
+            Ok(Some(id))
+        };
+        let number = || value.as_i64().filter(|n| *n >= 1).ok_or_else(bad);
+        match key.as_str() {
+            "goal_id" => filter.goal_id = id(Kind::Goal)?,
+            "card_id" => filter.card_id = id(Kind::Card)?,
+            "level" => {
+                let level = value.as_str().filter(|l| LEVELS.contains(l));
+                filter.level = Some(level.ok_or_else(bad)?);
+            }
+            "before" => filter.before = Some(number()?),
+            "limit" => {
+                let n = usize::try_from(number()?).map_err(|_| bad())?;
+                limit = Some(n)
+                    .filter(|n| *n <= EventPage::ROWS_MAX)
+                    .ok_or_else(bad)?;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok((filter, limit))
+}
+
 /// What became of a manual fix the person said is done.
 enum Finish {
     /// Decided without running the repository's checks.
@@ -5933,6 +5966,16 @@ impl Handler for EngineHandler {
                     return Err(WireError::new(ErrorCode::Refused));
                 }
                 serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "events" => {
+                let (filter, limit) = parse_events_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                drop(feed);
+                let page = event_log::page(&self.read_only()?, filter, limit)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                serde_json::to_value(page).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }
@@ -9528,6 +9571,117 @@ mod tests {
             let resp = answer(&mut conn, desk.board(), &mark, 0, 221.0).unwrap();
             assert_eq!(resp.status, ActionStatus::Rejected);
             assert_eq!(resp.error.unwrap().code, "not_found");
+        }
+    }
+
+    #[test]
+    fn the_event_log_is_read_back_a_page_at_a_time() {
+        use crate::events::{Level, emit};
+        use orch_store::work;
+
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        let mut conn = f.conn();
+        for goal in ["G1", "G2"] {
+            seed_goal(&mut conn, goal, 100.0);
+        }
+        let spec = serde_json::json!({});
+        orch_store::write(&mut conn, |tx| {
+            work::insert_lineage(tx, "L1", "R1", &[], &[], 100.0)?;
+            let card = work::NewCard {
+                id: "C00001",
+                goal_id: "G1",
+                repo_id: "R1",
+                lineage_id: "L1",
+                slug: "a",
+                kind: "chore",
+                spec: &spec,
+                depends_on: &[],
+                state: "ready",
+                acceptance_ref: None,
+                acceptance_hashes: &[],
+                hold_reason: None,
+                hold_kind: None,
+                created_at: None,
+            };
+            work::insert_cards(tx, &[card], 100.0)?;
+            tx.execute("DELETE FROM events", [])?;
+            for (kind, level, subjects, payload) in [
+                ("goal_state", Level::Info, vec![("goal", "G1")], serde_json::json!({"state": "active"})),
+                ("goal_state", Level::Info, vec![("goal", "G2")], serde_json::json!({"state": "active"})),
+                (
+                    "held",
+                    Level::High,
+                    vec![("card", "C00001")],
+                    serde_json::json!({"kind": "infra", "reason": format!("a\nb {}", "x".repeat(400))}),
+                ),
+                (
+                    "offering_disabled",
+                    Level::Warn,
+                    vec![("offering", "claude-build")],
+                    serde_json::json!({"reason": "policy_block", "note": null}),
+                ),
+            ] {
+                let subjects = subjects
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
+                emit(tx, kind, level, &subjects, payload.as_object().unwrap(), 101.0).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 102.0), 102.0)
+            .unwrap();
+        let ask = |args: Value| handler.query("events", args.as_object().unwrap(), &peer());
+        let page =
+            |args: Value| -> EventPage { serde_json::from_value(ask(args).unwrap()).unwrap() };
+        let kinds =
+            |p: &EventPage| -> Vec<String> { p.rows.iter().map(|r| r.kind.clone()).collect() };
+
+        let all = page(serde_json::json!({}));
+        assert_eq!((all.rows.len(), all.before), (4, None));
+        assert_eq!(all.rows[0].text.text, "state: active");
+        assert_eq!(
+            all.rows[3].text.text,
+            "offering: claude-build, reason: policy_block"
+        );
+        // The events of a card are its goal's as well.
+        let goal = page(serde_json::json!({"goal_id": "G1"}));
+        assert_eq!(kinds(&goal), ["goal_state", "held"]);
+        let held = &goal.rows[1];
+        assert!(
+            held.text
+                .text
+                .starts_with("C00001: kind: infra, reason: a b x")
+        );
+        assert_eq!(held.text.text.chars().count(), 300);
+        assert!(held.text.truncated);
+        assert_eq!(
+            held.targets,
+            [TargetRef::new(Kind::Card, "C00001").unwrap()]
+        );
+        let warned = serde_json::json!({"level": "warn", "goal_id": "G1", "card_id": "C00001"});
+        assert_eq!(kinds(&page(warned)), ["held"]);
+        // Back from the newest, page by page.
+        let last = page(serde_json::json!({"limit": 3}));
+        assert_eq!(last.before, Some(last.rows[0].n));
+        let first = page(serde_json::json!({"limit": 3, "before": last.before}));
+        assert_eq!((first.rows.len(), first.before), (1, None));
+        assert_eq!(first.rows[0], all.rows[0]);
+        for bad in [
+            serde_json::json!({"limit": 0}),
+            serde_json::json!({"limit": 101}),
+            serde_json::json!({"level": "loud"}),
+            serde_json::json!({"goal_id": "C00001"}),
+            serde_json::json!({"since": 1}),
+        ] {
+            assert_eq!(
+                ask(bad.clone()).unwrap_err().code,
+                ErrorCode::BadRequest,
+                "{bad}"
+            );
         }
     }
 
