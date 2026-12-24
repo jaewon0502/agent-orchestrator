@@ -1,7 +1,7 @@
 //! Keep a verdict tied to the exact diff, including when main moved and the
 //! queue sent a candidate back for a fresh judgment.
 
-use orch_contract::VerdictValue;
+use orch_contract::{BasePolarity, VerdictValue};
 use orch_harness::event::Problem;
 use orch_store::read::{self, AttemptRow};
 use orch_store::work::{self, JudgeProblem, NewVerdict};
@@ -309,8 +309,11 @@ impl Engine<'_> {
             .local
             .filter(|l| l.place.as_ref().is_some_and(Place::is_local))
         {
+            let must_pass = super::planning::on_base(self.conn, c)? == BasePolarity::MustPass;
             if !c.spec.done_criteria.is_empty() {
-                rules.push(if kind == CardKind::Test {
+                rules.push(if kind == CardKind::Test && must_pass {
+                    "the new tests pass on the code as it is"
+                } else if kind == CardKind::Test {
                     "the new tests fail before the implementation"
                 } else {
                     "acceptance criteria passed"

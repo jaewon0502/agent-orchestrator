@@ -499,6 +499,11 @@ pub fn set_playbook(
                 m.role = role;
             }
         }
+        next.contracts.verification.red_on_base = tmpl
+            .roles
+            .iter()
+            .map(|role| (*role, playbooks::polarity(*role)))
+            .collect();
     }
     next.hash = canonical_blueprint_hash(&next)?;
     next.violations = validate_blueprint(&next);

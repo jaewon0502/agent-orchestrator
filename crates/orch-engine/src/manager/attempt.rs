@@ -365,6 +365,7 @@ impl Engine<'_> {
         }
         let test_after_build = c.spec.kind == CardKind::Test
             && self.red_base(c, cards, &base).ok().flatten().is_some();
+        let on_base = super::planning::on_base(self.conn, c)?;
         if self.interrupted() || !bind(o) || self.interrupted() {
             return Ok(Scheduled::Idle);
         }
@@ -416,6 +417,7 @@ impl Engine<'_> {
             full_test,
             handoff,
             test_after_build,
+            on_base,
             attempt_id: id,
             started_at: now,
             offering: o.clone(),
@@ -820,7 +822,7 @@ impl Engine<'_> {
         } else {
             test_ids(c).to_vec()
         };
-        let red_base = if c.spec.kind == CardKind::Test {
+        let red_base = if matches!(c.spec.kind, CardKind::Test | CardKind::Chore) {
             self.red_base(c, cards, &a.base_sha)?
         } else {
             None
@@ -831,6 +833,7 @@ impl Engine<'_> {
             attempt_id: &a.id,
             base_tree: &self.git.tree_of(&a.base_sha)?,
             red_base_tree: red_base.as_deref(),
+            on_base: super::planning::on_base(self.conn, c)?,
             pin: pins.as_ref().map(|(_, own)| own),
             from_tree: &a.start_tree,
             tree,
@@ -971,6 +974,7 @@ impl Engine<'_> {
             attempt_id: &a.id,
             base_tree: &self.git.tree_of(&a.base_sha)?,
             red_base_tree: red_base.as_deref(),
+            on_base: super::planning::on_base(self.conn, c)?,
             pin: pins.as_ref().map(|(_, own)| own),
             from_tree: &a.start_tree,
             tree: a

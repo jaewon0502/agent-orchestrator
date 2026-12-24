@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use orch_contract::VerdictValue;
+use orch_contract::{BasePolarity, VerdictValue};
 use orch_harness::event::Problem;
 
 use super::scope::Scope;
@@ -20,6 +20,8 @@ pub struct Work<'a> {
     pub handoff: Option<&'a serde_json::Value>,
     /// A test card that starts after a build of its goal merged.
     pub test_after_build: bool,
+    /// How the tests the card writes go on the base tree (§27.8 rule 11).
+    pub on_base: BasePolarity,
     pub attempt_id: &'a str,
     pub offering: &'a Offering,
     pub effort: Option<&'a str>,
@@ -191,6 +193,8 @@ pub struct Check<'a> {
     pub pin: Option<&'a crate::acceptance::Pin>,
     /// Red checks after an earlier build use main with this goal's builds undone.
     pub red_base_tree: Option<&'a str>,
+    /// How the tests the card writes go on the base tree (§27.8 rule 11).
+    pub on_base: BasePolarity,
     pub from_tree: &'a str,
     pub tree: &'a str,
     /// False for an attempt (including a test card's red check), true before a merge.

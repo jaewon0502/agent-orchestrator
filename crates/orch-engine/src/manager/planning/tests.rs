@@ -2429,6 +2429,49 @@ fn a_design_tells_the_person_that_it_is_a_python_program() -> Test {
     Ok(())
 }
 
+/// §27.8 rule 11: only a cleanup's first milestone, which locks today's behaviour, wants tests
+/// that pass on the base, and only its test and chore cards write any.
+#[test]
+fn the_tests_of_a_lock_milestone_must_pass_on_the_base_and_no_others() -> Test {
+    use orch_contract::BasePolarity::{MustFail, MustPass};
+    let mut room = designed(&Script::default(), &design("Notes"))?;
+    let bp = room.goal().blueprint.unwrap();
+    assert_ne!(bp.playbook, orch_contract::PlaybookKind::Gardening);
+    let shown = BlueprintRef {
+        goal_id: bp.goal_id,
+        version: bp.version,
+        hash: bp.hash,
+    };
+    let changed = crate::phase0::blueprint::set_playbook(
+        &mut room.db,
+        &room.goal,
+        &shown,
+        orch_contract::PlaybookKind::Gardening,
+        bp.playbook_reason,
+        room.clock.now(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(matches!(
+        changed,
+        crate::phase0::blueprint::UpdateBlueprintOutcome::Updated(_)
+    ));
+    let polarity = |room: &Room, kind: CardKind, milestone: &str| {
+        let mut spec = CardSpec::new("a", kind, "A", "Do it");
+        spec.milestone = Some(milestone.to_owned());
+        let state = crate::model::CardState::Ready;
+        let card = crate::model::Card::new("C00001", &room.goal, "R1", "L1", spec, state);
+        on_base(&room.db, &card).unwrap()
+    };
+    // A design nobody confirmed decides nothing.
+    assert_eq!(polarity(&room, CardKind::Test, "M1"), MustFail);
+    room.confirm();
+    assert_eq!(polarity(&room, CardKind::Test, "M1"), MustPass);
+    assert_eq!(polarity(&room, CardKind::Chore, "M1"), MustPass);
+    assert_eq!(polarity(&room, CardKind::Build, "M1"), MustFail);
+    assert_eq!(polarity(&room, CardKind::Test, "M2"), MustFail);
+    Ok(())
+}
+
 impl Room {
     /// Confirm the design over a folder of `languages` that holds `file`, and run screen 2.
     fn prepared_over(languages: &[&str], file: &str) -> Test<Self> {

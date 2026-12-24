@@ -293,6 +293,13 @@ pub(super) fn cards(
     if bp.playbook == orch_contract::PlaybookKind::Bugfix {
         out.push_str("- This is a bug fix: M1 is a test card that reproduces the bug.\n");
     }
+    if bp.playbook == orch_contract::PlaybookKind::Gardening {
+        out.push_str(
+            "- This is a cleanup: the test cards of M1 hold how the code behaves today, before \
+             anything is tidied. Their tests must pass on the code as it is, whatever is said \
+             above about tests that pass, and the build cards that tidy it name them.\n",
+        );
+    }
     goal(&mut out, session, state_root, &marker);
     blueprint(&mut out, "design", bp, &marker);
     again(&mut out, drive, &marker);

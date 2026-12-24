@@ -11,7 +11,7 @@ mod cause;
 mod draft;
 mod prompt;
 
-pub(super) use brief::{BRIEF_MAX, goal_brief};
+pub(super) use brief::{BRIEF_MAX, goal_brief, on_base};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -528,6 +528,7 @@ impl Engine<'_> {
                 .ok_or(Error::Invalid("missing attempt id"))?,
             base_tree: base,
             red_base_tree: None,
+            on_base: super::planning::on_base(self.conn, c)?,
             pin,
             from_tree: &from,
             tree: cand

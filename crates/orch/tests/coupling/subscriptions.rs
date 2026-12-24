@@ -260,6 +260,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             full_test: None,
             handoff: None,
             test_after_build: false,
+            on_base: orch_contract::BasePolarity::MustFail,
             attempt_id: attempt,
             offering: &offering,
             effort: offering.effort.as_deref(),

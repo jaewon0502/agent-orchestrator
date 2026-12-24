@@ -165,6 +165,7 @@ fn codex_worker_snapshots_only_completed_turns() {
             full_test: None,
             handoff: None,
             test_after_build: false,
+            on_base: orch_contract::BasePolarity::MustFail,
             attempt_id,
             offering: &offering,
             effort: offering.effort.as_deref(),

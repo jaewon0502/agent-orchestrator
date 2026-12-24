@@ -247,6 +247,7 @@ mod tests {
             full_test: Some(&criterion("full")),
             handoff: None,
             test_after_build: false,
+            on_base: orch_contract::BasePolarity::MustFail,
             attempt_id: "A1",
             offering: &Offering {
                 id: "fake".into(),

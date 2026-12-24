@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use orch_contract::BasePolarity;
 use serde_json::Value;
 
 use super::ports::Work;
@@ -85,6 +86,7 @@ pub(super) struct Inputs {
     pub full_test: Option<DoneCriterion>,
     pub handoff: Option<Value>,
     pub test_after_build: bool,
+    pub on_base: BasePolarity,
     pub attempt_id: String,
     pub started_at: f64,
     pub offering: Offering,
@@ -104,6 +106,7 @@ impl Inputs {
             full_test: self.full_test.as_ref(),
             handoff: self.handoff.as_ref(),
             test_after_build: self.test_after_build,
+            on_base: self.on_base,
             attempt_id: &self.attempt_id,
             offering: &self.offering,
             effort: self.effort.as_deref(),

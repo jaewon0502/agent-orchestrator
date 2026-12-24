@@ -2,12 +2,17 @@
 //! Only the stage, classification and counts leave this module. Test output,
 //! JUnit messages and test names are untrusted.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 
+use orch_contract::BasePolarity;
+
+use super::added::MAX_SCAN_CHARS;
 use super::checker::{Report, Tests};
 use super::local::{Local, Problem, Run};
 use super::ports::{Check, CheckResult};
+use super::pytest_collect::PytestCollect;
+use super::python::functions;
 use super::{nonexec, pytest_collect, rules};
 use crate::acceptance::{self, Pin};
 use crate::criteria::{self, DoneCriterion, FlakyDecision, Reason};
@@ -20,6 +25,11 @@ use crate::{protected, testfiles};
 const RED: &str = "red_check";
 const ACCEPTANCE: &str = "acceptance";
 const FULL: &str = "full_test";
+/// A test the card wrote passes with nothing of the card but its tests, so it shows nothing
+/// of the work (§27.8 rule 11).
+const PASSES_ON_BASE: &str = "test_passes_on_base";
+/// A test that is to hold today's behaviour does not pass on it.
+const FAILS_ON_BASE: &str = "test_fails_on_base";
 
 // A check that cannot be decided (an undecidable preview, an unsupported runner) cannot be
 // credited as a pass. It is a card problem, distinct from a task failure and from transient
@@ -179,10 +189,11 @@ pub(super) fn run(
     builds: &[&Card],
     baselines: &super::baseline::Baselines,
 ) -> Report {
-    let result = if job.card.spec.kind == CardKind::Test && !job.recheck {
-        red(local, job, full_test, builds).map(|()| 0)
-    } else {
-        acceptance_and_full(local, job, full_test, baselines)
+    let result = match job.card.spec.kind {
+        CardKind::Test if !job.recheck => red(local, job, full_test, builds).map(|()| 0),
+        CardKind::Chore if !job.recheck => acceptance_and_full(local, job, full_test, baselines)
+            .and_then(|flaky| chore_tests(local, job, full_test).map(|()| flaky)),
+        _ => acceptance_and_full(local, job, full_test, baselines),
     };
     match result {
         Ok(flaky) => Report {
@@ -546,12 +557,43 @@ fn red(
             .collect::<Checked<Vec<_>>>()
     };
     let runs = run_on(&tree)?;
-    let delivered = check_red(&spec.done_criteria, &runs, job.required_test_ids, || {
-        let Some(undone) = undone.filter(|_| !spec.end_to_end) else {
-            return Ok(None);
-        };
-        run_on(&job.git.overlay(undone, job.tree, &spec.owns_paths)?).map(Some)
-    })?;
+    let undone = undone.filter(|_| !spec.end_to_end);
+    // The tests that may pass now: those an earlier build of the goal delivered, or all of
+    // them where they hold today's behaviour.
+    let passing = if job.on_base == BasePolarity::MustPass {
+        evaluate(&spec.done_criteria, &runs, job.required_test_ids, false).map_err(|stop| {
+            let Stop::Report(report) = stop;
+            Stop::Report(Report {
+                result: CheckResult::Fail(format!(
+                    "the tests that hold today's behaviour do not pass on it ({FAILS_ON_BASE})"
+                )),
+                ..report
+            })
+        })?;
+        let cases = runs.iter().flat_map(|r| &r.report.cases);
+        cases
+            .filter(|c| c.status == CaseStatus::Passed)
+            .map(|c| c.id.clone())
+            .collect()
+    } else {
+        check_red(&spec.done_criteria, &runs, job.required_test_ids, || {
+            let Some(undone) = undone else {
+                return Ok(None);
+            };
+            run_on(&job.git.overlay(undone, job.tree, &spec.owns_paths)?).map(Some)
+        })?
+    };
+    let laid = Laid {
+        base,
+        undone,
+        globs: &spec.owns_paths,
+        ran: &runs,
+        passing: &passing,
+    };
+    let commands = spec.done_criteria.iter().chain(full_test);
+    let collect =
+        pytest_collect::from_entries(job.git, &job.git.ls_tree(job.from_tree)?, commands)?;
+    tests_on_base(local, job, &laid, &collect)?;
 
     let changes = job.git.changes::<&str>(base, &tree, &[])?;
     if builds.iter().any(|b| b.state != CardState::Cancelled) {
@@ -571,7 +613,7 @@ fn red(
         let red = Red {
             runs: &runs,
             written: &written,
-            delivered: &delivered,
+            passing: &passing,
         };
         previews(local, job, builds, &red)?;
     }
@@ -594,6 +636,221 @@ fn red(
         }
     }
     Ok(())
+}
+
+/// The tests of a card laid over a tree that has nothing else of the card.
+struct Laid<'a> {
+    base: &'a str,
+    /// The base with the merged builds of the goal undone.
+    undone: Option<&'a str>,
+    /// What the card's tests are among its changes.
+    globs: &'a [String],
+    /// What already ran on that tree.
+    ran: &'a [Run],
+    /// Tests that are known to be right although they pass there.
+    passing: &'a HashSet<String>,
+}
+
+/// The tests a chore wrote, run without the rest of its change.
+fn chore_tests(local: &Local, job: &Check<'_>, full_test: Option<&DoneCriterion>) -> Checked<()> {
+    let git = job.git;
+    let commands = || job.card.spec.done_criteria.iter().chain(full_test);
+    // Nothing says that the tests of a repository without such a command are pytest's.
+    if !commands().any(|c| c.runner == PYTEST) {
+        return Ok(());
+    }
+    let collect = pytest_collect::from_entries(git, &git.ls_tree(job.from_tree)?, commands())?;
+    let globs: Vec<_> = git
+        .changes::<&str>(job.base_tree, job.tree, &[])?
+        .iter()
+        .map(|c| glob_text(&c.path).into_owned())
+        .filter(|path| testfiles::is_test_file(path, &collect.test_roots))
+        .collect();
+    let laid = Laid {
+        base: job.base_tree,
+        undone: job.red_base_tree,
+        globs: &globs,
+        ran: &[],
+        passing: &HashSet::new(),
+    };
+    tests_on_base(local, job, &laid, &collect)
+}
+
+/// Every test the card added or rewrote, the ones no build lists included, must say something
+/// about the work (§27.8 rule 11, §30 X34): run with nothing of the card but its tests, it
+/// fails, or passes where it holds today's behaviour. A test of cases that go both ways fails.
+/// Each file runs alone, since one that does not load keeps pytest from running the others.
+fn tests_on_base(
+    local: &Local,
+    job: &Check<'_>,
+    laid: &Laid<'_>,
+    collect: &PytestCollect,
+) -> Checked<()> {
+    let git = job.git;
+    let tree = git.overlay(laid.base, job.tree, laid.globs)?;
+    let must_pass = job.on_base == BasePolarity::MustPass;
+    let run_file = |tree: &str, path: &str| {
+        let alone = DoneCriterion {
+            runner: PYTEST.into(),
+            argv: vec!["pytest".into(), format!("./{path}")],
+            expect: criteria::Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        execute(local, git, tree, &alone, RED, false)
+    };
+    let (mut wrong, mut ids) = (0, Vec::new());
+    for (path, tests) in written_tests(git, laid.base, &tree, collect)? {
+        let covered = tests
+            .iter()
+            .all(|t| !by_default(t) || cases_of(laid.ran, &path, t).next().is_some());
+        let alone;
+        let runs = if covered {
+            laid.ran
+        } else {
+            alone = [run_file(&tree, &path)?];
+            &alone
+        };
+        let mut off = off_base(runs, &path, &tests, must_pass, laid.passing);
+        if !must_pass
+            && !off.is_empty()
+            && let Some(undone) = laid.undone
+        {
+            // As in `check_red`, what fails without the goal's merged builds is a real test.
+            let undone = git.overlay(undone, job.tree, laid.globs)?;
+            match run_file(&undone, &path) {
+                Ok(run) => {
+                    let still = off_base(&[run], &path, &tests, false, laid.passing);
+                    off.retain(|t| still.contains(t));
+                }
+                Err(Stop::Report(Report {
+                    result: CheckResult::Fail(_),
+                    ..
+                })) => {}
+                Err(other) => return Err(other),
+            }
+        }
+        wrong += off.len();
+        for test in off {
+            ids.extend(cases_of(runs, &path, test).map(|c| c.id.clone()));
+        }
+    }
+    if wrong == 0 {
+        return Ok(());
+    }
+    let (stage, reason) = if must_pass {
+        (
+            ACCEPTANCE,
+            format!(
+                "{wrong} of the tests this card added or changed do not pass on today's code \
+                 ({FAILS_ON_BASE})"
+            ),
+        )
+    } else {
+        (
+            RED,
+            format!(
+                "{wrong} of the tests this card added or changed pass without the work they \
+                 are for ({PASSES_ON_BASE})"
+            ),
+        )
+    };
+    let tests = Tests {
+        at_fault: required_among(job.required_test_ids, &ids),
+        ..Tests::default()
+    };
+    Err(failed_tests(stage, &reason, wrong, tests))
+}
+
+/// The tests among `tests` of the file `path` that do not go on the base as they must.
+fn off_base<'a>(
+    runs: &[Run],
+    path: &str,
+    tests: &'a BTreeSet<String>,
+    must_pass: bool,
+    passing: &HashSet<String>,
+) -> Vec<&'a String> {
+    tests
+        .iter()
+        .filter(|test| {
+            let mut cases = cases_of(runs, path, test).peekable();
+            if must_pass {
+                return if cases.peek().is_none() {
+                    // A file that does not load ran none of its tests. In one that loads, pytest
+                    // takes a function of such a name for something else, such as a fixture.
+                    by_default(test) && runs.iter().any(|r| !r.report.collection_errors.is_empty())
+                } else {
+                    cases.any(|c| c.status != CaseStatus::Passed)
+                };
+            }
+            let cases: Vec<_> = cases.collect();
+            let fails = |c: &&junit::CaseResult| {
+                c.status == CaseStatus::Error || (c.status == CaseStatus::Failed && !c.xpass_strict)
+            };
+            let passes = |c: &&junit::CaseResult| {
+                (c.status == CaseStatus::Passed && !passing.contains(&c.id)) || c.xpass_strict
+            };
+            !cases.iter().any(fails) && cases.iter().any(passes)
+        })
+        .collect()
+}
+
+/// The cases of the test `name` in the file `path`, one for each set of its parameters.
+fn cases_of<'a>(
+    runs: &'a [Run],
+    path: &'a str,
+    name: &'a str,
+) -> impl Iterator<Item = &'a junit::CaseResult> {
+    runs.iter().flat_map(|r| &r.report.cases).filter(move |c| {
+        criteria::strip_params(&c.id)
+            .split_once("::")
+            .is_some_and(|(file, test)| file == path && test == name)
+    })
+}
+
+/// Whether pytest runs a function of this name in a test file when nothing says otherwise.
+fn by_default(name: &str) -> bool {
+    name.rsplit("::")
+        .next()
+        .is_some_and(|name| name.starts_with("test"))
+}
+
+/// The functions that the changes from `base` to `tree` wrote in Python test files, by file.
+fn written_tests(
+    git: &Canonical,
+    base: &str,
+    tree: &str,
+    collect: &PytestCollect,
+) -> Checked<BTreeMap<String, BTreeSet<String>>> {
+    let (mut old, mut new, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+    for change in git.changes::<&str>(base, tree, &[])? {
+        let path = glob_text(&change.path).into_owned();
+        let runs = testfiles::language(&path) == Some("python")
+            && (testfiles::runs_as_test(&path)
+                || protected::matches_any(&path, &collect.test_globs, true));
+        if !runs || change.is_symlink {
+            continue;
+        }
+        old.extend(change.old_blob);
+        if let Some(blob) = change.new_blob {
+            new.push(blob);
+            paths.push(path);
+        }
+    }
+    let read = |oids: &[String]| -> Result<Vec<Vec<u8>>, CanonicalError> {
+        let oids: Vec<_> = oids.iter().map(String::as_str).collect();
+        // The scan already refused a Python file larger than this.
+        let mut files = vec![Vec::new(); oids.len()];
+        git.blob_bytes(&oids, MAX_SCAN_CHARS as u64, |i, data| {
+            files[i] = data.unwrap_or_default().to_vec();
+            Ok(())
+        })?;
+        Ok(files)
+    };
+    let written = functions::written(&read(&old)?, &read(&new)?);
+    Ok(paths.into_iter().zip(written).collect())
 }
 
 // pipeline._removed_base_tests. Only this auxiliary comparison can be
@@ -784,8 +1041,9 @@ struct Red<'a> {
     runs: &'a [Run],
     /// The files the card wrote.
     written: &'a HashSet<String>,
-    /// Tests that pass now because an earlier build of the goal delivered what they ask for.
-    delivered: &'a HashSet<String>,
+    /// Tests that may pass now: an earlier build of the goal delivered what they ask for, or
+    /// they hold today's behaviour.
+    passing: &'a HashSet<String>,
 }
 
 fn previews(local: &Local, job: &Check<'_>, builds: &[&Card], red: &Red<'_>) -> Checked<()> {
@@ -890,7 +1148,7 @@ fn preview_results(
         {
             found = true;
             if red.written.contains(file(&case.id))
-                && ((case.status == CaseStatus::Passed && !red.delivered.contains(&case.id))
+                && ((case.status == CaseStatus::Passed && !red.passing.contains(&case.id))
                     || case.xpass_strict
                     || (matches!(case.status, CaseStatus::Skipped | CaseStatus::Error)
                         && junit::import_error(&case.message).is_none()))
@@ -1250,7 +1508,7 @@ mod tests {
                 &Red {
                     runs: std::slice::from_ref(&run),
                     written: &HashSet::from(["test_a.py".into()]),
-                    delivered: &HashSet::new(),
+                    passing: &HashSet::new(),
                 },
                 &["test_one".into()],
                 &["test_a.py".into()],
@@ -1272,7 +1530,7 @@ mod tests {
                 &Red {
                     runs: &red,
                     written: &written,
-                    delivered: &HashSet::new(),
+                    passing: &HashSet::new(),
                 },
                 &["test_one".into()],
                 &["test_a.py".into()],
@@ -1300,7 +1558,7 @@ mod tests {
                 &Red {
                     runs: &red,
                     written: &HashSet::from(["test_a.py".to_string()]),
-                    delivered: &delivered.iter().map(|id| (*id).to_owned()).collect(),
+                    passing: &delivered.iter().map(|id| (*id).to_owned()).collect(),
                 },
                 &["test_old".into(), "test_new".into()],
                 &["test_a.py".into()],
@@ -1439,6 +1697,199 @@ mod tests {
         assert!(required_among(&required, &ran[1..]).is_empty());
     }
 
+    /// A repository whose trees hold the files a test names.
+    struct Trees {
+        git: Canonical,
+        _temp: tempfile::TempDir,
+    }
+
+    impl Trees {
+        fn new() -> Self {
+            use crate::gitops::{Git, GitOptions};
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path().join("repo.git");
+            let git = Git::new(&temp.path().join("gitconfig"), GitOptions::default()).unwrap();
+            git.run(
+                &["init", "--bare", "-q", repo.to_str().unwrap()],
+                &Default::default(),
+            )
+            .unwrap();
+            Self {
+                git: Canonical::new(git, &repo),
+                _temp: temp,
+            }
+        }
+
+        fn tree(&self, files: &[(&str, &str)]) -> String {
+            let dir = tempfile::tempdir().unwrap();
+            for (path, text) in files {
+                std::fs::write(dir.path().join(path), text).unwrap();
+            }
+            self.git
+                .collect_tree(dir.path(), &crate::gitops::CollectOpts::default())
+                .unwrap()
+        }
+    }
+
+    const TODAY: (&str, &str) = ("calc.py", "def add(a, b):\n    return 0\n");
+    const DONE: (&str, &str) = ("calc.py", "def add(a, b):\n    return a + b\n");
+    /// A test that is there already and passes whatever the card does.
+    const OLD: &str = "def test_old():\n    assert True\n";
+    /// Fails today, and passes once `add` adds.
+    const ADDS: &str = "from calc import add\n\ndef test_adds():\n    assert add(3, 4) == 7\n";
+
+    /// How the first check of a `kind` card ends that turns `TODAY` and `OLD`, or `base`, into
+    /// `after`: the reason, unless it passes. A test card has to show `test_adds`.
+    fn first_check(
+        local: &Local,
+        kind: CardKind,
+        on_base: BasePolarity,
+        [base, undone]: [&[(&str, &str)]; 2],
+        after: &[(&str, &str)],
+    ) -> Option<String> {
+        let trees = Trees::new();
+        let (base, undone) = (trees.tree(base), trees.tree(undone));
+        let mut spec = CardSpec::new("card", kind, "Card", "Do it");
+        let mut target = criterion(1);
+        let ids = if kind == CardKind::Test {
+            target.argv.push("test_new.py".into());
+            spec.owns_paths.push("test_*.py".into());
+            vec!["test_new.py::test_adds".to_owned()]
+        } else {
+            spec.owns_paths.push("*.py".into());
+            vec![]
+        };
+        spec.done_criteria.push(target);
+        let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Checking);
+        let job = Check {
+            git: &trees.git,
+            card: &card,
+            attempt_id: "A00001",
+            base_tree: &base,
+            red_base_tree: (undone != base).then_some(undone.as_str()),
+            on_base,
+            pin: None,
+            from_tree: &base,
+            tree: &trees.tree(after),
+            recheck: false,
+            acceptance_paths: &[],
+            test_ids: &ids,
+            required_test_ids: &ids,
+        };
+        let report = run(local, &job, None, &[], &Default::default());
+        match report.result {
+            CheckResult::Pass => None,
+            CheckResult::Fail(why) => {
+                assert_ne!(report.failures, 0);
+                // Only an id the manager already holds is passed on.
+                assert!(report.tests.at_fault.iter().all(|id| ids.contains(id)));
+                Some(why)
+            }
+            other => panic!("{}: {other:?}", report.stage),
+        }
+    }
+
+    /// §27.8 rule 11 for the card that writes the tests: also a test no build lists, in the
+    /// same file or in another one, says nothing when it passes without the work.
+    #[test]
+    fn every_test_a_test_card_writes_must_fail_before_the_work() {
+        let Some(local) = super::super::local::test_local() else {
+            return;
+        };
+        let base = [TODAY, ("test_old.py", OLD)];
+        let check = |after: &[(&str, &str)]| {
+            let mut files = vec![TODAY];
+            files.extend(after);
+            let must_fail = BasePolarity::MustFail;
+            first_check(&local, CardKind::Test, must_fail, [&base, &base], &files)
+        };
+        let old = ("test_old.py", OLD);
+        assert_eq!(check(&[old, ("test_new.py", ADDS)]), None);
+
+        let beside = format!("{ADDS}\ndef test_silent():\n    assert True\n");
+        let why = check(&[old, ("test_new.py", &beside)]).unwrap();
+        assert!(
+            why.starts_with("1 of") && why.contains(PASSES_ON_BASE),
+            "{why}"
+        );
+
+        let elsewhere = ("test_other.py", "def test_silent():\n    assert True\n");
+        let why = check(&[old, ("test_new.py", ADDS), elsewhere]).unwrap();
+        assert!(why.contains(PASSES_ON_BASE), "{why}");
+
+        // A test that was there counts only once the card changes what it does.
+        let kept = format!("# Moved up.\n{OLD}\ndef test_more():\n    assert False\n");
+        assert_eq!(
+            check(&[("test_old.py", &kept), ("test_new.py", ADDS)]),
+            None
+        );
+        let weakened = ("test_old.py", "def test_old():\n    assert 1\n");
+        let why = check(&[weakened, ("test_new.py", ADDS)]).unwrap();
+        assert!(why.contains(PASSES_ON_BASE), "{why}");
+    }
+
+    /// The tests that lock today's behaviour go the other way.
+    #[test]
+    fn a_test_that_locks_todays_behaviour_must_pass_on_it() {
+        let Some(local) = super::super::local::test_local() else {
+            return;
+        };
+        let base = [TODAY];
+        let check = |after: &[(&str, &str)]| {
+            let mut files = vec![TODAY];
+            files.extend(after);
+            let must_pass = BasePolarity::MustPass;
+            first_check(&local, CardKind::Test, must_pass, [&base, &base], &files)
+        };
+        let locks = "from calc import add\n\ndef test_adds():\n    assert add(3, 4) == 0\n";
+        assert_eq!(check(&[("test_new.py", locks)]), None);
+        let why = check(&[("test_new.py", ADDS)]).unwrap();
+        assert!(why.contains(FAILS_ON_BASE), "{why}");
+        for text in [
+            "def test_wrong():\n    assert False\n",
+            "import not_there\n\ndef test_wrong():\n    assert True\n",
+        ] {
+            let why = check(&[("test_new.py", locks), ("test_other.py", text)]).unwrap();
+            assert!(why.contains(FAILS_ON_BASE), "{why}");
+        }
+        // pytest runs no fixture as a test, whatever its name is.
+        let fixture = "import pytest\n\n@pytest.fixture\ndef test_client():\n    return 1\n\n\
+                       def test_uses(test_client):\n    assert test_client == 1\n";
+        assert_eq!(
+            check(&[("test_new.py", locks), ("test_other.py", fixture)]),
+            None
+        );
+    }
+
+    /// A chore writes code and tests at once: its tests run without the code.
+    #[test]
+    fn the_tests_of_a_chore_must_fail_without_the_rest_of_its_change() {
+        let Some(local) = super::super::local::test_local() else {
+            return;
+        };
+        let check = |base: &[(&str, &str)], undone: &[(&str, &str)], after: &[(&str, &str)]| {
+            let must_fail = BasePolarity::MustFail;
+            first_check(&local, CardKind::Chore, must_fail, [base, undone], after)
+        };
+        let old = ("test_old.py", OLD);
+        let today = [TODAY, old];
+        assert_eq!(check(&today, &today, &[DONE, old]), None);
+        assert_eq!(
+            check(&today, &today, &[DONE, old, ("test_new.py", ADDS)]),
+            None
+        );
+        let silent = ("test_new.py", "def test_silent():\n    assert True\n");
+        let why = check(&today, &today, &[DONE, old, silent]).unwrap();
+        assert!(why.contains(PASSES_ON_BASE), "{why}");
+
+        // What an earlier build of the goal delivered passes now, and fails without it.
+        let merged = [DONE, old];
+        let after = [DONE, old, ("test_new.py", ADDS)];
+        assert_eq!(check(&merged, &today, &after), None);
+        let after = [DONE, old, silent];
+        assert!(check(&merged, &today, &after).is_some());
+    }
+
     #[test]
     fn real_pytest_runs_the_pin_and_detects_a_regression_outside_acceptance() {
         use crate::gitops::{CollectOpts, Git, GitOptions};
@@ -1510,6 +1961,7 @@ mod tests {
                 attempt_id: "A00001",
                 base_tree: &base,
                 red_base_tree: None,
+                on_base: BasePolarity::MustFail,
                 pin: Some(&pin),
                 from_tree: &start,
                 tree,

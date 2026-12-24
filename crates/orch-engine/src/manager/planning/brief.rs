@@ -5,10 +5,11 @@
 //! Nothing here comes from a worker, and nothing says which model wrote the design, so the
 //! judge stays blind (§8.2). The text is bounded; whatever does not fit is named.
 
-use orch_contract::{AnswerChoice, Blueprint, ProofStep, Question};
+use orch_contract::{AnswerChoice, BasePolarity, Blueprint, ProofStep, Question};
 use orch_store::{Connection, read, v4};
 
 use super::super::engine::Result;
+use crate::model::{Card, CardKind};
 use crate::phase0::blueprint::load_blueprint;
 use crate::phase0::drive;
 
@@ -122,6 +123,25 @@ fn confirmed(conn: &Connection, goal_id: &str) -> Result<Option<Blueprint>> {
         }
     }
     Ok(None)
+}
+
+/// How the tests of `card` go on the base tree (§27.8 rule 11), as the confirmed design says
+/// for the role of the card's milestone. Without a design they must fail there.
+pub(crate) fn on_base(conn: &Connection, card: &Card) -> Result<BasePolarity> {
+    let writes_tests = matches!(card.spec.kind, CardKind::Test | CardKind::Chore);
+    let Some(stage) = super::draft::milestone_of(&card.spec).filter(|_| writes_tests) else {
+        return Ok(BasePolarity::MustFail);
+    };
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(BasePolarity::MustFail);
+    }
+    Ok(confirmed(conn, &card.goal_id)?
+        .and_then(|bp| {
+            let mut plans = bp.contracts.work.milestones.iter();
+            let role = plans.find(|m| m.milestone == stage)?.role;
+            bp.contracts.verification.red_on_base.get(&role).copied()
+        })
+        .unwrap_or(BasePolarity::MustFail))
 }
 
 /// Whether a person acted on this design: asked for a change it holds, or confirmed this
