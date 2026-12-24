@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use orch_harness::event::EventBody;
@@ -30,9 +30,11 @@ use crate::criteria::DoneCriterion;
 use crate::estimate;
 use crate::gitops::Canonical;
 use crate::human::handler::{Board, Desk, Ticket};
-use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
+use crate::human::server::{
+    HumanServer, PeerCheck, Refusal, ServerOptions, Stopper, live_peer_check,
+};
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
-use crate::peercheck::HumanCheck;
+use crate::peercheck::{HumanCheck, PeerLevel};
 use crate::phase0::folder::FolderGuard;
 use crate::router::Offering;
 use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
@@ -320,6 +322,8 @@ struct Humans {
     since: Instant,
     desk: Desk,
     facts: EngineFacts,
+    /// Requests the socket refused, from its threads, until the manager writes them down.
+    refusals: mpsc::Receiver<Refusal>,
     stopper: Stopper,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
@@ -726,7 +730,12 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
     }
 
-    fn serve(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
+    fn serve(&mut self, mut opts: ServerOptions, board: Board) -> Result<()> {
+        let (refused, refusals) = mpsc::channel();
+        opts.on_refusal = Some(Box::new(move |refusal| {
+            // The manager that would write it down is gone.
+            let _ = refused.send(refusal.clone());
+        }));
         let board = board
             .with_state_root(self.paths.root.clone())
             .with_repo(&self.repo);
@@ -751,6 +760,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             since: Instant::now(),
             desk,
             facts,
+            refusals,
             stopper,
             thread: Some(thread),
         });
@@ -1007,10 +1017,47 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
     }
 
+    /// Write down what the socket refused or limited (§2.1). The server gives the same refusal
+    /// at most once a minute.
+    fn note_refusals(&mut self) -> Result<()> {
+        let Some(humans) = self.humans.as_ref() else {
+            return Ok(());
+        };
+        let refusals: Vec<_> = humans.refusals.try_iter().collect();
+        if refusals.is_empty() {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        orch_store::write(&mut self.conn, |tx| {
+            for refusal in &refusals {
+                let mut about = serde_json::json!({
+                    "about": "peer_refused",
+                    "reason": refusal.reason,
+                    "level": refusal.level.as_str(),
+                });
+                if let Some(op) = refusal.op {
+                    about["op"] = op.into();
+                }
+                if let Some(name) = &refusal.name {
+                    about["name"] = name.as_str().into();
+                }
+                let level = if refusal.level == PeerLevel::Deny {
+                    crate::events::Level::Warn
+                } else {
+                    crate::events::Level::Info
+                };
+                super::engine::event(tx, "peer_refused", level, &[], about, now)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Bring the screens' feed up to date after a step. A recorded stop or pause already
     /// shows as `paused` (`EngineFacts::state`).
     fn publish(&mut self) {
         let _ = self.sync_lease();
+        let _ = self.note_refusals();
         let Some(humans) = self.humans.as_mut() else {
             return;
         };
@@ -3321,6 +3368,75 @@ pub(super) mod tests {
                 Some("lease_lost".to_owned())
             )
         );
+        Ok(())
+    }
+
+    /// §2.1: what the socket refused is an event, the same refusal once, without who asked
+    /// beyond the program's name.
+    #[test]
+    fn a_refused_request_is_written_down() -> Test {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixStream;
+
+        for (level, reason, op, stored) in [
+            (PeerLevel::Deny, "agent_cli_ancestor", "ux_query", "warn"),
+            (PeerLevel::ReadOnly, "no_controlling_tty", "ux_act", "info"),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let (paths, db) = startable(tmp.path())?;
+            let mut measure = roomy;
+            let mut resident = Resident::open(
+                &paths,
+                "R1",
+                Path::new("/usr/bin/python3"),
+                Seats::default(),
+                &mut measure,
+                &At,
+            )?;
+            resident.serve_humans(ServerOptions::new(Arc::new(move |_| {
+                crate::human::server::PeerContext::new(
+                    None,
+                    crate::peercheck::PeerVerdict {
+                        level,
+                        reasons: vec![reason.into()],
+                        agent: Some("codex".into()),
+                    },
+                )
+            })))?;
+            let line = match op {
+                "ux_act" => {
+                    r#"{"v":1,"id":"a","op":"ux_act","args":{"request_id":"r-1","action":"stop","item_id":null,"target":null,"params":{"kind":"stop","scope":"all"},"expect":{}}}"#
+                }
+                _ => r#"{"v":1,"id":"a","op":"ux_query","args":{"name":"snapshot"}}"#,
+            };
+            for _ in 0..2 {
+                let mut peer = UnixStream::connect(paths.human_socket())?;
+                writeln!(peer, "{line}")?;
+                let mut answer = String::new();
+                BufReader::new(peer).read_line(&mut answer)?;
+                assert!(answer.contains("\"ok\":false"), "{answer}");
+            }
+            resident.publish();
+            let kept: Vec<(String, String)> = db
+                .prepare("SELECT level, payload FROM events WHERE kind = 'peer_refused'")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            let [(told, payload)] = kept.as_slice() else {
+                return Err(format!("{kept:?}").into());
+            };
+            assert_eq!(told, stored);
+            let payload: serde_json::Value = serde_json::from_str(payload)?;
+            assert_eq!(
+                payload,
+                serde_json::json!({
+                    "about": "peer_refused",
+                    "reason": reason,
+                    "level": level.as_str(),
+                    "op": op,
+                    "name": "codex",
+                })
+            );
+        }
         Ok(())
     }
 
