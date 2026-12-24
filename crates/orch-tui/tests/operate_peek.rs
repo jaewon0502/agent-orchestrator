@@ -262,3 +262,34 @@ fn a_decision_that_arrives_takes_the_place_of_the_first_card() {
     r.until_shown(ko(T::Dependents));
     assert!(r.none_sent());
 }
+
+/// The reading of that second can already be there when the person turns the page.
+#[test]
+fn a_page_that_was_turned_stays_when_a_reading_comes_in_with_the_key() {
+    let mut r = on_card(&scenario("peek_testing"), "C00012");
+    log_page(&r, 2, 3, 20);
+    r.enter();
+    r.until_shown("npx vitest run");
+    r.key('r');
+    r.until_shown("line-2-19");
+    for _ in 0..3 {
+        // The next reading is asked for, and its answer waits for the next drawing.
+        r.now += Duration::from_millis(1100);
+        r.draw();
+        std::thread::sleep(Duration::from_millis(60));
+        log_page(&r, 1, 3, 5);
+        r.press(KeyCode::Left);
+        until(&mut r, "line-1-4");
+        for _ in 0..3 {
+            r.settle();
+        }
+        let shown = r.draw();
+        assert!(
+            shown.contains("line-1-4") && shown.contains("2/3"),
+            "{shown}"
+        );
+        log_page(&r, 2, 3, 20);
+        r.press(KeyCode::Right);
+        until(&mut r, "line-2-19");
+    }
+}

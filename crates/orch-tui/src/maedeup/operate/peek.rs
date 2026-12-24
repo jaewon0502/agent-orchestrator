@@ -50,6 +50,8 @@ pub(super) struct Watched {
 
 struct Log {
     page: i64,
+    /// The person wants the newest page, whichever that is by now.
+    newest: bool,
     reply: Option<Reply<RawLogPage>>,
     shown: Option<RawLogPage>,
     /// The lines that were there when the person left the bottom.
@@ -142,6 +144,7 @@ impl Watched {
     fn read_on(&mut self, follow: bool) {
         let pages = self.view().map_or(0, |v| v.raw_pages);
         if let Some(log) = &mut self.log
+            && log.newest
             && log.shown.as_ref().is_none_or(|p| p.page + 1 == p.pages)
         {
             if follow {
@@ -154,6 +157,7 @@ impl Watched {
     fn open_log(&mut self) {
         self.log = Some(Log {
             page: self.view().map_or(0, |v| (v.raw_pages - 1).max(0)),
+            newest: true,
             reply: None,
             shown: None,
             seen: 0,
@@ -437,6 +441,7 @@ impl Operate {
             let page = (log.page + by).clamp(0, (pages - 1).max(0));
             if page != log.page {
                 log.page = page;
+                log.newest = page + 1 >= pages;
                 log.failed = false;
                 self.follow.set(true);
             }
