@@ -677,6 +677,22 @@ fn control_files_that_were_there_first_wait_for_the_person() {
     assert_eq!(after, routes);
 }
 
+/// A folder in the repository is that repository (§25.1), its Python environment too.
+#[test]
+fn a_subfolder_works_with_the_python_of_its_repository() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    fs::create_dir(home.0.join("work/sub")).unwrap();
+    let mut orch = home.types_in("work/sub", &[]);
+    orch.shows("2.1.337");
+    orch.starts();
+    orch.opens();
+    orch.types("q");
+    assert_eq!(orch.ends().0, 0);
+}
+
 /// A manager that was killed left a worker in another folder. Only a manager for that folder
 /// settles it, so the person is told which one it is.
 #[test]

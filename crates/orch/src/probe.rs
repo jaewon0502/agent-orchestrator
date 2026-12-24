@@ -366,13 +366,16 @@ impl Probe {
         })
     }
 
-    /// A Python with pytest for the local checks: the folder's own environment, then the
-    /// search path. The checks' own test decides, so a manager starts with what this gives.
+    /// A Python with pytest for the local checks: the environment of the folder or of one above
+    /// it in the same repository, then the search path. The checks' own test decides, so a
+    /// manager starts with what this gives.
     #[must_use]
     pub fn python(&self, folder: &Path) -> Option<PathBuf> {
-        [".venv/bin/python", "venv/bin/python"]
-            .iter()
-            .map(|p| folder.join(p))
+        let top = folder.ancestors().position(|d| d.join(".git").exists());
+        folder
+            .ancestors()
+            .take(top.unwrap_or(0) + 1)
+            .flat_map(|dir| [".venv/bin/python", "venv/bin/python"].map(|p| dir.join(p)))
             .filter(|p| p.exists())
             .chain(["python3", "python"].iter().filter_map(|n| self.find(n)))
             .find(|python| Local::new(python).is_ok())
