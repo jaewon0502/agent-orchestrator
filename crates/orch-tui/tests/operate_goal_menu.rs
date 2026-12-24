@@ -7,7 +7,7 @@ use crossterm::event::KeyCode;
 use orch_contract::{
     ActionKind, ActionParams as P, ApprovalMode, GoalPhase, Locale, MessageKey as K, ids::Kind,
 };
-use orch_tui::i18n::{ScreenText as T, label};
+use orch_tui::i18n::{Part, ScreenText as T, label};
 use rig::*;
 use serde_json::json;
 
@@ -153,6 +153,17 @@ fn the_menu_and_the_bottom_row_fit_the_small_windows() {
             let shown = squash(&r.draw());
             for text in [T::MenuAuto, T::MenuTitle, T::KeysPick] {
                 assert!(shown.contains(&squash(text.text(locale))), "{}", r.draw());
+            }
+            // Every choice is in sight before its key is pressed.
+            for part in label(locale, &cancel).unwrap() {
+                let Part::Literal(name) = part else {
+                    panic!("a name with values")
+                };
+                assert!(
+                    shown.contains(&squash(name)),
+                    "{language} {size:?}\n{}",
+                    r.draw()
+                );
             }
         }
         let mut r = page(language);
