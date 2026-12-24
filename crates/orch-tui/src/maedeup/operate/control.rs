@@ -1,15 +1,16 @@
 //! What a person changed in the control files by hand (DESIGN.md §26.4 `control_apply`, §27.5).
 //! The page shows the plan of the row, and Enter names that plan by its hash. Only the person
-//! can confirm it, and files that changed since are a new plan to read.
+//! can confirm it, and files that changed since are a new plan to read. Files that cannot be
+//! applied have no plan: the page names what to correct.
 use super::{
     P, T,
-    draw::{Sheet, block},
+    draw::{Sheet, block, violations},
     over::{Move, Side},
     page::{Lines, Step},
     running::on_row,
 };
-use crate::maedeup::theme::*;
-use orch_contract::{TodoItem, TodoKind};
+use crate::maedeup::{mapping::notice, theme::*};
+use orch_contract::{TodoItem, TodoKind, Violation};
 use ratatui::{crossterm::event::KeyCode, text::Line};
 use serde_json::{Value, json};
 
@@ -24,6 +25,11 @@ fn confirm(row: &TodoItem) -> Option<P> {
     row.detail.as_ref()?;
     let plan_hash = row.control_apply.as_ref()?.plan_hash.clone();
     Some(P::ControlApply { plan_hash })
+}
+
+/// What the person has to correct before these files can be applied (§27.4).
+fn problems(row: &TodoItem) -> &[Violation] {
+    row.violations.as_deref().unwrap_or_default()
 }
 
 /// Whether the person can decide the row on this page.
@@ -42,16 +48,21 @@ pub(super) fn sheet(v: &Side, id: &str) -> Sheet {
     match row {
         None => lines.push(Line::from(span(T::ControlGone.text(l), TEXT))),
         Some(row) => {
-            let why = if confirm(row).is_some() {
-                T::ControlWhy
+            let problems = problems(row);
+            // The title counts all of them, and the engine names only the first ones.
+            let why = if !problems.is_empty() {
+                notice(l, &row.title)
+            } else if confirm(row).is_some() {
+                T::ControlWhy.text(l).into()
             } else {
-                T::ControlNoPlan
+                T::ControlNoPlan.text(l).into()
             };
-            lines.push(Line::from(span(why.text(l), GOLD)));
+            lines.push(Line::from(span(why, GOLD)));
             lines.push(Line::default());
             if let Some(detail) = &row.detail {
                 block(l, detail, &mut lines);
             }
+            violations(l, problems, &mut lines);
         }
     }
     let can = row.is_some_and(decidable);
