@@ -382,6 +382,31 @@ struct Ahead {
     at: Instant,
     /// Whether a part of the text was dropped. The line must not open for the rest of it.
     typed: bool,
+    /// The text was pasted or its line closed. People read such a text before its Enter, so that
+    /// Enter belongs to it however late it comes.
+    enter: bool,
+    /// The last letter and how often it came in a row without haste.
+    row: (KeyCode, u8),
+}
+
+impl Ahead {
+    fn new(opens: KeyCode, now: Instant) -> Self {
+        Self {
+            opens,
+            at: now,
+            typed: false,
+            enter: false,
+            row: (opens, 0),
+        }
+    }
+
+    /// Whether the person means the key: no word has the same letter three times in a row.
+    fn insists(&mut self, code: KeyCode, passed: Duration) -> bool {
+        let (last, times) = self.row;
+        let on = matches!(code, KeyCode::Char(_)) && last == code && passed >= SETTLE;
+        self.row = (code, if on { times + 1 } else { 1 });
+        self.row.1 >= 3
+    }
 }
 
 /// What the person decides about. Progress, clocks and recorded answers do not change it.
@@ -946,7 +971,7 @@ impl Operate {
         if changed {
             self.dialog = None;
             self.repaint(now);
-            self.keep_draft();
+            self.keep_draft(now);
             self.keep_row(name, now);
         }
     }
@@ -1168,7 +1193,7 @@ impl Operate {
                     .unwrap_or(0);
             }
             self.keep_row(name, now);
-            self.keep_draft();
+            self.keep_draft(now);
         } else if name.is_some() && self.row_name() != name {
             // Rows that no request depends on came or went above it.
             self.keep_row(name, now);
@@ -1202,7 +1227,7 @@ impl Operate {
     }
 
     /// Text typed for one question or stage never goes to another.
-    fn keep_draft(&mut self) {
+    fn keep_draft(&mut self, now: Instant) {
         let keep = self.draft.borrow().as_ref().is_none_or(|draft| {
             if draft.purpose == Purpose::Goal {
                 return self.compose.is_some();
@@ -1237,6 +1262,12 @@ impl Operate {
         });
         if !keep {
             self.draft.replace(None);
+            // The person may be in the middle of the text.
+            self.ahead = Some(Ahead {
+                typed: true,
+                enter: true,
+                ..Ahead::new(KeyCode::Null, now)
+            });
             self.tell(T::DraftDropped);
         }
     }
@@ -1450,7 +1481,17 @@ impl Operate {
             return self.paste_in_palette(text);
         }
         let choosing = self.compose.as_ref().is_some_and(|c| c.choosing);
-        if self.busy() || choosing || self.dialog.is_some() || self.asking() {
+        if choosing || self.dialog.is_some() || self.asking() {
+            return;
+        }
+        if self.draft.get_mut().is_none()
+            && let Some(ahead) = &mut self.ahead
+        {
+            (ahead.typed, ahead.enter, ahead.at) = (true, true, now);
+            self.drop_typed();
+            return;
+        }
+        if self.busy() {
             return;
         }
         let mut result = None;
@@ -1604,7 +1645,12 @@ impl Operate {
                 && matches!(self.home.page(), HomePage::Home | HomePage::Welcome)
             {
                 if code == Char('/') || self.pages().is_empty() {
-                    self.open_compose(now);
+                    if self.busy() {
+                        self.tell(T::LineWaits);
+                        self.ahead = Some(Ahead::new(code, now));
+                    } else {
+                        self.open_compose(now);
+                    }
                 } else {
                     self.open_page(now);
                 }
@@ -2042,11 +2088,7 @@ impl Operate {
     fn expect_text(&mut self, now: Instant) {
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         let opens = self.last_act.filter(|_| writable).map(|(code, ..)| code);
-        self.ahead = opens.map(|opens| Ahead {
-            opens,
-            at: now,
-            typed: false,
-        });
+        self.ahead = opens.map(|opens| Ahead::new(opens, now));
     }
 
     /// Whether this key belongs to a text that the person began to type before its input line
@@ -2057,23 +2099,40 @@ impl Operate {
             return false;
         };
         let passed = now.saturating_duration_since(ahead.at);
+        let settled = passed >= SETTLE;
         // The same key asks for the line again, unless it is held or a letter of the text.
         let again = code == ahead.opens && !ahead.typed;
+        // `4` brought a question back into view, and this is another answer to it.
+        let answers = ahead.opens == Char('4') && matches!(code, Char('1'..='3' | 's'));
         let text = matches!(code, Char(_) | Enter | Backspace);
-        if !text || passed > 2 * SETTLE || again && passed >= SETTLE {
+        let meant = passed > 2 * SETTLE
+            || settled && (again || answers && !ahead.typed)
+            || ahead.insists(code, passed);
+        if !text || meant && !(ahead.enter && code == Enter) {
+            // The Enter of the text is still to come, unless the person leaves the page.
+            let stays = !matches!(code, KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab);
+            self.ahead = (ahead.enter && stays).then_some(ahead);
             return false;
         }
         ahead.at = now;
         if !again {
             ahead.typed = true;
-            self.hand.stay();
-            self.tell(T::TypedAhead);
+            self.drop_typed();
         }
         // Enter ends the text, and with Shift it is a new line in it.
         if code != Enter || !plain {
             self.ahead = Some(ahead);
         }
         true
+    }
+
+    /// A part of a text without a line is dropped, so no line opens for the rest of it.
+    fn drop_typed(&mut self) {
+        self.hand.stay();
+        // That its line closed says more, and it is about this text too.
+        if self.notice() != Some(T::DraftDropped) {
+            self.tell(T::TypedAhead);
+        }
     }
 
     fn open_line(&mut self, goal: String, purpose: Purpose) {
@@ -2474,11 +2533,7 @@ impl Operate {
         }
         self.send(P::BlueprintHold { goal_id }, None, false, now);
         if code == KeyCode::Char('e') {
-            self.ahead = Some(Ahead {
-                opens: code,
-                at: now,
-                typed: false,
-            });
+            self.ahead = Some(Ahead::new(code, now));
         }
         asks
     }
@@ -2546,6 +2601,10 @@ impl Operate {
 
     fn submit(&mut self, now: Instant) {
         if !self.ready(now) {
+            // If this Enter found the line closed, it was the one that ends the text.
+            if self.draft.get_mut().is_none() {
+                self.ahead = None;
+            }
             return;
         }
         let again = self.session().is_some_and(|s| self.design_failed(s));
