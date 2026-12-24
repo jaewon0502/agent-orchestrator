@@ -1271,6 +1271,9 @@ impl Board {
         if let ActionParams::BlueprintHold { goal_id } = &req.params {
             return blueprint_hold_action(conn, req, goal_id);
         }
+        if let ActionParams::LaunchHold {} = &req.params {
+            return launch_hold_action(conn, req);
+        }
         if let ActionParams::LandingApply { goal_id, target } = &req.params {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
         }
@@ -1475,9 +1478,6 @@ impl Board {
             }
             ActionParams::LaunchNow {} => {
                 Some(phase0_launch_action(conn, req, LaunchMode::Now, now))
-            }
-            ActionParams::LaunchHold {} => {
-                Some(phase0_launch_action(conn, req, LaunchMode::Hold, now))
             }
             ActionParams::LaunchSeedOnly {} => {
                 Some(phase0_launch_action(conn, req, LaunchMode::SeedOnly, now))
@@ -3912,12 +3912,35 @@ fn blueprint_hold_action(
     if design.is_none() || !auto {
         return only(refused(req));
     }
-    if let Err(err) = drive::set_countdown(conn, &goal_id, "blueprint", Some(("blueprint", None))) {
-        return map_session_error(req, err).and_then(only);
+    stop_countdown(conn, req, goal_id, "blueprint", "blueprint")
+}
+
+/// `launch_hold` (§25.4 `p`): the plan of screen 3 no longer starts by itself. No card is made
+/// before the person starts the goal (`launch_now`).
+fn launch_hold_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+    match resolve_phase0_goal(conn, req, &["launching"], false)? {
+        Ok(goal_id) => stop_countdown(conn, req, goal_id, "launching", "launch"),
+        Err(resp) => Ok((resp, Vec::new())),
+    }
+}
+
+/// Stop the countdown of a goal in `phase` and tell the screens (§27.6 `countdown`).
+fn stop_countdown(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    goal_id: String,
+    phase: &str,
+    purpose: &str,
+) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+    if let Err(err) = drive::set_countdown(conn, &goal_id, phase, Some((purpose, None))) {
+        return map_session_error(req, err).map(|r| (r, Vec::new()));
     }
     let stopped = UxEventBody::Countdown {
         goal_id: goal_id.clone(),
-        purpose: "blueprint".to_owned(),
+        purpose: purpose.to_owned(),
         deadline_at: None,
     };
     Ok((done_with_goal_effect(req, goal_id), vec![stopped]))

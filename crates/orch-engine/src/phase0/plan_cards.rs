@@ -99,8 +99,6 @@ fn unused_id(tx: &Transaction<'_>, kind: IdKind, taken: &str) -> Result<String, 
 pub(crate) struct Place<'a> {
     pub goal_id: &'a str,
     pub repo_id: &'a str,
-    /// The person starts them later: they are held instead of ready or waiting.
-    pub held: bool,
     /// The paths of each zone of the confirmed design.
     pub zone_owns: &'a HashMap<String, Vec<String>>,
 }
@@ -179,17 +177,15 @@ pub(crate) fn insert<'a>(
             kind: kind_str(card.kind),
             spec: &row.spec,
             depends_on: &row.deps,
-            state: if place.held {
-                "held"
-            } else if row.deps.is_empty() {
+            state: if row.deps.is_empty() {
                 "ready"
             } else {
                 "waiting"
             },
             acceptance_ref: None,
             acceptance_hashes: &[],
-            hold_reason: place.held.then_some("launch_hold"),
-            hold_kind: place.held.then_some("human"),
+            hold_reason: None,
+            hold_kind: None,
             created_at: Some(now),
         })
         .collect();

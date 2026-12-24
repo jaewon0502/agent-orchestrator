@@ -20,7 +20,7 @@ use orch_contract::{
     Phase0Session, PlanPreview, PlaybookKind, PrepareProgress, Question, StepStatus, TextOrigin,
 };
 use orch_store::v4::{self, GoalV4Update, Phase0SessionRow};
-use orch_store::work::{Hold, hold_card, issue_id};
+use orch_store::work::issue_id;
 use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, Transaction, read};
 use serde_json::Value;
@@ -53,8 +53,6 @@ pub struct PlaybookSelection {
 pub enum LaunchMode {
     /// Materialize cards as `ready` and move goal phase to `running`.
     Now,
-    /// Materialize cards as `held` (`hold_kind = "human"`) and move goal phase to `running`.
-    Hold,
     /// Stop after Seed without creating build cards (`state = "done"`, `phase = "seed_only"`).
     SeedOnly,
 }
@@ -1029,6 +1027,7 @@ pub fn prepare_back_to_blueprint(
 /// Store a Screen 3 [`PlanPreview`] (pruning stale preview pins in `pins_json`), automatically
 /// pausing any countdown when `plan.limit_safety == LimitSafety::MaySpillApi` (§27.14), and
 /// advancing `planning -> launching` when `failure.is_none() && plan.violations.is_empty()`.
+/// After a stop of the countdown (`launch_hold`) every plan waits for the person.
 ///
 /// # Errors
 /// Returns [`SessionError`] on invalid inputs, wrong phase, or SQLite error.
@@ -1104,8 +1103,10 @@ pub fn set_plan_preview_with_specs(
         };
         row.plan = Some(plan_val);
         row.failure = fail_val;
-        row.countdown_purpose = effective_deadline.map(|_| "launch".to_owned());
-        row.countdown_deadline = effective_deadline;
+        if !launch_stopped(&row) {
+            row.countdown_purpose = effective_deadline.map(|_| "launch".to_owned());
+            row.countdown_deadline = effective_deadline;
+        }
         row.updated_at = now;
         v4::upsert_phase0_session(tx, &row)?;
         let plan_bp_val = match latest_confirmed_blueprint_row(tx, goal_id)? {
@@ -1129,11 +1130,16 @@ pub fn set_plan_preview_with_specs(
     load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)
 }
 
-/// Launch a goal from Screen 3 (`LaunchNow`, `LaunchHold`, or `LaunchSeedOnly`).
+/// Whether the countdown of screen 3 was stopped: a purpose without a deadline.
+pub(crate) fn launch_stopped(row: &v4::Phase0SessionRow) -> bool {
+    row.countdown_purpose.as_deref() == Some("launch") && row.countdown_deadline.is_none()
+}
+
+/// Launch a goal from Screen 3 (`LaunchNow` or `LaunchSeedOnly`).
 ///
-/// For `LaunchNow` and `LaunchHold`, atomically creates `lineages` and `cards` rows from
-/// `PlanPreview.cards`, promotes preview offering pins via `v4::promote_phase0_pins_to_cards`,
-/// clears the countdown, and moves the goal phase to `running`.
+/// For `LaunchNow`, atomically creates `lineages` and `cards` rows from `PlanPreview.cards`,
+/// promotes preview offering pins via `v4::promote_phase0_pins_to_cards`, clears the countdown,
+/// and moves the goal phase to `running`.
 ///
 /// # Errors
 /// Returns [`SessionError`] on wrong phase, plan violations, missing plan, or SQLite error.
@@ -1211,8 +1217,8 @@ pub fn launch_goal(
         };
 
         let issued_cards = match load_plan_specs(tx, goal_id)? {
-            Some(specs) => launch_specs(tx, &goal, &plan, &specs, mode, now)?,
-            None => launch_preview(tx, &goal, &plan, &zone_owns, mode, now)?,
+            Some(specs) => launch_specs(tx, &goal, &plan, &specs, now)?,
+            None => launch_preview(tx, &goal, &plan, &zone_owns, now)?,
         };
         plan_cards::mark(tx, &plan.cards, &issued_cards)?;
 
@@ -1240,7 +1246,6 @@ fn launch_preview(
     goal: &read::GoalRow,
     plan: &PlanPreview,
     zone_owns: &HashMap<String, Vec<String>>,
-    mode: LaunchMode,
     now: f64,
 ) -> Result<Vec<String>, StoreError> {
     let mut issued_cards = Vec::with_capacity(plan.cards.len());
@@ -1255,7 +1260,6 @@ fn launch_preview(
     let place = plan_cards::Place {
         goal_id: &goal.id,
         repo_id: &goal.repo_id,
-        held: mode == LaunchMode::Hold,
         zone_owns,
     };
     plan_cards::insert(tx, &place, &plan.cards, &issued_cards, |_| None, now)?;
@@ -1270,7 +1274,6 @@ fn launch_specs(
     goal: &read::GoalRow,
     plan: &PlanPreview,
     specs: &[CardSpec],
-    mode: LaunchMode,
     now: f64,
 ) -> Result<Vec<String>, StoreError> {
     if !same_cards(plan, specs) {
@@ -1287,16 +1290,6 @@ fn launch_specs(
         .iter()
         .map(|pc| by_slug[pc.slug.as_str()].to_owned())
         .collect();
-    if mode == LaunchMode::Hold {
-        let hold = Hold {
-            kind: Some("human"),
-            ..Hold::default()
-        };
-        // A card that overlaps a held lineage keeps that hold: it must not start either way.
-        for a in result.cards.iter().filter(|a| !a.blocked_by_hold) {
-            hold_card(tx, &a.card.id, "launch_hold", &hold, now)?;
-        }
-    }
     drop_plan_specs(tx, &goal.id)?;
     Ok(ids)
 }
@@ -2291,23 +2284,6 @@ mod tests {
             .unwrap();
         assert_eq!(zone, "z1");
         assert!(load_plan_specs(&conn, &goal).unwrap().is_none());
-    }
-
-    #[test]
-    fn a_held_launch_holds_every_card_of_the_card_file() {
-        let (dir, mut conn) = setup_db();
-        let goal = planning_goal(dir.path(), &mut conn);
-        let (plan, specs) = plan_with_specs();
-        set_plan_preview_with_specs(&mut conn, &goal, &plan, Some(&specs), None, None, NOW + 1.0)
-            .unwrap();
-        let out = launch_goal(&mut conn, &goal, LaunchMode::Hold, NOW + 2.0).unwrap();
-        for id in &out.created_card_ids {
-            let row = read::get_card(&conn, id).unwrap().unwrap();
-            assert_eq!(
-                (row.state.as_str(), row.hold_kind.as_deref()),
-                ("held", Some("human"))
-            );
-        }
     }
 
     #[test]

@@ -1035,11 +1035,31 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
         .act(&plain_req("g1-hold", ActionParams::LaunchHold {}))
         .unwrap();
     assert_eq!(hold.status, ActionStatus::Done);
-    let (tx, rx) = mpsc::channel();
-    eng.mgmt.send(MgmtCmd::ListCards(g1.clone(), tx)).unwrap();
-    let g1_cards = rx.recv().unwrap();
+    let cards = || {
+        let (tx, rx) = mpsc::channel();
+        eng.mgmt.send(MgmtCmd::ListCards(g1.clone(), tx)).unwrap();
+        rx.recv().unwrap()
+    };
+    assert!(cards().is_empty(), "the plan waits for the person");
+    poll_until(&mut link, |s| {
+        s.phase0.iter().any(|p| {
+            p.goal_id == g1
+                && p.phase == GoalPhase::Launching
+                && p.plan.is_some()
+                && p.countdown_deadline.is_none()
+        }) && s
+            .todo
+            .decide_now
+            .iter()
+            .any(|i| i.item_id == format!("phase0_waiting:{g1}"))
+    });
+    let start = link
+        .act(&plain_req("g1-start-held", ActionParams::LaunchNow {}))
+        .unwrap();
+    assert_eq!(start.status, ActionStatus::Done);
+    let g1_cards = cards();
     assert_eq!(g1_cards.len(), 2);
-    assert!(g1_cards.iter().all(|(_, _, st)| st == "held"));
+    assert!(g1_cards.iter().all(|(_, _, st)| st != "held"));
 
     // Goal 2: LaunchSeedOnly creates 0 cards and transitions phase to SeedOnly.
     let r2 = link
