@@ -1617,7 +1617,7 @@ fn materialize_replan_cards(
     Ok(Ok(issued_ids))
 }
 
-fn release_lineage_if_clear(
+pub(crate) fn release_lineage_if_clear(
     tx: &Transaction<'_>,
     lineage_id: &str,
     now: f64,

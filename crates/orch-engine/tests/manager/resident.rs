@@ -3635,6 +3635,37 @@ fn a_person_is_answered_while_a_check_runs() {
 
 #[test]
 fn a_person_is_answered_while_a_merge_recheck_runs() {
+    let Some((f, initial, pause)) = during_a_recheck(|socket| ask(socket, &act_line("pause")))
+    else {
+        return;
+    };
+    assert_eq!(pause["result"]["status"], "done", "{pause}");
+    // The pause, seen once the recheck returned, keeps the change off main.
+    assert_eq!(row(&f, CARD).state, "queued");
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), initial);
+}
+
+#[test]
+fn a_goal_cancelled_while_its_merge_is_rechecked_stays_off_main() {
+    let Some((f, initial, answer)) = during_a_recheck(|socket| {
+        let line = act_params("r-1", "goal_cancel", "null", r#""goal_id":"G1""#);
+        let asked = ask(socket, &line);
+        ask(socket, &confirm_line("r-2", &asked))
+    }) else {
+        return;
+    };
+    assert_eq!(answer["result"]["status"], "accepted", "{answer}");
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), initial);
+    let (cards, snapshots) = left_over(&f);
+    assert_eq!((cards[CARD].as_str(), snapshots), ("cancelled", 0));
+    assert!(work::list_queued_merges(&f.conn, "R1").unwrap().is_empty());
+}
+
+/// What `person` hears over the socket while the recheck of the card's merge runs, with `main`
+/// as it was before that step and the one after it.
+fn during_a_recheck(
+    person: impl FnOnce(&Path) -> serde_json::Value + Send + 'static,
+) -> Option<(Registered, String, serde_json::Value)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -3660,9 +3691,7 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
         }
     }
 
-    let Some(python) = pytest::python() else {
-        return;
-    };
+    let python = pytest::python()?;
     let mut spec = chore(CARD);
     spec.done_criteria.push(DoneCriterion {
         runner: "pytest".into(),
@@ -3674,7 +3703,7 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
         },
     });
     let f = Registered::with_card(spec);
-    // The pause goes once the recheck's own process runs.
+    // The person asks once the recheck's own process runs.
     let runs = f.paths.root.join("test-runs");
     let test = format!(
         "import time\n\ndef test_slow():\n    with open({:?}, 'a') as runs:\n        runs.write('run\\n')\n    time.sleep(2)\n",
@@ -3695,7 +3724,7 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
     let db = f.paths.db();
     let judged = Arc::new(AtomicUsize::new(0));
     let mut flaky = Flaky(f.paths.db(), runs.clone(), Arc::clone(&judged));
-    let person = std::thread::spawn(move || {
+    let asks = std::thread::spawn(move || {
         let conn = orch_store::open(&db).unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         while read::get_card(&conn, CARD).unwrap().unwrap().state != "merging" {
@@ -3707,15 +3736,14 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let started = Instant::now();
-        (ask(&socket, &act_line("pause")), started.elapsed())
+        (person(&socket), started.elapsed())
     });
     resident.step(&mut flaky).unwrap();
-    let (pause, took) = person.join().unwrap();
-    assert_eq!(pause["result"]["status"], "done", "{pause}");
+    let (answer, took) = asks.join().unwrap();
     assert!(took < Duration::from_secs(1), "{took:?}");
-    // The pause, seen once the recheck returned, keeps the change off main.
-    assert_eq!(row(&f, CARD).state, "queued");
-    assert_eq!(f.git.rev_parse(MAIN).unwrap(), initial);
+    resident.step(&mut flaky).unwrap();
+    drop(resident);
+    Some((f, initial, answer))
 }
 
 #[test]
@@ -4049,6 +4077,100 @@ fn shows_plan(answer: &serde_json::Value) -> bool {
             .iter()
             .any(|i| i["item_id"] == "control_apply:all")
     })
+}
+
+/// `goal_cancel` of G1, and the answer once the person confirmed it.
+fn cancel_goal(resident: &mut Resident<'_, &Script>, socket: &Path) -> serde_json::Value {
+    let line = act_params("r-cancel", "goal_cancel", "null", r#""goal_id":"G1""#);
+    let asked = answer_while_waiting(resident, socket, line);
+    let challenge = &asked["result"]["challenge"];
+    assert_eq!(challenge["human_only"], false, "{asked}");
+    assert_eq!(challenge["op_label"]["key"], "confirm.goal_cancel");
+    answer_while_waiting(resident, socket, confirm_line("r-cancel-yes", &asked))
+}
+
+/// The card states, and the snapshots git keeps.
+fn left_over(f: &Registered) -> (std::collections::BTreeMap<String, String>, usize) {
+    let filter = read::CardFilter::default();
+    let cards = read::list_cards(&f.conn, filter).unwrap();
+    let refs = f.git.list_refs("refs/orch/wip").unwrap();
+    (
+        cards.into_iter().map(|c| (c.id, c.state)).collect(),
+        refs.len(),
+    )
+}
+
+#[test]
+fn a_cancelled_goal_ends_its_worker_and_its_cards_and_keeps_what_merged() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for restart in [false, true] {
+        let mut f = competing_cards();
+        orch_store::write(&mut f.conn, |tx| {
+            work::set_card_state(tx, "C00004", "merged", None, Fixed.now())?;
+            let hold = work::Hold {
+                kind: Some("strikes"),
+                fingerprint: None,
+                facts: None,
+            };
+            work::hold_card(tx, "C00005", "three strikes", &hold, Fixed.now())?;
+            work::hold_lineage(tx, "L5", "three strikes", Fixed.now())
+        })
+        .unwrap();
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut measure = available;
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        resident.serve_humans(operate()).unwrap();
+        let socket = f.paths.human_socket();
+        resident.step(&mut judge).unwrap();
+        assert_eq!(row(&f, CARD).state, "running");
+        // What the worker had done when it is killed, in a snapshot of its own.
+        let killed = pool.run(0, &f, Action::Killed("notes.txt", "partial\n"));
+
+        let answer = cancel_goal(&mut resident, &socket);
+        assert_eq!(answer["result"]["status"], "accepted", "{answer}");
+        assert_eq!(answer["result"]["effects"][0]["id"], "G1");
+        // The goal and what nobody works on end at once.
+        let goal = read::get_goal(&f.conn, "G1").unwrap().unwrap();
+        assert_eq!(goal.state, "cancelled");
+        let (cards, _) = left_over(&f);
+        assert_eq!(cards[CARD], "running");
+        assert_eq!(cards["C00004"], "merged");
+        for id in [SIBLING, "C00003", "C00005"] {
+            assert_eq!(cards[id], "cancelled", "{id}");
+        }
+        let lineage = read::get_lineage(&f.conn, "L5").unwrap().unwrap();
+        assert!(!lineage.held);
+        if restart {
+            drop(resident);
+            resident =
+                Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+            resident.serve_humans(operate()).unwrap();
+        } else {
+            resident.step(&mut judge).unwrap();
+            assert_eq!(pool.cancelled.borrow().len(), 1);
+            pool.finish(0, killed);
+        }
+        resident.step(&mut judge).unwrap();
+        resident.step(&mut judge).unwrap();
+        let (cards, snapshots) = left_over(&f);
+        assert_eq!(cards[CARD], "cancelled");
+        assert_eq!(cards["C00004"], "merged");
+        assert_eq!(snapshots, 0);
+        assert_eq!(pool.starts.borrow().len(), 1);
+        assert!(read::list_running_attempts(&f.conn).unwrap().is_empty());
+        let goal = orch_store::v4::get_goal_v4_meta(&f.conn, "G1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(goal.phase, "cancelled");
+        // There is nothing left to give up.
+        let line = act_params("r-again", "goal_cancel", "null", r#""goal_id":"G1""#);
+        let again = answer_while_waiting(&mut resident, &socket, line);
+        assert_eq!(again["result"]["status"], "rejected", "{again}");
+    }
 }
 
 fn act_params(id: &str, action: &str, item: &str, params: &str) -> String {

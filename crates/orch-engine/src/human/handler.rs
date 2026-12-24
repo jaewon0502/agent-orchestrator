@@ -67,6 +67,7 @@ use crate::hold_actions::{
     skip_card, workspace_kv_key,
 };
 use crate::manager::apply::ApplyFailure;
+use crate::manager::cancel;
 use crate::manager::finish::{self, End, Start};
 use crate::manager::install::{follow_branch, move_into};
 use crate::manager::landing::{
@@ -1165,6 +1166,13 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if let ActionParams::GoalCancel { goal_id } = &req.params
+            && let Some(response) = goal_cancel_rejection(conn, req, goal_id)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         if is_hold_action(&req.params)
             && let Some(response) = self
                 .hold_preflight_rejection(conn, req)
@@ -1297,7 +1305,7 @@ impl Board {
 
     /// Whether this manager runs `params`: control actions (`stop`, `pause`, `resume`,
     /// `recovery_resume`, `exit_choice`), Phase 0 Screen 0–3 actions, `landing_apply`,
-    /// `goal_accept_single_judge`, `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
+    /// `goal_accept_single_judge`, `goal_cancel`, `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
     /// `cli_recheck`, `cred_connect`, `offering_enable`, `offering_disable`, and `control_apply` or
     /// `settings_*` with a control folder.
     ///
@@ -1352,6 +1360,7 @@ impl Board {
             | ActionParams::HoldAskAi { .. }
             | ActionParams::GoalFollowup { .. }
             | ActionParams::GoalSetApprovalMode { .. }
+            | ActionParams::GoalCancel { .. }
             | ActionParams::ProofOpen { .. }
             | ActionParams::TodoDismiss { .. }
             | ActionParams::BriefingMarkRead { .. }
@@ -1418,6 +1427,11 @@ impl Board {
         if let ActionParams::GoalAcceptSingleJudge { goal_id } = &req.params {
             return self
                 .single_judge_action(conn, req, goal_id, now)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::GoalCancel { goal_id } = &req.params {
+            return self
+                .goal_cancel_action(conn, req, goal_id, now)
                 .map(|r| (r, Vec::new()));
         }
         if let ActionParams::GoalFollowup { goal_id } = &req.params {
@@ -2116,6 +2130,33 @@ impl Board {
         })
         .map_err(drop)?;
         Ok(done_with_goal_effect(req, goal_id.to_owned()))
+    }
+
+    /// `goal_cancel` (§27.5). Its cards that are worked on now end in the steps after this one.
+    fn goal_cancel_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if let Some(rejection) = goal_cancel_rejection(conn, req, goal_id)? {
+            return Ok(rejection);
+        }
+        let Some(ended) = cancel::cancel_goal(conn, goal_id, now).map_err(drop)? else {
+            return Ok(conflict_response(req));
+        };
+        let goal = orch_store::read::get_goal(conn, goal_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        if let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? {
+            let git = canonical_of(&self.resolve_abs_state_root(conn)?, &repo)?;
+            cancel::drop_snapshots(conn, &git, &ended);
+        }
+        Ok(ActionResponse {
+            status: ActionStatus::Accepted,
+            ..done_with_goal_effect(req, goal_id.to_owned())
+        })
     }
 
     fn landing_confirm_label(
@@ -4097,6 +4138,10 @@ fn confirm_label(
         }),
         ActionParams::OfferingEnable { .. } => message(MessageKey::ActionOfferingEnableLabel),
         ActionParams::OfferingDisable { .. } => message(MessageKey::ActionOfferingDisableLabel),
+        ActionParams::GoalCancel { goal_id } => with(
+            MessageKey::ConfirmGoalCancel,
+            vec![("goal_id", Scalar::Str(goal_id.clone()))],
+        ),
         ActionParams::GoalAcceptSingleJudge { goal_id } => with(
             MessageKey::ConfirmSingleJudge,
             vec![("goal_id", Scalar::Str(goal_id.clone()))],
@@ -4548,6 +4593,34 @@ fn approval_mode_rejection(
         _ => false,
     };
     Ok(over.then(|| conflict_response(req)))
+}
+
+/// The answer of a `goal_cancel` that does nothing: a malformed request, an unknown goal, or one
+/// that is still planned or already over (§27.5).
+fn goal_cancel_rejection(
+    conn: &Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+) -> Result<Option<ActionResponse>, ()> {
+    if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+        || req.item_id.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.merge_id.is_some()
+        || req.expect.blueprint.is_some()
+        || req
+            .target
+            .as_ref()
+            .is_some_and(|t| t.kind != Kind::Goal || t.id != goal_id)
+    {
+        return Ok(Some(bad_request_response(req)));
+    }
+    if orch_store::user_version(conn).map_err(drop)? < 4 {
+        return Ok(Some(refused(req)));
+    }
+    let Some(meta) = orch_store::v4::get_goal_v4_meta(conn, goal_id).map_err(drop)? else {
+        return Ok(Some(not_found_response(req)));
+    };
+    Ok((meta.phase != "running").then(|| conflict_response(req)))
 }
 
 /// `goal_set_approval_mode` (§24.3): who approves the steps of this goal from here on.

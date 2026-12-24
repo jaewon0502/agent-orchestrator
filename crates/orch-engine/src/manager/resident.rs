@@ -1654,6 +1654,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         // A drift disable lasts as long as the CLI version it was seen with (§5). Before the
         // stopping path, so that a drift just collected is noted with that version.
         changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
+        changed |= super::cancel::end_left(&mut self.conn, &self.git, &self.repo, now)?;
         // A failed ref update stops the queue, which this process alone remembers.
         let undoing = self.board().is_some_and(Board::undoing);
         let stopped_queue = match self.delays.probe_after {
@@ -2150,7 +2151,8 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     /// §11.2: a person's card, offering or vendor stop ends the running attempts it names, as
-    /// a full stop ends them all. The stop is in the store once it was answered.
+    /// a full stop ends them all, and the end of a goal those of its cards. Each is in the
+    /// store once it was answered.
     fn stop_scoped(&mut self) -> Result<()> {
         if self.running.is_empty() {
             return Ok(());
@@ -2170,7 +2172,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                     _ => false,
                 }
             });
-            if named {
+            if named || super::cancel::cancelled(&self.conn, &job.card.goal_id)? {
                 running.claim.request_stop(StopKind::Scoped);
                 self.pool.cancel(id);
             }

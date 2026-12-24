@@ -661,6 +661,7 @@ impl Engine<'_> {
         self.stops = read::active_stops(self.conn)?;
         // An undo a person asked for during the recheck is made for the main there is now.
         if self.stopped("card", &c.id)
+            || super::cancel::cancelled(self.conn, &c.goal_id)?
             || self.interrupted()
             || crate::control::paused(self.conn)?
             || self.pump.as_ref().is_some_and(|pump| pump.needs_main())

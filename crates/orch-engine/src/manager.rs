@@ -8,6 +8,7 @@ pub mod awake;
 mod backpressure;
 mod baseline;
 pub mod blind;
+pub(crate) mod cancel;
 pub mod checker;
 pub mod claim;
 pub mod cli;
