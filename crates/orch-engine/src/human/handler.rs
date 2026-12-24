@@ -1109,6 +1109,10 @@ impl Board {
             confirm_label(conn, req, has_full_stop)
                 .map_err(|()| WireError::new(ErrorCode::Internal))?
         };
+        // Going on with a changed repository takes a person's confirmation as well (§26.4).
+        let lifts_full_stop = has_full_stop
+            || crate::control::repository_changed(conn)
+                .map_err(|_| WireError::new(ErrorCode::Internal))?;
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
             let admitted = lock(&self.gate).admit(
                 req,
@@ -1116,7 +1120,7 @@ impl Board {
                     lifts_full_stop: matches!(
                         &original.params,
                         ActionParams::Resume { scope, .. } if scope == "all"
-                    ) && has_full_stop,
+                    ) && lifts_full_stop,
                     setting: match &live {
                         Some(l) => setting_change(&l.inputs(), &original.params),
                         None if is_settings_action(&original.params) => SettingChange::Weakens,

@@ -12,7 +12,7 @@ use super::cli::{Adapter, CliWorker, Failure, Request, Response, Workspace};
 use super::engine::{Engine, Error, Result};
 use super::places::Places;
 use super::ports::{Clock, WorkerFailure};
-use super::{applied, backpressure, codec, readiness, rules};
+use super::{applied, backpressure, codec, integrity, readiness, rules};
 use crate::admission::MacPoint;
 use crate::gitops::{Canonical, Git, GitOptions, check_oid};
 use crate::model::{CardKind, CardState, kind_str};
@@ -282,7 +282,26 @@ fn lock_state_with(
     Ok((lock, conn))
 }
 
+/// Why a one-shot command refuses a canonical repository.
+const CHANGED: &str = "canonical repository changed";
+
+/// The canonical repository of a one-shot command, which has nobody to ask: one that is not
+/// as it was last accepted refuses the command. The resident manager stops for it instead
+/// ([`integrity`]).
 pub(super) fn registered(
+    paths: &StatePaths,
+    conn: &orch_store::Connection,
+    repo: &str,
+) -> Result<Canonical> {
+    let canonical = canonical(paths, conn, repo)?;
+    if !integrity::look(conn, &canonical, repo)?.changes.is_empty() {
+        return Err(Error::Invalid(CHANGED));
+    }
+    Ok(canonical)
+}
+
+/// The canonical repository `repo` is registered with, whatever is in it now.
+pub(super) fn canonical(
     paths: &StatePaths,
     conn: &orch_store::Connection,
     repo: &str,
@@ -300,13 +319,7 @@ pub(super) fn registered(
     }
     let git = Git::new(&root.join("gitconfig"), GitOptions::default())
         .map_err(|_| Error::Invalid("local git unavailable"))?;
-    let canonical = Canonical::new(git, &path);
-    let baseline = read::kv_get(conn, &format!("repo:{repo}:integrity"))?
-        .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-    if !canonical.check_integrity(&baseline)?.is_empty() {
-        return Err(Error::Invalid("canonical repository changed"));
-    }
-    Ok(canonical)
+    Ok(Canonical::new(git, &path))
 }
 
 /// Run at most one explicitly named worker. Recheck the full ordered role
@@ -378,8 +391,12 @@ pub fn worker_with_environment<A: Adapter>(
     {
         return Ok(Turn::Idle);
     }
-    if python.is_some() {
-        validate_environment(&conn, &canonical, &c, &config)?;
+    if python.is_some()
+        && !validate_environment(&conn, &canonical, &c, &config)?
+            .changes
+            .is_empty()
+    {
+        return Err(Error::Invalid(CHANGED));
     }
     let Some(adapter) = bind(selected).map_err(|e| {
         Error::Invalid(match e {
@@ -548,22 +565,21 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-// A baseline or a test can run for a long time. Revalidate before dispatch.
+/// A baseline or a test can run for a long time. Revalidate before dispatch: the policy must
+/// be the one read before, and the answer is how the repository looks now.
 pub(super) fn validate_environment(
     conn: &orch_store::Connection,
     git: &Canonical,
     card: &crate::model::Card,
     config: &applied::Config,
-) -> Result<()> {
+) -> Result<integrity::Look> {
     #[cfg(test)]
     ENVIRONMENT_CHECKS.with(|n| n.set(n.get() + 1));
     let active = applied::routes(conn, kind_str(card.spec.kind))?;
-    let baseline = read::kv_get(conn, &format!("repo:{}:integrity", card.repo_id))?
-        .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-    if config.snapshot != active.snapshot || !git.check_integrity(&baseline)?.is_empty() {
+    if config.snapshot != active.snapshot {
         return Err(Error::Invalid("repository or applied policy changed"));
     }
-    Ok(())
+    integrity::look(conn, git, &card.repo_id)
 }
 
 /// Stop a worker left by an earlier manager (§7.3), so a card never runs beside its own
@@ -1200,7 +1216,12 @@ pub(super) fn advance(
         {
             return Ok(Turn::Idle);
         }
-        validate_environment(engine.conn, engine.git, c, config)?;
+        let look = validate_environment(engine.conn, engine.git, c, config)?;
+        if !look.changes.is_empty() {
+            let now = engine.now();
+            integrity::stop(engine.conn, repo, &look, now)?;
+            return Ok(Turn::Idle);
+        }
         engine.local = Some(&checks);
         let mut deadlines = None;
         match finish {

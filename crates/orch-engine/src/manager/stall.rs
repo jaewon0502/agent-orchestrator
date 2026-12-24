@@ -80,7 +80,8 @@ pub enum Stall {
     WaitingEnv,
     /// What the manager noted: `environment_check_failed`, `baseline_unusable`,
     /// `worker_unavailable` or `admission` (memory or disk) keep it from starting or
-    /// judging, and `merge_queue_stopped` keeps it from merging until main can be updated.
+    /// judging, `merge_queue_stopped` keeps it from merging until main can be updated, and
+    /// `repository_changed` keeps it from everything until a person resumes.
     Dispatch(String),
     /// Its stored definition cannot be read.
     Unreadable,
@@ -188,12 +189,10 @@ pub fn stalls(conn: &Connection, now: f64) -> Result<HashMap<String, Stalled>, S
     let world = World {
         conn,
         now,
-        paused: crate::control::pause_reason(conn)?.map(|reason| {
-            if reason == crate::control::LEASE_LOST_PAUSE_REASON {
-                Stall::LeaseLost
-            } else {
-                Stall::Paused
-            }
+        paused: crate::control::pause_reason(conn)?.map(|reason| match reason.as_str() {
+            crate::control::LEASE_LOST_PAUSE_REASON => Stall::LeaseLost,
+            crate::control::REPOSITORY_CHANGED_PAUSE_REASON => Stall::Dispatch(reason),
+            _ => Stall::Paused,
         }),
         stops: read::active_stops(conn)?,
         unavailable: orch_store::routes::unavailable(conn, now)?,
@@ -259,9 +258,10 @@ impl World<'_> {
         if self.stopped("card", &card.id) || card.state == CardState::Stopped {
             return Ok(Stall::Stopped);
         }
-        // Checks go on while the queue is paused.
+        // Checks go on while the queue is paused, unless the repository itself is why.
         if let Some(paused) = &self.paused
-            && !matches!(card.state, CardState::Checking | CardState::RedCheck)
+            && (matches!(paused, Stall::Dispatch(_))
+                || !matches!(card.state, CardState::Checking | CardState::RedCheck))
         {
             return Ok(paused.clone());
         }

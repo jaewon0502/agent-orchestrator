@@ -14,7 +14,7 @@ use super::engine::{Engine, Error, LOCK, Result, event, key, last_success, state
 use super::handoff::{Failed, Handoff, RECHECK};
 use super::holds::{hold, reset_answered, strike};
 use super::ports::{Check, CheckResult};
-use super::{commit, rules};
+use super::{commit, integrity, rules};
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, Run};
 use crate::mergeq::{
@@ -644,25 +644,8 @@ impl Engine<'_> {
             write(self.conn, |tx| state(tx, c, "queued", now))?;
             return Ok(false);
         }
-        let baseline = read::kv_get(self.conn, &format!("repo:{}:integrity", self.repo))?
-            .filter(|v| v.is_object())
-            .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-        if !self.git.check_integrity(&baseline)?.is_empty() {
-            write(self.conn, |tx| {
-                state(tx, c, "queued", now)?;
-                event(
-                    tx,
-                    "integrity",
-                    Level::High,
-                    &[("repo", self.repo)],
-                    json!({"ok":false,"note":"canonical repository changed"}),
-                    now,
-                )
-            })?;
-            self.probe_after = Some(now + 30.0);
-            return Ok(false);
-        }
-        if self.interrupted() {
+        // Not probed again as a failed ref update is: only a person lets the queue go on.
+        if !integrity::intact(self.conn, self.git, self.repo, now)? || self.interrupted() {
             write(self.conn, |tx| state(tx, c, "queued", now))?;
             return Ok(false);
         }
@@ -716,10 +699,7 @@ impl Engine<'_> {
             return Ok(false);
         }
         self.probe_after = Some(now + self.probe_delay());
-        let baseline = read::kv_get(self.conn, &format!("repo:{}:integrity", self.repo))?
-            .filter(|v| v.is_object())
-            .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-        if !self.git.check_integrity(&baseline)?.is_empty() {
+        if !integrity::intact(self.conn, self.git, self.repo, now)? {
             return Ok(false);
         }
         let Ok(_lock) = self.git.lock(std::time::Duration::from_secs(1)) else {

@@ -1552,7 +1552,14 @@ impl Canonical {
     /// # Errors
     /// As [`Self::integrity_baseline`], and a directory there that cannot be listed.
     pub fn check_integrity(&self, baseline: &Value) -> Result<Vec<String>> {
-        let now = self.integrity_baseline()?;
+        self.integrity_problems(baseline, &self.integrity_baseline()?)
+    }
+
+    /// As [`Self::check_integrity`], of the fingerprint `now` already taken.
+    ///
+    /// # Errors
+    /// A directory where git keeps its own files that cannot be listed.
+    pub fn integrity_problems(&self, baseline: &Value, now: &Value) -> Result<Vec<String>> {
         let mut problems = Vec::new();
         for key in INTEGRITY_FILES.iter().chain(INTEGRITY_DIRS) {
             let was = baseline.get(*key).unwrap_or(&Value::Null);

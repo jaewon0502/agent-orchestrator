@@ -23,8 +23,8 @@ use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::{backpressure, holds, peaks, rules, stall};
-use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, ShedState, pick_victim};
+use super::{backpressure, holds, integrity, peaks, rules, stall};
+use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim};
 use crate::criteria::DoneCriterion;
 use crate::estimate;
 use crate::gitops::Canonical;
@@ -223,6 +223,11 @@ pub struct Resident<'a, P> {
     unwatched: bool,
     /// Earliest timestamp to retry a blocked `undo_goal_pending` landing-branch sync on ticks.
     undo_landing_retry_after: Option<f64>,
+    /// What an earlier manager left in progress, while a changed repository keeps it from
+    /// being settled.
+    unrecovered: Option<Vec<Left>>,
+    /// When a repository that stopped the queue is looked at again.
+    look_at: Option<f64>,
     /// What undo recovery checks the person's source repository against before it runs git
     /// there, as landing does ([`source_guard`]): the human board's guard once
     /// [`Resident::serve_humans`] bound the socket.
@@ -415,6 +420,27 @@ fn pause_on_foreground_lease_loss(
     Ok(false)
 }
 
+/// A card and its attempt whose worktree an earlier manager left.
+type Left = (read::CardRow, String);
+
+/// Settle what an earlier manager left in progress.
+fn recover_left(
+    conn: &mut Connection,
+    repo: &str,
+    git: &Canonical,
+    clock: &dyn Clock,
+    left: &[Left],
+) -> Result<()> {
+    let mut engine = Engine::for_phase(conn, repo, git, &[], None, clock);
+    // No worker is left in these directories: keep them for inspection and sweep them
+    // later, like a failed final snapshot's.
+    for (card, id) in left {
+        engine.record_kept_worktree(&super::codec::card_from_row(card)?, id)?;
+    }
+    engine.recover()?;
+    Ok(())
+}
+
 /// Answer one action on the manager thread ([`crate::human::handler::Board::answer`]): the
 /// feed shows what
 /// it did before the answer goes out.
@@ -466,7 +492,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         let (lock, mut conn) = runtime::lock_state(paths)?;
         let full_stop = record_stop(paths, &mut conn, clock.now())?;
-        let git = Arc::new(runtime::registered(paths, &conn, repo)?);
+        let git = Arc::new(runtime::canonical(paths, &conn, repo)?);
         if work::get_committing(&conn, None)?
             .iter()
             .any(|row| row.repo_id != repo)
@@ -508,7 +534,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         let mut undo_landing_retry_after = None;
         let source_guard = source_guard(paths);
-        if orch_store::user_version(&conn)? >= 4 {
+        // A changed repository keeps no manager from its start (§24.2): the person sees why
+        // the queue stands still, and what was left in progress is settled once they resume.
+        let intact = integrity::intact(&mut conn, &git, repo, clock.now())?;
+        if intact && orch_store::user_version(&conn)? >= 4 {
             // Reconcile pending undo reverts BEFORE `engine.recover()` so `settle_committing`
             // never mistakes a `revert_of` committing row for an ordinary card merge.
             let now = clock.now();
@@ -527,17 +556,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                 undo_landing_retry_after = Some(now + UNDO_LANDING_RETRY_INTERVAL);
             }
         }
-        orch_store::write(&mut conn, |tx| {
-            super::worker_failure::retry_routes(tx, clock.now())
-        })?;
-        let mut engine = Engine::for_phase(&mut conn, repo, &git, &[], None, clock);
-        engine.worktrees = Some(&worktrees);
-        // No worker is left in these directories: keep them for inspection and sweep them
-        // later, like a failed final snapshot's.
-        for (card, id) in &left {
-            engine.record_kept_worktree(&super::codec::card_from_row(card)?, id)?;
+        if intact {
+            recover_left(&mut conn, repo, &git, clock, &left)?;
         }
-        engine.recover()?;
         Ok(Self {
             pool,
             running: BTreeMap::new(),
@@ -561,6 +582,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             unwatched_since: None,
             unwatched: false,
             undo_landing_retry_after,
+            unrecovered: (!intact).then_some(left),
+            look_at: None,
             source_guard,
             humans: None,
             pgids: BTreeMap::new(),
@@ -1124,7 +1147,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                 Step::Draining
             });
         }
-        if orch_store::user_version(&self.conn)? >= 4
+        let repository_changed = crate::control::repository_changed(&self.conn)?;
+        if !repository_changed
+            && orch_store::user_version(&self.conn)? >= 4
             && (!work::get_committing(&self.conn, Some(&self.repo))?.is_empty()
                 || self.undo_landing_retry_after.is_none_or(|at| now >= at))
         {
@@ -1158,6 +1183,21 @@ impl<'a, P: Pool> Resident<'a, P> {
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         changed |= self.plan(!paused)?;
         changed |= self.prove(!paused)?;
+        if repository_changed {
+            // Checks, repairs and merges all use the repository: none goes on before a
+            // person resumes. Looking again only keeps what they are shown up to date.
+            if self.look_at.is_none_or(|at| now >= at) {
+                self.look_at = Some(now + integrity::LOOK_AGAIN_S);
+                integrity::intact(&mut self.conn, &self.git, &self.repo, now)?;
+            }
+            return Ok(if changed { Step::Progress } else { Step::Idle });
+        }
+        self.look_at = None;
+        if let Some(left) = &self.unrecovered {
+            recover_left(&mut self.conn, &self.repo, &self.git, self.clock, left)?;
+            self.unrecovered = None;
+            changed = true;
+        }
         let mut engine = step_engine(
             &mut self.conn,
             &self.repo,
@@ -1523,7 +1563,23 @@ impl<'a, P: Pool> Resident<'a, P> {
             &self.cards,
             self.clock,
         )
-        .finish_claim(&running.claim, result.observed(facts))
+        .finish_claim(&running.claim, result)?;
+        // What the worker did reached the repository's directory, too, if it wrote there.
+        let now = self.clock.now();
+        integrity::intact(&mut self.conn, &self.git, &self.repo, now)?;
+        Ok(())
+    }
+
+    /// Whether the policy and the repository are still those `card` was read with. A changed
+    /// repository stops the queue.
+    fn unchanged(&mut self, card: &Card, config: &Config) -> Result<bool> {
+        let look = runtime::validate_environment(&self.conn, &self.git, card, config)?;
+        if look.changes.is_empty() {
+            return Ok(true);
+        }
+        let now = self.clock.now();
+        integrity::stop(&mut self.conn, &self.repo, &look, now)?;
+        Ok(false)
     }
 
     fn resume(
@@ -1542,7 +1598,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .ok_or(Error::Invalid("missing saved worker attempt"))?;
             let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
             self.places.follow(&config);
-            runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+            if !self.unchanged(card, &config)? {
+                return Ok(true);
+            }
             let mut answering = self.humans.as_ref().map(|h| Answering {
                 desk: &h.desk,
                 facts: &h.facts,
@@ -1822,9 +1880,10 @@ impl<'a, P: Pool> Resident<'a, P> {
                 continue;
             }
             if !checked {
-                let checked_environment =
-                    runtime::validate_environment(&self.conn, &self.git, card, &config);
-                self.note_failed_check(checked_environment)?;
+                let unchanged = self.unchanged(card, &config);
+                if !self.note_failed_check(unchanged)? {
+                    return Ok(true);
+                }
                 let readiness = self.ready(&config);
                 let readiness = self.note_failed_check(readiness)?;
                 // Applied while the preflight or the baseline ran: nothing starts with the
@@ -1832,10 +1891,10 @@ impl<'a, P: Pool> Resident<'a, P> {
                 let current = runtime::policy_current(&self.conn, &config.snapshot);
                 // A baseline that just ran was the repository's own code, which may have
                 // changed the repository since the check above. Check it again whether or not
-                // a card may start, so that the step fails before more work runs on it. Under
+                // a card may start, so that the queue stops before more work runs on it. Under
                 // a policy applied meanwhile the next step's preflight checks instead.
-                if readiness != Readiness::Known && current {
-                    runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+                if readiness != Readiness::Known && current && !self.unchanged(card, &config)? {
+                    return Ok(true);
                 }
                 // Neither a reason nor a delay: the run is tried again once the stop is lifted.
                 if readiness == Readiness::Stopped {
@@ -1871,9 +1930,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             if self.isolate(card, may_start, failed)? != Some(true) {
                 continue;
             }
-            let checked_environment =
-                runtime::validate_environment(&self.conn, &self.git, card, &config);
-            self.note_failed_check(checked_environment)?;
+            let unchanged = self.unchanged(card, &config);
+            if !self.note_failed_check(unchanged)? {
+                return Ok(true);
+            }
             self.sample(self.clock.now())?;
             let mut engine = step_engine(
                 &mut self.conn,
@@ -2452,10 +2512,8 @@ pub(super) mod tests {
             Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
         let mut judge = Nothing::default();
         checks();
-        assert!(matches!(
-            resident.step(&mut judge),
-            Err(Error::Invalid("repository or applied policy changed"))
-        ));
+        assert_eq!(resident.step(&mut judge)?, Step::Progress);
+        assert!(crate::control::repository_changed(&db)?);
         assert!(hook.is_file());
         // The preflight checks again after the baseline and refuses the changed repository
         // before the card is claimed.
@@ -2468,7 +2526,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_baseline_run_that_changes_the_repository_fails_the_step_even_when_no_card_may_start()
+    fn a_baseline_run_that_changes_the_repository_stops_the_queue_even_when_no_card_may_start()
     -> Test {
         let Some(python) = local::test_python::python() else {
             return Ok(());
@@ -2493,25 +2551,27 @@ pub(super) mod tests {
         assert_eq!(checks(), 2);
         assert_eq!(resident.step(&mut judge)?, Step::Idle);
         // The baseline of this main tree is known: the preflight checks once, as in any step.
-        // A failed check stops the dispatch for good, so this step comes before that one.
+        // A failed check stops the dispatch, so this step comes before that one.
         assert_eq!(checks(), 1);
         // Main moves to a full test that adds a hook, which the next preflight runs.
         let (test, hook) = hooking_test(&paths, true)?;
         commit_main(&git, "test_hook.py", &test)?;
-        assert!(matches!(
-            resident.step(&mut judge),
-            Err(Error::Invalid("repository or applied policy changed"))
-        ));
+        assert_eq!(resident.step(&mut judge)?, Step::Progress);
+        assert!(crate::control::repository_changed(&db)?);
         assert!(hook.is_file());
         assert_eq!(checks(), 2);
-        assert!(resident.stopping());
+        // The manager stays up, and a step later still checks nothing against the changed
+        // repository: a person decides.
+        assert!(!resident.stopping());
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert_eq!(checks(), 0);
         assert_eq!(resident.pool.binds, 0);
         assert!(read::list_attempts_for_card(&db, "C00002")?.is_empty());
         Ok(())
     }
 
     #[test]
-    fn an_unusable_baseline_run_that_changes_the_repository_fails_the_step_too() -> Test {
+    fn an_unusable_baseline_run_that_changes_the_repository_stops_the_queue_too() -> Test {
         let Some(python) = local::test_python::python() else {
             return Ok(());
         };
@@ -2527,10 +2587,8 @@ pub(super) mod tests {
         let mut judge = Nothing::default();
         checks();
         // Not the wait for a usable baseline: the repository changed while it ran.
-        assert!(matches!(
-            resident.step(&mut judge),
-            Err(Error::Invalid("repository or applied policy changed"))
-        ));
+        assert_eq!(resident.step(&mut judge)?, Step::Progress);
+        assert!(crate::control::repository_changed(&db)?);
         assert!(hook.is_file());
         assert_eq!(checks(), 2);
         assert_eq!(resident.pool.binds, 0);

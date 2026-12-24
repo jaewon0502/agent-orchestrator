@@ -33,6 +33,10 @@ pub const PAUSE_KV_KEY: &str = "paused";
 /// The pause reason recorded when a foreground screen loses its lease (§22.3, §26.6).
 pub const LEASE_LOST_PAUSE_REASON: &str = "lease_lost";
 
+/// The pause reason recorded when the canonical repository is no longer what was last
+/// accepted (§7.1, §24.2). Only a person's [`resume`] lifts it.
+pub const REPOSITORY_CHANGED_PAUSE_REASON: &str = "repository_changed";
+
 /// The reason a full stop from the human socket records.
 pub const HUMAN_STOP_REASON: &str = "human";
 
@@ -208,6 +212,97 @@ pub fn pause_for_lease_loss(tx: &Transaction<'_>, now: f64) -> Result<bool, Cont
     pause_with_reason(tx, Some(LEASE_LOST_PAUSE_REASON), now)
 }
 
+/// The `kv` key of the fingerprint the canonical repository `repo` was last accepted with.
+#[must_use]
+pub fn integrity_key(repo: &str) -> String {
+    format!("repo:{repo}:integrity")
+}
+
+/// Whether the queue is stopped because the canonical repository changed.
+///
+/// # Errors
+/// As [`pause_reason`].
+pub fn repository_changed(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(pause_reason(conn)?.as_deref() == Some(REPOSITORY_CHANGED_PAUSE_REASON))
+}
+
+/// Stop the merge queue and new attempts because the canonical repository `repo` is no
+/// longer what was last accepted. `changes` says how, and `seen` is the fingerprint those
+/// were read from (None when it could not be read), which a person's [`resume`] accepts. It
+/// takes the place of any other pause: no other resume may lift it. A later look that finds
+/// something else replaces both. Returns whether anything was written.
+///
+/// # Errors
+/// A database failure or non-finite timestamp.
+pub fn pause_for_repository(
+    tx: &Transaction<'_>,
+    repo: &str,
+    changes: &[String],
+    seen: Option<&Value>,
+    now: f64,
+) -> Result<bool, ControlError> {
+    if !now.is_finite() {
+        return Err(ControlError::BadRequest("now must be finite"));
+    }
+    let standing = read::kv_get(tx, PAUSE_KV_KEY)?
+        .filter(|v| v["reason"] == REPOSITORY_CHANGED_PAUSE_REASON && v["repo"] == repo);
+    let since = standing
+        .as_ref()
+        .map_or_else(|| json!(now), |v| v["since"].clone());
+    let val = json!({
+        "since": since,
+        "reason": REPOSITORY_CHANGED_PAUSE_REASON,
+        "repo": repo,
+        "changes": changes,
+        "seen": seen,
+    });
+    if standing.as_ref() == Some(&val) {
+        return Ok(false);
+    }
+    store::kv_set(tx, PAUSE_KV_KEY, &val, now)?;
+    if standing.is_none() {
+        let payload =
+            Map::from_iter([("reason".to_owned(), json!(REPOSITORY_CHANGED_PAUSE_REASON))]);
+        events::emit(tx, "paused", Level::Info, &BTreeMap::new(), &payload, now)?;
+    }
+    if standing.is_none_or(|v| v["changes"] != val["changes"]) {
+        let (level, note) = if changes.is_empty() {
+            (Level::Info, "canonical repository is as it was")
+        } else {
+            (Level::High, "canonical repository changed")
+        };
+        let payload = Map::from_iter([
+            ("ok".to_owned(), json!(changes.is_empty())),
+            ("note".to_owned(), json!(note)),
+            ("changes".to_owned(), json!(changes)),
+        ]);
+        let subjects = BTreeMap::from([("repo".to_owned(), repo.to_owned())]);
+        events::emit(tx, "integrity", level, &subjects, &payload, now)?;
+    }
+    Ok(true)
+}
+
+/// Accept the repository a [`pause_for_repository`] stopped for as it was last seen: the
+/// next check compares with that, so a change made since stops the queue again. A repository
+/// that could not be read has nothing to accept, and the next check looks at it again.
+fn accept_repository(tx: &Transaction<'_>, now: f64) -> Result<(), ControlError> {
+    let Some(pause) = read::kv_get(tx, PAUSE_KV_KEY)? else {
+        return Ok(());
+    };
+    let (Some(repo), true) = (pause["repo"].as_str(), pause["seen"].is_object()) else {
+        return Ok(());
+    };
+    store::kv_set(tx, &integrity_key(repo), &pause["seen"], now)?;
+    let payload = Map::from_iter([
+        ("ok".to_owned(), json!(true)),
+        ("note".to_owned(), json!("accepted by a person")),
+        ("changes".to_owned(), pause["changes"].clone()),
+    ]);
+    let subjects = BTreeMap::from([("repo".to_owned(), repo.to_owned())]);
+    events::emit(tx, "integrity", Level::Info, &subjects, &payload, now)?;
+    Ok(())
+}
+
 /// What a [`resume`] call cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resumed {
@@ -257,7 +352,8 @@ fn wake_stopped(tx: &Transaction<'_>, card: Option<&str>, now: f64) -> Result<()
 ///
 /// - `scope = "all"`, `target = None`: clears any active full stop (`scope = "all"`) and any
 ///   active pause (`kv["paused"]`), while leaving narrower scoped stops (`card`, `vendor`,
-///   `offering`) in place.
+///   `offering`) in place. A stop for a changed repository is lifted only by a resume that
+///   lifts no full stop: under one, the person was shown the full stop and not the change.
 /// - `scope = "card" | "vendor" | "offering"`, `target = Some(t)`: clears matching active stops
 ///   only.
 ///
@@ -278,12 +374,14 @@ pub fn resume(
     match (parsed_scope, target) {
         (StopScope::All, None) => {
             let cleared_stops = store::clear_stop(tx, StopScope::All, None, now)?;
-            let cleared_pause = if paused(tx)? {
+            let repository = repository_changed(tx)?;
+            let cleared_pause = paused(tx)? && !(repository && cleared_stops > 0);
+            if cleared_pause {
+                if repository {
+                    accept_repository(tx, now)?;
+                }
                 store::kv_set(tx, PAUSE_KV_KEY, &Value::Bool(false), now)?;
-                true
-            } else {
-                false
-            };
+            }
             wake_stopped(tx, None, now)?;
             if cleared_stops > 0 || cleared_pause {
                 let mut payload = Map::new();
@@ -1349,5 +1447,55 @@ mod tests {
         })
         .unwrap();
         assert_eq!(stale3, RecoveryResumeOutcome::Stale);
+    }
+
+    #[test]
+    fn a_stop_for_a_changed_repository_outlives_every_resume_but_the_persons_own() {
+        let (_dir, mut conn) = db();
+        let seen = json!({ "config": "sha256:new" });
+        let changes = ["config: changed".to_owned()];
+        let stop_for_it = |conn: &mut Connection, now| {
+            orch_store::write(conn, |tx| {
+                Ok(pause_for_repository(tx, "R1", &changes, Some(&seen), now).expect("pause"))
+            })
+            .expect("write")
+        };
+        let act_on = |conn: &mut Connection, run: &dyn Fn(&Transaction<'_>)| {
+            orch_store::write(conn, |tx| {
+                run(tx);
+                Ok(())
+            })
+            .expect("write");
+        };
+        // It takes the place of a lease-loss pause, which a returning screen would lift.
+        act_on(&mut conn, &|tx| {
+            pause_for_lease_loss(tx, 1.0).expect("pause");
+        });
+        assert!(stop_for_it(&mut conn, 2.0));
+        assert!(!stop_for_it(&mut conn, 3.0), "the same look writes nothing");
+        act_on(&mut conn, &|tx| {
+            assert!(!lift_lease_loss_pause(tx, 4.0).expect("lift"));
+        });
+        assert!(repository_changed(&conn).expect("read"));
+        // Lifting a full stop shows the person that stop alone.
+        act_on(&mut conn, &|tx| {
+            stop(tx, "all", None, 0, 5.0).expect("stop");
+            let lifted = resume(tx, "all", None, 6.0).expect("resume");
+            assert_eq!((lifted.cleared_stops, lifted.cleared_pause), (1, false));
+        });
+        assert!(repository_changed(&conn).expect("read"));
+        assert!(
+            read::kv_get(&conn, &integrity_key("R1"))
+                .expect("read")
+                .is_none()
+        );
+        act_on(&mut conn, &|tx| {
+            assert!(resume(tx, "all", None, 7.0).expect("resume").cleared_pause);
+        });
+        assert!(!paused(&conn).expect("read"));
+        assert_eq!(
+            read::kv_get(&conn, &integrity_key("R1")).expect("read"),
+            Some(seen)
+        );
     }
 }

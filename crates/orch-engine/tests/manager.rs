@@ -1100,7 +1100,10 @@ fn restart_supersedes_unmarked_work_and_resumes_only_a_usable_snapshot() {
     for leaked in [false, true] {
         let mut f = Fixture::new(false);
         let base = f.git.rev_parse(MAIN).unwrap();
+        let baseline = f.git.integrity_baseline().unwrap();
         orch_store::write(&mut f.conn, |tx| {
+            // The earlier manager took it before its first attempt.
+            orch_store::write::kv_set(tx, "repo:R1:integrity", &baseline, 1000.0)?;
             let id = work::issue_id(tx, orch_store::write::IdKind::Attempt)?;
             work::insert_attempt(
                 tx,

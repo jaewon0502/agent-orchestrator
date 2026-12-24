@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::codec::{self, card_from_row, goal_from_row, spec_to_value};
 use super::ports::{Checker, Clock, Judge, Ports, Worker};
-use super::{CommitError, holds, rules};
+use super::{CommitError, holds, integrity, rules};
 use crate::acceptance::{self, Pin, PinError};
 use crate::events::{self, EmitError, Level};
 use crate::gitops::{Canonical, CanonicalError, glob_text};
@@ -399,11 +399,10 @@ impl<'a> Engine<'a> {
         }
         // A repo imported by the manager already has a baseline. For a newly
         // registered local canonical, take it before any worker has run.
-        let integrity = format!("repo:{}:integrity", self.repo);
-        if read::kv_get(self.conn, &integrity)?.is_none() {
-            let baseline = self.git.integrity_baseline()?;
-            let now = self.now();
-            write(self.conn, |tx| kv_set(tx, &integrity, &baseline, now))?;
+        let now = self.now();
+        integrity::first_baseline(self.conn, self.git, self.repo, now)?;
+        if !integrity::intact(self.conn, self.git, self.repo, now)? {
+            return Ok(progress);
         }
         self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
         let pause = crate::control::paused(self.conn);

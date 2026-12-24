@@ -347,6 +347,7 @@ fn reference_snapshot(
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
+        repository_changes: None,
         holds,
         notices: &notices,
         cards: &shown_ids,

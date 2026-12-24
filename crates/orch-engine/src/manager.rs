@@ -20,6 +20,7 @@ pub(crate) mod finish;
 pub(crate) mod handoff;
 mod holds;
 pub mod install;
+mod integrity;
 mod judging;
 mod kept;
 pub mod landing;

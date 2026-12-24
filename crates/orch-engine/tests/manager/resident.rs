@@ -1150,12 +1150,223 @@ fn a_failed_baseline_delays_all_ready_cards_and_requires_fresh_integrity() {
     clock.0.set(Fixed.now() + 29.);
     resident.step(&mut judge).unwrap();
     clock.0.set(Fixed.now() + 30.);
-    assert!(matches!(
-        resident.step(&mut judge),
-        Err(Error::Invalid("missing repository integrity baseline"))
-    ));
+    // A missing baseline is no reason to take another: the queue stops for a person.
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Progress);
+    assert_eq!(stop_of(&f), Some(json!(["baseline: missing"])));
+    assert!(
+        read::kv_get(&f.conn, "repo:R1:integrity")
+            .unwrap()
+            .is_none()
+    );
+    assert!(!resident.stopping());
     assert_eq!(pool.binds.get(), 0);
     f.untouched();
+}
+
+/// The changes the queue is stopped for, when it is stopped for a changed repository.
+fn stop_of(f: &Registered) -> Option<serde_json::Value> {
+    let pause = read::kv_get(&f.conn, control::PAUSE_KV_KEY).unwrap()?;
+    (pause["reason"] == control::REPOSITORY_CHANGED_PAUSE_REASON).then(|| pause["changes"].clone())
+}
+
+/// Plant a hook in the canonical repository, as a worker that reached it could.
+fn plant_hook(repo: &Path) -> PathBuf {
+    let hooks = repo.join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    fs::write(&hook, "#!/bin/sh\n").unwrap();
+    hook
+}
+
+fn person_resumes(f: &mut Registered, now: f64) {
+    orch_store::write(&mut f.conn, |tx| {
+        control::resume(tx, "all", None, now).unwrap();
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_repository_a_worker_changed_stops_the_queue_as_its_attempt_ends() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let main = f.git.rev_parse(MAIN).unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let result = pool.run(0, &f, Action::Write);
+    plant_hook(&f.git.path);
+    pool.finish(0, result);
+    resident.step(&mut judge).unwrap();
+    // The attempt is recorded, and nothing uses the repository any more, checks included.
+    assert_eq!(stop_of(&f), Some(json!(["hooks: added post-checkout"])));
+    for _ in 0..3 {
+        assert_eq!(resident.step(&mut judge).unwrap(), Step::Idle);
+    }
+    assert_eq!(row(&f, CARD).state, "checking");
+    assert_eq!(f.records(), 0);
+    assert!(!resident.stopping());
+
+    person_resumes(&mut f, Fixed.now());
+    for _ in 0..4 {
+        resident.step(&mut judge).unwrap();
+    }
+    // The hook the person accepted is the repository's own now.
+    assert_eq!(stop_of(&f), None);
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_ne!(f.git.rev_parse(MAIN).unwrap(), main);
+}
+
+#[test]
+fn integrity_stop_waits_for_a_human_resume() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let hook = plant_hook(&f.git.path);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = available;
+    // A changed repository keeps the manager from no start.
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(stop_of(&f), Some(json!(["hooks: added post-checkout"])));
+    f.untouched();
+
+    // The hook gone, the queue still waits, and shows that nothing differs any more.
+    fs::remove_file(hook).unwrap();
+    for minute in 1..5 {
+        clock.0.set(Fixed.now() + 60. * f64::from(minute));
+        assert_eq!(resident.step(&mut judge).unwrap(), Step::Idle);
+    }
+    assert_eq!(stop_of(&f), Some(json!([])));
+    f.untouched();
+
+    person_resumes(&mut f, clock.0.get());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(stop_of(&f), None);
+    assert_eq!(row(&f, CARD).state, "running");
+}
+
+#[test]
+fn a_change_made_after_the_person_looked_stops_the_queue_again() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    plant_hook(&f.git.path);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    fs::write(f.git.path.join("hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+    person_resumes(&mut f, Fixed.now());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(stop_of(&f), Some(json!(["hooks: added pre-commit"])));
+    f.untouched();
+}
+
+/// Plants a hook while it reviews, then passes the change.
+struct Planting(PathBuf);
+
+impl orch_engine::manager::ports::Judge for Planting {
+    fn judge(
+        &mut self,
+        _: orch_engine::manager::ports::Review<'_>,
+    ) -> orch_engine::manager::ports::Verdict {
+        plant_hook(&self.0);
+        pass()
+    }
+}
+
+#[test]
+fn a_repository_changed_before_a_merge_leaves_the_card_queued() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let main = f.git.rev_parse(MAIN).unwrap();
+    let pool = Script::default();
+    let mut judge = Planting(f.git.path.clone());
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    for minute in 0..5 {
+        clock.0.set(Fixed.now() + 60. * f64::from(minute));
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(stop_of(&f), Some(json!(["hooks: added post-checkout"])));
+    assert_eq!(row(&f, CARD).state, "queued");
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
+}
+
+#[test]
+fn a_person_sees_the_changed_repository_and_confirms_before_work_goes_on() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    plant_hook(&f.git.path);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    resident.step(&mut judge).unwrap();
+    let shown = ask(&socket, SNAPSHOT);
+    let row_ = &shown["result"]["todo"]["decide_now"][0];
+    assert_eq!(row_["item_id"], "resume_pause:all", "{shown}");
+    assert_eq!(row_["level"], "high");
+    assert_eq!(row_["detail"]["text"], "hooks: added post-checkout");
+    assert_eq!(row_["actions"][0]["human_only"], true);
+
+    let resume = act_params("r-1", "resume", r#""resume_pause:all""#, r#""scope":"all""#);
+    let asked = answer_while_waiting(&mut resident, &socket, resume);
+    assert!(stop_of(&f).is_some(), "asking lifts nothing");
+    ask_while_waiting(&mut resident, &socket, confirm_line("r-2", &asked));
+    assert_eq!(stop_of(&f), None);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "running");
+}
+
+#[test]
+fn what_an_earlier_manager_left_is_settled_once_the_person_resumes() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "running");
+    drop(resident);
+    plant_hook(&f.git.path);
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "running");
+    person_resumes(&mut f, Fixed.now());
+    resident.step(&mut judge).unwrap();
+    let attempts = read::list_attempts_for_card(&f.conn, CARD).unwrap();
+    assert_eq!(attempts[0].outcome.as_deref(), Some("superseded"));
 }
 
 #[test]

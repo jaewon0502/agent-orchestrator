@@ -109,6 +109,8 @@ pub(super) struct Inputs<'a> {
     pub stops: &'a [StopRow],
     /// When the queue was paused, if it is.
     pub paused_since: Option<f64>,
+    /// How the canonical repository changed, when that is what paused the queue.
+    pub repository_changes: Option<Vec<String>>,
     pub holds: Vec<HoldRow<'a>>,
     pub notices: &'a [Notice],
     /// The ids of the cards in the snapshot: a row names only those.
@@ -374,15 +376,19 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
             None,
             Level::High,
             stop.created_at,
+            true,
         ));
     } else if let Some(since) = inputs.paused_since {
-        add(resume_row(
-            TodoKind::ResumePause,
-            "all",
-            None,
-            Level::Warn,
-            since,
-        ));
+        // A queue stopped for a changed repository is lifted as a full stop is: by a person
+        // who confirms it (§26.4).
+        let changes = inputs.repository_changes.as_deref();
+        let level = changes.map_or(Level::Warn, |_| Level::High);
+        let confirmed = changes.is_some();
+        let mut row = resume_row(TodoKind::ResumePause, "all", None, level, since, confirmed);
+        row.detail = changes
+            .filter(|c| !c.is_empty())
+            .map(|c| shown(&c.join("; "), TextOrigin::Worker));
+        add(row);
     }
     for stop in inputs.stops {
         if let (false, Some(target)) = (stop.scope == "all", stop.target.as_deref()) {
@@ -392,6 +398,7 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
                 Some(target),
                 Level::Warn,
                 stop.created_at,
+                false,
             );
             // A stopped card the snapshot does not show (merged long ago, or under a goal
             // this program cannot read) is named by `engine.stops` alone.
@@ -472,6 +479,7 @@ fn resume_row(
     target: Option<&str>,
     level: Level,
     created_at: f64,
+    lifts_full_stop: bool,
 ) -> TodoItem {
     let key = match kind {
         TodoKind::ResumeAll => MessageKey::TodoResumeAllTitle,
@@ -483,7 +491,7 @@ fn resume_row(
         target: target.map(str::to_owned),
     };
     let state = ConfirmState {
-        lifts_full_stop: kind == TodoKind::ResumeAll,
+        lifts_full_stop,
         ..ConfirmState::default()
     };
     let action = action(

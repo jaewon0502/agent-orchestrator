@@ -303,6 +303,7 @@ pub fn snapshot(
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
+        repository_changes: repository_changes(conn)?,
         holds,
         notices: &notices,
         cards: &shown_ids,
@@ -484,6 +485,22 @@ fn pause_info(conn: &Connection, facts: &EngineFacts) -> Result<Option<PauseInfo
         since: since.or(facts.started_at).unwrap_or(0.0),
         lease_lost,
     }))
+}
+
+/// How the canonical repository changed, when that is what paused the queue.
+fn repository_changes(conn: &Connection) -> Result<Option<Vec<String>>, StoreError> {
+    if !crate::control::repository_changed(conn)? {
+        return Ok(None);
+    }
+    let pause = read::kv_get(conn, PAUSE_KV_KEY)?;
+    let changes = pause.as_ref().and_then(|v| v["changes"].as_array());
+    Ok(Some(
+        changes
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect(),
+    ))
 }
 
 /// §27.3 `EngineHealth`: a full stop or a human queue pause reads as `"human"`, while a
