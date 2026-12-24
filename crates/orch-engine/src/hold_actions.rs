@@ -1231,7 +1231,8 @@ fn release_card(tx: &Transaction<'_>, card_id: &str, now: f64) -> Result<(), Sto
 
 /// Release the cards the third failure in a lineage held along with the one that failed. The
 /// person is asked once for all of them (§5), so they go on when that hold is answered. While
-/// a held card has open failures of its own, the question stands and none is released.
+/// a held card has open failures of its own, the question stands and none is released. A retry
+/// cleared the failures of the whole lineage before this, so it releases every one.
 fn release_held_along(
     tx: &Transaction<'_>,
     lineage_id: &str,
@@ -2077,6 +2078,22 @@ mod tests {
         let lineage = read::get_lineage(&conn, "L1").unwrap().unwrap();
         assert!(lineage.held);
         assert_eq!(lineage.strikes, 3);
+    }
+
+    /// A retry starts the count of the whole lineage anew, so no card of it stays behind with
+    /// failures that no longer count.
+    #[test]
+    fn a_retry_also_releases_a_card_with_failures_of_its_own() {
+        for release in RELEASES {
+            let (_dir, mut conn) = setup_held_db();
+            hold_sibling_along(&mut conn, 1);
+            release(&mut conn).unwrap();
+            let sibling = read::get_card(&conn, "C00015").unwrap().unwrap();
+            assert_eq!(sibling.state, "waiting");
+            let lineage = read::get_lineage(&conn, "L1").unwrap().unwrap();
+            assert_eq!((lineage.held, lineage.strikes), (false, 0));
+            assert!(work::open_strikes(&conn, "L1").unwrap().is_empty());
+        }
     }
 
     #[test]
