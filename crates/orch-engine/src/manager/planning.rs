@@ -1059,7 +1059,7 @@ fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Re
             return Ok(true);
         }
         Err(SeedError::Store(e)) => return Err(Error::Store(e)),
-        Err(SeedError::BaselineFailed(progress)) => progress,
+        Err(SeedError::BaselineFailed(progress)) => *progress,
         Err(error) => {
             let step = match error {
                 SeedError::InvalidSkeletonPath(_) => PrepareStep::SeedTree,
@@ -1071,6 +1071,7 @@ fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Re
                 steps,
                 failed_detail: None,
                 log_tail: Vec::new(),
+                skipped_detail: None,
             }
         }
     };
@@ -1140,6 +1141,7 @@ fn refuse_unchecked(conn: &mut Connection, goal_id: &str, now: f64) -> Result<bo
             text_args: BTreeMap::new(),
         }),
         log_tail: Vec::new(),
+        skipped_detail: None,
     };
     let mut menu = drive::prepare_menu();
     menu.actions

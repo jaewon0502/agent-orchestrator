@@ -321,6 +321,20 @@ pub struct TodoItem {
     /// the `control_apply` action only, and only to a peer of this contract version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_apply: Option<ControlApplyRef>,
+    /// The cards this one row stands for, `target` first: held for the same cause, which one
+    /// decision (`hold_retry_group`) answers for all. Added after the contract was fixed, as
+    /// `proof` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers: Option<Vec<String>>,
+    /// What changed in the canonical repository, on the row of a stop with the scope `repo`:
+    /// `repo_change.*` lines, each key once. Added after the contract was fixed, as `proof` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_changes: Option<Vec<MessageRef>>,
+}
+
+impl TodoItem {
+    /// The most cards one row covers; the engine starts another row for more.
+    pub const COVERS_MAX: usize = 50;
 }
 
 /// DESIGN.md §27.4 `TodoBoard`.

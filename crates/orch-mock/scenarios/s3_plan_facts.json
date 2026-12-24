@@ -1,0 +1,1460 @@
+{
+  "about": "Screen 3 with what the engine knows of each card before it starts: the requirements it covers, how hard it is, the route and the model it will take and the personal skills it gets; screen 2 says why the target folder was not filled. The query card_spec gives the plan as the text a person edits, with its hash; launch_replace_cards sends it back with that hash as base_hash: an older hash is stale, the right one replaces the cards (DESIGN.md §25.3, §25.4, §27.7 PlanCard, §27.10 CardSpecView).",
+  "snapshot": {
+    "contract_version": "current",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "할 일 목록 CLI에 마감일을 더해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "planning",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": null,
+        "playbook": "feature",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765399700.0,
+        "updated_at": 1765399700.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [
+      {
+        "goal_id": "G1",
+        "phase": "planning",
+        "input_text": {
+          "text": "할 일 목록 CLI에 마감일을 더해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "attachments": [],
+        "folder": {
+          "path_display": "~/work/demo",
+          "kind": "git",
+          "default_branch": "main",
+          "dirty_files": 0,
+          "manifests": [
+            "pyproject.toml"
+          ],
+          "languages": [
+            "python"
+          ]
+        },
+        "approval_mode": "review_important",
+        "questions": [],
+        "blueprint": {
+          "goal_id": "G1",
+          "version": 1,
+          "hash": "sha256:g1-v1",
+          "form": "cli",
+          "form_label": null,
+          "summary": {
+            "headline": {
+              "text": "할 일 목록 CLI",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "sections": [
+              {
+                "title": {
+                  "text": "사용 예시",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "body": {
+                  "text": "todo add '우유'",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
+            ]
+          },
+          "contracts": {
+            "verification": {
+              "spec_version": 1,
+              "hash": "vs-g1-1",
+              "seed_check": "seed_smoke",
+              "checks": [
+                {
+                  "kind": "junit",
+                  "check_id": "unit",
+                  "runner": "pytest",
+                  "argv": [
+                    "uv",
+                    "run",
+                    "pytest",
+                    "-q"
+                  ],
+                  "scope": "smoke",
+                  "expect": {
+                    "tests_min": 1,
+                    "failed": 0,
+                    "skipped": 0
+                  }
+                }
+              ],
+              "m1_checks": [
+                "unit"
+              ],
+              "full_test": [],
+              "network": "none",
+              "gpu": "none",
+              "metric_scoring": "local",
+              "proofs": [],
+              "red_on_base": {
+                "demo": "must_fail"
+              },
+              "feature_map_checks": {
+                "areas": [],
+                "format_blocking": true,
+                "max_bytes": 65536,
+                "stale_to_judge": true
+              },
+              "ratchet": null
+            },
+            "environment": {
+              "env_id": "env-g1",
+              "hash": "env-g1-1",
+              "toolchains": [
+                {
+                  "lang": "python",
+                  "manager": "uv",
+                  "version": "3.12"
+                }
+              ],
+              "packages": [],
+              "lockfiles": [],
+              "external_api_mocks": [],
+              "env_policy": {
+                "allow": [],
+                "deny_patterns": [],
+                "passthrough": []
+              },
+              "network": {
+                "checks": "none",
+                "install_registries": []
+              },
+              "gpu": {
+                "cuda": false,
+                "mps": false
+              },
+              "local_env": null,
+              "metric_docker": null
+            },
+            "work": {
+              "zones": [],
+              "milestones": [
+                {
+                  "milestone": "M1",
+                  "role": "demo",
+                  "goal": {
+                    "text": "M1 demo",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "done_when": [],
+                  "proofs": [],
+                  "hillclimb": null
+                },
+                {
+                  "milestone": "M2",
+                  "role": "extend",
+                  "goal": {
+                    "text": "M2 extend",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "done_when": [],
+                  "proofs": [],
+                  "hillclimb": null
+                },
+                {
+                  "milestone": "M3",
+                  "role": "accept_sweep",
+                  "goal": {
+                    "text": "M3 accept_sweep",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "done_when": [],
+                  "proofs": [],
+                  "hillclimb": null
+                }
+              ],
+              "landing": {
+                "target": "branch",
+                "available": [
+                  "branch"
+                ],
+                "branch": "orch/G1",
+                "remote": null,
+                "auto_apply": false
+              },
+              "limits": {
+                "preset": "reserve_20",
+                "human_reserve_pct": 20,
+                "time_box_min": null,
+                "allow_api_fallback": false
+              }
+            }
+          },
+          "skeleton": [],
+          "approval_mode": "review_important",
+          "playbook": "feature",
+          "playbook_reason": {
+            "key": "playbook.signal.none",
+            "args": {},
+            "text_args": {}
+          },
+          "playbook_auto": true,
+          "arena": null,
+          "guardrails": [],
+          "layers": [],
+          "states": [],
+          "transitions": [],
+          "origin": "model",
+          "made_by": null,
+          "created_at": 1765400006.0,
+          "confirmed": {
+            "at": 1765399800.0,
+            "by": "human"
+          },
+          "violations": [],
+          "field_origins": {
+            "form": "ai_decided",
+            "playbook": "ai_auto",
+            "contracts.verification.checks": "ai_auto",
+            "contracts.work.landing.target": "ai_auto"
+          },
+          "eta": {
+            "stage": "blueprint",
+            "elapsed_s": 0,
+            "min_s": null,
+            "max_s": null,
+            "tier": "medium",
+            "provisional": true,
+            "overrun_reason": null,
+            "from_history": false
+          },
+          "applied_skills": [
+            "cli-style"
+          ],
+          "requirements": [
+            {
+              "id": "R1",
+              "when": {
+                "text": "마감일을 적지 않고 할 일을 더하면",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "expect": {
+                "text": "지금처럼 저장한다",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            },
+            {
+              "id": "R2",
+              "when": {
+                "text": "목록을 볼 때",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "expect": {
+                "text": "마감일이 가까운 것부터 보인다",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
+          ]
+        },
+        "prepare": {
+          "steps": [
+            [
+              "canonical",
+              "ok"
+            ],
+            [
+              "seed_tree",
+              "ok"
+            ],
+            [
+              "environment",
+              "ok"
+            ],
+            [
+              "baseline",
+              "ok"
+            ],
+            [
+              "seed_commit",
+              "ok"
+            ],
+            [
+              "folder_land",
+              "skipped"
+            ]
+          ],
+          "failed_detail": null,
+          "log_tail": [],
+          "skipped_detail": {
+            "key": "prepare.detail.folder_not_empty",
+            "args": {},
+            "text_args": {}
+          }
+        },
+        "plan": null,
+        "countdown_deadline": null,
+        "failure": null
+      }
+    ],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 8,
+      "event": {
+        "kind": "phase0_update",
+        "session": {
+          "goal_id": "G1",
+          "phase": "launching",
+          "input_text": {
+            "text": "할 일 목록 CLI에 마감일을 더해 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "attachments": [],
+          "folder": {
+            "path_display": "~/work/demo",
+            "kind": "git",
+            "default_branch": "main",
+            "dirty_files": 0,
+            "manifests": [
+              "pyproject.toml"
+            ],
+            "languages": [
+              "python"
+            ]
+          },
+          "approval_mode": "review_important",
+          "questions": [],
+          "blueprint": {
+            "goal_id": "G1",
+            "version": 1,
+            "hash": "sha256:g1-v1",
+            "form": "cli",
+            "form_label": null,
+            "summary": {
+              "headline": {
+                "text": "할 일 목록 CLI",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "sections": [
+                {
+                  "title": {
+                    "text": "사용 예시",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "todo add '우유'",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ]
+            },
+            "contracts": {
+              "verification": {
+                "spec_version": 1,
+                "hash": "vs-g1-1",
+                "seed_check": "seed_smoke",
+                "checks": [
+                  {
+                    "kind": "junit",
+                    "check_id": "unit",
+                    "runner": "pytest",
+                    "argv": [
+                      "uv",
+                      "run",
+                      "pytest",
+                      "-q"
+                    ],
+                    "scope": "smoke",
+                    "expect": {
+                      "tests_min": 1,
+                      "failed": 0,
+                      "skipped": 0
+                    }
+                  }
+                ],
+                "m1_checks": [
+                  "unit"
+                ],
+                "full_test": [],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {
+                  "demo": "must_fail"
+                },
+                "feature_map_checks": {
+                  "areas": [],
+                  "format_blocking": true,
+                  "max_bytes": 65536,
+                  "stale_to_judge": true
+                },
+                "ratchet": null
+              },
+              "environment": {
+                "env_id": "env-g1",
+                "hash": "env-g1-1",
+                "toolchains": [
+                  {
+                    "lang": "python",
+                    "manager": "uv",
+                    "version": "3.12"
+                  }
+                ],
+                "packages": [],
+                "lockfiles": [],
+                "external_api_mocks": [],
+                "env_policy": {
+                  "allow": [],
+                  "deny_patterns": [],
+                  "passthrough": []
+                },
+                "network": {
+                  "checks": "none",
+                  "install_registries": []
+                },
+                "gpu": {
+                  "cuda": false,
+                  "mps": false
+                },
+                "local_env": null,
+                "metric_docker": null
+              },
+              "work": {
+                "zones": [],
+                "milestones": [
+                  {
+                    "milestone": "M1",
+                    "role": "demo",
+                    "goal": {
+                      "text": "M1 demo",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M2",
+                    "role": "extend",
+                    "goal": {
+                      "text": "M2 extend",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M3",
+                    "role": "accept_sweep",
+                    "goal": {
+                      "text": "M3 accept_sweep",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  }
+                ],
+                "landing": {
+                  "target": "branch",
+                  "available": [
+                    "branch"
+                  ],
+                  "branch": "orch/G1",
+                  "remote": null,
+                  "auto_apply": false
+                },
+                "limits": {
+                  "preset": "reserve_20",
+                  "human_reserve_pct": 20,
+                  "time_box_min": null,
+                  "allow_api_fallback": false
+                }
+              }
+            },
+            "skeleton": [],
+            "approval_mode": "review_important",
+            "playbook": "feature",
+            "playbook_reason": {
+              "key": "playbook.signal.none",
+              "args": {},
+              "text_args": {}
+            },
+            "playbook_auto": true,
+            "arena": null,
+            "guardrails": [],
+            "layers": [],
+            "states": [],
+            "transitions": [],
+            "origin": "model",
+            "made_by": null,
+            "created_at": 1765400006.0,
+            "confirmed": {
+              "at": 1765399800.0,
+              "by": "human"
+            },
+            "violations": [],
+            "field_origins": {
+              "form": "ai_decided",
+              "playbook": "ai_auto",
+              "contracts.verification.checks": "ai_auto",
+              "contracts.work.landing.target": "ai_auto"
+            },
+            "eta": {
+              "stage": "blueprint",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "medium",
+              "provisional": true,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "applied_skills": [
+              "cli-style"
+            ],
+            "requirements": [
+              {
+                "id": "R1",
+                "when": {
+                  "text": "마감일을 적지 않고 할 일을 더하면",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "expect": {
+                  "text": "지금처럼 저장한다",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              },
+              {
+                "id": "R2",
+                "when": {
+                  "text": "목록을 볼 때",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "expect": {
+                  "text": "마감일이 가까운 것부터 보인다",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
+            ]
+          },
+          "prepare": {
+            "steps": [
+              [
+                "canonical",
+                "ok"
+              ],
+              [
+                "seed_tree",
+                "ok"
+              ],
+              [
+                "environment",
+                "ok"
+              ],
+              [
+                "baseline",
+                "ok"
+              ],
+              [
+                "seed_commit",
+                "ok"
+              ],
+              [
+                "folder_land",
+                "skipped"
+              ]
+            ],
+            "failed_detail": null,
+            "log_tail": [],
+            "skipped_detail": {
+              "key": "prepare.detail.folder_not_empty",
+              "args": {},
+              "text_args": {}
+            }
+          },
+          "plan": {
+            "cards": [
+              {
+                "card_id": null,
+                "slug": "add-due",
+                "title": {
+                  "text": "마감일 칸 더하기",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "kind": "build",
+                "milestone": "M1",
+                "zone_id": "Z1",
+                "depends_on": [],
+                "playbook": "feature",
+                "arena": false,
+                "requirement_ids": [
+                  "R1"
+                ],
+                "difficulty": "easy",
+                "route": "claude-build",
+                "model": {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": null,
+                  "requested": "model-a",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": null,
+                  "mismatch": false
+                },
+                "skills": [
+                  "cli-style"
+                ]
+              },
+              {
+                "card_id": null,
+                "slug": "add-due-test",
+                "title": {
+                  "text": "마감일 수락 테스트",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "kind": "test",
+                "milestone": "M1",
+                "zone_id": "Z1",
+                "depends_on": [],
+                "playbook": "feature",
+                "arena": false,
+                "requirement_ids": [
+                  "R1"
+                ],
+                "difficulty": "easy",
+                "route": "agy-test",
+                "model": {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": null,
+                  "requested": "model-b",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": null,
+                  "mismatch": false
+                }
+              },
+              {
+                "card_id": null,
+                "slug": "list-sort",
+                "title": {
+                  "text": "마감일 순 정렬",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "kind": "build",
+                "milestone": "M2",
+                "zone_id": "Z1",
+                "depends_on": [
+                  "add-due"
+                ],
+                "playbook": "feature",
+                "arena": false,
+                "requirement_ids": [
+                  "R2"
+                ],
+                "difficulty": "medium",
+                "route": "claude-build",
+                "model": {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": null,
+                  "requested": "model-a",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": null,
+                  "mismatch": false
+                },
+                "skills": [
+                  "cli-style"
+                ]
+              },
+              {
+                "card_id": null,
+                "slug": "list-sort-test",
+                "title": {
+                  "text": "정렬 수락 테스트",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "kind": "test",
+                "milestone": "M2",
+                "zone_id": "Z1",
+                "depends_on": [
+                  "add-due"
+                ],
+                "playbook": "feature",
+                "arena": false,
+                "requirement_ids": [
+                  "R2"
+                ],
+                "difficulty": "medium",
+                "route": "agy-test",
+                "model": {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": null,
+                  "requested": "model-b",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": null,
+                  "mismatch": false
+                }
+              },
+              {
+                "card_id": null,
+                "slug": "e2e",
+                "title": {
+                  "text": "종단 수락: add → list",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "kind": "test",
+                "milestone": "M3",
+                "zone_id": "Z1",
+                "depends_on": [
+                  "add-due",
+                  "list-sort"
+                ],
+                "playbook": "feature",
+                "arena": false,
+                "requirement_ids": [
+                  "R1",
+                  "R2"
+                ],
+                "difficulty": "hard",
+                "route": "claude-build",
+                "model": {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": null,
+                  "requested": "model-a",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": null,
+                  "mismatch": false
+                }
+              }
+            ],
+            "review_rounds": 1,
+            "violations": [],
+            "m1_eta": {
+              "stage": "plan",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "short",
+              "provisional": false,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "total_eta": {
+              "stage": "plan",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "medium",
+              "provisional": false,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "limit_safety": "ok"
+          },
+          "countdown_deadline": null,
+          "failure": null
+        }
+      }
+    },
+    {
+      "after_s": 8,
+      "event": {
+        "kind": "goal_phase",
+        "goal_id": "G1",
+        "phase": "launching",
+        "prev": "planning"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "match": {
+        "action": "launch_replace_cards",
+        "params": {
+          "cards_json": "[\n  {\n    \"slug\": \"add-due\",\n    \"title\": \"마감일 칸 더하기\",\n    \"kind\": \"build\",\n    \"milestone\": \"M1\",\n    \"depends_on\": [],\n    \"requirements\": [\n      \"R1\"\n    ]\n  },\n  {\n    \"slug\": \"add-due-test\",\n    \"title\": \"마감일 수락 테스트\",\n    \"kind\": \"test\",\n    \"milestone\": \"M1\",\n    \"depends_on\": [],\n    \"requirements\": [\n      \"R1\"\n    ]\n  },\n  {\n    \"slug\": \"list-sort\",\n    \"title\": \"마감일이 가까운 것부터 정렬\",\n    \"kind\": \"build\",\n    \"milestone\": \"M2\",\n    \"depends_on\": [\n      \"add-due\"\n    ],\n    \"requirements\": [\n      \"R2\"\n    ]\n  },\n  {\n    \"slug\": \"list-sort-test\",\n    \"title\": \"정렬 수락 테스트\",\n    \"kind\": \"test\",\n    \"milestone\": \"M2\",\n    \"depends_on\": [\n      \"add-due\"\n    ],\n    \"requirements\": [\n      \"R2\"\n    ]\n  },\n  {\n    \"slug\": \"e2e\",\n    \"title\": \"종단 수락: add → list\",\n    \"kind\": \"test\",\n    \"milestone\": \"M3\",\n    \"depends_on\": [\n      \"add-due\",\n      \"list-sort\"\n    ],\n    \"requirements\": [\n      \"R1\",\n      \"R2\"\n    ]\n  }\n]\n",
+          "base_hash": "8df23b651d240fd7a31be1a95f6e4ab518f5215e4712b5c7c6343396fdfab58b"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "stale"
+      }
+    },
+    {
+      "match": {
+        "action": "launch_replace_cards",
+        "params": {
+          "cards_json": "[\n  {\n    \"slug\": \"add-due\",\n    \"title\": \"마감일 칸 더하기\",\n    \"kind\": \"build\",\n    \"milestone\": \"M1\",\n    \"depends_on\": [],\n    \"requirements\": [\n      \"R1\"\n    ]\n  },\n  {\n    \"slug\": \"add-due-test\",\n    \"title\": \"마감일 수락 테스트\",\n    \"kind\": \"test\",\n    \"milestone\": \"M1\",\n    \"depends_on\": [],\n    \"requirements\": [\n      \"R1\"\n    ]\n  },\n  {\n    \"slug\": \"list-sort\",\n    \"title\": \"마감일이 가까운 것부터 정렬\",\n    \"kind\": \"build\",\n    \"milestone\": \"M2\",\n    \"depends_on\": [\n      \"add-due\"\n    ],\n    \"requirements\": [\n      \"R2\"\n    ]\n  },\n  {\n    \"slug\": \"list-sort-test\",\n    \"title\": \"정렬 수락 테스트\",\n    \"kind\": \"test\",\n    \"milestone\": \"M2\",\n    \"depends_on\": [\n      \"add-due\"\n    ],\n    \"requirements\": [\n      \"R2\"\n    ]\n  },\n  {\n    \"slug\": \"e2e\",\n    \"title\": \"종단 수락: add → list\",\n    \"kind\": \"test\",\n    \"milestone\": \"M3\",\n    \"depends_on\": [\n      \"add-due\",\n      \"list-sort\"\n    ],\n    \"requirements\": [\n      \"R1\",\n      \"R2\"\n    ]\n  }\n]\n",
+          "base_hash": "6dcd965691b244c2ec77646189c3b97930fe193aa8c06ba3ac89c1b6799a820c"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G1",
+            "phase": "launching",
+            "input_text": {
+              "text": "할 일 목록 CLI에 마감일을 더해 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "git",
+              "default_branch": "main",
+              "dirty_files": 0,
+              "manifests": [
+                "pyproject.toml"
+              ],
+              "languages": [
+                "python"
+              ]
+            },
+            "approval_mode": "review_important",
+            "questions": [],
+            "blueprint": {
+              "goal_id": "G1",
+              "version": 1,
+              "hash": "sha256:g1-v1",
+              "form": "cli",
+              "form_label": null,
+              "summary": {
+                "headline": {
+                  "text": "할 일 목록 CLI",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "sections": [
+                  {
+                    "title": {
+                      "text": "사용 예시",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "todo add '우유'",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              "contracts": {
+                "verification": {
+                  "spec_version": 1,
+                  "hash": "vs-g1-1",
+                  "seed_check": "seed_smoke",
+                  "checks": [
+                    {
+                      "kind": "junit",
+                      "check_id": "unit",
+                      "runner": "pytest",
+                      "argv": [
+                        "uv",
+                        "run",
+                        "pytest",
+                        "-q"
+                      ],
+                      "scope": "smoke",
+                      "expect": {
+                        "tests_min": 1,
+                        "failed": 0,
+                        "skipped": 0
+                      }
+                    }
+                  ],
+                  "m1_checks": [
+                    "unit"
+                  ],
+                  "full_test": [],
+                  "network": "none",
+                  "gpu": "none",
+                  "metric_scoring": "local",
+                  "proofs": [],
+                  "red_on_base": {
+                    "demo": "must_fail"
+                  },
+                  "feature_map_checks": {
+                    "areas": [],
+                    "format_blocking": true,
+                    "max_bytes": 65536,
+                    "stale_to_judge": true
+                  },
+                  "ratchet": null
+                },
+                "environment": {
+                  "env_id": "env-g1",
+                  "hash": "env-g1-1",
+                  "toolchains": [
+                    {
+                      "lang": "python",
+                      "manager": "uv",
+                      "version": "3.12"
+                    }
+                  ],
+                  "packages": [],
+                  "lockfiles": [],
+                  "external_api_mocks": [],
+                  "env_policy": {
+                    "allow": [],
+                    "deny_patterns": [],
+                    "passthrough": []
+                  },
+                  "network": {
+                    "checks": "none",
+                    "install_registries": []
+                  },
+                  "gpu": {
+                    "cuda": false,
+                    "mps": false
+                  },
+                  "local_env": null,
+                  "metric_docker": null
+                },
+                "work": {
+                  "zones": [],
+                  "milestones": [
+                    {
+                      "milestone": "M1",
+                      "role": "demo",
+                      "goal": {
+                        "text": "M1 demo",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M2",
+                      "role": "extend",
+                      "goal": {
+                        "text": "M2 extend",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M3",
+                      "role": "accept_sweep",
+                      "goal": {
+                        "text": "M3 accept_sweep",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    }
+                  ],
+                  "landing": {
+                    "target": "branch",
+                    "available": [
+                      "branch"
+                    ],
+                    "branch": "orch/G1",
+                    "remote": null,
+                    "auto_apply": false
+                  },
+                  "limits": {
+                    "preset": "reserve_20",
+                    "human_reserve_pct": 20,
+                    "time_box_min": null,
+                    "allow_api_fallback": false
+                  }
+                }
+              },
+              "skeleton": [],
+              "approval_mode": "review_important",
+              "playbook": "feature",
+              "playbook_reason": {
+                "key": "playbook.signal.none",
+                "args": {},
+                "text_args": {}
+              },
+              "playbook_auto": true,
+              "arena": null,
+              "guardrails": [],
+              "layers": [],
+              "states": [],
+              "transitions": [],
+              "origin": "model",
+              "made_by": null,
+              "created_at": 1765400006.0,
+              "confirmed": {
+                "at": 1765399800.0,
+                "by": "human"
+              },
+              "violations": [],
+              "field_origins": {
+                "form": "ai_decided",
+                "playbook": "ai_auto",
+                "contracts.verification.checks": "ai_auto",
+                "contracts.work.landing.target": "ai_auto"
+              },
+              "eta": {
+                "stage": "blueprint",
+                "elapsed_s": 0,
+                "min_s": null,
+                "max_s": null,
+                "tier": "medium",
+                "provisional": true,
+                "overrun_reason": null,
+                "from_history": false
+              },
+              "applied_skills": [
+                "cli-style"
+              ],
+              "requirements": [
+                {
+                  "id": "R1",
+                  "when": {
+                    "text": "마감일을 적지 않고 할 일을 더하면",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "expect": {
+                    "text": "지금처럼 저장한다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "id": "R2",
+                  "when": {
+                    "text": "목록을 볼 때",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "expect": {
+                    "text": "마감일이 가까운 것부터 보인다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ]
+            },
+            "prepare": {
+              "steps": [
+                [
+                  "canonical",
+                  "ok"
+                ],
+                [
+                  "seed_tree",
+                  "ok"
+                ],
+                [
+                  "environment",
+                  "ok"
+                ],
+                [
+                  "baseline",
+                  "ok"
+                ],
+                [
+                  "seed_commit",
+                  "ok"
+                ],
+                [
+                  "folder_land",
+                  "skipped"
+                ]
+              ],
+              "failed_detail": null,
+              "log_tail": [],
+              "skipped_detail": {
+                "key": "prepare.detail.folder_not_empty",
+                "args": {},
+                "text_args": {}
+              }
+            },
+            "plan": {
+              "cards": [
+                {
+                  "card_id": null,
+                  "slug": "add-due",
+                  "title": {
+                    "text": "마감일 칸 더하기",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "kind": "build",
+                  "milestone": "M1",
+                  "zone_id": "Z1",
+                  "depends_on": [],
+                  "playbook": "feature",
+                  "arena": false,
+                  "requirement_ids": [
+                    "R1"
+                  ],
+                  "difficulty": "easy",
+                  "route": "claude-build",
+                  "model": {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": null,
+                    "requested": "model-a",
+                    "reported": null,
+                    "served": [],
+                    "confidence": "requested",
+                    "effort": null,
+                    "mismatch": false
+                  },
+                  "skills": [
+                    "cli-style"
+                  ]
+                },
+                {
+                  "card_id": null,
+                  "slug": "add-due-test",
+                  "title": {
+                    "text": "마감일 수락 테스트",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "kind": "test",
+                  "milestone": "M1",
+                  "zone_id": "Z1",
+                  "depends_on": [],
+                  "playbook": "feature",
+                  "arena": false,
+                  "requirement_ids": [
+                    "R1"
+                  ],
+                  "difficulty": "easy",
+                  "route": "agy-test",
+                  "model": {
+                    "harness": "agy",
+                    "cli_version": "1.5.0",
+                    "vendor": "google",
+                    "alias": null,
+                    "requested": "model-b",
+                    "reported": null,
+                    "served": [],
+                    "confidence": "requested",
+                    "effort": null,
+                    "mismatch": false
+                  }
+                },
+                {
+                  "card_id": null,
+                  "slug": "list-sort",
+                  "title": {
+                    "text": "마감일이 가까운 것부터 정렬",
+                    "origin": "human",
+                    "tainted": false,
+                    "truncated": false
+                  },
+                  "kind": "build",
+                  "milestone": "M2",
+                  "zone_id": "Z1",
+                  "depends_on": [
+                    "add-due"
+                  ],
+                  "playbook": "feature",
+                  "arena": false,
+                  "requirement_ids": [
+                    "R2"
+                  ],
+                  "difficulty": "medium",
+                  "route": "claude-build",
+                  "model": {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": null,
+                    "requested": "model-a",
+                    "reported": null,
+                    "served": [],
+                    "confidence": "requested",
+                    "effort": null,
+                    "mismatch": false
+                  },
+                  "skills": [
+                    "cli-style"
+                  ]
+                },
+                {
+                  "card_id": null,
+                  "slug": "list-sort-test",
+                  "title": {
+                    "text": "정렬 수락 테스트",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "kind": "test",
+                  "milestone": "M2",
+                  "zone_id": "Z1",
+                  "depends_on": [
+                    "add-due"
+                  ],
+                  "playbook": "feature",
+                  "arena": false,
+                  "requirement_ids": [
+                    "R2"
+                  ],
+                  "difficulty": "medium",
+                  "route": "agy-test",
+                  "model": {
+                    "harness": "agy",
+                    "cli_version": "1.5.0",
+                    "vendor": "google",
+                    "alias": null,
+                    "requested": "model-b",
+                    "reported": null,
+                    "served": [],
+                    "confidence": "requested",
+                    "effort": null,
+                    "mismatch": false
+                  }
+                },
+                {
+                  "card_id": null,
+                  "slug": "e2e",
+                  "title": {
+                    "text": "종단 수락: add → list",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "kind": "test",
+                  "milestone": "M3",
+                  "zone_id": "Z1",
+                  "depends_on": [
+                    "add-due",
+                    "list-sort"
+                  ],
+                  "playbook": "feature",
+                  "arena": false,
+                  "requirement_ids": [
+                    "R1",
+                    "R2"
+                  ],
+                  "difficulty": "hard",
+                  "route": "claude-build",
+                  "model": {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": null,
+                    "requested": "model-a",
+                    "reported": null,
+                    "served": [],
+                    "confidence": "requested",
+                    "effort": null,
+                    "mismatch": false
+                  }
+                }
+              ],
+              "review_rounds": 1,
+              "violations": [],
+              "m1_eta": {
+                "stage": "plan",
+                "elapsed_s": 0,
+                "min_s": null,
+                "max_s": null,
+                "tier": "short",
+                "provisional": false,
+                "overrun_reason": null,
+                "from_history": false
+              },
+              "total_eta": {
+                "stage": "plan",
+                "elapsed_s": 0,
+                "min_s": null,
+                "max_s": null,
+                "tier": "medium",
+                "provisional": false,
+                "overrun_reason": null,
+                "from_history": false
+              },
+              "limit_safety": "ok"
+            },
+            "countdown_deadline": null,
+            "failure": null
+          }
+        }
+      ]
+    }
+  ],
+  "queries": {
+    "card_spec": {
+      "goal_id": "G1",
+      "card_id": null,
+      "cards_json": "[\n  {\n    \"slug\": \"add-due\",\n    \"title\": \"마감일 칸 더하기\",\n    \"kind\": \"build\",\n    \"milestone\": \"M1\",\n    \"depends_on\": [],\n    \"requirements\": [\n      \"R1\"\n    ]\n  },\n  {\n    \"slug\": \"add-due-test\",\n    \"title\": \"마감일 수락 테스트\",\n    \"kind\": \"test\",\n    \"milestone\": \"M1\",\n    \"depends_on\": [],\n    \"requirements\": [\n      \"R1\"\n    ]\n  },\n  {\n    \"slug\": \"list-sort\",\n    \"title\": \"마감일 순 정렬\",\n    \"kind\": \"build\",\n    \"milestone\": \"M2\",\n    \"depends_on\": [\n      \"add-due\"\n    ],\n    \"requirements\": [\n      \"R2\"\n    ]\n  },\n  {\n    \"slug\": \"list-sort-test\",\n    \"title\": \"정렬 수락 테스트\",\n    \"kind\": \"test\",\n    \"milestone\": \"M2\",\n    \"depends_on\": [\n      \"add-due\"\n    ],\n    \"requirements\": [\n      \"R2\"\n    ]\n  },\n  {\n    \"slug\": \"e2e\",\n    \"title\": \"종단 수락: add → list\",\n    \"kind\": \"test\",\n    \"milestone\": \"M3\",\n    \"depends_on\": [\n      \"add-due\",\n      \"list-sort\"\n    ],\n    \"requirements\": [\n      \"R1\",\n      \"R2\"\n    ]\n  }\n]\n",
+      "hash": "6dcd965691b244c2ec77646189c3b97930fe193aa8c06ba3ac89c1b6799a820c"
+    }
+  }
+}

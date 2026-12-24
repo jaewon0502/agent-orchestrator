@@ -114,6 +114,17 @@ pub fn get_goal(conn: &Connection, goal_id: &str) -> Result<Option<GoalRow>, Sto
     query_one(conn, "SELECT * FROM goals WHERE id = ?", &[&goal_id], goal)
 }
 
+/// The finished goal that `goal_id` continues (`goals.follows_goal`, version 5). A file that
+/// `orch status` reads without upgrading it may not have the column yet: `None`.
+pub fn follows_goal(conn: &Connection, goal_id: &str) -> Result<Option<String>, StoreError> {
+    if crate::user_version(conn)? < 5 {
+        return Ok(None);
+    }
+    let sql = "SELECT follows_goal FROM goals WHERE id = ?";
+    let row = query_one(conn, sql, &[&goal_id], |r| Ok(r.get(0)?))?;
+    Ok(row.flatten())
+}
+
 /// Goals in insertion order, optionally of one repo and in some states.
 pub fn list_goals(
     conn: &Connection,

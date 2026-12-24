@@ -748,6 +748,32 @@ pub struct BriefStats {
     )]
     pub api_usd_est: Option<f64>,
     pub models: Vec<ModelUsage>,
+    /// How the checks of the cards ended. Added after the contract was fixed, as `change_size`
+    /// is (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_counts: Option<CheckCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_size: Option<ChangeSize>,
+}
+
+/// DESIGN.md §27.10 `CheckCounts`: each check once, by its last run. `checks_passed` counts the
+/// same checks as `passed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckCounts {
+    pub passed: i64,
+    pub failed: i64,
+    pub flaky: i64,
+    pub not_run: i64,
+}
+
+/// DESIGN.md §27.10 `ChangeSize`: everything merged, against where the goal started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeSize {
+    pub files: i64,
+    pub added: i64,
+    pub removed: i64,
 }
 
 /// DESIGN.md §27.10 `LandingStateKind`.
@@ -843,6 +869,95 @@ pub struct BriefItem {
     pub message: MessageRef,
 }
 
+/// DESIGN.md §27.10 `RequirementStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum RequirementStatus {
+    #[serde(rename = "met")]
+    Met,
+    #[serde(rename = "not_met")]
+    NotMet,
+    /// Nothing that covers it was merged or run, so nobody knows.
+    #[serde(rename = "not_checked")]
+    NotChecked,
+}
+
+impl RequirementStatus {
+    pub const ALL: [RequirementStatus; 3] = [
+        RequirementStatus::Met,
+        RequirementStatus::NotMet,
+        RequirementStatus::NotChecked,
+    ];
+
+    /// The JSON value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RequirementStatus::Met => "met",
+            RequirementStatus::NotMet => "not_met",
+            RequirementStatus::NotChecked => "not_checked",
+        }
+    }
+}
+
+/// DESIGN.md §27.10 `RequirementResult`: what became of one requirement of the blueprint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequirementResult {
+    pub requirement: Requirement,
+    pub status: RequirementStatus,
+    /// The cards that cover it (`PlanCard.requirement_ids`).
+    pub card_ids: Vec<String>,
+    /// The tests that show it, names from the worker's test code: `origin = worker`. At most
+    /// [`RequirementResult::TESTS_MAX`], each of at most [`AttemptBrief::FAILED_TEST_MAX_CHARS`].
+    pub tests: Vec<DisplayText>,
+}
+
+impl RequirementResult {
+    /// The most names in `tests`.
+    pub const TESTS_MAX: usize = 5;
+}
+
+/// DESIGN.md §27.10 `NoteSeverity`, worst first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum NoteSeverity {
+    #[serde(rename = "high")]
+    High,
+    #[serde(rename = "medium")]
+    Medium,
+    #[serde(rename = "low")]
+    Low,
+}
+
+impl NoteSeverity {
+    pub const ALL: [NoteSeverity; 3] =
+        [NoteSeverity::High, NoteSeverity::Medium, NoteSeverity::Low];
+
+    /// The JSON value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NoteSeverity::High => "high",
+            NoteSeverity::Medium => "medium",
+            NoteSeverity::Low => "low",
+        }
+    }
+}
+
+/// DESIGN.md §27.10 `JudgeNote`: a finding of the judge that did not stop the merge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JudgeNote {
+    pub card_id: String,
+    pub severity: NoteSeverity,
+    /// At most [`JudgeNote::TEXT_MAX_CHARS`]; `origin = model`.
+    pub text: DisplayText,
+}
+
+impl JudgeNote {
+    /// The longest `text`, in characters.
+    pub const TEXT_MAX_CHARS: usize = 300;
+}
+
 /// DESIGN.md §27.10 `Briefing`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -872,6 +987,18 @@ pub struct Briefing {
     pub lessons: Vec<LessonCandidate>,
     pub idle_rules: Vec<String>,
     pub verify_share: VerifyShare,
+    /// One result for each requirement of the blueprint, in its order. Added after the contract
+    /// was fixed, as `judge_notes` is (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<Vec<RequirementResult>>,
+    /// Worst first, at most [`Briefing::JUDGE_NOTES_MAX`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_notes: Option<Vec<JudgeNote>>,
+}
+
+impl Briefing {
+    /// The most `judge_notes`.
+    pub const JUDGE_NOTES_MAX: usize = 20;
 }
 
 /// DESIGN.md §27.10 `AttemptBrief`.
@@ -971,6 +1098,10 @@ pub struct FailureDiagnosis {
     /// §27.14 (U54): the gate the last two failures share.
     #[serde(deserialize_with = "crate::json::nullable")]
     pub same_gate: Option<MessageRef>,
+    /// What became of the person's last `hold_ask_ai` on this card. Added after the contract was
+    /// fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause_ask: Option<CauseAsk>,
 }
 
 /// DESIGN.md §27.10 `PeekEntry`.
@@ -1012,4 +1143,59 @@ pub struct RawLogPage {
     /// running attempt's log grows, so this can exceed the count in a view taken earlier.
     pub pages: i64,
     pub lines: Vec<DisplayText>,
+}
+
+/// DESIGN.md §27.10 `CardSpecView`: the cards behind screen 3 as the text a person edits, so
+/// that `launch_replace_cards` (a goal's plan) and `hold_edit_card` (one held card) can send it
+/// back whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardSpecView {
+    pub goal_id: String,
+    /// The one card asked for. `None`: every card of the goal's plan.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub card_id: Option<String>,
+    /// JSON text: one card specification, or a list of them, as the `card_json` and `cards_json`
+    /// of the two actions take it. The engine answers `refused` instead of cutting it.
+    pub cards_json: String,
+    /// sha256 of `cards_json`: the `base_hash` of the two actions.
+    pub hash: String,
+}
+
+/// DESIGN.md §27.10 `EventRow`: one row of the event log.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventRow {
+    /// The place in the log, rising. `UxEvent.seq` counts something else.
+    pub n: i64,
+    #[serde(serialize_with = "crate::json::finite")]
+    pub at: f64,
+    /// The engine's own name of the event (`merge.done`). A screen shows a name it does not know
+    /// as it is.
+    pub kind: String,
+    pub level: Level,
+    pub targets: Vec<TargetRef>,
+    /// The facts of the row on one line, sanitized, at most [`EventRow::TEXT_MAX_CHARS`].
+    pub text: DisplayText,
+}
+
+impl EventRow {
+    /// The longest `text`, in characters.
+    pub const TEXT_MAX_CHARS: usize = 300;
+}
+
+/// DESIGN.md §27.10 `EventPage`: part of the event log, oldest row first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventPage {
+    /// At most [`EventPage::ROWS_MAX`].
+    pub rows: Vec<EventRow>,
+    /// Pass it as `before` for the page before this one. `None`: this is the oldest.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub before: Option<i64>,
+}
+
+impl EventPage {
+    /// The most rows of one page, and how many come without `limit`.
+    pub const ROWS_MAX: usize = 100;
 }

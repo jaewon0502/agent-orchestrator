@@ -2839,6 +2839,7 @@ ML 목표의 구동 증거 블록 예:
 | `resume_all`, `resume_pause`, `resume_scope` | 지금 결정 | `Enter` 재개(전체 정지 해제는 사람 전용 확인, 범위 정지·큐 일시정지 해제는 확인 없음, §27.5). 정본 무결성 어긋남으로 멈춘 병합 큐도 정지 항목으로 뜨고, 다시 돌리기는 전체 정지 해제처럼 사람 전용 확인이다(§24.2 1번) | v4 같은 이름 |
 | `unhold`(3회 실패·`blocked`·`human_undo`·`one_way`) | 지금 결정 | `Enter` 3탭 진단(§25.5). `one_way`(사람이 붙잡은 되돌리기 어려운 변경)는 3연속 보류가 아니라서 풀기(다시 병합 대기열로, `one_way_approve{card_id}`)가 보통 확인 모달(`Enter`)이고 사람 전용이 아니다 | v4 `unhold` |
 | `unhold` + `premise_report`(전제 재점검 뒤 3연속 보류) | 지금 결정 | `Enter` 재계획 받기(`hold_accept_replan{card_id}`, 사람 전용 확인), `d` 3탭 진단 | `unhold`의 새 변형(`U54`) |
+| `unhold` + `covers`(같은 이유로 보류된 카드 여럿, §27.4) | 지금 결정 | `Enter` 모두 다시 시도(`hold_retry_group{card_ids}`, 사람 전용 확인), `d` 3탭 진단(카드마다) | `unhold`의 새 변형 |
 | `package_request` | 지금 결정 | `Enter` 승인, `x` 거절, `d` 자세히 | 새 항목 |
 | `one_way_review`(되돌리기 어려운 변경, '중요한 것만 검토'에서만) | 지금 결정 | `Enter` 병합 허락(`one_way_approve{card_id}`, 보통 확인), `x` 붙잡아 두기(`one_way_hold{card_id}`), `d` diff | 새 항목(`U57`, §30 X35) |
 | `proof_failed`(필수 마일스톤 증거가 `main`에서 떨어지거나 못 돎) | 지금 결정. 필수가 아닌 증거 실패·미검증 전이는 참고·정리 메모(`Enter` 증거 보기) | `Enter` 고칠 카드 더하기(`proof_fix_card{bundle_id}`), `r` 다시 돌리기(`proof_rerun{bundle_id}`), `d` 증거 보기 | 새 항목(`U51`) |
@@ -2847,7 +2848,8 @@ ML 목표의 구동 증거 블록 예:
 | `prep_failed`, `plan_failed` | 지금 결정 | `Enter` 복구 메뉴 | 새 항목 |
 | `se4_approval`, `se4_unknown`(P1b 창구, P3 브로커) | 지금 결정 | `Enter` 대상·해시 보기(승인은 사람 전용 확인) | v4 같음 |
 | `credential_missing`, `token_age`, `agy_login`, `offering_token` | 지금 결정 | `Enter` 연결 단계 | v4 `token_*`, `agy_login`, `offering_token` |
-| `no_cross_verifier`, `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
+| `no_cross_verifier`(판정할 다른 모델이 없음) | 지금 결정 | `Enter` 다른 CLI 연결(`cred_connect`). 목표 하나를 대상으로 한 행이면 `a` 모델 하나로 진행(`goal_accept_single_judge{goal_id}`, 보통 확인) | v4 알림 종류 |
+| `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
 | `control_apply`(손으로 고친 TOML) | 지금 결정 | 바뀐 내용을 보고 `Enter`로 행의 계획 해시를 보내 반영을 확인한다. 해시가 없으면 보기만 한다(§27.4). | v4 `policy_apply` |
 | `commander_mass_action`, `decision_confirm`(P1b, P2) | 지금 결정 | 첫 판 TUI에는 없음. CLI(`orch veto`·`undo`·`decision confirm`)는 v4 그대로(결정 확정은 tty에서 `Enter` 사람 확인, §30 X25) | v4 지휘관 대량 조치 대기(§16.7)·`orch decision confirm` |
 | `daemon_missing`(무인 상주인데 데몬이 내려감) | 지금 결정 | `Enter` 다시 등록 | v4 `launchd` |
@@ -3071,7 +3073,7 @@ ML 목표의 구동 증거 블록 예:
 - **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `StatusJson` 스키마를 만드는 `schemars`이고 선택 기능 `schema`로만 들어오며 `xtask`만 켠다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`(§27.14, §30 X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`(§32.1).
 - **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`, 구조체 중복 필드를 거절하는 serde derive, 맵 안 중복 키를 거절하는 맵 역직렬화([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 6절)와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
 - **쓸 때도 같은 규칙:** 디코드가 거절하는 규칙(`TargetRef.id`가 그 종류의 정규 id, `ActionSpec`은 `action`·`query`·`copy` 가운데 정확히 하나, `ActionRequest.params`는 그 `action`의 구조체)은 인코드도 같은 오류로 거절한다. 필드가 공개라 만든 뒤 고친 값도, 받는 쪽이 아니라 보내는 쪽에서 실패한다. `DisplayText`만은 거절하지 않고 고쳐 쓴다(§27.2 규칙 (1)).
-- **판 고정 뒤 더한 칸:** 옛 판 피어는 모르는 키를 거절하고 그 키의 `null`도 거절한다. 그래서 판 고정 뒤 더한 `Option` 칸은 `None`이면 키를 쓰지 않고, 엔진은 값이 있어도 `ux_hello`의 `contract_match`가 참인 피어에게만 그 칸을 보낸다. 읽을 때는 키가 없거나 `null`이면 `None`이다. 그 밖의 `None`은 위대로 `null`로 쓴다. 이런 칸은 계약 시험의 목록(`ADDED_LATER`)에 있고, 지금은 `TodoItem.proof`와 `TodoItem.control_apply`(§27.4), `CardRow.hold_reason`·`retry_at`·`stall`(§27.3), `StatusJson.stalled`(§27.4), `AttemptBrief.failed_tests_left_out`(§27.10)이다. `StatusJson`은 상대의 판을 알 수 없는 출력이라 `stalled`는 이유가 있는 카드가 있을 때만 쓴다. 판 고정 뒤 더한 설정 줄(`memory.max_workers`)도 옛 판 화면은 그 키를 몰라 설정 답 전체를 거절하므로, 엔진은 `contract_match`가 참인 피어에게만 그 줄을 넣는다.
+- **판 고정 뒤 더한 칸:** 옛 판 피어는 모르는 키를 거절하고 그 키의 `null`도 거절한다. 그래서 판 고정 뒤 더한 `Option` 칸은 `None`이면 키를 쓰지 않고, 엔진은 값이 있어도 `ux_hello`의 `contract_match`가 참인 피어에게만 그 칸을 보낸다. 읽을 때는 키가 없거나 `null`이면 `None`이다. 그 밖의 `None`은 위대로 `null`로 쓴다. 이런 칸은 계약 시험의 목록(`ADDED_LATER`)에 있고, 아래 절에서는 기본값 `None`과 "판 고정 뒤"라는 말로 표시한다. `StatusJson`은 상대의 판을 알 수 없는 출력이라 `stalled`는 이유가 있는 카드가 있을 때만 쓴다. 판 고정 뒤 더한 이벤트, 문구 키, 액션, 질의, 설정 키도 옛 판 화면은 몰라서 그 낱말이 든 답이나 이벤트 전체를 거절한다. 그래서 엔진은 그런 피어에게 보내는 것을 모두 계약의 순수 함수 `trim_for_older`에 통과시킨다. 이 함수는 더한 칸을 지우고, 목록에서는 모르는 낱말이 든 항목을 빼고, 빈 값을 받는 문구 칸(`ActivityLine.stage` 등)은 비운다. 통째로 읽을 수 없는 이벤트(`places` 등)는 보내지 않고 `resync_required`로 바꾼다. 액션의 답은 이미 한 일을 알리는 것이라 `status`를 그대로 두고, 읽을 수 없는 거절 문구는 `error.code`를 남긴 채 `error.refused`로 바꾸며, 읽을 수 없는 `receipt`와 `result`는 비운다. 사람이 읽을 수 없는 확인 질문(`challenge`)만은 `rejected`(`error.refused`)로 바꾼다. 반대로 화면이 보내는 액션의 더한 매개변수(`base_hash`, `landing_apply`의 `branch`)와 액션은 화면이 `contract_match`를 보고 같은 판의 엔진에만 보낸다.
 - **태그 유니언:** 변형마다 `kind` 필드를 둔다(`VerificationSpec.checks`, `UxEvent.body`, `ActionRequest.params`, `OutputBlock`).
 - **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, §27.4)만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`, `orch-contract`의 선택 기능 `schema`를 `xtask`가 켜서) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절 5번).
 - **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모에서 계산)이고, 메모 폴더는 `crates/orch-contract/changes/`다.
@@ -3156,7 +3158,7 @@ class Modes:
     human_reserve_pct: int
 
 class StopState:
-    scope: str                          # protocol.STOP_SCOPES 값: all, card, offering, vendor
+    scope: str                          # protocol.STOP_SCOPES 값: all, card, offering, vendor. 또는 repo: 정본 저장소가 orch 밖에서 바뀌어 엔진이 멈춤(사람은 보낼 수 없음, 아래)
     targets: tuple[str, ...]
     since: float
 
@@ -3218,6 +3220,10 @@ class GoalRow:
     interrupted: bool                   # 복구 배너 대상
     preview_ready: bool
     briefing_id: str | None
+    # 아래 셋은 판 고정 뒤 더한 칸이라 None이면 키를 쓰지 않는다(§27.1)
+    eta: EtaEstimate | None = None      # 남은 시간 범위(§27.14)
+    stage: MessageRef | None = None     # 카드가 아니라 목표를 위해 엔진이 하는 일(마일스톤 증거 모으기 등). stage.* 키
+    single_judge: ConfirmInfo | None = None   # 사람이 이 목표만 모델 하나로 쓰고 판정하는 것을 받아들인 때(goal_accept_single_judge, 아래)
 
 class ActivityVerb(StrEnum): READING; EDITING; TESTING; RUNNING; THINKING; WAITING_LIMIT; RETRYING;
                              COMPACTING; IDLE; CHECKING; JUDGING; MERGING; WAITING_ENV;
@@ -3231,6 +3237,9 @@ class ActivityLine:
     tool_calls: int
 
 class HoldBrief: hold_kind: HoldKind; strikes: int; since: float
+
+class CardSize(StrEnum): TRIVIAL; SMALL; STANDARD; LARGE      # §8.3, 작은 것부터
+class SizeRaise: from_: CardSize; to: CardSize; reasons: tuple[MessageRef, ...]   # JSON 키는 from. reasons는 size.* 키를 하나씩, 적어도 하나
 
 class CardRow:
     card_id: str; goal_id: str; lineage_id: str
@@ -3250,16 +3259,20 @@ class CardRow:
     place: str | None
     elapsed_s: int | None
     hold: HoldBrief | None
-    # 아래 셋은 None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
+    # 여기부터는 None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
     hold_reason: DisplayText | None = None   # 저장된 보류 이유. 비밀값을 가리고 300자까지. 작업자·시험 글이 섞일 수 있어 origin=WORKER
     retry_at: float | None = None       # 이 시각까지는 다시 시도하지 않는다. 저장된 카드의 재시도 시각, 판정 중인 카드면 빠져 있는 판정자가 가장 먼저 돌아오는 시각. stall.reason이 RETRY_AT이면 늘 있다. 저장된 값이 0이거나 이미 지난 시각이면 None
     stall: StallReason | None = None    # 끝나지 않은 카드가 움직이지 않는 이유. 작업자가 돌고 있거나 바로 다음 차례면 None
+    eta: EtaEstimate | None = None      # 남은 시간 범위(§27.14)
+    size_raised: SizeRaise | None = None   # 실제 변경이 계획보다 커서 검사와 판정을 올렸을 때만: 원래 크기, 오른 크기, 이유
+    cause_ask: CauseAskState | None = None # hold_ask_ai로 물은 것이 어디까지 왔나(§27.14). 답은 질의 diagnosis의 cause_ask에 있다
 
 class StallClass(StrEnum): ENVIRONMENT; IMPLEMENTATION; CARD; ORDER; PERSON   # 누구의 일인가: 기계·계정·도구, 실패한 작업, 카드 내용, 다른 일 기다림, 사람이 고른 것
 class StallCode(StrEnum):            # 괄호 안은 그 이유의 StallClass
     HELD_STRIKES                                                                        # (implementation)
     HELD_INFRA; LEASE_LOST; RETRY_AT; NO_ROUTE; WAITING_ENV; ENVIRONMENT_CHECK_FAILED   # (environment)
     BASELINE_UNUSABLE; WORKER_UNAVAILABLE; ADMISSION; MERGE_QUEUE_STOPPED               # (environment) ADMISSION: 메모리·디스크 보호(§7.4)
+    REPO_CHANGED; NO_CROSS_VERIFIER                                                     # (environment) 정본 저장소가 밖에서 바뀜, 판정할 다른 모델이 없음(둘 다 아래)
     HELD_OVERLAP; GOAL_NOT_ACTIVE; DEPENDENCY; AWAITS_BUILD; LINEAGE_HELD; BEHIND; MERGE_QUEUE_FULL   # (order)
     HELD_HUMAN_UNDO; HELD_ONE_WAY; STOPPED; PAUSED; WORKER_LIMIT                        # (person) WORKER_LIMIT: 사람이 정한 작업자 수만큼 이미 돌고 있음(memory.max_workers, §27.10)
     HELD_CARD_PROBLEM; HELD_BLOCKED; DEPENDENCY_SKIPPED; NO_BUILD; UNREADABLE           # (card)
@@ -3335,6 +3348,8 @@ class Snapshot:
 - **`LimitRow` 만들기(`U44`):** 계약의 순수 함수 `derive_limit_row`(`orch-contract`)가 계정·창마다 가장 최근 `LimitObservation`(DB `quota_observations`, §32.1)과 지금 시각으로 만든다. `used_pct`는 정확·하한이면 `used_frac × 100`, 모름이면 `None`이고 `vendor`는 계정 설정에서 온다. 관측이 없는 계정은 `window=None`, 모름, `source`=`CliDetect.quota_source`(§27.10)인 줄 하나다. 다른 계정의 관측은 없는 것으로 친다. 시각이나 `used_frac`이 유한하지 않거나, `used_frac`이 음수이거나, `used_frac × 100`이 넘치는 관측은 아무것도 알려 주지 않으므로 그 창의 모름 줄이 되고(`knowledge_at`도 모름), 유한하지 않은 시각은 줄에 싣지 않아 어떤 관측으로 만든 줄도 인코드된다. 엔진과 Mock이 같은 함수를 쓰고 0-B 시험이 단계 경계를 확인한다. 시간만 지나도 단계가 바뀌므로 엔진이 바뀐 줄을 `limit_upsert`(§27.6)로 보내고, TUI는 "n분 전"만 그린다. `LimitSafety.UNKNOWN`(§27.14)도 `knowledge`에서 나온다. 이 관측으로 내는 소모 예상 계산은 §26.13이다.
 - **플레이북(`U53`):** `GoalRow.playbook`은 화면 1 칩과 홈 목표 줄 칩이 된다(§26.1). 카드 피드는 `CardRow.attempt_mode`를 보고 "전제 다시 보는 중"(`U54`)이나 "A안·B안 비교 중"이 된다(§25.5, §26.2).
 - **되돌리기 어려운 변경(`U57`, §30 X35):** `CardRow.one_way`가 걸린 카드는 최소 `standard`(다른 회사 판정 + breaker, v4 §8.3 민감 경로와 같음)다. '중요한 것만 검토'에서는 게이트를 지난 뒤 `one_way_review`(§27.4)를 기다리고, `Auto`는 보통 게이트(I1)로 병합해 완료 브리핑의 구동 증거 바로 다음(`Briefing.one_way`, §25.6, §27.10)에 보인다.
+- **모델 하나로 진행하기 승인(§23.1):** 쓸 수 있는 모델이 하나뿐이면 쓴 모델이 자기 일을 판정하게 되므로 카드는 판정 앞에서 `NO_CROSS_VERIFIER`로 멈추고 그 목표를 대상으로 한 `no_cross_verifier` 항목(`no_cross_verifier:G…`, §26.4)이 뜬다. 사람이 그 항목에서 `goal_accept_single_judge`(§27.5)로 받아들이면 그 목표에만 적용되고 `GoalRow.single_judge`에 누가 언제 받아들였는지 남는다. 빨간 배지(§26.1)는 그대로 둔다. 받아들인 목표는 사람이 지켜보는 실행에서 브랜치까지만 착지한다(§34 2번). 초안 PR과 `main` 착지, 무인 실행의 자동 착지는 여전히 막고, 그때의 거절 문구는 `error.single_judge`다.
+- **정본 저장소가 밖에서 바뀐 정지(`StopState.scope = "repo"`):** 관리 프로그램은 병합하기 전에 정본 저장소의 설정, 훅, 참조, `main`의 커밋이 자기가 남긴 기준과 같은지 본다(v4 §8.4). 다르면 병합 대기열을 멈추고 `targets`에 저장소 id를 넣은 `scope="repo"` 정지를 올린다. 사람이 누른 정지와 섞이지 않도록 범위 값이 따로 있고, 사람은 이 범위로 `stop`을 보낼 수 없다. 무엇이 달라졌는지는 그 `resume_scope` 행의 `repo_changes`(§27.4)에 있고, 지금 상태를 새 기준으로 받아들이는 것은 사람 전용 확인을 거친 `resume{scope: "repo", target}` 하나뿐이다(§27.5). 그때까지 카드의 이유는 `REPO_CHANGED`다.
 - **검증 몫(`VerifyShare`, `U56`, §30 X32):** 원장(v4 §12)의 `role_tag`(§32.1)로 잰다. 검증은 `verify`(판정·breaker 반례)·`proof`·`sweep`·`premise`·`arena`(두 안 비교 판정만. 후보를 쓰는 호출은 `build`), 쓰기는 `build`·`plan`이다. `actual`은 검증 ÷ (검증 + 쓰기)의 입력·출력 토큰 비율이고, 캐시 읽기와 지휘관·파서 호출은 뺀다. 화면 모양과 70%의 출처(발표자의 수치가 아니라 이 설계의 목표값)는 §26.12다. 파서 배치의 입력일 뿐이고, 카드 판정 등급(v4 §8.3)도 그대로다(§12, 결정 4). 이 값 때문에 보내는 `goal_upsert`·`orchestration`(§27.6)은 30초에 한 번까지다.
 
 v4 `human/render.py`의 `TopView`는 `orch top`·`orch status`용으로 두고, 엔진은 같은 DB 읽기(`load_top_view`)로 `Snapshot`을 만든다(§28 `human/uxview.py`).
@@ -3392,6 +3407,8 @@ class TodoItem:
     package: PackageRequest | None = None          # kind=package_request·package_auto_installed일 때만(§27.9). 제목에 없는 생태계는 TUI가 여기서 그린다(§27.12)
     proof: ProofFailedRef | None = None            # kind=proof_failed이고 proof_rerun·proof_fix_card를 단 행만: 이 행이 말하는 묶음. None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
     control_apply: ControlApplyRef | None = None   # kind=control_apply이고 control_apply 동작을 단 행만: detail이 보여 주는 바로 그 계획의 해시. None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
+    covers: tuple[str, ...] | None = None          # 이 행 하나가 대신하는 카드 id. 같은 이유로 보류된 카드를 한 줄로 묶었을 때만. target이 맨 앞, 50장까지. 판 고정 뒤
+    repo_changes: tuple[MessageRef, ...] | None = None   # scope=repo 정지의 resume_scope 행만: 정본 저장소에서 달라진 것(repo_change.* 키를 하나씩). 판 고정 뒤
 
 class ProofFailedRef: bundle_id: str; milestone: Milestone   # proof_rerun·proof_fix_card의 bundle_id는 여기서 온다
 class ControlApplyRef: plan_hash: str   # control_apply의 plan_hash는 여기서 온다(64자리 소문자 16진수)
@@ -3433,6 +3450,8 @@ class StatusJson:                    # `orch status --json`. 자유 글(DisplayT
 - **`lesson_suggest`(`U50`):** 묶는 기준과 화면은 §26.4이고, 완료 브리핑(§25.6)의 교훈 줄도 같은 `ActionSpec`이다. 기존 저장소에 빠진 기본 가드레일(`U49`)은 첫 목표의 완료 브리핑 뒤 한 번만 같은 항목으로 뜬다(`source="setup"`, 서명 `guardrail_missing:<rule_id>`, `occurrences=0`). 받아들이면 정리 카드의 기준은 "켠 가드레일이 지금 트리에서 통과"다. 기존 위반은 같은 목표의 정리 카드가 고치거나 래칫 기준선(§27.8 규칙 8)으로 두고, 억지로 켜지 않는다.
 - **`proof_failed`(`U51`):** 카드의 필수 증거 실패는 항목 없이 작업 실패로 세어 다시 시도한다(3연속이면 `unhold`). 필수 마일스톤 증거(병합된 `main`)가 떨어지면 M1 미리 보기나 완료 브리핑(M3이면 착지)이 막히고 '지금 결정'에 뜬다. 못 돈 증거와 흔들린 증거도 통과가 아니다(§27.8 규칙 15). 증거를 건너뛰는 키는 없다. 행의 `proof`(`ProofFailedRef`)가 그 행이 말하는 묶음과 마일스톤이다. 엔진은 현재 목표의 `proof_failed` 행 가운데 `proof_rerun`·`proof_fix_card`를 단 행(지금은 '지금 결정' 행)에만 채우고, 증거 보기만 단 참고·정리 메모에는 두지 않는다. 묶음이나 마일스톤이 바뀌면 `version`을 올린다. 화면은 `proof_rerun`·`proof_fix_card`의 `bundle_id`를 이 칸에서 가져오므로, 다시 붙은 뒤에도 최신 행만으로 다시 돌리기·고치기를 한 번 보낼 수 있다. 지난 질의나 이벤트 재전송으로 묶음을 되살리지 않는다. 칸이 없는 행(이 칸 전의 엔진이나 `contract_match`가 거짓인 연결)에서는 같은 구독에서 받은 그 목표의 유효한 `proof_ready`가 없으면 두 키를 막는다.
 - **`control_apply`(손으로 고친 제어 파일):** 엔진이 제어 폴더의 TOML을 읽어 반영할 계획을 만들고, 행의 `detail`에 바뀐 내용을, `control_apply`(`ControlApplyRef`)에 같은 계획의 `plan_hash`를 싣는다. 계획이 바뀌면 `version`을 올린다. 화면은 `Enter`에서 행의 `item_id`와 이 해시로 대상 없는 `control_apply{plan_hash}`를 보내고, 해시를 `detail` 글에서 읽지 않는다. 사람 전용 확인(§27.5)을 받은 뒤 파일이 바뀌어 계획이 달라졌으면 엔진은 아무것도 반영하지 않고 `rejected`(`conflict`)로 답하며, 새 내용과 새 해시로 행을 다시 올려 사람이 다시 확인한다. 칸이 없는 행(이 칸 전의 엔진이나 `contract_match`가 거짓인 연결)에서는 바뀐 내용만 보여 주고 `Enter`로 보내지 않는다.
+- **같은 이유로 묶인 보류(`covers`):** 같은 이유로 보류된 카드가 여럿이면 엔진은 `unhold` 행 하나(제목 `todo.unhold.group.title`)로 묶고 카드 id를 `covers`에 싣는다. `Enter`는 `hold_retry_group{card_ids}`(§27.5)이고 `card_ids`는 이 칸에서 그대로 가져온다. 묶음의 카드가 달라지면 `version`을 올린다. 카드마다 다르게 다루려면 3탭 진단(질의 `diagnosis`)으로 한 장씩 연다.
+- **정본 저장소가 바뀐 `resume_scope`(`repo_changes`):** 제목은 `todo.resume_scope.repo_changed.title`이고 대상은 저장소 `R…`다. `Enter`는 `resume{scope: "repo", target}`이며 `item_id`와 `expect.item_version`을 꼭 싣는다. 확인을 받는 사이에 저장소가 또 바뀌면 엔진은 `version`을 올리고 `stale`로 답해, 사람이 보지 못한 변경을 기준으로 삼지 않는다.
 - **`arena_result`(`U53`):** 보통은 고른 안과 가져오기 카드로 이미 진행하므로(§27.7) 바꿀 때만 `p`·`x`를 누른다. 두 작성 쪽 판정자가 모두 자기 안을 골라 정하지 못한 경우(§27.14)만 `urgency=decide_now`이고, 사람이 `p`로 고르기 전에는 어느 안도 병합하지 않는다.
 - **`one_way_review`(`U57`, §30 X35):** 언제 뜨는지는 §27.3이고, 펼친 모양은 `TodoItem.one_way`(`OneWayFlag`, §27.3)다. `Enter`·`x`는 중립 1키(사람 전용 확인 아님)다. `Auto`에는 이 항목이 없다(v4 §11.1 그대로).
 - **`hillclimb_decision`(`U53`, §30 X36):** M2가 목표치에 못 닿은 채 실험 예산(`HillclimbStop`, §27.7)을 다 쓰면 뜬다.
@@ -3488,7 +3507,7 @@ class ActionResponse:
 - **확인 모달은 풀스크린 TUI 터미널에 따로 쓰지 않는다**(TUI 화면이 깨짐). 도전은 응답에 실려 모달로만 그려진다. 참조 구현의 TUI 밖 CLI 경로(`orch unhold` 등, `human/identity.py`의 tty 코드 확인)를 옮긴다면 같은 내용을 tty에 보이고 `Enter`를 받는다. Mock 시나리오 `confirm_modal_human_only`(§27.13)가 흐름을 고정한다.
 - 이 확인은 실수를 막는다. 에이전트 앱 터미널과 다른 프로그램의 엉뚱한 요청은 peer 확인과 `STOP_ONLY_OPS`가 막는다. 같은 OS 계정에서 작정하고 도는 프로그램은 막지 않는다(2026-12-09 격리 결정. 예전 강화안은 [보관 문서 B2](docs/archive/SECURITY_BACKLOG_FUTURE.md#b2)).
 
-'사람 확인' 칸에서 '예'는 사람 전용 확인 모달(`Enter`, '사람 전용' 표시), '아니요(확인)'·'아니요(확인 모달)'은 보통 `Enter` 확인 모달, 그냥 '아니요'는 모달 없음이다. 이 칸은 `orch-contract`의 `ActionParams::confirm_need`(`ConfirmNeed`)가 그대로 옮긴 표이고 엔진과 TUI가 함께 쓴다. 같은 액션이라도 요청이 만나는 상태로 답이 바뀌는 것은 `resume`(전체 정지를 푸는지), `one_way_approve`(`ONE_WAY` 보류를 푸는지), `settings_set`(지금 값을 약하게 하는지) 셋이고 그 사실은 `ConfirmState`에 담는다. 엔진은 그 사실을 모두 알고, 화면은 스냅숏으로 아는 것만 넣고 나머지는 기본값으로 둔다. 그래서 화면이 얻는 답은 그 요청에 필요한 가장 작은 확인이다. 엔진이 그보다 큰 확인을 요구할 수는 있지만 작은 확인으로 넘어갈 수는 없다.
+'사람 확인' 칸에서 '예'는 사람 전용 확인 모달(`Enter`, '사람 전용' 표시), '아니요(확인)'·'아니요(확인 모달)'은 보통 `Enter` 확인 모달, 그냥 '아니요'는 모달 없음이다. 이 칸은 `orch-contract`의 `ActionParams::confirm_need`(`ConfirmNeed`)가 그대로 옮긴 표이고 엔진과 TUI가 함께 쓴다. 같은 액션이라도 요청이 만나는 상태로 답이 바뀌는 것은 `resume`(전체 정지를 풀거나 바뀐 정본 저장소를 새 기준으로 받아들이는지), `one_way_approve`(`ONE_WAY` 보류를 푸는지), `settings_set`(지금 값을 약하게 하는지) 셋이고 그 사실은 `ConfirmState`에 담는다. 엔진은 그 사실을 모두 알고, 화면은 스냅숏으로 아는 것만 넣고 나머지는 기본값으로 둔다. 그래서 화면이 얻는 답은 그 요청에 필요한 가장 작은 확인이다. 엔진이 그보다 큰 확인을 요구할 수는 있지만 작은 확인으로 넘어갈 수는 없다.
 
 | `ActionKind` | `params` | v4 Op / 새 Op | 사람 확인 | 결과(`result`) |
 |---|---|---|---|---|
@@ -3506,7 +3525,7 @@ class ActionResponse:
 | `prepare_retry`, `prepare_fix_auto`, `prepare_back_to_blueprint`, `prepare_cancel` | - | 새 `prepare` | 아니요 | - |
 | `launch_now`, `launch_hold`, `launch_seed_only` | - | 새 `launch` | 아니요 | - |
 | `blueprint_hold` | `goal_id`(`blueprint_` 액션 가운데 이것만. 아래 예외) | 새 `blueprint` | 아니요 | - (화면 1 `Auto`의 확정 카운트다운을 멈춘다. 멈춤은 `countdown`의 `deadline_at: null`로 보이고, 그 뒤에는 사람이 `blueprint_confirm`을 보내야 확정된다. 이미 멈췄으면 그대로 두고, 이미 확정됐으면 `stale`) |
-| `launch_revise` / `launch_replace_cards` | `text` / `cards_json` | 새 `launch` (카드는 v4 `card_add` 접수 경로) | 아니요 | `violations` |
+| `launch_revise` / `launch_replace_cards` | `text` / `cards_json`, `base_hash?`(질의 `card_spec`의 `hash`. 그새 계획이 바뀌었으면 `stale`. 판 고정 뒤) | 새 `launch` (카드는 v4 `card_add` 접수 경로) | 아니요 | `violations` |
 | `feedback_submit` | `goal_id`, `text` | 새 `feedback` | 아니요 | `Receipt(F…)` |
 | `package_decide` | `request_id`(D…), `decision`(approve, reject) | 새 `package` | 아니요 | - |
 | `skills_confirm` | `skill_ids`, `sha256s`(같은 순서) | 새 `skills` | 아니요(중립. `Enter` 한 번) | - |
@@ -3522,17 +3541,20 @@ class ActionResponse:
 | `hillclimb_decide` | `goal_id`, `choice`(more, finish) | 새 `hillclimb` | 아니요 | - |
 | `hold_retry_hint` | `card_id`, `hint` | v4 `unhold` + 힌트 | 예 | - |
 | `hold_retry_route` | `card_id`, `offering_id` | v4 `unhold` + 경로 지정 | 예 | - |
-| `hold_edit_card` | `card_id`, `card_json` | v4 `card_add` 경로 + `unhold` | 예 | `violations` |
+| `hold_edit_card` | `card_id`, `card_json`, `base_hash?`(`launch_replace_cards`와 같음) | v4 `card_add` 경로 + `unhold` | 예 | `violations` |
 | `hold_accept_replan` | `card_id` (`expect.item_version` 필수) | v4 `unhold` + 재계획 카드 접수(§3.2 1~5번) | 예(보류 해제. 지휘관은 못 함, v4 §16.3) | `violations` |
 | `hold_skip_card` | `card_id` | 새 `card_skip` | 아니요(확인 모달, 영향 목록) | - |
 | `hold_open_workspace` | `card_id` | 새 `human_workspace` | 아니요 | `WorkspacePath{path}` |
 | `hold_workspace_done` | `card_id` | 새 `human_workspace` | 예 | - |
-| `landing_apply` | `goal_id`, `target` | 새 `landing` | 아니요(확인). 공개 원격 PR은 SE4 승인 항목이 됨 | - |
+| `landing_apply` | `goal_id`, `target`, `branch?`(`branch`·`draft_pr`에서 `orch/G3` 대신 쓸 이름. `brief.landing.branch_moved`가 권한 이름을 그대로 보낸다. 판 고정 뒤) | 새 `landing` | 아니요(확인). 공개 원격 PR은 SE4 승인 항목이 됨 | - |
 | `se4_decide` | `item_id`(`se4_approval`·`se4_unknown`), `decision`(approve, reject / done, not_done), `expect.item_version` 필수 | v4 SE4 승인 Op | approve와 결과 확정은 예, reject는 아니요(확인 모달) | - |
 | `undo_last_merge` | `goal_id` 또는 `repo_id` (`expect.merge_id` 필수) | 새 `undo` | 아니요(확인) | - |
 | `goal_followup` | `goal_id` | 새 `goal_draft` | 아니요 | 새 `goal_id` |
+| `goal_cancel` | `goal_id` | 새 `goal_set` | 아니요(확인 모달) | - (화면 0~3을 지난 목표만. 병합하지 않은 카드는 멈추고 병합한 것은 그대로 둔다. 화면 0~3에서는 `phase0_cancel`·`blueprint_cancel`·`prepare_cancel`을 쓴다) |
+| `goal_accept_single_judge` | `goal_id` | 새 `goal_set` | 아니요(확인 모달. §31 I2의 다섯 가지에 들지 않고, 초안 PR·`main` 착지와 무인 착지는 받아들인 뒤에도 막힌다) | - (`GoalRow.single_judge`로 보인다. 이미 받아들였으면 그대로 둔다) |
+| `hold_retry_group` | `card_ids`(그 행의 `covers`. `expect.item_version` 필수) | v4 `unhold` | 예 | - (모두 풀거나 하나도 풀지 않는다. 그새 풀렸거나 이유가 달라진 카드가 있으면 `stale`) |
 | `stop` | `scope`, `target?` | v4 `stop` | 아니요 | - |
-| `pause`, `resume` | `scope`, `target?` | v4 `pause`, `resume` | 전체 정지를 풀 때 예(§31 I2). 범위 정지와 큐 일시정지를 풀 때는 아니요(P1a 참조 구현은 범위 정지 해제에도 확인을 받았다). 푸는 대상은 v4처럼 정지 때와 같은 범위다 | - |
+| `pause`, `resume` | `scope`, `target?` | v4 `pause`, `resume` | 전체 정지를 풀 때와 바뀐 정본 저장소를 새 기준으로 받아들일 때(`scope=repo`, §27.3) 예(§31 I2). 그 밖의 범위 정지와 큐 일시정지를 풀 때는 아니요(P1a 참조 구현은 범위 정지 해제에도 확인을 받았다). 푸는 대상은 v4처럼 정지 때와 같은 범위다 | - |
 | `recovery_resume` | `goal_ids` | 새 `lease` | 아니요(임대 끊김 일시정지만) | - |
 | `exit_choice` | `choice`(background, pause, stop_all) | 새 `lease` / v4 `pause` / v4 `stop` | 아니요 | - |
 | `settings_set` | `key: SettingKey`(값이 `Scalar` 하나인 키만. 목록·맵 키는 아래 두 줄이고, 모양이 다른 키는 엔진이 `rejected`(`error.bad_request`)로 거절한다, §27.10), `value` | 새 `settings` (v4 `policy_apply`와 같은 DB 반영 경로) | 약화(X8, `seed.guardrails` 낮추기 포함)·실행 방식(`run.mode`) 변경은 예. 그 밖의 변경(강화·중립, 전제 재점검·arena 끄기와 검증 몫 목표 낮추기 포함)은 아니요(확인 모달)(§23.3) | - |
@@ -3558,7 +3580,7 @@ class ActionResponse:
 - **`hillclimb_decide`:** `more`는 Planner Lite가 지난 실험 기록으로 새 가설 카드를 만들어 예산을 늘리고, `finish`는 지금까지 채택한 결과로 M3에 간다.
 - **`hold_accept_replan`(`U54`):** 보류를 풀고 `PremiseReport.replan`의 카드를 접수한다. 계보 횟수는 초기화되지 않는다(v4 §5).
 
-**읽기 전용 질의(`ux_query`, 액션 아님):** `snapshot`, `peek{attempt_id, since_index}`, `raw_log{attempt_id, page}`, `diagnosis{card_id}`, `diff{goal_id | card_id, path?}`, `briefing{briefing_id}`, `briefings{limit}`, `detect`, `doctor`(U5. 답은 엔진이 마지막으로 만든 `DoctorReport`(§27.10)이고, 질의는 감지를 다시 돌리거나 스킬을 다시 훑지 않는다. 새 보고는 `orch doctor` 명령이 만들고, 개인 스킬 다시 훑기는 `orch` 시작과 `orch doctor` 때뿐이다, §24.4. 보고가 아직 없으면 대상이 없는 질의처럼 `UnknownQuery`로 답한다, §27.12 `ClientError`), `folder{path}`(화면 0 시작 전 폴더 판정. 답은 `FolderInfo`이고 orch 상태·설정 루트 안이나 그 위면 `kind=refused`, §25.1. `path`는 절대 경로다. 상주하는 관리 프로그램(§2.1)은 화면과 작업 디렉터리가 달라서, 엔진은 상대 경로를 `kind=refused`로 답한다), `settings`, `blueprint{goal_id, version?}`, `plan{goal_id}`, `orchestration`(`w` 화면, 역할별 시도 목록 포함), `proof{bundle_id | goal_id, milestone? | card_id}`(`ProofBundle`, §27.10), `proof_text{artifact_id}`(글 증거 전문, `DisplayText`), `lesson{lesson_id}`·`lessons{repo_id?}`(`LessonCandidate`와 근거), `arena{goal_id}`(기준별 점수, 두 안의 증거, '가져올 부분'). 에이전트 앱 터미널(v4 `STOP_ONLY_OPS`)은 `ux_hello`, `snapshot`, `ux_subscribe`, `stop`만 쓴다(`confirm`·`skills_confirm` 불가).
+**읽기 전용 질의(`ux_query`, 액션 아님):** `snapshot`, `peek{attempt_id, since_index}`, `raw_log{attempt_id, page}`, `diagnosis{card_id}`, `diff{goal_id | card_id, path?}`, `briefing{briefing_id}`, `briefings{limit}`, `detect`, `doctor`(U5. 답은 엔진이 마지막으로 만든 `DoctorReport`(§27.10)이고, 질의는 감지를 다시 돌리거나 스킬을 다시 훑지 않는다. 새 보고는 `orch doctor` 명령이 만들고, 개인 스킬 다시 훑기는 `orch` 시작과 `orch doctor` 때뿐이다, §24.4. 보고가 아직 없으면 대상이 없는 질의처럼 `UnknownQuery`로 답한다, §27.12 `ClientError`), `folder{path}`(화면 0 시작 전 폴더 판정. 답은 `FolderInfo`이고 orch 상태·설정 루트 안이나 그 위면 `kind=refused`, §25.1. `path`는 절대 경로다. 상주하는 관리 프로그램(§2.1)은 화면과 작업 디렉터리가 달라서, 엔진은 상대 경로를 `kind=refused`로 답한다), `settings`, `blueprint{goal_id, version?}`, `plan{goal_id}`, `orchestration`(`w` 화면, 역할별 시도 목록 포함), `proof{bundle_id | goal_id, milestone? | card_id}`(`ProofBundle`, §27.10), `proof_text{artifact_id}`(글 증거 전문, `DisplayText`), `lesson{lesson_id}`·`lessons{repo_id?}`(`LessonCandidate`와 근거), `arena{goal_id}`(기준별 점수, 두 안의 증거, '가져올 부분'), `card_spec{goal_id | card_id}`(카드 명세 전문과 해시, `CardSpecView`, §27.10. 사람이 고쳐 `launch_replace_cards`·`hold_edit_card`로 돌려보낸다. 판 고정 뒤), `events{goal_id?, card_id?, level?, before?, limit?}`(이벤트 기록, `EventPage`, §27.10. `level`은 그 등급 이상, `before`는 그 번호보다 앞, `limit`은 1~100이고 없으면 100. 판 고정 뒤). 에이전트 앱 터미널(v4 `STOP_ONLY_OPS`)은 `ux_hello`, `snapshot`, `ux_subscribe`, `stop`만 쓴다(`confirm`·`skills_confirm` 불가).
 
 ### 27.6 이벤트 스트림
 
@@ -3578,6 +3600,7 @@ orchestration:    orchestration: OrchestrationView   # 경로 전환, 지휘관 
 counters:         counters: Counters
 limits:           limits: tuple[LimitRow, ...]    # 줄 전체를 바꿀 때(계정 추가·삭제)
 limit_upsert:     limit: LimitRow                 # 키 = (account, window). 새 관측, knowledge 변화, concurrency_cap 변화
+places:           places: tuple[PlaceRow, ...]    # 줄 전체. 막힌 이유나 압력이 바뀔 때, free_gib만 달라지면 GiB 정수가 바뀔 때만. 판 고정 뒤(옛 판 피어에게는 resync_required, §27.1)
 goal_upsert:      goal: GoalRow
 goal_phase:       goal_id: str; phase: GoalPhase; prev: GoalPhase
 card_upsert:      card: CardRow
@@ -3695,11 +3718,17 @@ class StateEdge: src: str; dst: str; required: bool = False   # 상태 차트 �
 class Violation: field_path: str; code: str; message: MessageRef
 class ConfirmInfo: at: float; by: str                                     # "human" | "countdown"
 
+class Requirement:                    # 사람이 설계안과 함께 확정하는 동작 하나. 테스트 카드가 덮고 완료 브리핑이 결과를 답한다
+    id: str                               # "R1", "R2", … 보이는 순서. 새 판에서도 남은 요구사항은 id를 지킨다
+    when: DisplayText | None              # 상황. None이면 늘
+    expect: DisplayText                   # 보여야 하는 동작. when과 expect는 300자까지
+
 class Blueprint:
     goal_id: str
     version: int
     hash: str                 # sha256(정규화 JSON: contracts + skeleton + approval_mode + form + playbook
-                              #   + arena + guardrails + layers + states + transitions). 자유 설계 글, playbook_reason·playbook_auto는 빠짐
+                              #   + arena + guardrails + layers + states + transitions, 요구사항이 있으면 + requirements).
+                              #   자유 설계 글, playbook_reason·playbook_auto, follows_goal은 빠짐
     form: ArtifactForm
     form_label: DisplayText | None
     summary: FreeDesign       # 보여 주기만
@@ -3719,14 +3748,27 @@ class Blueprint:
     created_at: float
     confirmed: ConfirmInfo | None
     violations: tuple[Violation, ...]   # 비어 있어야 확정 가능
+    requirements: tuple[Requirement, ...] | None = None   # 요구사항, 12개까지. 판 고정 뒤
+    follows_goal: str | None = None     # goal_followup이 이어 가는 끝난 목표. 만드는 것을 바꾸지 않아 hash에 들지 않는다. 판 고정 뒤
 
 class PrepareStep(StrEnum): CANONICAL; SEED_TREE; ENVIRONMENT; BASELINE; SEED_COMMIT; FOLDER_LAND
 class StepStatus(StrEnum): PENDING; RUNNING; OK; FAILED; SKIPPED
 class PrepareProgress: steps: tuple[tuple[PrepareStep, StepStatus], ...]; failed_detail: MessageRef | None; log_tail: tuple[DisplayText, ...]
-class FailureMenu: menu: str ("prepare" | "metric_docker_down" | "plan"); actions: tuple[ActionSpec, ...]   # metric_docker_down은 대회용 Docker 채점(§27.8 규칙 3)을 고른 목표에서 Docker가 꺼졌을 때만(§25.3): [1] Docker 실행 후 재시도 [2] 이번 목표는 로컬 채점
+                       skipped_detail: MessageRef | None = None   # 마지막으로 건너뛴 단계의 이유(예: 대상 폴더가 비어 있지 않아 채우지 않음). prepare_progress의 detail에서 온다. 판 고정 뒤
+class FailureMenu: menu: str ("blueprint" | "prepare" | "metric_docker_down" | "plan"); actions: tuple[ActionSpec, ...]   # blueprint는 설계안을 만들지 못했을 때(아래), metric_docker_down은 대회용 Docker 채점(§27.8 규칙 3)을 고른 목표에서 Docker가 꺼졌을 때만(§25.3): [1] Docker 실행 후 재시도 [2] 이번 목표는 로컬 채점
 class PlanCard: card_id: str | None; slug: str; title: DisplayText; kind: CardKind; milestone: Milestone; zone_id: str | None; depends_on: tuple[str, ...]
                playbook: PlaybookKind; arena: bool = False   # playbook은 목표에서 물려받음. arena=True면 A안·B안 두 시도로 동시에 돌림
+               # 아래 다섯은 판 고정 뒤
+               requirement_ids: tuple[str, ...] | None = None    # 이 카드가 덮는 Requirement.id
+               difficulty: Difficulty | None = None              # §27.14
+               route: str | None = None; model: ModelInfo | None = None   # 이 카드가 갈 실행 경로(offering id)와 그 모델. 엔진이 골랐거나 사람이 card_set_model로 고름
+               skills: tuple[str, ...] | None = None             # 이 카드에 붙을 개인 스킬 이름(Blueprint.applied_skills 가운데)
 class PlanPreview: cards: tuple[PlanCard, ...]; review_rounds: int; violations: tuple[Violation, ...]
+
+class PlaybookGuess: playbook: PlaybookKind; reason: MessageRef   # 설계안 전, 사람이 쓴 글만 보고 한 첫 추정과 그 이유(playbook.signal.* 키)
+class PlanningWait:                           # 쓸 수 있는 실행 경로가 없어 질문·설계안·계획을 만들지 못하고 기다림
+    skipped: tuple[RouteSkip, ...]            # 계획 역할의 경로마다 건너뛴 이유(§27.3). 비었으면 연결한 경로가 없음
+    retry_at: float | None                    # 한도가 가장 먼저 풀리는 시각. 기다려서 풀릴 것이 아니면 None
 
 class Phase0Session:
     goal_id: str
@@ -3741,7 +3783,13 @@ class Phase0Session:
     plan: PlanPreview | None
     countdown_deadline: float | None
     failure: FailureMenu | None
+    playbook_guess: PlaybookGuess | None = None   # 설계안이 생기기 전까지만. 판 고정 뒤
+    waiting: PlanningWait | None = None       # 판 고정 뒤
 ```
+
+- **설계안을 만들지 못했을 때(`menu="blueprint"`):** `phase`는 `blueprint`이고 `blueprint`는 `None`이다. 동작은 있던 것을 쓴다. 다시 만들기는 `blueprint_revise{text: ""}`(글을 적으면 그 말을 더해 다시 만든다), 직접 쓰기는 `blueprint_export`로 빈 틀(`version=0`)을 받아 `blueprint_replace{base_version: 0}`, 그만두기는 `blueprint_cancel`이다. 이 세 액션은 확정할 설계안이 없으므로 `expect.blueprint` 없이 받는다.
+- **계획 모델을 기다릴 때(`waiting`):** 목표의 단계는 그대로이고 `phase0_waiting` 행의 제목이 `todo.phase0_waiting.no_route.title`로 바뀐다. 경로가 돌아오면 엔진이 스스로 이어 가고 이 칸을 비운다. 질문을 만들지 못해 정해 둔 질문 목록을 쓰면 배너 `phase0.fixed_questions`를 한 번 보인다.
+- **요구사항(`Requirement`):** 설계안을 만들 때 사람의 말에서 뽑고, 사람이 화면 1에서 고칠 수 있다(`blueprint_revise`·`blueprint_replace`). 계획은 요구사항마다 덮는 카드(`PlanCard.requirement_ids`)를 적어야 하고, 완료 브리핑의 `requirements`(§27.10)가 하나씩 결과를 답한다. `requirements`가 없는 옛 설계안의 `hash`는 그대로다.
 
 **플레이북별 마일스톤 틀(`U53`, `playbooks`, §28.3):** 설계안과 Planner Lite는 이 틀로 `WorkPlan.milestones`를 채운다. 역할(`MilestoneRole`)과 증거 기본값은 틀이 정하고, 마일스톤 설명(`goal`)만 계획 모델이 쓴다.
 
@@ -4168,10 +4216,18 @@ class ModelUsage: label: str; vendor: str; attempts: int; verdicts: int; confirm
 class BriefStats: cards_done: int; cards_total: int; checks_passed: int; merges: int; holds_new: int
                   duration_s: int; limits: tuple[LimitDelta, ...]; api_usd_est: float | None
                   models: tuple[ModelUsage, ...]
+                  check_counts: CheckCounts | None = None; change_size: ChangeSize | None = None   # 판 고정 뒤
+class CheckCounts: passed: int; failed: int; flaky: int; not_run: int   # 검사마다 마지막 실행 한 번씩. passed는 checks_passed와 같은 수
+class ChangeSize: files: int; added: int; removed: int                  # 목표를 시작한 커밋에 견준, 병합한 것 전부
 class LandingStateKind(StrEnum): NOT_LANDED; LANDING; LANDED; FAILED; REVERTED
 class LandingState: target: LandingTarget; state: LandingStateKind; ref: str | None; sha_short: str | None; at: float | None
 class BriefingScope(StrEnum): AWAY; MORNING; GOAL_DONE
 class BriefItem: kind: TodoKind | str; target: TargetRef | None; message: MessageRef
+class RequirementStatus(StrEnum): MET = "met"; NOT_MET = "not_met"; NOT_CHECKED = "not_checked"   # not_checked: 덮는 카드가 병합되지 않았거나 그 시험을 돌리지 않음
+class RequirementResult: requirement: Requirement; status: RequirementStatus; card_ids: tuple[str, ...]
+                         tests: tuple[DisplayText, ...]   # 결과를 보여 주는 시험 이름(origin=WORKER). 5개까지, 이름은 200자까지
+class NoteSeverity(StrEnum): HIGH = "high"; MEDIUM = "medium"; LOW = "low"
+class JudgeNote: card_id: str; severity: NoteSeverity; text: DisplayText   # 병합을 막지는 않은 판정 지적(origin=MODEL, 300자까지)
 class Briefing:
     briefing_id: str; scope: BriefingScope; goal_id: str | None
     period_from: float; period_to: float
@@ -4185,6 +4241,8 @@ class Briefing:
     lessons: tuple[LessonCandidate, ...]   # U50. "이 실수를 규칙으로 고정하기"
     idle_rules: tuple[str, ...]      # U50 보강. 최근 30개 목표에서 한 번도 발동하지 않은 규칙 id("정리 후보")
     verify_share: VerifyShare        # U56, §27.3. 이 목표의 검증 몫(목표값, 상한 아님)
+    requirements: tuple[RequirementResult, ...] | None = None   # 설계안의 요구사항마다 하나, 같은 순서. 판 고정 뒤
+    judge_notes: tuple[JudgeNote, ...] | None = None            # 심한 것부터 20개까지. 판 고정 뒤
 
 class AttemptBrief: attempt_id: str; route: str; model: ModelInfo; outcome: types.Outcome; check_stage: str | None
                     failed_tests: tuple[DisplayText, ...]; verdict: VerdictValue | None; verdict_model: ModelInfo | None   # failed_tests origin=WORKER(시험 이름)
@@ -4204,10 +4262,22 @@ class FailureDiagnosis:
     log_tail: tuple[DisplayText, ...]
     routes: tuple[RouteOption, ...]
     actions: tuple[ActionSpec, ...]
+    cause_ask: CauseAsk | None = None                     # hold_ask_ai로 마지막에 물은 것과 그 답(§27.14). 판 고정 뒤
 
 class PeekEntry: index: int; at: float; kind: str; name: str | None; summary: DisplayText; is_error: bool
 class PeekView: attempt_id: str; card_id: str; model: ModelInfo | None; entries: tuple[PeekEntry, ...]; next_index: int; raw_pages: int   # raw_pages는 raw_log 페이지 수(RawLogPage.pages)
 class RawLogPage: attempt_id: str; page: int; pages: int; lines: tuple[DisplayText, ...]   # page는 0부터 센다(0 <= page < pages). pages는 답할 때의 PeekView.raw_pages(진행 중인 시도는 받아 둔 뷰보다 클 수 있다)
+
+class CardSpecView:                  # 질의 card_spec. 화면 3 뒤에 있는 카드 명세 전문
+    goal_id: str; card_id: str | None      # card_id를 물었을 때만 값이 있고 카드 하나, 아니면 목표의 계획 전체
+    cards_json: str                  # JSON 글. hold_edit_card의 card_json(카드 하나)이나 launch_replace_cards의 cards_json(목록)과 같은 모양이라 고쳐서 그대로 보낸다
+    hash: str                        # cards_json의 sha256. 두 액션의 base_hash
+class EventRow:                      # 질의 events의 한 줄 = DB events 한 줄(§16.5)
+    n: int; at: float                # n은 기록 안의 번호. UxEvent.seq와는 다른 수
+    kind: str; level: Level          # kind는 엔진의 이벤트 이름("merge.done"). 화면은 모르는 이름도 그대로 보인다
+    targets: tuple[TargetRef, ...]
+    text: DisplayText                # 그 줄의 사실을 한 줄로. 청소하고 비밀값을 가림, 300자까지
+class EventPage: rows: tuple[EventRow, ...]; before: int | None   # 오래된 것부터 100줄까지. before를 다시 보내면 앞쪽. None이면 더 없음
 ```
 
 **감지와 `doctor` 점검 항목:**
@@ -4274,6 +4344,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 - `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부. 묶음은 `todo.*`(할 일 제목, 보류 종류별 `todo.unhold.<종류>.title`, 패키지 변경 종류별 `todo.package_request.<change>.title`·`todo.package_auto_installed.<change>.title`. 추가는 `<change>` 없이 `.title`), `action.*`(동작 이름), `view.*`·`copy.*`(질의를 여는 동작과 복사 동작 이름), `value.*`(설정 값과 선택지 이름, 목록·맵 설정의 `value.vendor.<회사>`·`value.offering`·`value.pin_auto`, 작업자 수의 `value.max_workers.auto`·`value.max_workers.up_to`), `confirm.*`(사실을 보여야 하는 확인 모달 제목, 기준을 낮추는 설정 변경 `confirm.setting.*`), `error.*`, `prepare.*`(Seed 단계 이름, 실패 사유 `prepare.detail.*`), `setting.*`(설정 줄 이름), `disabled.*`(설정 줄이 꺼진 이유), `playbook.*`(플레이북 이름, 고른 이유 `playbook.signal.*`), `violation.*`(설계안·계획 검사 위반), `stage.*`(카드 단계 이름과 결과 한 줄), `proof.*`(증거 종류 이름, `proof.title.*` 제목, `proof.how.*` 돌린 방법, 진행·결과 줄), `premise.*`, `arena.*`, `one_way.*`, `lesson.*`(교훈 요약, 설정에서 나온 교훈 `lesson.setup.*`), `diagnosis.*`(3탭 진단 요약 줄, 같은 관문, 추천 이유, 경로 선택지), `route.*`(건너뛴 실행 경로 이유), `receipt.*`(피드백 영수증), `brief.*`(배너, 브리핑 항목, 착지 결과, '이 결과가 기대는 것'), `onboard.*`(감지, 점검 줄과 막는 문제 `onboard.check.<코드>`, 해결 안내 `onboard.fix.<코드>`(`Blocker`와 `doctor`가 같은 키를 쓴다), 제안 경고, 승격 단계, 터미널 넘기기 안내), `eta.*`, `skill.*`, `autocomplete.*`, `place.*`, `notify.*`(알림 제목)다. 새 키는 열거형 멤버 추가라 additive 변경이고, 키를 빼거나 키의 인자 이름(`args()`·`text_args()`)을 바꾸는 것은 breaking 변경이다.
 - **키마다 인자가 정해져 있다.** `MessageKey::args()`·`text_args()`가 키마다 보낼 인자 이름을 돌려주고, 엔진은 그 이름을 빠짐없이 그대로 보낸다. 로케일 문구는 그 가운데 일부만 써도 된다. 단순 치환은 값을 그대로 찍으므로 값에 따라 문장이 달라지면(승인·거절, 최소 횟수 채움 여부, 막힌 이유, 검사 단계, 가드레일 종류, 판정 값, 패키지 변경 종류, 제출 파일 형식이 맞았는지) 그 값을 인자로 넘기지 않고 키를 나눈다. 열거형 값을 사실로 함께 보낼 수는 있지만 문구에 찍지 않는다.
 - **`args`에는 엔진 값만 싣는다:** id, 설정 이름, 수, 수 문자열(§27.2). 경로, 명령, 경로 주소(route), 선택자, 시험 이름, 데이터 필드 이름, 스텁 이름, 작업 줄기 이름, 패키지 이름과 판 조건, 사람의 기본 브랜치 이름, 사람 입력에서 찾은 낱말처럼 사람·모델·작업자가 쓴 글은 `text_args`(`DisplayText`, 실제 출처)로 보낸다. 패키지 할 일의 `package`는 작업자가 준 이름과 판 조건을 생태계 표기로 이은 글 하나다(`pandas>=2`, `leaflet@^1.9`, 판 조건이 없으면 `libomp`. origin=worker). 사람의 기본 브랜치(아무 이름, §25.6)는 `branch`(origin=human)이고, `args`의 브랜치 이름(`ref`·`fallback`·`suggest`)은 엔진이 만든 `orch/<목표>` 브랜치뿐이다. `ActivityLine.stage`와 `Notification.title`의 키에는 `text_args`가 없다. 결과 줄이 가리키는 파일은 `ActivityLine.object`에 싣는다. `PlainMessageRef`를 쓰는 `ActionSpec.label`·`ChoiceOption.label`의 키에도 `text_args`가 없다.
+- **카드가 게이트를 지나는 동안(`stage.*`):** `CardRow.activity.stage`가 검사 진행(`stage.check_progress{done,total}`)과 결과(`stage.checks_passed`, `stage.check_failed`), 판정 진행(`stage.judge_progress`)과 결과(`stage.judge_passed`, `stage.judge_failed`, `stage.judge_error`), 병합 앞 재검사(`stage.merge_recheck`)와 충돌(`stage.merge_conflict`)을 숫자로 말한다. 카드 증거는 있던 `proof.progress`를 쓴다. 마일스톤 증거는 카드가 아니라 `GoalRow.stage`에 `stage.milestone_proof{milestone,done,total}`과 `stage.milestone_proof_done`으로 온다.
 - **목록:** 엔진이 발급한 id 목록은 엔진이 ", "로 이어 str 인자 하나로 보낸다(`receipt.applied`의 `card_ids`). 동작이 쓰는 목록은 같은 이벤트나 뷰의 타입 필드(`affected_cards`)뿐이다. 모델·작업자 글의 목록은 `DisplayText` 하나로 잇는다. 그 밖에는 수를 보낸다.
 - **시간과 크기는 키가 정한 단위의 수 문자열이다:** `resets_local`("14:00", 그 컴퓨터의 시각), `runtime_min`(분), `runtime_limit_h`(시간), `memory_gb`·`memory_limit_gb`(GB), `usd`(달러). 소수는 한 자리(달러는 두 자리)까지이고 끝의 ".0"은 뺀다. 단위 낱말은 로케일 문구가 쓴다. §26.5의 '서식 지정자 없음'은 그대로다.
 - **키 이름 규칙:** 어떤 키도 다른 키의 점 앞부분이 될 수 없다(`proof.screenshot`가 있으므로 증거 제목은 `proof.title.screenshot`). 로케일 TOML의 점 키는 표로 풀리기 때문이다. 기존 묶음의 뜻은 그대로다: `playbook.<종류>`·`prepare.<단계>`·`setting.<키>`·`proof.<종류>`는 그 값의 이름이고 문장으로 쓰지 않는다. `setting.<키>`는 확인 모달 제목으로 쓸 때도 인자가 없다.
@@ -4293,26 +4364,26 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 통합 점검 `doctor`(`U5`) | `DoctorReport`, `DoctorFinding`, `CliDetect`, `LimitRow`, `PersonalSkill` | `doctor_report` |
 | 사람 전용 확인 모달(`Enter`) | `NEEDS_CONFIRM` 응답, `ConfirmChallenge`(`human_only=true`), `confirm` | `confirm_modal_human_only` |
 | 손으로 고친 제어 파일 반영 | `TodoItem(control_apply)`와 그 `control_apply`(`ControlApplyRef`), `control_apply{plan_hash}`, `NEEDS_CONFIRM`(`human_only`), `rejected`(`conflict`) | `control_apply_review`(확인 뒤 파일이 바뀌어 `conflict` → 새 내용·새 해시로 다시 확인 → 반영), `control_apply_old_engine`(이전 계약 판: 칸 없는 행, 보내지 않음) |
-| 화면 0 입력·역질문 | `Phase0Session`, `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder` |
-| 화면 1 | `Blueprint`, `Violation`, `blueprint_*`, `countdown` | `s1_web`, `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_auto_hold`(`blueprint_hold`로 카운트다운을 멈추고 사람이 확정), `s1_stale_confirm`, `s1_violations` |
+| 화면 0 입력·역질문 | `Phase0Session`(`playbook_guess`·`waiting` 포함), `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder`, `s0_no_route_waits`(첫 플레이북 추정과 이유, 계획 경로가 하나도 없어 기다리는 이유와 풀리는 시각, 한도가 풀린 뒤 정해 둔 질문 목록) |
+| 화면 1 | `Blueprint`(`requirements`·`follows_goal` 포함), `Violation`, `FailureMenu`, `blueprint_*`, `countdown` | `s1_web`, `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_auto_hold`(`blueprint_hold`로 카운트다운을 멈추고 사람이 확정), `s1_stale_confirm`, `s1_violations`, `s1_requirements`(끝난 목표를 잇는 목표의 요구사항. 다시 만들어도 남은 요구사항은 id를 지킴), `s1_design_failed`(설계안을 만들지 못했을 때의 메뉴 넷) |
 | 화면 1 플레이북 자동 매칭(`U53`) | `PlaybookKind`, `Blueprint.playbook`·`playbook_reason`·`playbook_auto`, `blueprint_set_playbook`, 플레이북별 `VerificationSpec` 기본값 | `s1_playbook_auto`(스택 추적을 붙인 입력에서 `bugfix`를 고름) |
 | 화면 2 | `PrepareProgress`, `FailureMenu`, `prepare_progress` | `s2_progress_ok`, `s2_local_fail`, `s2_metric_docker_down` |
-| 화면 3 | `PlanPreview`, `launch_*`, `countdown` | `s3_launch_countdown`, `s3_plan_failed` |
+| 화면 3 | `PlanPreview`, `launch_*`, `countdown`, `CardSpecView` | `s3_launch_countdown`, `s3_plan_failed`, `s3_plan_facts`(카드마다 요구사항·난이도·경로·모델·스킬, 폴더를 채우지 않은 이유, 질의 `card_spec`의 글을 고쳐 `base_hash`와 함께 보냄. 옛 해시는 `stale`) |
 | 화면 3 2안 비교 arena(`U53`) | `ArenaSpec`, `PlanCard.arena`, `AttemptMode.ARENA`, `CardRow.arena_peer`, `arena_started`·`arena_decided`, `ArenaOutcome`, `arena_pick` | `s3_arena` |
-| 홈(화면 4) | `Snapshot`, `CardRow`, `ActivityLine`, `TodoBoard`, `LimitRow`(정확·하한·모름), 배지 | `home_running`, `home_single_judge`, `home_metric_isolation_weak`, `home_quota_levels`, `home_stopped`, `home_card_facts`(보류 이유, 다시 시도할 시각, 움직이지 않는 이유, 실패한 시험 이름과 남은 수), `engine_offline` |
+| 홈(화면 4) | `Snapshot`, `CardRow`, `ActivityLine`, `TodoBoard`, `LimitRow`(정확·하한·모름), 배지 | `home_running`, `home_single_judge`, `home_metric_isolation_weak`, `home_quota_levels`, `home_stopped`, `home_card_facts`(보류 이유, 다시 시도할 시각, 움직이지 않는 이유, 실패한 시험 이름과 남은 수), `home_card_stages`(검사·증거·판정·병합 단계와 마일스톤 증거의 진행, 남은 시간 범위, 오른 카드 크기와 이유, `places` 이벤트, 질의 `events`, `goal_cancel`), `home_repo_changed`(정본 저장소가 밖에서 바뀐 정지와 달라진 것, 새 기준으로 받아들이는 사람 전용 확인), `home_single_judge_accepted`(이 목표만 모델 하나로 진행. 배지는 그대로이고 `main`과 초안 PR 착지는 `error.single_judge`로 거절), `engine_offline` |
 | M1 미리 보기, 복사 | `PreviewInfo`(`proof`·`arena` 포함), `m1_preview_ready`, `CommandSpec` | `m1_preview_web` |
 | 피드백 영수증 | `feedback_submit`, `receipt` | `feedback_applied`, `feedback_archived` |
 | 패키지 요청 | `TodoItem(package_request)`, `PackageRequest`(`change` 포함), `package_decide` | `package_request_review`(추가와 올림. 올림 제목은 `todo.package_request.upgrade.title`), `package_auto_logged` |
 | 개인 스킬 확인·자동 매칭(`U35`, `U42`) | `PersonalSkill`(`host_only_hint`), `SkillState`, `skills_confirm`, `Blueprint.applied_skills` | `skills_confirm_batch`, `skills_auto_matched`(지금 내용을 확인한 스킬만 자동 적용), `skills_host_only`(호스트 도구가 필요한 스킬은 확인했어도 "이 환경에서 못 씀"으로 자동 매칭에서 빠짐) |
 | Live Peek | `PeekView`, `RawLogPage` | `peek_testing` |
 | 실행 구성 줄, `w` 화면 | `OrchestrationView`(`verify_share` 포함), `ModelInfo`, `orchestration` 이벤트 | `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet` |
-| 3탭 진단 | `FailureDiagnosis`(`recommended_route`·`recommended_reason`), `hold_*`, `WorkspacePath`, `CauseExplain` | `hold_three_strikes`, `hold_blocked`, `s4_ask_ai_explain`(`5`를 누를 때만 묻고 답은 보기 전용, 사람이 고친 힌트도 사람 전용 확인), `s4_recommend_unseen_vendor`(카드 작업자가 아직 안 써 본 회사를 추천) |
+| 3탭 진단 | `FailureDiagnosis`(`recommended_route`·`recommended_reason`), `hold_*`, `WorkspacePath`, `CauseExplain` | `hold_three_strikes`, `hold_blocked`, `s4_ask_ai_explain`(`5`를 누를 때만 묻고 답은 보기 전용, 사람이 고친 힌트도 사람 전용 확인), `s4_recommend_unseen_vendor`(카드 작업자가 아직 안 써 본 회사를 추천), `hold_same_cause`(같은 이유로 보류된 카드 셋을 한 행의 `covers`로 묶어 `hold_retry_group` 한 번으로 다시 시도, 카드마다 `cause_ask`) |
 | 게이트 약화 감지(3탭 진단, `U55`) | `FailureDiagnosis`, `AttemptBrief.check_stage`(검사 코드 `gate_weakening`·`ratchet_regressed`, 파일·줄 사실) | `s4_gate_weakening` |
 | 전제 재점검(홈, 3탭 진단, `U54`) | `AttemptMode.PREMISE_REVIEW`, `CardRow.attempt_mode`, `premise_review_started`, `PremiseReport`, `PremiseBroken`(`Counterexample`·`weakens_acceptance`), `SpecAmendment`, `FailureDiagnosis.premise_report`, `hold_accept_replan` | `s4_premise_review`, `s4_premise_amendment_weaken`(기준 약화 재계획안이 Auto에서도 자동 적용되지 않고 사람 전용 확인을 기다림) |
 | 구동 증거 실패(`U51`) | `TodoItem(proof_failed)`와 그 `proof`(`ProofFailedRef`), `proof_rerun`·`proof_fix_card`, `ProofArtifact`(`status="fail"`, `flaky`) | `s4_proof_failed`(정본 `main`의 필수 M1 증거 실패 → 미리 보기 대신 '지금 결정 필요' 항목) |
 | `hillclimb` 예산 소진(`U53`) | `TodoItem(hillclimb_decision)`, `hillclimb_decide`, `HillclimbStop`, `Outcome.NEGATIVE_RESULT` | `s4_hillclimb_decision` |
 | 되돌리기 어려운 변경(`U57`) | `CardRow.one_way`, `OneWayKind`, `OneWayFlag`, `TodoItem(one_way_review)`, `one_way_approve`·`one_way_hold`, `Briefing.one_way` | `s4_one_way_review` |
-| 화면 5, 착지, 되돌리기 | `Briefing`, `OutputBlock`, `landing`, `undo`, `undo_goal` | `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`(사람의 기본 브랜치 이름이 `master`. 확인 모달 `confirm.landing.main`이 그 이름을 `branch`로 보임), `s5_undo`, `s5_undo_goal`(브랜치에 착지한 목표 전체를 역순으로 되돌림. 목표는 `running`으로 돌아가고 카드는 모두 실패 횟수 없이 `human_undo` 보류, 착지·M1 미리 보기·안 읽은 브리핑 항목은 지움. 착지 배너는 브랜치 정리 안내 `brief.landing.reverted_branch`로 바뀜) |
+| 화면 5, 착지, 되돌리기 | `Briefing`(`requirements`·`judge_notes`·`check_counts`·`change_size` 포함), `OutputBlock`, `landing`, `undo`, `undo_goal` | `s5_web`, `s5_ml`, `s5_requirements`(요구사항별 결과, 병합을 막지 않은 판정 지적, 검사 수와 변경 크기, 옮겨진 브랜치 대신 권한 이름으로 착지), `s5_landing_branch`, `s5_landing_main_refused_dirty`(사람의 기본 브랜치 이름이 `master`. 확인 모달 `confirm.landing.main`이 그 이름을 `branch`로 보임), `s5_undo`, `s5_undo_goal`(브랜치에 착지한 목표 전체를 역순으로 되돌림. 목표는 `running`으로 돌아가고 카드는 모두 실패 횟수 없이 `human_undo` 보류, 착지·M1 미리 보기·안 읽은 브리핑 항목은 지움. 착지 배너는 브랜치 정리 안내 `brief.landing.reverted_branch`로 바뀜) |
 | 화면 5 구동 증거(`U51`) | `Briefing.proof`, `ProofBundle`, `ProofArtifact`, `ProofKind`, `MetricValue`, `proof_ready`, `proof_open`, `proof_text`, `VerifyShare` | `s5_proof_web`(스크린샷 + 상태 차트), `s5_proof_cli`, `s5_proof_ml`(`metric` + `limit_check`) |
 | 화면 5 믿는 범위·달라진 점(`U50`, `U51`, `U54`) | `Briefing.trusted_base`(`TrustedBase`, "검사 못 돌림" 포함), `Briefing.amendments`(`SpecAmendment`), `Briefing.idle_rules`, `ProofArtifact.flaky` | `s5_trusted_base` |
 | 실수 구조화 제안(`U50`) | `Briefing.lessons`, `LessonCandidate`(`source`), `GuardKind`, `lesson_suggested`, `lesson_accept`, `lesson_dismiss` | `s5_lesson_suggest` |
@@ -4366,6 +4437,11 @@ class AutocompleteCandidate:                                                    
 
 class CauseExplain:                                                                  # U27
     card_id: str; model: ModelInfo; summary: DisplayText; suggested_hint: DisplayText  # 보기 전용, 힌트 복사 시 "AI 제안 바탕"
+class CauseAskState(StrEnum): ASKED = "asked"; ANSWERED = "answered"; FAILED = "failed"
+class CauseAsk:                                                                      # U27. 카드 하나에 마지막으로 물은 것
+    state: CauseAskState; asked_at: float
+    explain: CauseExplain | None               # answered일 때. suggested_hint는 저절로 쓰이지 않는다. 사람이 고쳐서 hold_retry_hint로 보낸다
+    failed: MessageRef | None                  # failed일 때 cause_ask.* 이유 하나
 
 class AttemptMode(StrEnum):                                                          # U53, U54
     NORMAL = "normal"
@@ -4399,7 +4475,7 @@ class ArenaOutcome:                                                             
 
 - **`LimitSafety.UNKNOWN`(`U20`, `U44`):** 사용률 모름 계정(§27.3)은 "사용률 모름 · 주의"만 보이고 자동 출발 카운트다운을 멈추지 않는다. 카운트다운은 모름이 아니고 넘침이 예상될 때만 멈춘다.
 - **`SkillState`(`U42`):** `PENDING` 첫 스캔 뒤 확인 전, `CHANGED` 확인 뒤 내용 해시가 바뀌어 다시 확인 대기, `CONFIRMED` 지금 해시가 확인한 해시(DB `personal_skills.confirmed_sha256`)와 같음, `DISABLED` 사람이 제외했거나 비밀값 검사에 걸려 자동으로 빠짐(값은 보이지 않음). 작업자에게는 `CONFIRMED`만 가고, 도는 시도는 시작 때의 사본을 쓴다. 전달 방식은 §24.4다.
-- **액션·질의 확장:** `hold_ask_ai{card_id}`(U27, 보기 전용 `CauseExplain`), `card_set_model{card_id, offering_id}`(U21), `goal_set_models{goal_id, override: GoalModelOverride}`(U14), `undo_goal{goal_id}`(U32·U58. §25.0에 따라 `briefing`·`landed` 목표를 `running`으로 돌리고 `goals.state`도 `done`에서 `active`로 바꾼다. 되돌린 카드는 실패 횟수를 늘리지 않고 모두 `human_undo`로 보류한다. 착지·M1 미리 보기·안 읽은 브리핑의 할 일 항목을 지운다. 기존 착지 이력은 `reverted`로 남기고 다음 브리핑 때 착지 할 일을 새로 만든다. 브랜치에 착지했던 목표면 `landing:<목표 id>` 배너가 브랜치 정리 안내 `brief.landing.reverted_branch{ref}`로 바뀐다), `skill_set_excluded{skill_id, excluded}`(U35, 제외하면 `DISABLED`), `skills_confirm{skill_ids, sha256s}`(U42, 중립이라 목록 화면에서 `Enter` 한 번으로 보내고 사람 전용 확인·별도 확인 모달은 없다. 에이전트 앱 터미널은 보낼 수 없다). `SettingKey`에 `ui.mouse`(U3, 다음 시작의 기본값. 작업 중 `Ctrl+T`는 저장하지 않는 세션 전환, U47)·`quota.save_order`(U17)·`credits.api_daily_cap_usd`(U11)·`credits.api_use_when`(U11)·`skills.auto_scan`(U35)·`parser.enabled`(U6)·`parser.pins`(U6, U9. 역할 → offering_id, 중립)를 더한다. 그중 `quota.save_order`는 목록, `parser.pins`는 맵이라 `settings_set_list`·`settings_pin`(§27.5)으로 바꾸고 `SettingRow.list`·`map`(§27.10)으로 읽는다. 나머지 키는 `settings_set`으로 바꾼다. 읽기 전용 질의에 `doctor`(U5, 답은 `DoctorReport`, §27.10), `skills`(U35), `autocomplete{prefix}`(U28), `feature_maps{repo_id}`(U52, `FeatureMapRef` 목록)를 더한다. 품질 전략 액션(`blueprint_set_playbook`, `lesson_accept`, `lesson_dismiss`, `proof_open`, `proof_rerun`, `proof_fix_card`, `arena_pick`, `arena_drop_graft`, `hold_accept_replan`, `hillclimb_decide`, `one_way_approve`, `one_way_hold`)과 질의(`proof`, `proof_text`, `lesson`, `lessons`, `arena`)는 §27.5에 있다.
+- **액션·질의 확장:** `hold_ask_ai{card_id}`(U27, 보기 전용 `CauseExplain`. 모델 호출이라 `ACCEPTED`로 답하고, 진행은 `CardRow.cause_ask`, 답은 `FailureDiagnosis.cause_ask`에 남아 화면을 다시 열어도 보인다), `card_set_model{card_id, offering_id}`(U21), `goal_set_models{goal_id, override: GoalModelOverride}`(U14), `undo_goal{goal_id}`(U32·U58. §25.0에 따라 `briefing`·`landed` 목표를 `running`으로 돌리고 `goals.state`도 `done`에서 `active`로 바꾼다. 되돌린 카드는 실패 횟수를 늘리지 않고 모두 `human_undo`로 보류한다. 착지·M1 미리 보기·안 읽은 브리핑의 할 일 항목을 지운다. 기존 착지 이력은 `reverted`로 남기고 다음 브리핑 때 착지 할 일을 새로 만든다. 브랜치에 착지했던 목표면 `landing:<목표 id>` 배너가 브랜치 정리 안내 `brief.landing.reverted_branch{ref}`로 바뀐다), `skill_set_excluded{skill_id, excluded}`(U35, 제외하면 `DISABLED`), `skills_confirm{skill_ids, sha256s}`(U42, 중립이라 목록 화면에서 `Enter` 한 번으로 보내고 사람 전용 확인·별도 확인 모달은 없다. 에이전트 앱 터미널은 보낼 수 없다). `SettingKey`에 `ui.mouse`(U3, 다음 시작의 기본값. 작업 중 `Ctrl+T`는 저장하지 않는 세션 전환, U47)·`quota.save_order`(U17)·`credits.api_daily_cap_usd`(U11)·`credits.api_use_when`(U11)·`skills.auto_scan`(U35)·`parser.enabled`(U6)·`parser.pins`(U6, U9. 역할 → offering_id, 중립)를 더한다. 그중 `quota.save_order`는 목록, `parser.pins`는 맵이라 `settings_set_list`·`settings_pin`(§27.5)으로 바꾸고 `SettingRow.list`·`map`(§27.10)으로 읽는다. 나머지 키는 `settings_set`으로 바꾼다. 읽기 전용 질의에 `doctor`(U5, 답은 `DoctorReport`, §27.10), `skills`(U35), `autocomplete{prefix}`(U28), `feature_maps{repo_id}`(U52, `FeatureMapRef` 목록)를 더한다. 품질 전략 액션(`blueprint_set_playbook`, `lesson_accept`, `lesson_dismiss`, `proof_open`, `proof_rerun`, `proof_fix_card`, `arena_pick`, `arena_drop_graft`, `hold_accept_replan`, `hillclimb_decide`, `one_way_approve`, `one_way_hold`)과 질의(`proof`, `proof_text`, `lesson`, `lessons`, `arena`)는 §27.5에 있다.
 - **`FailureDiagnosis` 확장(장면 4):** `blocked_dependents: int`("이 카드를 기다리는 카드 n장"), `recommended_route: RouteOption | None` + `recommended_reason: MessageRef | None`(U26·U59, 아직 안 써 본 회사 추천 1개. 이 카드의 어느 시도에서도 작업자로 쓰지 않은 회사가 아직 안 써 본 회사이고, 판정만 한 회사도 여기에 든다). 전제 재점검(`U54`)용으로 `premise_report: PremiseReport | None`(§27.4. 마지막 시도가 전제 재점검이었으면 전제 보고와 재계획안)과 `same_gate: MessageRef | None`(앞 두 실패의 같은 관문, 예: "수락 테스트 test_login_rejects_bad_password 2회")을 더한다. 시도마다의 방식은 `AttemptBrief.mode`(§27.10)다.
 - **`Blueprint`·`PlanPreview` 확장:** `Blueprint`에 값별 `field_origins: Mapping[str, FieldOrigin]`(U12, 키는 `contracts.work.landing.target` 같은 필드 경로), `eta: EtaEstimate`(U13·U16, 화면 1의 임시 추정이라 `provisional=True`), `applied_skills: tuple[str, ...]`(U35, U42. 시도 기록 `attempts.skills_used`에는 이름과 sha256)를 더하고, `PlanPreview`에 `m1_eta: EtaEstimate`·`total_eta: EtaEstimate`(U19, 카드가 정해진 뒤 다시 계산해 `provisional=False`)와 `limit_safety: LimitSafety`(U20·U44, 계획 전체의 판정. 카운트다운을 멈추는 값은 §26.13)를 더한다. 새 필드는 모두 필수 키다.
 - **`MockEngine` 시나리오 보강:** `s4_ask_ai_explain`, `s4_recommend_unseen_vendor`, `s5_undo_goal`, `s6_auto_resume_lease`, `skills_auto_matched`, `skills_host_only`(외부 행동이 필요한 스킬이 "이 환경에서 못 씀"으로 자동 매칭에서 빠짐), `autocomplete_ghost`, `doctor_report`. 품질 전략 시나리오는 §27.13 표에 있다.
@@ -4462,7 +4538,7 @@ Rust 크레이트([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절)와 Pyt
 | `orch-engine` | `src/orch/protected.py`, `checks/nonexec.py`, `envbuild.py` | 레포별 `protected_extra`(`.orch/**`), 의존성 파일 보호와 `dependency_unmanaged`(§30 X27), `EnvPolicy.deny_patterns` 2중 방어(작업자와 검사 환경에 같게. push·배포 자격증명을 넘기지 않는 경계 장치 2번). 저장소 안 규칙·스킬 차단은 그대로. Seed 가드레일 설정 파일을 보호 파일에 더하고(§30 X30), `.orch/features/**`만 일반 카드 경로로 빼며(§30 X33), 막는 검사 `feature_map_format`(`U52`)을 더한다 |
 | `orch-engine` | `src/orch/handoff.py` | `missing_dependency{ecosystem, name, version_spec, change, reason}`(`change`는 `add`·`upgrade`·`remove`), `human_hint`, `offering=human` 인계. `render_worker_prompt`의 개인 스킬 블록(§24.4). 전제 재점검 지시문 틀(`U54`, 내용은 §27.14, §30 X31). 플레이북별 지시(`bugfix`는 원전 원칙 `fix-root-causes`)와 Feature Map 함께 고치기(`U52`). 틀의 규칙마다 id를 달고, 코드에서 읽을 수 없는 것만 적으며 강조를 남발하지 않는다(`U50`) |
 | `orch-engine` | `src/orch/router.py`, `control/schema.py`, `control/init.py`, `control/snapshot.py`, `control/templates/policy.toml` | v5 정책 섹션(§32.2), 파서 배치표·목표별 모델 덮어쓰기(`U6`, `U9`, `U14`), 한도 아낄 순서(`U17`). 전제 재점검 모델 고르기(§30 X31), arena 두 후보와 비교 판정자 고르기(`U53`)는 §27.14 순서를 따른다. 한도 보기가 허락하면 검증·반례 역할에 회사마다 가장 강한 모델을 먼저 고른다(`U56`) |
-| `orch-store`(이전은 공유) | `src/orch/store/db.py`, `store/repo.py` | 이전 `V4.sql`(2-alpha)·`V5.sql`(2-beta)과 신규 표 DAO(§32.1), 원장 `role_tag`(`U56`) |
+| `orch-store`(이전은 공유) | `src/orch/store/db.py`, `store/repo.py` | 이전 `V4.sql`(2-alpha)·`V5.sql`(최종 설계의 나머지 열)과 신규 표 DAO(§32.1), 원장 `role_tag`(`U56`) |
 | `orch-contract`(메시지 모양), `orch-engine`(서버), `orch-client`(클라이언트) | `src/orch/human/protocol.py`, `server.py`, `client.py`, `render.py`, `wordtable.py` | `ux_hello`, `ux_subscribe`, `ux_lease`, `ux_act`, `ux_query`, `StatusJson`, 쉬운 UI 라벨 별칭. `server.py`는 `confirm`과 품질 전략 액션(§27.5)을 받고, 피어 검사와 `STOP_ONLY_OPS`는 그대로 둔다. `proof_open`은 산출물 id만 받아 엔진이 만든 `proofs/` 아래 파일 경로(`ProofFilePath`)를 돌려주고, 여는 일은 TUI가 한다(§27.11, §31 I5) |
 | `orch-engine` | `src/orch/human/identity.py` | 사람 전용 액션(`hold_accept_replan` 포함)에 `NEEDS_CONFIRM` + `ConfirmChallenge{human_only=true}`로 답하고 `confirm{challenge_id}`를 받는다(원래 요청 해시에 묶인 1회용, 120초). 참조의 확인 코드·시도 횟수는 옮기지 않는다(2026-12-09 격리 결정, §27.5, §30 X25) |
 | `orch-engine` | `src/orch/manager/core.py`, `repos.py`, `ops.py`, `schedule.py`, `merging.py`, `recovery.py`, `r2places.py`, `setup_checks.py`, `places.py`, `watch.py` | 포그라운드 임대·자동 복구(`U34`), 레포별 `full_test`(X1), 사람 기본 브랜치 매핑(X2), M1 우선순위·미리 보기, 설정 보안 등급 판정(X8: `[seed] guardrails` 낮추기 등은 약화), `Auto` 1회 재계획(X10), 패키지 Auto 규칙과 잠금 파일 관리 커밋(X9, X27), 정본 저장소 무결성 대조(시도가 끝날 때와 병합 직전)와 어긋날 때 병합 큐 정지(작업 폴더 밖 쓰기를 막지 않고 잡아냄, 2026-12-09 격리 결정). 품질 전략: 마일스톤 증거 요청과 `proof_failed`(`U51`), 보류 항목의 전제 보고·재계획안(`U54`), '기준 약화' 재계획안 붙잡기와 `spec_amendments` 기록(§30 X31), arena 띄우기·기록·가져오기 카드(`U53`), `hillclimb_decision` 항목(§30 X36), '중요한 것만 검토'의 `one_way_review` 대기(`U57`, §30 X35), 원장 `role_tag`(`U56`) |
@@ -4580,7 +4656,7 @@ v5 UX가 아무리 편해져도 아래 다섯 가지는 코드와 시험으로 �
 
 ### 32.1 DB 스키마 이전 (`SCHEMA_VERSION` 3 → 4 → 5)
 
-Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrations/`)는 공유라 `c/` 브랜치에서만 바꾼다(§29). 이전 n은 `user_version` n-1을 n으로 올린다. 덧붙이기만 하는 참조 규칙(`src/orch/store/db.py`의 `MIGRATIONS`)을 그대로 따라, 이미 병합된 이전은 고치지 않고 새 번호만 더한다. 참조 구현의 `_V1`~`_V3`은 0-B에서 `migrations/V1.sql`~`V3.sql`로 그대로 옮겼으므로 기존 P1a DB도 그대로 올라간다. 이 절에서 "v4 스키마"는 설계 v4의 스키마, 곧 `SCHEMA_VERSION` 3이다. 그 위에 덧붙일 v5 변경은 둘로 나눈다. 2-alpha 엔진이 읽고 쓰는 열과 표는 스키마 4(`V4.sql`)에, 2-beta 구현 중에 뜻이 바뀌기 쉬운 품질 전략 표는 스키마 5(`V5.sql`)에 넣는다. 정확한 DDL은 이전 파일이 정본이고, 이 절은 무엇을 왜 두는지 적는다. v4 기존 행의 새 열은 `NULL` 또는 하위 호환 기본값으로 채운다.
+Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrations/`)는 공유라 `c/` 브랜치에서만 바꾼다(§29). 이전 n은 `user_version` n-1을 n으로 올린다. 덧붙이기만 하는 참조 규칙(`src/orch/store/db.py`의 `MIGRATIONS`)을 그대로 따라, 이미 병합된 이전은 고치지 않고 새 번호만 더한다. 참조 구현의 `_V1`~`_V3`은 0-B에서 `migrations/V1.sql`~`V3.sql`로 그대로 옮겼으므로 기존 P1a DB도 그대로 올라간다. 이 절에서 "v4 스키마"는 설계 v4의 스키마, 곧 `SCHEMA_VERSION` 3이다. 그 위에 덧붙일 v5 변경은 셋으로 나눈다. 2-alpha 엔진이 읽고 쓰는 열과 표는 스키마 4(`V4.sql`)에, 최종 설계의 나머지가 쓰는 열은 스키마 5(`V5.sql`)에 넣고, 2-beta 구현 중에 뜻이 바뀌기 쉬운 품질 전략 표는 그 뒤의 스키마로 미룬다(`V4.sql`의 주석은 품질 표가 스키마 5라고 적지만, 병합된 이전은 고치지 않으므로 이 절이 맞다). 정확한 DDL은 이전 파일이 정본이고, 이 절은 무엇을 왜 두는지 적는다. v4 기존 행의 새 열은 `NULL` 또는 하위 호환 기본값으로 채운다.
 
 - **스키마 4, 기존 표 열 추가(20개):**
   - `goals`: `phase TEXT NOT NULL DEFAULT 'running'`, `approval_mode`, `metric_scoring`(`local` | `docker`, 지표 검사가 있는 목표만. 나머지는 `NULL`), `landing_target`, `form`, `model_override_json`(`GoalModelOverride`, `U14`), `playbook`(`feature` | `prototype` | `bugfix` | `hillclimb` | `gardening`, `U53`). 기존 행의 `phase`는 `state='needs_cards'`이면 `intake`, `done`이면 `done`, `cancelled`이면 `cancelled`, 나머지(`active`와 모르는 값)는 `running`으로 채운다. `needs_cards`였던 목표는 `phase0_sessions` 행 없이 `intake`가 되므로 같은 이전이 `v3_card_file_goals`에 적어 둔다(아래). 기본값 `running`은 이 채우기 몫이므로 스키마 4에서 목표를 넣는 쓰기 경로는 모두 `phase`를 직접 적는다. `playbook`은 기존 행에서 `NULL`(v4 흐름 그대로)로 두고 읽을 때 `feature`로 본다. `approval_mode`·`landing_target`이 `NULL`이면 `[approval] default`·`[landing] default`(§32.2)를 쓴다
@@ -4610,7 +4686,12 @@ Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrat
   - 덧붙이기만 하는 두 표는 쓰는 쪽이 줄을 넣는 트랜잭션에서 오래된 줄을 지운다. `quota_observations`는 관측 시각이 14일 지난 줄을 지우되 계정·창마다 가장 최근 줄 하나는 남긴다. 가장 긴 한도 창이 주간이라 14일이면 두 창의 소모 추세를 볼 수 있고, 리셋 전 하한 판단에는 마지막 관측이 있어야 한다. `duration_stats`는 (`stage`, `model_key`, `difficulty`)마다 최근 50줄만 남긴다. 예상 범위에는 최근 실행이 중요하고, 모델이나 기계가 바뀐 옛 기록은 범위를 흐린다
   - 값 하나를 통째로 바꾸는 상태는 새 표 없이 V1 `kv`에 둔다. 마지막 `DoctorReport`는 `doctor:last_report`, away·morning 브리핑의 마지막으로 본 시각은 `ux:last_seen_at`, `todo_dismiss`로 숨긴 참고 항목은 `todo:dismissed:<item_id>`(값은 숨긴 판 `{"version": n}`이라 새 판은 다시 보인다)다
   - 폴더 등록: `goals.repo_id`가 `NOT NULL` 외래 키(V1)이고 관리 프로그램 하나가 저장소 하나를 맡으므로, `repos` 행은 관리 프로그램을 띄우기 전에 `orch`가 넣는다(`manager/install.rs`). 이때 비어 있는 bare canonical 저장소와 그 무결성 기준도 함께 만들고, 사용자 폴더는 읽기만 한다. canonical의 `main`은 화면 2 준비 단계(`canonical`)가 만든다. Git 저장소 안의 하위 폴더는 그 저장소 하나로 본다. `REFUSED` 폴더와 커밋이 없는 Git 저장소는 어떤 행도 만들지 않는다. 일반 폴더의 `folder_choice`는 `phase0_start`가 목표를 넣기 전에 실행한다: `git_init`은 폴더의 파일을 첫 커밋으로 담고(실패하면 `.git`을 지운다), `subdir`은 빈 `orch-project` 폴더를 만들어 그 폴더를 저장소로 삼는다
-- **스키마 5(2-beta), 품질 전략 신규 표:** `ArenaOutcome.question`의 자리와 `rule_firings`의 보존 기간은 V5에서 정한다.
+- **스키마 5, 기존 표 열 추가(6개):** 모두 `NULL`을 받고 기존 행은 `NULL`이다. `NULL`은 적은 적이 없다는 뜻이고 0이 아니다. 새 표는 없고 백업도 만들지 않는다(백업은 스키마 3에서 올릴 때의 규칙이다).
+  - `goals`: `follows_goal TEXT → goals`(`goal_followup`이 이어 가는 끝난 목표, `Blueprint.follows_goal`), `single_judge_at REAL`·`single_judge_by TEXT`(쓸 수 있는 모델 하나로 진행하는 것을 사람이 받아들인 때와 사람, `GoalRow.single_judge`. 둘 다 있거나 둘 다 없다)
+  - `attempts`: `peak_bytes INTEGER`(그 시도의 프로세스 전체가 가장 많이 쓴 메모리, 바이트. §17.3의 예약량을 배우는 데 쓴다)
+  - `ledger`: `goal_id TEXT → goals`(시도가 없는 호출, 곧 `role_tag='plan'`인 줄이 어느 목표의 것인지. 색인 `ledger_goal`), `paid INTEGER`(1이면 구독을 넘겨 크레딧이나 API 키로 낸 호출, 0이면 구독 안)
+  - 열을 만들지 않은 것: 요구사항은 `blueprints.quality_json`에 `requirements`로, 카드에 물은 원인과 답(`CauseAsk`)은 V1 `kv`의 `cause_ask:<card_id>`에 둔다. 값 하나를 통째로 바꾸는 상태이기 때문이다
+- **그 뒤의 스키마(2-beta), 품질 전략 신규 표:** `ArenaOutcome.question`의 자리와 `rule_firings`의 보존 기간은 그때 정한다.
   - `arenas(goal_id, card_id, attempt_ids_json, bundle_ids_json, rubric_json, judge_json, winner, decided_by, graft_json, graft_card_id, updated_at, PRIMARY KEY(goal_id, card_id))` — `U53` 2안 비교 한 번(`ArenaOutcome`, §27.14). `decided_by`는 `judge` | `human`이다. 질의 `arena{goal_id}`, `arena_pick`·`arena_drop_graft`의 되돌림 판단, 재시작 뒤 `arena_result` 항목의 원본이다
   - `lessons(id PRIMARY KEY, signature UNIQUE, source, occurrences, guard_kind, state, summary_json, draft_card_json, card_id, evidence_json, updated_at)` — id `N…`, `U50`. `signature`는 정규화한 실패 서명, `source`는 `recurrence` | `setup`(기존 저장소의 빠진 가드레일, `U49`), `guard_kind`는 `GuardKind` 값, `state`는 `suggested` | `accepted` | `dismissed`, `card_id`는 수락해 만든 `gardening` 카드다. 같은 서명이 두 번째로 나오면 `suggested`로 생기고, 무시하면 `dismissed`로 두고 `occurrences`를 0부터 다시 세어 3에 닿으면 다시 `suggested`다
   - `ratchet_baselines(repo_id, rule_id, path, count, updated_at, PRIMARY KEY(repo_id, rule_id, path))` — `U49` 래칫 기준선(`VerificationSpec.ratchet`의 원본, 관리 프로그램 소유, 채우고 낮추는 규칙은 §28.3 `ratchet.py`)

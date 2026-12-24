@@ -1,0 +1,474 @@
+{
+  "about": "Screen 0 while no account can make the questions: the first guess of the playbook with its reason is there before any model ran, then the session waits with the reason every planning route is passed over and the time the first limit resets, and the waiting row says so in decide-now. When the limit resets the engine goes on by itself, but the model answers nothing usable, so it asks its fixed list of questions and says that once in a banner (DESIGN.md §25.1, §27.7 PlaybookGuess and PlanningWait).",
+  "snapshot": {
+    "contract_version": "current",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "CSV 내보내기 기능을 추가해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "intake",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": null,
+        "playbook": "feature",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765399998.0,
+        "updated_at": 1765399998.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [
+      {
+        "goal_id": "G1",
+        "phase": "intake",
+        "input_text": {
+          "text": "CSV 내보내기 기능을 추가해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "attachments": [],
+        "folder": {
+          "path_display": "~/work/demo",
+          "kind": "git",
+          "default_branch": "main",
+          "dirty_files": 2,
+          "manifests": [
+            "pyproject.toml"
+          ],
+          "languages": [
+            "python"
+          ]
+        },
+        "approval_mode": "review_important",
+        "questions": [],
+        "blueprint": null,
+        "prepare": null,
+        "plan": null,
+        "countdown_deadline": null,
+        "failure": null,
+        "playbook_guess": {
+          "playbook": "feature",
+          "reason": {
+            "key": "playbook.signal.none",
+            "args": {},
+            "text_args": {}
+          }
+        }
+      }
+    ],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 4,
+      "event": {
+        "kind": "phase0_update",
+        "session": {
+          "goal_id": "G1",
+          "phase": "intake",
+          "input_text": {
+            "text": "CSV 내보내기 기능을 추가해 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "attachments": [],
+          "folder": {
+            "path_display": "~/work/demo",
+            "kind": "git",
+            "default_branch": "main",
+            "dirty_files": 2,
+            "manifests": [
+              "pyproject.toml"
+            ],
+            "languages": [
+              "python"
+            ]
+          },
+          "approval_mode": "review_important",
+          "questions": [],
+          "blueprint": null,
+          "prepare": null,
+          "plan": null,
+          "countdown_deadline": null,
+          "failure": null,
+          "playbook_guess": {
+            "playbook": "feature",
+            "reason": {
+              "key": "playbook.signal.none",
+              "args": {},
+              "text_args": {}
+            }
+          },
+          "waiting": {
+            "skipped": [
+              {
+                "offering_id": "claude-plan",
+                "reason": {
+                  "key": "route.skip.limit_exhausted",
+                  "args": {},
+                  "text_args": {}
+                }
+              },
+              {
+                "offering_id": "agy-plan",
+                "reason": {
+                  "key": "route.skip.login_needed",
+                  "args": {},
+                  "text_args": {}
+                }
+              }
+            ],
+            "retry_at": 1765400040.0
+          }
+        }
+      }
+    },
+    {
+      "after_s": 4,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "phase0_waiting:G1",
+          "version": 1,
+          "kind": "phase0_waiting",
+          "urgency": "decide_now",
+          "level": "warn",
+          "target": {
+            "kind": "G",
+            "id": "G1"
+          },
+          "title": {
+            "key": "todo.phase0_waiting.no_route.title",
+            "args": {},
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400004.0,
+          "actions": [
+            {
+              "query": "orchestration",
+              "key": "enter",
+              "label": {
+                "key": "view.orchestration",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_s": 4,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 0,
+          "running": 0,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 1
+        }
+      }
+    },
+    {
+      "after_s": 40,
+      "event": {
+        "kind": "goal_phase",
+        "goal_id": "G1",
+        "phase": "questioning",
+        "prev": "intake"
+      }
+    },
+    {
+      "after_s": 40,
+      "event": {
+        "kind": "phase0_update",
+        "session": {
+          "goal_id": "G1",
+          "phase": "questioning",
+          "input_text": {
+            "text": "CSV 내보내기 기능을 추가해 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "attachments": [],
+          "folder": {
+            "path_display": "~/work/demo",
+            "kind": "git",
+            "default_branch": "main",
+            "dirty_files": 2,
+            "manifests": [
+              "pyproject.toml"
+            ],
+            "languages": [
+              "python"
+            ]
+          },
+          "approval_mode": "review_important",
+          "questions": [
+            {
+              "question_id": "q1",
+              "topic": "data",
+              "prompt": {
+                "text": "이 작업이 다루는 데이터는 어디에 있나요?",
+                "origin": "engine",
+                "tainted": false,
+                "truncated": false
+              },
+              "options": [
+                {
+                  "n": 1,
+                  "text": {
+                    "text": "지금 있는 데이터를 그대로 씀",
+                    "origin": "engine",
+                    "tainted": false,
+                    "truncated": false
+                  },
+                  "recommended": true
+                },
+                {
+                  "n": 2,
+                  "text": {
+                    "text": "새로 만듦",
+                    "origin": "engine",
+                    "tainted": false,
+                    "truncated": false
+                  },
+                  "recommended": false
+                },
+                {
+                  "n": 3,
+                  "text": {
+                    "text": "외부에서 가져옴",
+                    "origin": "engine",
+                    "tainted": false,
+                    "truncated": false
+                  },
+                  "recommended": false
+                }
+              ],
+              "answer": null
+            },
+            {
+              "question_id": "q2",
+              "topic": "constraint",
+              "prompt": {
+                "text": "바꾸면 안 되는 것이 있나요?",
+                "origin": "engine",
+                "tainted": false,
+                "truncated": false
+              },
+              "options": [
+                {
+                  "n": 1,
+                  "text": {
+                    "text": "지금 동작은 모두 그대로",
+                    "origin": "engine",
+                    "tainted": false,
+                    "truncated": false
+                  },
+                  "recommended": true
+                },
+                {
+                  "n": 2,
+                  "text": {
+                    "text": "공개 API만 그대로",
+                    "origin": "engine",
+                    "tainted": false,
+                    "truncated": false
+                  },
+                  "recommended": false
+                },
+                {
+                  "n": 3,
+                  "text": {
+                    "text": "없음",
+                    "origin": "engine",
+                    "tainted": false,
+                    "truncated": false
+                  },
+                  "recommended": false
+                }
+              ],
+              "answer": null
+            },
+            {
+              "question_id": "q3",
+              "topic": "success_criteria",
+              "prompt": {
+                "text": "무엇을 보면 끝났다고 할까요?",
+                "origin": "engine",
+                "tainted": false,
+                "truncated": false
+              },
+              "options": [
+                {
+                  "n": 1,
+                  "text": {
+                    "text": "새 시험이 통과함",
+                    "origin": "engine",
+                    "tainted": false,
+                    "truncated": false
+                  },
+                  "recommended": true
+                },
+                {
+                  "n": 2,
+                  "text": {
+                    "text": "화면에서 직접 확인함",
+                    "origin": "engine",
+                    "tainted": false,
+                    "truncated": false
+                  },
+                  "recommended": false
+                },
+                {
+                  "n": 3,
+                  "text": {
+                    "text": "둘 다",
+                    "origin": "engine",
+                    "tainted": false,
+                    "truncated": false
+                  },
+                  "recommended": false
+                }
+              ],
+              "answer": null
+            }
+          ],
+          "blueprint": null,
+          "prepare": null,
+          "plan": null,
+          "countdown_deadline": null,
+          "failure": null,
+          "playbook_guess": {
+            "playbook": "feature",
+            "reason": {
+              "key": "playbook.signal.none",
+              "args": {},
+              "text_args": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "after_s": 40,
+      "event": {
+        "kind": "todo_removed",
+        "item_id": "phase0_waiting:G1"
+      }
+    },
+    {
+      "after_s": 40,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 0,
+          "running": 0,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 0
+        }
+      }
+    },
+    {
+      "after_s": 40,
+      "event": {
+        "kind": "banner",
+        "banner": {
+          "banner_id": "fixed_questions:G1",
+          "kind": "info",
+          "message": {
+            "key": "phase0.fixed_questions",
+            "args": {
+              "goal_id": "G1"
+            },
+            "text_args": {}
+          },
+          "expires_at": 1765400100.0
+        }
+      }
+    }
+  ]
+}

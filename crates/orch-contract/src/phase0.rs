@@ -559,6 +559,25 @@ pub struct ConfirmInfo {
     pub by: String,
 }
 
+/// DESIGN.md §27.7 `Requirement`: one behaviour the person confirmed with the blueprint, which a
+/// test card has to cover and the briefing answers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requirement {
+    /// `R1`, `R2`, ... in the order shown; a new version of the blueprint keeps the id of a
+    /// requirement it keeps.
+    pub id: String,
+    /// The situation. `None`: always.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub when: Option<DisplayText>,
+    pub expect: DisplayText,
+}
+
+impl Requirement {
+    /// The most characters of `when` and of `expect`.
+    pub const TEXT_MAX_CHARS: usize = 300;
+}
+
 /// DESIGN.md §27.7 `Blueprint`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -598,6 +617,18 @@ pub struct Blueprint {
     pub eta: EtaEstimate,
     /// §27.14 (U35, U42): names of the personal skills the engine chose (screen 1 ②).
     pub applied_skills: Vec<String>,
+    /// The behaviours the goal has to show, at most `REQUIREMENTS_MAX`. Part of `hash` when there
+    /// are any. Added after the contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<Vec<Requirement>>,
+    /// The finished goal this one continues (`goal_followup`). Not part of `hash`: it changes
+    /// nothing that is built. Added after the contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows_goal: Option<String>,
+}
+
+impl Blueprint {
+    pub const REQUIREMENTS_MAX: usize = 12;
 }
 
 /// DESIGN.md §27.7 `PrepareStep`.
@@ -686,6 +717,10 @@ pub struct PrepareProgress {
     #[serde(deserialize_with = "crate::json::nullable")]
     pub failed_detail: Option<MessageRef>,
     pub log_tail: Vec<DisplayText>,
+    /// Why the last skipped step was skipped, as `failed_detail` says it of a failed one. Added
+    /// after the contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_detail: Option<MessageRef>,
 }
 
 /// DESIGN.md §27.7 `FailureMenu`.
@@ -712,6 +747,22 @@ pub struct PlanCard {
     pub playbook: PlaybookKind,
     #[serde(default)]
     pub arena: bool,
+    /// The requirements (`Requirement.id`) this card covers. Added after the contract was fixed,
+    /// as the four fields below are (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<Difficulty>,
+    /// The route the card will take (offering id): what the engine chose, or the person with
+    /// `card_set_model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// The model of `route`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelInfo>,
+    /// Names of the personal skills the card will be given, as in `Blueprint.applied_skills`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
 }
 
 /// DESIGN.md §27.7 `PlanPreview`.
@@ -727,6 +778,31 @@ pub struct PlanPreview {
     pub total_eta: EtaEstimate,
     /// §27.14 (U20, U44): the plan's limit verdict; only `may_spill_api` pauses the countdown.
     pub limit_safety: LimitSafety,
+}
+
+/// DESIGN.md §27.7 `PlaybookGuess`: the first guess from the person's own words, shown on
+/// screen 0 before there is a blueprint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaybookGuess {
+    pub playbook: PlaybookKind,
+    /// A `playbook.signal.*` line, as `Blueprint.playbook_reason`.
+    pub reason: MessageRef,
+}
+
+/// DESIGN.md §27.7 `PlanningWait`: no route can make the questions, the blueprint or the plan
+/// now, so the goal waits in its phase.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanningWait {
+    /// Every route of the planning role with the reason it is passed over. Empty: none is set up.
+    pub skipped: Vec<RouteSkip>,
+    /// When the first used-up limit resets, if one of them only waits for that.
+    #[serde(
+        serialize_with = "crate::json::finite_opt",
+        deserialize_with = "crate::json::nullable"
+    )]
+    pub retry_at: Option<f64>,
 }
 
 /// DESIGN.md §27.7 `Phase0Session`.
@@ -753,4 +829,10 @@ pub struct Phase0Session {
     pub countdown_deadline: Option<f64>,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub failure: Option<FailureMenu>,
+    /// Until there is a blueprint, which has its own `playbook`. Added after the contract was
+    /// fixed, as `waiting` is (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook_guess: Option<PlaybookGuess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<PlanningWait>,
 }
