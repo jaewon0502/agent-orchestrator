@@ -270,6 +270,8 @@ fn a_goal_goes_from_its_text_to_a_plan_with_a_person_at_each_gate() -> Test {
         script.asked()[1].contains("A database"),
         "the answer is used"
     );
+    // A person reads and copies the command of a proof, so it is written as they would type it.
+    assert!(script.asked()[1].contains("already on the import path"));
 
     room.confirm();
     run_until_settled(&room, &script);
