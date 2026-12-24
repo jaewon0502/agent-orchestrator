@@ -1,6 +1,7 @@
 //! The keys of the home: what the selected row of `todo` offers (DESIGN.md §26.4, §26.11).
 use super::{
-    Content, Operate, T, draw::label, find, finish, over::Page, page::Step, peek, running, stop,
+    Content, Operate, SETTLE, T, draw::label, find, finish, over::Page, page::Step, peek, running,
+    stop,
 };
 use crate::link::ForegroundFrame;
 use crate::maedeup::mapping::decide_order;
@@ -181,6 +182,13 @@ impl Operate {
         true
     }
 
+    /// Notice when the feed of the home put another row under the selection.
+    pub(super) fn see_rows(&mut self, now: Instant) {
+        if self.home.take_moved() {
+            self.row_since = Some(now);
+        }
+    }
+
     /// Run a key of the selected row. `false` leaves the key to the home itself.
     pub(super) fn act_on_home(&mut self, code: KeyCode, now: Instant) -> bool {
         let Some(name) = running::key_name(code).filter(|n| ROW_KEYS.contains(&n.as_str())) else {
@@ -203,6 +211,15 @@ impl Operate {
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         if self.home.selected_row().is_none() || (!writable && name != "enter") {
             return false;
+        }
+        // The key was meant for the row that was drawn before.
+        self.see_rows(now);
+        if self
+            .row_since
+            .is_some_and(|at| now.saturating_duration_since(at) < SETTLE)
+        {
+            self.tell(T::Changed);
+            return true;
         }
         let (Some(s), Some(row)) = (self.snapshot(), self.home_row()) else {
             // The home can be drawn from an older or a newer reading than the connection's.

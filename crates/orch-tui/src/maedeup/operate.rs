@@ -281,6 +281,8 @@ pub struct Operate {
     /// The time of the turn that is drawn next.
     turn: Instant,
     shown_since: Instant,
+    /// When the feed of the home last put another row under the selection.
+    row_since: Option<Instant>,
     last_enter: Option<Instant>,
     /// The last key that asked a page for something, to tell a held key from a new press.
     last_act: Option<(KeyCode, usize, Instant)>,
@@ -457,6 +459,7 @@ impl Operate {
             sized_at: Cell::new(now),
             turn: now,
             shown_since: now,
+            row_since: None,
             last_enter: None,
             last_act: None,
             held: false,
@@ -783,6 +786,7 @@ impl Operate {
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         self.home.set_writable(writable);
         self.home.set_row_keys(self.row_keys(), self.card_keys());
+        self.see_rows(now);
         self.look_up(now);
         self.mark_read(now);
         self.watch_attempt(now);

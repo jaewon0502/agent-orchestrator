@@ -105,3 +105,51 @@ fn a_row_key_is_dead_without_the_right_to_act_but_the_page_opens() {
     assert!(!r.screen.handle(enter, r.now));
     assert_eq!(r.screen.open_goal(), Some("G3"));
 }
+
+/// The feed of the home can bring news between the drawing and the key. A key that was meant for
+/// one row must not run what another row offers.
+#[test]
+fn a_key_meant_for_a_row_that_moved_runs_nothing() {
+    let mut data = scenario("home_running");
+    data["script"] = json!([]);
+    data["responses"] = json!([{"match": {"action": "resume"},
+        "response": {"request_id": "", "status": "done"}}]);
+    let mut row = data["snapshot"]["todo"]["decide_now"][0].clone();
+    row["item_id"] = json!("resume_pause:all");
+    row["kind"] = json!("resume_pause");
+    row["target"] = Value::Null;
+    row["created_at"] = json!(1.0);
+    row["title"] = json!({"key": "todo.resume_pause.title", "args": {}, "text_args": {}});
+    row["actions"] = json!([spec("enter", json!("resume"))]);
+    let held = data["snapshot"]["todo"]["decide_now"][0].clone();
+    data["snapshot"]["todo"]["decide_now"] = json!([row, held]);
+    for gone in [false, true] {
+        let mut r = Rig::home(&data);
+        r.key('2');
+        r.settle();
+        let mut newer = data.clone();
+        let rows = newer["snapshot"]["todo"]["decide_now"]
+            .as_array_mut()
+            .unwrap();
+        if gone {
+            rows.pop();
+        } else {
+            rows[1]["version"] = json!(7);
+        }
+        let newer = orch_mock::MockEngine::from_json(&newer.to_string()).unwrap();
+        r.screen.home_mut().refresh(Some(newer.state()));
+        // A row that only changed stays the selected one.
+        let place = if gone { "1/3" } else { "2/4" };
+        assert!(r.draw().contains(place), "{}", r.draw());
+        r.enter();
+        assert_eq!(r.screen.notice(), Some(T::Changed));
+        assert!(r.none_sent() && r.screen.open_goal().is_none());
+        if gone {
+            // Once the new row could be read, the key is meant for it.
+            r.settle();
+            r.enter();
+            r.idle();
+            assert_eq!(r.sent().len(), 1);
+        }
+    }
+}

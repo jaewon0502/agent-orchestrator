@@ -200,6 +200,8 @@ pub struct Maedeup {
     card_keys: String,
     /// The surrounding screen may act on this engine now.
     writable: bool,
+    /// The last reading put another row, or a newer version of it, where the selected one was.
+    moved: bool,
     /// The recovery banner that the person closed.
     closed: Option<String>,
     /// ↑ and ↓ select a card and not a row (§26.11 `Tab`).
@@ -236,6 +238,7 @@ impl Maedeup {
             row_keys: String::new(),
             card_keys: String::new(),
             writable: false,
+            moved: false,
             closed: None,
             on_cards: false,
             card: None,
@@ -304,6 +307,11 @@ impl Maedeup {
     /// The item id and version of the selected row, as it is drawn.
     fn selected_row(&self) -> Option<&(String, i64)> {
         self.board.decisions.get(self.selected)?.identity.as_ref()
+    }
+
+    /// Whether the selected row is no longer the one that was drawn. Asking forgets it.
+    fn take_moved(&mut self) -> bool {
+        std::mem::take(&mut self.moved)
     }
 
     /// Select the row of this item.
@@ -423,23 +431,24 @@ impl Maedeup {
 
     fn replace_board(&mut self, board: Board) {
         let same_run = board.run_id.is_some() && board.run_id == self.board.run_id;
-        let keep = self
-            .board
-            .decisions
-            .get(self.selected)
-            .filter(|_| same_run)
-            .and_then(|prior| {
-                board
-                    .decisions
-                    .iter()
-                    .position(|d| d.identity == prior.identity)
-            });
+        let prior = self.board.decisions.get(self.selected);
+        let prior = prior.filter(|_| same_run).map(|d| d.identity.clone());
+        let keep = prior
+            .as_ref()
+            .and_then(|prior| board.decisions.iter().position(|d| d.identity == *prior));
+        // A newer version of the row stays selected, but nobody has read it yet.
+        let newer = prior.as_ref().and_then(|prior| {
+            let (id, _) = prior.as_ref()?;
+            let same = |d: &Decision| d.identity.as_ref().is_some_and(|(own, _)| own == id);
+            board.decisions.iter().position(same)
+        });
         self.board = board;
         if !same_run || self.card.is_none() {
             self.card = self.board.jobs.first().map(|j| j.id.clone());
         }
         self.celebration = None;
-        self.selected = keep.unwrap_or(0);
+        self.selected = keep.or(newer).unwrap_or(0);
+        self.moved |= self.selected_row() != prior.flatten().as_ref();
         if !same_run {
             self.job_offset = 0;
         }
