@@ -64,68 +64,63 @@ pub fn vendor(name: &str) -> Option<&'static str> {
     })
 }
 
-const PARTICLES: [&str; 8] = ["을", "를", "은", "는", "이", "가", "만", "의"];
+/// The words of the row `name` in the Korean table, a file because engine-side sources hold no
+/// Korean (R5).
+fn row(name: &str) -> impl Iterator<Item = &'static str> {
+    include_str!("intent_ko.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_default()
+        .split_whitespace()
+}
 
-/// What a Korean verb of the table may end in. An ending that denies is not one of them.
-const ENDINGS: [&str; 14] = [
-    "",
-    "해",
-    "해줘",
-    "해줘요",
-    "해주세요",
-    "해라",
-    "하자",
-    "하기",
-    "줘",
-    "줘요",
-    "주세요",
-    "라",
-    "자",
-    "기",
-];
+/// The verb that `word` starts with, and its ending.
+fn stem(word: &str) -> Option<(Word, &str)> {
+    ["stop", "pause", "resume", "release"]
+        .iter()
+        .find_map(|name| {
+            let ending = row(name).find_map(|stem| word.strip_prefix(stem))?;
+            Some((english(name)?, ending))
+        })
+}
 
-const STEMS: [(&str, Verb); 10] = [
-    ("일시정지", Verb::Pause),
-    ("멈춰", Verb::Stop),
-    ("멈추", Verb::Stop),
-    ("멈춤", Verb::Stop),
-    ("정지", Verb::Stop),
-    ("중지", Verb::Stop),
-    ("재개", Verb::Resume),
-    ("계속", Verb::Resume),
-    ("풀어", Verb::Release),
-    ("해제", Verb::Release),
-];
+fn is_particle(word: &str) -> bool {
+    row("particle").any(|p| p == word)
+}
 
 fn korean(word: &str) -> Option<Word> {
     let noun = |word: &str| {
-        Some(match word {
-            "보류" => Word::Hold,
-            "카드" | "모델" | "회사" => Word::One,
-            "전체" | "전부" | "모두" | "다" => Word::All,
-            "클로드" => Word::Vendor("anthropic"),
-            "코덱스" => Word::Vendor("openai"),
-            "제미나이" | "구글" => Word::Vendor("google"),
-            "쪽" | "지금" | "바로" | "당장" | "좀" => Word::Filler,
-            // An ending written apart: "정지 해 줘".
-            _ if !word.is_empty() && ENDINGS[..11].contains(&word) => Word::Filler,
-            _ => return None,
-        })
+        // An ending written apart: "정지 해 줘".
+        if row("ending").any(|w| w == word) {
+            return Some(Word::Filler);
+        }
+        let names = [
+            "hold",
+            "card",
+            "all",
+            "anthropic",
+            "openai",
+            "google",
+            "please",
+        ];
+        let name = names.iter().find(|name| row(name).any(|w| w == word))?;
+        english(name)
     };
-    let verb = |(stem, verb): &(&str, Verb)| {
-        let ending = word.strip_prefix(stem)?;
-        ENDINGS.contains(&ending).then_some(Word::Verb(*verb))
+    let verb = || {
+        let (verb, ending) = stem(word)?;
+        let mut endings = row("ending").chain(row("attached"));
+        (ending.is_empty() || endings.any(|e| e == ending)).then_some(verb)
     };
     noun(word)
-        .or_else(|| PARTICLES.iter().find_map(|p| noun(word.strip_suffix(p)?)))
-        .or_else(|| STEMS.iter().find_map(verb))
+        .or_else(|| row("particle").find_map(|p| noun(word.strip_suffix(p)?)))
+        .or_else(verb)
 }
 
 /// `sentence` with the words apart that the table has as one or as two.
 fn spaced(sentence: &str) -> String {
-    sentence
-        .replace("일시 정지", "일시정지")
-        .replace("보류", " 보류 ")
+    let split: Vec<_> = row("split").collect();
+    let joined = sentence.replace(&split.join(" "), &split.concat());
+    row("hold").fold(joined, |s, hold| s.replace(hold, &format!(" {hold} ")))
 }
 
 /// The ASCII start of a word and what follows it. "L42를": an id takes its particle without a
@@ -146,8 +141,8 @@ pub fn mentions(sentence: &str) -> bool {
                 english(&ascii.to_ascii_lowercase()),
                 Some(Word::Verb(_) | Word::Hold)
             )
-            || rest == "보류"
-            || STEMS.iter().any(|(stem, _)| rest.starts_with(stem))
+            || row("hold").any(|hold| hold == rest)
+            || stem(rest).is_some()
     })
 }
 
@@ -159,12 +154,12 @@ pub fn read(sentence: &str) -> Option<Intent> {
     for word in spaced(sentence).split_whitespace() {
         let (ascii, rest) = parts(word);
         let found = if ascii.is_empty() {
-            if PARTICLES.contains(&rest) || rest.is_empty() {
+            if is_particle(rest) || rest.is_empty() {
                 Word::Filler
             } else {
                 korean(rest)?
             }
-        } else if !rest.is_empty() && !PARTICLES.contains(&rest) {
+        } else if !rest.is_empty() && !is_particle(rest) {
             return None;
         } else if let Some(word) = english(&ascii.to_ascii_lowercase()) {
             word
