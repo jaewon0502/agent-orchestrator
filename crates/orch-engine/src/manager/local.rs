@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -95,6 +95,9 @@ pub struct Local {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
     Infra,
+    /// The tests did not end: the time limit or a crash of the interpreter ended them. It says
+    /// nothing certain about the work, so all but the run on the base take it as `Infra`.
+    Died,
     Invalid,
     Failed,
 }
@@ -425,8 +428,11 @@ impl Local {
         let start = Instant::now();
         let exited = (|| {
             loop {
-                if self.interrupted() || start.elapsed() >= timeout {
+                if self.interrupted() {
                     return Err(Problem::Infra);
+                }
+                if start.elapsed() >= timeout {
+                    return Err(Problem::Died);
                 }
                 let busy = out.drain()? | err.drain()?;
                 if out.cut && limit > TAIL {
@@ -449,7 +455,16 @@ impl Local {
         }
         let status = child.wait()?;
         exited?;
-        let exit = status.code().ok_or(Problem::Infra)?;
+        // Another signal may come from outside, such as from a system short of memory.
+        let crashed = matches!(
+            status.signal(),
+            Some(libc::SIGSEGV | libc::SIGBUS | libc::SIGABRT | libc::SIGFPE | libc::SIGILL)
+        );
+        let exit = status.code().ok_or(if crashed {
+            Problem::Died
+        } else {
+            Problem::Infra
+        })?;
         let drain_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < drain_deadline {
             if !(out.drain()? | err.drain()?) {
@@ -826,9 +841,26 @@ mod tests {
         let before = Instant::now();
         assert!(matches!(
             local.execute(command, Duration::from_millis(60), TAIL),
-            Err(Problem::Infra)
+            Err(Problem::Died)
         ));
         assert!(before.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn only_a_crash_of_its_own_is_told_from_an_end_by_someone_else() {
+        let dir = CopyDir::new().unwrap();
+        let local = Local {
+            python: "/bin/sh".into(),
+            identity: String::new(),
+            shadows: Vec::new(),
+            stop: None,
+        };
+        for (signal, problem) in [("ABRT", Problem::Died), ("KILL", Problem::Infra)] {
+            let mut command = dir.command(local.python()).unwrap();
+            command.args(["-c", &format!("kill -{signal} $$")]);
+            let ended = local.execute(command, PROBE_TIMEOUT, TAIL).map(|o| o.exit);
+            assert_eq!(ended, Err(problem), "{signal}");
+        }
     }
 
     #[test]

@@ -207,6 +207,15 @@ pub(super) fn run(
     }
 }
 
+fn stopped(error: Problem, stage: &'static str, baseline: bool) -> Stop {
+    match error {
+        Problem::Infra | Problem::Died => infra(stage),
+        Problem::Invalid => problem(stage, "invalid local test command"),
+        Problem::Failed if baseline => infra(stage),
+        Problem::Failed => failed(stage, "test command returned no trustworthy result", 1),
+    }
+}
+
 fn execute(
     local: &Local,
     git: &Canonical,
@@ -227,12 +236,7 @@ fn execute(
                 Ok(run)
             }
         })
-        .map_err(|error| match error {
-            Problem::Infra => infra(stage),
-            Problem::Invalid => problem(stage, "invalid local test command"),
-            Problem::Failed if baseline => infra(stage),
-            Problem::Failed => failed(stage, "test command returned no trustworthy result", 1),
-        })
+        .map_err(|error| stopped(error, stage, baseline))
 }
 
 // A required ID applies to every criterion which collected it. Charge an
@@ -664,7 +668,10 @@ fn chore_tests(local: &Local, job: &Check<'_>, full_test: Option<&DoneCriterion>
         .changes::<&str>(job.base_tree, job.tree, &[])?
         .iter()
         .map(|c| glob_text(&c.path).into_owned())
-        .filter(|path| testfiles::is_test_file(path, &collect.test_roots))
+        .filter(|path| {
+            testfiles::is_test_file(path, &collect.test_roots)
+                || protected::matches_any(path, &collect.test_globs, true)
+        })
         .collect();
     let laid = Laid {
         base: job.base_tree,
@@ -699,7 +706,7 @@ fn tests_on_base(
                 skipped: 0,
             },
         };
-        execute(local, git, tree, &alone, RED, false)
+        without_the_work(local.run(git, tree, &alone, false), must_pass)
     };
     let (mut wrong, mut ids) = (0, Vec::new());
     for (path, tests) in written_tests(git, laid.base, &tree, collect)? {
@@ -710,7 +717,10 @@ fn tests_on_base(
         let runs = if covered {
             laid.ran
         } else {
-            alone = [run_file(&tree, &path)?];
+            let Some(run) = run_file(&tree, &path)? else {
+                continue;
+            };
+            alone = [run];
             &alone
         };
         let mut off = off_base(runs, &path, &tests, must_pass, laid.passing);
@@ -720,17 +730,11 @@ fn tests_on_base(
         {
             // As in `check_red`, what fails without the goal's merged builds is a real test.
             let undone = git.overlay(undone, job.tree, laid.globs)?;
-            match run_file(&undone, &path) {
-                Ok(run) => {
-                    let still = off_base(&[run], &path, &tests, false, laid.passing);
-                    off.retain(|t| still.contains(t));
-                }
-                Err(Stop::Report(Report {
-                    result: CheckResult::Fail(_),
-                    ..
-                })) => {}
-                Err(other) => return Err(other),
-            }
+            let run = run_file(&undone, &path)?;
+            let still = run.map_or_else(Vec::new, |run| {
+                off_base(&[run], &path, &tests, false, laid.passing)
+            });
+            off.retain(|t| still.contains(t));
         }
         wrong += off.len();
         for test in off {
@@ -762,6 +766,17 @@ fn tests_on_base(
         ..Tests::default()
     };
     Err(failed_tests(stage, &reason, wrong, tests))
+}
+
+/// What the run of one test file on the base says. `None`: its tests kept pytest from a result
+/// there, by a crash or by not ending, as the test of a fixed crash or deadlock does. Where
+/// they have to fail, that is a failure of theirs.
+fn without_the_work(run: Result<Run, Problem>, must_pass: bool) -> Checked<Option<Run>> {
+    match run {
+        Ok(run) => Ok(Some(run)),
+        Err(Problem::Failed | Problem::Died) if !must_pass => Ok(None),
+        Err(error) => Err(stopped(error, RED, false)),
+    }
 }
 
 /// The tests among `tests` of the file `path` that do not go on the base as they must.
@@ -862,8 +877,7 @@ fn check_removed(
     let mut measure = |baseline| match run(baseline) {
         Ok(run) => Ok(Some(run.report)),
         Err(Problem::Failed) => Ok(None),
-        Err(Problem::Infra) => Err(infra(RED)),
-        Err(Problem::Invalid) => Err(problem(RED, "invalid local test command")),
+        Err(error) => Err(stopped(error, RED, false)),
     };
     let Some(base) = measure(true)? else {
         return Ok(());
@@ -1089,7 +1103,7 @@ fn previews(local: &Local, job: &Check<'_>, builds: &[&Card], red: &Red<'_>) -> 
             }
             match local.run(git, &tree, c, false) {
                 Ok(run) => preview.push(run),
-                Err(Problem::Infra) => return Err(infra(RED)),
+                Err(Problem::Infra | Problem::Died) => return Err(infra(RED)),
                 Err(Problem::Invalid | Problem::Failed) => {
                     return Err(undecided(
                         "a build card's test command returned no trustworthy result",
@@ -1861,6 +1875,33 @@ mod tests {
         );
     }
 
+    /// The test of a fixed crash takes pytest with it where the fix is not there.
+    #[test]
+    fn a_test_that_crashes_without_the_fix_of_its_chore_counts_as_failing_there() {
+        let Some(local) = super::super::local::test_local() else {
+            return;
+        };
+        let exits = "import os\nfrom calc import add\n\ndef test_adds():\n    \
+                     add(3, 4) == 7 or os._exit(3)\n";
+        let (base, must_fail) = ([TODAY], BasePolarity::MustFail);
+        let after = [DONE, ("test_new.py", exits)];
+        let why = first_check(&local, CardKind::Chore, must_fail, [&base, &base], &after);
+        assert_eq!(why, None);
+    }
+
+    /// No result on the base is a failure there only where the tests have to fail, and only
+    /// when the tests themselves are why there is none.
+    #[test]
+    fn a_run_that_the_tests_ended_counts_as_failing_on_the_base() {
+        for error in [Problem::Failed, Problem::Died] {
+            assert!(matches!(without_the_work(Err(error), false), Ok(None)));
+            assert!(without_the_work(Err(error), true).is_err());
+        }
+        for error in [Problem::Infra, Problem::Invalid] {
+            assert!(without_the_work(Err(error), false).is_err());
+        }
+    }
+
     /// A chore writes code and tests at once: its tests run without the code.
     #[test]
     fn the_tests_of_a_chore_must_fail_without_the_rest_of_its_change() {
@@ -1880,6 +1921,17 @@ mod tests {
         );
         let silent = ("test_new.py", "def test_silent():\n    assert True\n");
         let why = check(&today, &today, &[DONE, old, silent]).unwrap();
+        assert!(why.contains(PASSES_ON_BASE), "{why}");
+
+        // A file that only the repository's own settings make a test file is one too.
+        let ini = (
+            "pytest.ini",
+            "[pytest]\npython_files = check_*.py test_*.py\n",
+        );
+        let own = [TODAY, old, ini];
+        let after = |text| [DONE, old, ini, ("check_calc.py", text)];
+        assert_eq!(check(&own, &own, &after(ADDS)), None);
+        let why = check(&own, &own, &after(silent.1)).unwrap();
         assert!(why.contains(PASSES_ON_BASE), "{why}");
 
         // What an earlier build of the goal delivered passes now, and fails without it.
