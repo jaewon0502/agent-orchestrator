@@ -1,7 +1,9 @@
 //! Shared Ratatui session and preferences for the manager view and the preview.
 pub use super::live::Observer;
 use super::{Maedeup, Preferences, metrics::LocalAgents};
+use crate::i18n::ScreenText as T;
 use crate::interaction::terminal::restore_before_signals;
+use orch_contract::Locale;
 use ratatui::{
     Terminal,
     backend::{Backend, TestBackend},
@@ -87,21 +89,30 @@ fn dump(mut ui: Maedeup, (width, height): (u16, u16)) -> io::Result<()> {
     Ok(())
 }
 
+/// Said before any screen, so in the system's language.
+fn said(text: T) -> String {
+    let lang = env::var("LANG").ok();
+    text.text(Locale::of_system(lang.as_deref())).to_owned()
+}
+
+/// What is wrong with the display settings, and how to go on without them.
+fn unusable(why: T) -> io::Error {
+    io::Error::other(format!("{} {}", said(why), said(T::LookNoSave)))
+}
+
 /// Keep display preferences separate from engine data and project files.
 fn config_home() -> io::Result<PathBuf> {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::other("홈 경로가 없습니다. --no-save로 실행하세요."))?
+        .ok_or_else(|| unusable(T::LookNoHome))?
         .canonicalize()?;
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .unwrap();
     if home.starts_with(checkout) {
-        return Err(io::Error::other(
-            "저장소 안에는 화면 설정을 저장할 수 없습니다. --no-save로 실행하세요.",
-        ));
+        return Err(unusable(T::LookInCheckout));
     }
     Ok(home)
 }
@@ -113,9 +124,7 @@ fn config_path(home: &Path, create: bool) -> io::Result<PathBuf> {
         match path.symlink_metadata() {
             Ok(m) if m.is_dir() => {}
             Ok(_) => {
-                return Err(io::Error::other(
-                    "설정 폴더가 일반 디렉터리가 아닙니다. --no-save로 실행하세요.",
-                ));
+                return Err(unusable(T::LookBadFolder));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if create {
@@ -134,9 +143,7 @@ fn config_path(home: &Path, create: bool) -> io::Result<PathBuf> {
 fn read_config(path: &Path) -> io::Result<Option<String>> {
     match path.symlink_metadata() {
         Ok(m) if m.is_file() && m.len() <= 16 * 1024 => fs::read_to_string(path).map(Some),
-        Ok(_) => Err(io::Error::other(
-            "일반 설정 파일만 읽을 수 있습니다. --no-save로 실행하세요.",
-        )),
+        Ok(_) => Err(unusable(T::LookBadFile)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -156,9 +163,7 @@ fn save_config(home: &Path, original: Option<&str>, prefs: Preferences) -> io::R
         drop(file);
         // A second session or editor may have changed this file since launch.
         if read_config(&path)?.as_deref() != original {
-            return Err(io::Error::other(
-                "실행 중 화면 설정 파일이 바뀌어 기존 파일을 유지했습니다.",
-            ));
+            return Err(io::Error::other(said(T::LookChanged)));
         }
         fs::rename(&temp, &path)
     })();
@@ -187,7 +192,7 @@ impl Saved {
             .as_deref()
             .map(Preferences::from_json)
             .transpose()
-            .map_err(|e| io::Error::other(format!("{e} --no-save로 임시 실행할 수 있습니다.")))?
+            .map_err(unusable)?
             .unwrap_or_default();
         Ok(Self {
             home,
@@ -248,9 +253,7 @@ pub fn run(
         return dump(ui, size);
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other(
-            "터미널에서 실행하거나 --dump 100x30을 사용하세요.",
-        ));
+        return Err(io::Error::other(said(T::LookNoTerminal)));
     }
     let saved = Saved::load(no_save)?;
     let initial = saved.initial;
