@@ -663,6 +663,32 @@ fn a_retry_is_distinct_from_a_terminal_refusal() {
 }
 
 #[test]
+fn a_retry_notice_is_a_retry_whatever_refusal_it_quotes() {
+    for (refusal, kind) in [
+        (
+            "unexpected status 401 Unauthorized: Unknown error",
+            ErrorKind::Auth,
+        ),
+        (
+            "unexpected status 404 Not Found: Model not found test-model",
+            ErrorKind::ModelNotFound,
+        ),
+    ] {
+        let notice = format!("Reconnecting... 1/5 ({refusal})");
+        let EventBody::ApiRetry(retry) = one(&json!({"type":"error","message":notice}).to_string())
+        else {
+            panic!("{refusal}")
+        };
+        assert_eq!(retry.error_kind, kind, "{refusal}");
+        // The same refusal without the notice is still an error.
+        assert!(matches!(
+            one(&json!({"type":"error","message":refusal}).to_string()),
+            EventBody::Error(e) if e.kind == kind
+        ));
+    }
+}
+
+#[test]
 fn thread_started_cannot_overwrite_a_reported_session_id() {
     for session_id in [json!("other"), json!(THREAD), json!(null)] {
         let line = json!({

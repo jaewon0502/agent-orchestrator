@@ -200,7 +200,7 @@ pub(crate) fn diagnostic(message: &str) -> ErrorKind {
     }
 }
 
-pub(crate) fn failure(kind: ErrorKind) -> Failure {
+fn failure(kind: ErrorKind) -> Failure {
     match kind {
         ErrorKind::Billing | ErrorKind::Quota => Failure::LimitReached,
         ErrorKind::Auth => Failure::LoginRequired,
@@ -292,6 +292,14 @@ pub(crate) fn stream_error(event: &Value) -> (ErrorKind, Option<u16>) {
     (kind, status)
 }
 
+/// Whether an `error` event with this kind is a retry of the CLI's own. It goes on after a
+/// "Reconnecting..." notice, so the refusal quoted there is not the end of the turn.
+pub(crate) fn is_retry(event: &Value, kind: ErrorKind) -> bool {
+    let notice = |m: &str| m.starts_with("Reconnecting...");
+    event["type"] == "error"
+        && (failure(kind) == Failure::Transient || event["message"].as_str().is_some_and(notice))
+}
+
 impl Turn {
     pub fn thread_id(&self) -> Option<&str> {
         self.thread.as_deref()
@@ -337,23 +345,19 @@ impl Turn {
         match v["type"].as_str().ok_or(bad)? {
             "error" | "turn.failed" => {
                 let kind = stream_error(&v).0;
-                // The CLI goes on after this notice, so the refusal it quotes is not the end.
-                let retrying = v["message"]
-                    .as_str()
-                    .is_some_and(|m| m.starts_with("Reconnecting..."));
-                let reason = if retrying {
-                    Failure::Transient
-                } else {
-                    failure(kind)
-                };
+                let retry = is_retry(&v, kind);
                 if v["type"] == "error" && !self.completed && kind == ErrorKind::Unknown {
                     // A generic failure can precede the precise turn.failed reason.
                     // Keep it as a fallback even if a completion follows.
                     self.unclassified_error = true;
-                } else if v["type"] == "error" && reason == Failure::Transient && !self.completed {
+                } else if retry && !self.completed {
                     self.reconnecting = true;
                 } else if self.failure.is_none() || self.failure == Some(Failure::Transient) {
-                    self.failure = Some(reason);
+                    self.failure = Some(if retry {
+                        Failure::Transient
+                    } else {
+                        failure(kind)
+                    });
                 }
             }
             "thread.started" if self.thread.is_none() => {
@@ -1027,6 +1031,7 @@ mod tests {
                 .to_owned(),
             r#"{"type":"error","status":503}"#.to_owned() + "\n" + usage,
             r#"{"type":"error","status":401}"#.to_owned(),
+            r#"{"type":"error","message":"Reconnecting... 1/5 (unexpected status 401 Unauthorized: Unknown error)"}"#.to_owned() + "\n" + usage,
             r#"{"type":"turn.failed","error":{"code":"usage_limit_reached"}}"#.to_owned(),
             r#"{"type":"turn.failed","error":{"code":"model_not_found","message":"unauthorized"}}"#
                 .to_owned(),
