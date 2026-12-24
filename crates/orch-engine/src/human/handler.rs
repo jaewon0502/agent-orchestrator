@@ -1293,8 +1293,9 @@ impl Board {
             return offering_enable_action(conn, req, offering_id, now).map(|r| (r, Vec::new()));
         }
         if let ActionParams::GoalFollowup { goal_id } = &req.params {
+            let mode = live.map_or(ApprovalMode::ReviewImportant, |l| l.policy.approval.default);
             return self
-                .goal_followup_action(conn, req, goal_id, now)
+                .goal_followup_action(conn, req, goal_id, mode, now)
                 .map(|r| (r, Vec::new()));
         }
         if let ActionParams::ProofOpen { artifact_id } = &req.params {
@@ -1651,6 +1652,7 @@ impl Board {
         conn: &mut Connection,
         req: &ActionRequest,
         goal_id: &str,
+        mode: ApprovalMode,
         now: f64,
     ) -> Result<ActionResponse, ()> {
         if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
@@ -1679,7 +1681,7 @@ impl Board {
             return Ok(not_found_response(req));
         };
         let folder = inspect_folder(&repo.source_path, &self.folder_guard);
-        match open_draft(conn, &repo.id, &folder, now) {
+        match open_draft(conn, &repo.id, &folder, mode, now) {
             Ok(goal_id) => {
                 let mut response = done_with_goal_effect(req, goal_id.clone());
                 response.result = Some(ActionResult::Goal { goal_id });
@@ -6237,6 +6239,22 @@ mod tests {
                 mode_of_start("s-2", Some(ApprovalMode::ReviewImportant)),
                 "review_important"
             );
+
+            // The empty goal that follows a finished one starts from the setting too.
+            conn.execute("UPDATE goals SET phase = 'done' WHERE id = 'G2'", [])
+                .unwrap();
+            let next = ActionParams::GoalFollowup {
+                goal_id: "G2".into(),
+            };
+            let done = desk
+                .board()
+                .answer(&mut conn, &facts, &act("s-3", next), 0, NOW + 2.0)
+                .unwrap();
+            let Some(ActionResult::Goal { goal_id }) = done.result else {
+                panic!("no goal: {done:?}");
+            };
+            let meta = orch_store::v4::get_goal_v4_meta(&conn, &goal_id).unwrap();
+            assert_eq!(meta.unwrap().approval_mode.as_deref(), Some("auto"));
         }
 
         #[test]

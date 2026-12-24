@@ -353,7 +353,8 @@ fn draft_goal(tx: &Connection, repo_id: &str) -> Result<Option<String>, StoreErr
 
 /// Open screen 0 for `repo_id` before the person wrote anything (`goal_followup`, §25.6 `[3]`)
 /// and return its goal. The next [`start_session`] for that repository fills this draft
-/// rather than adding a goal, and asking again returns the draft already open.
+/// rather than adding a goal, and asking again returns the draft already open. It is shown
+/// with `mode`, the setting for new goals.
 ///
 /// # Errors
 /// Returns [`SessionError`] on a refused folder, schema < 4, or SQLite error.
@@ -361,6 +362,7 @@ pub fn open_draft(
     conn: &mut Connection,
     repo_id: &str,
     folder: &FolderInfo,
+    mode: ApprovalMode,
     now: f64,
 ) -> Result<String, SessionError> {
     if !now.is_finite() {
@@ -391,6 +393,7 @@ pub fn open_draft(
             None,
             &default_effects(),
             &GoalV4Update {
+                approval_mode: Some(mode.as_str()),
                 playbook: Some(PlaybookKind::Feature.as_str()),
                 ..GoalV4Update::default()
             },
