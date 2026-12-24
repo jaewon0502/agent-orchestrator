@@ -93,7 +93,8 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         OneWayReview => "되돌리기 어려운 변경 검토",
         ProofFailed => "구동 증거 실패",
         HillclimbDecision => "실험 예산 결정",
-        Phase0Waiting => "초기 설계 확인",
+        // Any other title says why no account can design the goal now.
+        Phase0Waiting if item.title.key == MessageKey::TodoPhase0WaitingTitle => "초기 설계 확인",
         PrepFailed => "준비 실패",
         PlanFailed => "계획 실패",
         Se4Approval | Se4Unknown => "외부 실행 확인",
@@ -799,6 +800,23 @@ mod tests {
         card.activity.as_mut().unwrap().verb = ActivityVerb::Idle;
         card.state = CardState::Checking;
         assert_eq!(job(&card).unwrap().detail, "검사 중 · 340초");
+    }
+
+    #[test]
+    fn a_goal_that_waits_for_an_account_says_so_in_its_title() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let snapshot = mock.state();
+        let mut item = snapshot.todo.decide_now[0].clone();
+        item.kind = TodoKind::Phase0Waiting;
+        item.package = None;
+        item.title = MessageRef {
+            key: MessageKey::TodoPhase0WaitingTitle,
+            args: Default::default(),
+            text_args: Default::default(),
+        };
+        assert_eq!(decision(&item, snapshot).title, "초기 설계 확인");
+        item.title.key = MessageKey::RouteSkipLimitExhausted;
+        assert_eq!(decision(&item, snapshot).title, "사용 한도 소진");
     }
 
     /// The rows and the blockers of `home_running` with this reason on a card in this state.
