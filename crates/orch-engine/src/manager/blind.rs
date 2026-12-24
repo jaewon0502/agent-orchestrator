@@ -20,7 +20,7 @@ use crate::gitops::Canonical;
 use crate::model::{CardSpec, kind_str};
 use crate::router::same_model;
 
-use WorkerFailure::{Drift, PassWithHigh, Transient, Unverified, VerifierError};
+use WorkerFailure::{Drift, Killed, PassWithHigh, Transient, Unverified, VerifierError};
 
 /// Cleaned findings and reproductions. Reproductions are evidence only.
 pub type Details = (Vec<Value>, Vec<String>);
@@ -464,6 +464,8 @@ pub fn run(
 pub(super) fn refusal(failure: Failure) -> WorkerFailure {
     match failure {
         Failure::Task => VerifierError,
+        // Nobody classifies a review or a plan by the machine's pressure.
+        Failure::Infra(Killed) => Transient,
         Failure::Infra(f) => f,
         Failure::Spent(failure, _) => refusal(*failure),
     }

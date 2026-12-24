@@ -19,7 +19,7 @@ use super::engine::{CardCache, Engine, Error, Result};
 use super::live::{Live, Output};
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
-use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
+use super::ports::{Clock, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, holds, peaks, rules, stall};
@@ -116,6 +116,7 @@ struct Running {
     peak: i64,
     /// The most it was measured to take so far; 0 before the first measurement.
     seen: i64,
+    pressure: Pressure,
 }
 
 // Only a collectable pre-dispatch baseline can be shared by waiting
@@ -1282,7 +1283,17 @@ impl<'a, P: Pool> Resident<'a, P> {
                 memory_max: None,
             })
             .collect::<Vec<_>>();
-        let Some(state) = self.places.sample(now, &reservations).cloned() else {
+        let due = self.places.due(now);
+        let state = self.places.sample(now, &reservations).cloned();
+        if due {
+            // A place that cannot be measured is taken as under pressure.
+            let memory = state.as_ref().is_none_or(|s| s.pressured);
+            let cpu = self.places.cpu_busy();
+            for running in self.running.values_mut() {
+                running.pressure.sampled(memory, cpu);
+            }
+        }
+        let Some(state) = state else {
             return Ok(());
         };
         if !state.shed_now {
@@ -1434,6 +1445,8 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn finish(&mut self, running: &Running, result: WorkResult) -> Result<()> {
+        let (result, mut facts) = result.split();
+        facts.pressure = running.pressure;
         step_engine(
             &mut self.conn,
             &self.repo,
@@ -1443,7 +1456,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             &self.cards,
             self.clock,
         )
-        .finish_claim(&running.claim, result)
+        .finish_claim(&running.claim, result.observed(facts))
     }
 
     fn resume(
@@ -1870,6 +1883,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 config,
                 peak,
                 seen: 0,
+                pressure: Pressure::default(),
             };
             self.places.gate.record_admit(&id, self.clock.now());
             let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;

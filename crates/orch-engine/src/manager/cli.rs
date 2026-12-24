@@ -186,6 +186,8 @@ impl<A: Adapter> Worker for CliWorker<A> {
             }
             Err(e) => failed(e, watch.as_deref()),
         };
+        facts.timed_out =
+            matches!(result, WorkResult::Failed(_)) && watch.is_some_and(|watch| watch.timed_out());
         result.observed(facts)
     }
 }
@@ -291,7 +293,10 @@ impl<A: Adapter> CliWorker<A> {
             Err(
                 e @ (Failure::Task
                 | Failure::Infra(
-                    WorkerFailure::Transient | WorkerFailure::Timeout | WorkerFailure::Snapshot,
+                    WorkerFailure::Transient
+                    | WorkerFailure::Killed
+                    | WorkerFailure::Timeout
+                    | WorkerFailure::Snapshot,
                 )),
             ) => {
                 // The pool ended the process group for a full stop. Keep the partial work

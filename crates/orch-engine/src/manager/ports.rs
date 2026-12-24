@@ -42,6 +42,11 @@ impl Work<'_> {
 pub enum WorkerFailure {
     Transient,
     Timeout,
+    /// A turn past its time limit on a machine that was under pressure for much of it (§5).
+    Overloaded,
+    /// The CLI ended by a SIGKILL and left no other reason. Under memory pressure that is the
+    /// system's (§5).
+    Killed,
     LoginRequired,
     ModelUnavailable,
     BillingBlocked,
@@ -101,10 +106,36 @@ pub struct Facts {
     /// What its CLI used. `None` when none was started or the result says it itself, zeros
     /// when it did not say (§10).
     pub usage: Option<super::cli::Usage>,
+    /// The failure is that its time limit came, not one of the turn's own.
+    pub timed_out: bool,
+    pub pressure: Pressure,
     /// The path rules its snapshots broke, if any (§7.3).
     pub scope: Option<super::scope::Scope>,
     /// Files under the card's paths that the last one left out, if any.
     pub uncollected: Option<crate::gitops::Uncollected>,
+}
+
+/// The machine under one run, by the manager's measurements while it ran (§5, §17.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pressure {
+    pub samples: u32,
+    /// How many of them found its memory under pressure or its CPU overloaded.
+    pub pressed: u32,
+    /// Whether its memory was under pressure at the last one.
+    pub now: bool,
+}
+
+impl Pressure {
+    pub(super) fn sampled(&mut self, memory: bool, cpu: bool) {
+        self.samples += 1;
+        self.pressed += u32::from(memory || cpu);
+        self.now = memory;
+    }
+
+    /// More than a quarter of the run: a time limit then says nothing about the task.
+    pub(super) fn long(self) -> bool {
+        self.pressed * 4 > self.samples
+    }
 }
 
 impl WorkResult {

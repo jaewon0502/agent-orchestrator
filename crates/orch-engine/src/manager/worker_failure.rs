@@ -54,6 +54,11 @@ impl WorkerFailure {
                 "verifier failed to produce a verdict",
             ),
             Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
+            Self::Overloaded => (
+                Outcome::TimeoutInfra,
+                "time limit reached on a machine under memory or CPU pressure (not counted)",
+            ),
+            Self::Killed => (Outcome::Transient, "worker was killed from outside"),
             Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),

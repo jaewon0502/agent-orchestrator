@@ -21,6 +21,8 @@ use super::engine::{
 use super::holds::{hold, strike};
 use super::ports::{Check, CheckResult, Facts, Work, WorkResult, WorkerFailure};
 use super::rules;
+use super::snapshot::restart_seed;
+use super::stopped::KILLED;
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
 use crate::mergeq::MAIN_REF;
@@ -449,21 +451,49 @@ impl Engine<'_> {
         // card's fault (§11.2, §17.5), as the reference treats an external stop.
         // Preserve critical/route failures (leaks, auth, drift, quota) that a stop
         // cannot manufacture and that already happened before the stop took effect.
+        let spent = facts.usage.as_ref();
         if let Some(kind) = claim.stop_kind() {
-            let spent = facts.usage.as_ref();
             match result {
                 WorkResult::Stopped { tree } => {
-                    return self.finish_stopped(card, &a.id, job.base_sha, tree, kind, spent);
+                    return self.finish_stopped(
+                        card,
+                        &a.id,
+                        job.base_sha,
+                        tree,
+                        kind.into(),
+                        spent,
+                    );
                 }
                 WorkResult::Infra(
-                    WorkerFailure::Transient | WorkerFailure::Timeout | WorkerFailure::Snapshot,
+                    WorkerFailure::Transient
+                    | WorkerFailure::Killed
+                    | WorkerFailure::Timeout
+                    | WorkerFailure::Snapshot,
                 )
                 | WorkResult::Failed(_) => {
-                    return self.finish_stopped(card, &a.id, job.base_sha, None, kind, spent);
+                    return self.finish_stopped(
+                        card,
+                        &a.id,
+                        job.base_sha,
+                        None,
+                        kind.into(),
+                        spent,
+                    );
                 }
                 _ => {}
             }
         }
+        // §5: the machine, and not the task, may have ended it.
+        let result = match result {
+            WorkResult::Failed(_) if facts.timed_out && facts.pressure.long() => {
+                WorkResult::Infra(WorkerFailure::Overloaded)
+            }
+            WorkResult::Infra(WorkerFailure::Killed) if facts.pressure.now => {
+                let tree = restart_seed(self.git, &a);
+                return self.finish_stopped(card, &a.id, job.base_sha, tree, KILLED, spent);
+            }
+            result => result,
+        };
         // The worker's immutable input may predate changes to siblings. Use
         // their current states when a strike could hold a whole lineage.
         self.finish(
@@ -519,7 +549,14 @@ impl Engine<'_> {
             WorkResult::Infra(failure) => return infra(self, failure, spent.as_ref()),
             WorkResult::Observed(..) => return Err(Error::Invalid("nested worker result")),
             WorkResult::Stopped { tree } => {
-                return self.finish_stopped(c, id, base, tree, StopKind::All, spent.as_ref());
+                return self.finish_stopped(
+                    c,
+                    id,
+                    base,
+                    tree,
+                    StopKind::All.into(),
+                    spent.as_ref(),
+                );
             }
             WorkResult::Collected(turn) => {
                 spent = Some(turn.usage);

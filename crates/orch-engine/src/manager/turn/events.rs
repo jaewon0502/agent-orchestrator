@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind::NotFound;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::time::{Duration, SystemTime};
@@ -376,6 +377,11 @@ fn usage(served: &[String], counts: Option<orch_harness::Usage>, model: &str) ->
     }
 }
 
+/// By a SIGKILL, which the turn's own deadline process passes on.
+fn killed(status: ExitStatus) -> bool {
+    status.signal() == Some(libc::SIGKILL) || status.code() == Some(128 + libc::SIGKILL)
+}
+
 #[derive(Default)]
 pub(super) struct Stream {
     pub initialized: bool,
@@ -718,6 +724,8 @@ impl Stream {
             return Err(self.failure(Timeout));
         } else if runaway {
             return Err(Failure::Task);
+        } else if !self.rate && !self.transient && killed(status) {
+            WorkerFailure::Killed
         } else if self.rate || self.transient || matches!(status.code(), None | Some(129..=159)) {
             Transient
         } else if !self.initialized || (success && missing) {
@@ -734,7 +742,7 @@ mod tests {
     use WorkerFailure::{AgyQuotaLeft, LimitReached, LimitUntil, OutputCap, PolicyBlock};
     use orch_harness::{ApiRetry, ErrorEvent, ErrorSource, RateLimit};
     use std::fs;
-    use std::os::unix::{fs::symlink, process::ExitStatusExt};
+    use std::os::unix::fs::symlink;
 
     fn launch(role: Role) -> Launch {
         let mut launch = Launch::new(Vec::new(), Default::default(), ".");
@@ -781,9 +789,17 @@ mod tests {
             assert!(matches!(classify(s, 1), Err(Failure::Infra(Transient))));
         }
         assert!(matches!(
-            classify(Stream::default(), 137),
+            classify(Stream::default(), 143),
             Err(Failure::Infra(Transient))
         ));
+        assert!(matches!(
+            classify(Stream::default(), 137),
+            Err(Failure::Infra(WorkerFailure::Killed))
+        ));
+        // What the vendor said before explains the end better.
+        let mut s = Stream::default();
+        s.signal(error(ErrorKind::Overloaded, None)).unwrap();
+        assert!(matches!(classify(s, 137), Err(Failure::Infra(Transient))));
         assert!(matches!(
             classify(Stream::default(), 1),
             Err(Failure::Infra(Drift))

@@ -1262,6 +1262,70 @@ fn a_stable_worker_lets_the_next_one_in_after_thirty_seconds() {
 }
 
 #[test]
+fn a_failed_run_is_weighed_by_the_pressure_the_machine_was_under() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let late = || {
+        let facts = Facts {
+            timed_out: true,
+            ..Facts::default()
+        };
+        WorkResult::Observed(
+            Box::new(WorkResult::Failed("time limit reached".into())),
+            Box::new(facts),
+        )
+    };
+    let failed = || WorkResult::Failed("the CLI gave up".into());
+    let killed = || WorkResult::Infra(WorkerFailure::Killed);
+    // Each letter is one measurement: memory pressure, an overloaded CPU, or neither.
+    for (seen, result, outcome, counts, waits) in [
+        ("mm--", late(), "timeout_infra", false, true),
+        ("cc--", late(), "timeout_infra", false, true),
+        // A quarter is not more than a quarter.
+        ("m---", late(), "task_fail", true, false),
+        ("mmmm", failed(), "task_fail", true, false),
+        ("---m", killed(), "resource_pressure", false, false),
+        ("mmm-", killed(), "transient", false, true),
+        ("---c", killed(), "transient", false, true),
+    ] {
+        let f = Registered::new();
+        let clock = Manual(Cell::new(Fixed.now()));
+        let now = Cell::new('-');
+        let mut measure = || {
+            Some(MacPoint {
+                ts: clock.now(),
+                // Admission stops at this one, and nothing is shed yet.
+                compressor_ratio: (now.get() == 'm').then_some(0.75),
+                load1: Some(if now.get() == 'c' { 16. } else { 1. }),
+                ncpu: Some(8),
+                ..available().unwrap()
+            })
+        };
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+        resident.step(&mut judge).unwrap();
+        let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+        for (i, letter) in (1..).zip(seen.chars()) {
+            now.set(letter);
+            clock.0.set(Fixed.now() + f64::from(i) * MAC_PERIOD_S);
+            resident.step(&mut judge).unwrap();
+        }
+        assert_eq!(resident.active(), 1);
+        pool.finish(0, result);
+        resident.step(&mut judge).unwrap();
+        let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+        assert_eq!(a.outcome.as_deref(), Some(outcome), "{seen}");
+        assert_eq!(a.counts_as_failure, counts, "{seen}");
+        // An end that says nothing about the card or its route costs it no wait either.
+        let retry = work::get_card_retry(&f.conn, CARD).unwrap();
+        assert_eq!(retry.is_some_and(|r| r.not_before > 0.0), waits, "{seen}");
+    }
+}
+
+#[test]
 fn a_stopped_worker_leaves_what_it_used() {
     let Some(python) = pytest::python() else {
         return;

@@ -400,7 +400,10 @@ impl Watch {
             // What the CLI still said while it was being stopped is no result.
             Ok(_)
             | Err(
-                Failure::Task | Failure::Infra(WorkerFailure::Transient | WorkerFailure::Snapshot),
+                Failure::Task
+                | Failure::Infra(
+                    WorkerFailure::Transient | WorkerFailure::Killed | WorkerFailure::Snapshot,
+                ),
             ) => state.rules.hit.is_some(),
             Err(Failure::Infra(WorkerFailure::Timeout)) => true,
             Err(_) => false,
@@ -414,6 +417,16 @@ impl Watch {
         }
     }
 
+    fn late(&self, state: &State) -> bool {
+        state.ended.is_some_and(|at| at >= self.timeout)
+    }
+
+    /// Whether only the time limit ended the turn.
+    pub(in crate::manager) fn timed_out(&self) -> bool {
+        let state = self.lock();
+        state.rules.hit.is_none() && state.rules.calls < state.rules.cap && self.late(&state)
+    }
+
     /// Why the task failed: the rule that ended the turn, or a limit its launcher keeps.
     pub(in crate::manager) fn failure(&self) -> Option<String> {
         let state = self.lock();
@@ -424,7 +437,7 @@ impl Watch {
             None
         } else if rules.calls >= rules.cap {
             Some(Hit::Calls { cap: rules.cap }.reason())
-        } else if state.ended.is_some_and(|at| at >= self.timeout) {
+        } else if self.late(&state) {
             Some(format!(
                 "time limit of {} minutes reached after {} tool calls",
                 self.timeout.as_secs() / 60,
@@ -794,6 +807,19 @@ mod tests {
         let watch = Watch::new("start", HOUR);
         watch.lock().rules.calls = 1;
         assert!(matches!(watch.judge(infra(Timeout)), Err(Failure::Task)));
+    }
+
+    #[test]
+    fn only_the_time_limit_itself_says_that_a_turn_ran_out_of_time() {
+        let watch = Watch::new("start", HOUR);
+        watch.lock().rules.calls = 1;
+        watch.lock().ended = Some(HOUR - Duration::from_secs(1));
+        assert!(!watch.timed_out());
+        watch.lock().ended = Some(HOUR);
+        assert!(watch.timed_out());
+        assert!(watch.failure().unwrap().starts_with("time limit of 60 "));
+        watch.lock().rules.hit(Hit::Stall { minutes: 10 });
+        assert!(!watch.timed_out());
     }
 
     #[test]

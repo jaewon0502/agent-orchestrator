@@ -1,5 +1,6 @@
 //! An attempt the manager ended: a person's full stop (§11.2: continue from the
-//! snapshot and the handoff) or memory shedding (§17.5). The attempt closes without a
+//! snapshot and the handoff) or memory shedding (§17.5), or one the system killed under
+//! memory pressure (§5). The attempt closes without a
 //! strike, the next attempt hears that this one was stopped and where its snapshot is,
 //! and its worktree starts from that snapshot.
 
@@ -16,9 +17,26 @@ use crate::events::Level;
 use crate::gitops::WIP_PREFIX;
 use crate::model::Card;
 
-/// The attempt's reason, and the handoff's account of its end.
-pub(super) const STOPPED_REASON: &str = "stopped by a person";
-pub(super) const SHED_REASON: &str = "shed under memory pressure (not counted)";
+/// The attempt's outcome, and its reason, which is also the handoff's account of its end.
+pub(super) type End = (&'static str, &'static str);
+const STOPPED: End = ("superseded", "stopped by a person");
+const SHED: End = (
+    "resource_pressure",
+    "shed under memory pressure (not counted)",
+);
+pub(super) const KILLED: End = (
+    "resource_pressure",
+    "killed by the system under memory pressure (not counted)",
+);
+
+impl From<StopKind> for End {
+    fn from(kind: StopKind) -> Self {
+        match kind {
+            StopKind::All | StopKind::Scoped => STOPPED,
+            StopKind::Shed => SHED,
+        }
+    }
+}
 
 impl Engine<'_> {
     pub(super) fn finish_stopped(
@@ -27,14 +45,10 @@ impl Engine<'_> {
         id: &str,
         base: &str,
         tree: Option<String>,
-        kind: StopKind,
+        (outcome, reason): End,
         used: Option<&Usage>,
     ) -> Result<()> {
         let used = used.map(|u| u.ledger().unwrap_or_default());
-        let (outcome, reason) = match kind {
-            StopKind::All | StopKind::Scoped => ("superseded", STOPPED_REASON),
-            StopKind::Shed => ("resource_pressure", SHED_REASON),
-        };
         let a = read::get_attempt(self.conn, id)?
             .ok_or(super::engine::Error::Invalid("stale worker completion"))?;
         // A stop must not fail on its snapshot: without one, the earlier snapshot is

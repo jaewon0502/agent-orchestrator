@@ -165,6 +165,14 @@ pub struct MacPoint {
     pub vm_footprint: Option<i64>,
 }
 
+impl MacPoint {
+    /// §17.3: the load is past the one that stops admission.
+    #[must_use]
+    pub fn cpu_busy(&self) -> bool {
+        load_per_cpu(self.load1, self.ncpu, 0.0).is_some_and(|load| load >= LOAD_PER_CPU_ADMIT)
+    }
+}
+
 /// One Linux measurement as admission sees it (§17.2). `None`: not measured.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LinuxPoint {
@@ -540,6 +548,12 @@ fn stale<P: Stamped>(
     None
 }
 
+/// The 1-minute load of one core with `more` added, where it was measured.
+fn load_per_cpu(load1: Option<f64>, ncpu: Option<i64>, more: f64) -> Option<f64> {
+    let ncpu = ncpu.filter(|n| *n != 0)?;
+    Some((load1? + more) / ncpu as f64)
+}
+
 fn check_cpu_procs(
     latest: &Point,
     reasons: &mut Vec<Why>,
@@ -548,10 +562,7 @@ fn check_cpu_procs(
     new_procs: i64,
 ) {
     let (load1, ncpu, user_procs, proc_limit) = latest.cpu();
-    if let (Some(load1), Some(ncpu)) = (load1, ncpu)
-        && ncpu != 0
-    {
-        let per_cpu = (load1 + new_cpu) / ncpu as f64;
+    if let Some(per_cpu) = load_per_cpu(load1, ncpu, new_cpu) {
         nums.set("load_per_cpu", per_cpu);
         if per_cpu >= LOAD_PER_CPU_ADMIT {
             reasons.push(Why::CpuBusy { per_cpu });
