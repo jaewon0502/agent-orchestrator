@@ -103,6 +103,12 @@ const WHY: &[(&str, &str)] = &[
          taken, and the person accepts the single judge goal by goal; the reference refuses \
          it for want of a verifier of another model",
     ),
+    (
+        "GA-10",
+        "DESIGN.md §27.8 rule 13: the rubric orch init writes names the v5 items a finding \
+         starts with (comment_flood, symptom_patch, implementation_test, feature_map_stale); \
+         the v4 reference's has none",
+    ),
 ];
 
 /// A routes.toml of the driver's good alias for every role, `test` with a Codex offering
@@ -412,13 +418,15 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
 ];
 
 /// The templates whose text departs from the reference's, with the id of why: the
-/// reference's `routes.toml` keeps Codex off and its example on an API route, and its
-/// `policy.toml` keeps no reserve.
+/// reference's `routes.toml` keeps Codex off and its example on an API route, its
+/// `policy.toml` keeps no reserve, and its rubric has no named items.
 const TEMPLATE_DEPARTURES: &[(&str, &str)] = &[
     ("GA-6", sc::ROUTES),
     ("GA-6", sc::ALIASES),
     ("GA-7", sc::POLICY),
+    ("GA-10", RUBRIC),
 ];
+const RUBRIC: &str = "rubrics/default.md";
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
     let departures: Vec<Value> = DEPARTURES
@@ -2015,7 +2023,8 @@ fn templates_are_the_references_and_written_alike() {
         BTreeMap::from([
             (sc::ROUTES, "GA-6"),
             (sc::ALIASES, "GA-6"),
-            (sc::POLICY, "GA-7")
+            (sc::POLICY, "GA-7"),
+            (RUBRIC, "GA-10")
         ])
     );
     for (id, _) in TEMPLATE_DEPARTURES {

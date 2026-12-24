@@ -167,9 +167,21 @@ fn rule_input(line: &str) -> Cow<'_, str> {
 struct Comments {
     in_block: bool,
     continued: bool,
+    last: Option<usize>,
 }
 
 impl Comments {
+    /// Forget an open comment when the line `number` does not follow the one before it.
+    fn at(&mut self, number: usize) {
+        if self
+            .last
+            .is_some_and(|last| number != last.saturating_add(1))
+        {
+            *self = Self::default();
+        }
+        self.last = Some(number);
+    }
+
     fn code<'a>(&mut self, lang: Option<&str>, line: &'a str) -> Option<&'a str> {
         let code = if self.continued {
             if line.contains("*/") {
@@ -269,6 +281,29 @@ impl<'a> Mentions<'a> {
     }
 }
 
+/// How many of the added `lines` of one file are comments, and how many are not blank
+/// (§27.8 rule 13). `None` for a file whose comments these rules cannot tell.
+pub(super) fn comment_lines(
+    path: &str,
+    lines: &[String],
+    numbers: Option<&[usize]>,
+) -> Option<(usize, usize)> {
+    let lang = testfiles::language(path)?;
+    let mut comments = Comments::default();
+    let (mut found, mut all) = (0, 0);
+    for (idx, raw) in lines.iter().enumerate() {
+        if let Some(&number) = numbers.and_then(|n| n.get(idx)) {
+            comments.at(number);
+        }
+        let comment = comments.code(Some(lang), raw).is_none();
+        if !raw.trim().is_empty() {
+            all += 1;
+            found += usize::from(comment);
+        }
+    }
+    Some((found, all))
+}
+
 /// Scan the added lines in file order. The caller owns binary detection,
 /// decoding and Python whole-file analysis. When `numbers` are given from a
 /// unified diff, block-comment state resets at every hunk boundary.
@@ -289,16 +324,10 @@ pub(super) fn scan(
     let mentions = product.then(|| Mentions::new(acceptance_paths, test_ids));
     let hooks = !testfiles::is_doc_file(path);
     let mut comments = Comments::default();
-    let mut prev_line: Option<usize> = None;
     let mut out = Vec::new();
     for (idx, raw) in lines.iter().enumerate() {
-        if let Some(nums) = numbers
-            && let Some(&line_no) = nums.get(idx)
-        {
-            if prev_line.is_some_and(|prev| line_no != prev.saturating_add(1)) {
-                comments = Comments::default();
-            }
-            prev_line = Some(line_no);
+        if let Some(&number) = numbers.and_then(|n| n.get(idx)) {
+            comments.at(number);
         }
         out.extend(std::iter::repeat_n("secret", secrets(raw)));
         let Some(code) = comments.code(lang, raw) else {
@@ -452,6 +481,24 @@ mod tests {
         let header = ["# -----BEGIN", "PRIVATE KEY-----"].join(" ");
         assert_eq!(flags("docs/readme.md", &header), ["secret"]);
         assert_eq!(flags("s.py", &header), ["secret"]);
+    }
+
+    #[test]
+    fn comment_lines_are_counted_by_the_comments_of_each_language() {
+        let count = |path: &str, text: &str| {
+            let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+            comment_lines(path, &lines, None)
+        };
+        assert_eq!(count("a.py", "# one\n\nx = 1  # two\n"), Some((1, 2)));
+        assert_eq!(
+            count("a.rs", "/* one\n * two\n */\nlet x = 1;\n// three\n"),
+            Some((4, 5))
+        );
+        assert_eq!(count("notes.md", "# a title\n"), None);
+        // A hunk elsewhere in the file does not go on with the open comment.
+        let lines = ["/* one".to_owned(), "* 2".to_owned()];
+        assert_eq!(comment_lines("a.ts", &lines, Some(&[3, 4])), Some((2, 2)));
+        assert_eq!(comment_lines("a.ts", &lines, Some(&[3, 9])), Some((1, 2)));
     }
 
     #[test]

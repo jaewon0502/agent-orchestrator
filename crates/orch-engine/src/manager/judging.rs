@@ -13,6 +13,7 @@ use super::attempt::goal_inputs;
 use super::codec::enum_text;
 use super::engine::{Engine, Error, LOCK, Result, event, key, state};
 use super::holds::{hold, reset_answered, strike};
+use super::line_checks;
 use super::ports::{Review, WorkerFailure};
 use super::readiness::Place;
 use super::rules;
@@ -66,6 +67,21 @@ fn identity(snapshot: &Value) -> Option<(&str, &str)> {
         snapshot.get("model_vendor")?.as_str()?,
         snapshot.get("model")?.as_str()?,
     ))
+}
+
+/// How much of the code a change adds is comments (§27.8 rule 13): a fact for the judge, never
+/// a failure. Nothing for a change that adds no code.
+fn comment_density(diff: &[u8]) -> String {
+    let (comments, all) = super::added::parse(diff)
+        .iter()
+        .filter_map(|(path, added)| {
+            line_checks::comment_lines(path, &added.text, added.numbers.as_deref())
+        })
+        .fold((0, 0), |sum, file| (sum.0 + file.0, sum.1 + file.1));
+    if all == 0 {
+        return String::new();
+    }
+    format!("\n- comment_density: {comments} of the {all} code lines this change adds are comments")
 }
 
 impl Engine<'_> {
@@ -433,7 +449,11 @@ impl Engine<'_> {
                 return Err(Error::Invalid("missing check summary"));
             }
         }
-        let summary = format!("{summary}{}", self.proved_line(c, a, t)?);
+        let summary = format!(
+            "{summary}{}{}",
+            self.proved_line(c, a, t)?,
+            comment_density(&t.diff)
+        );
         let summary = summary.as_str();
         // judge.py: the judge reads the applied default rubric, and the
         // verdict records which one (control/schema.py `rubric_version`).

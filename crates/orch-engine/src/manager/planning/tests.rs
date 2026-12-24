@@ -2363,6 +2363,27 @@ fn the_judge_is_told_only_the_rules_the_checks_proved() -> Test {
 }
 
 #[test]
+fn the_judge_is_told_how_much_of_the_added_code_is_comments() -> Test {
+    // The two lines of the test file are code too, and prose is not.
+    let summary = proved_summary(|git| {
+        with_files(
+            git,
+            "pass",
+            &[
+                ("a.py", "# set x\nx = 1\n\n# set y\ny = 2\n"),
+                ("notes.md", "# a title\n"),
+            ],
+        )
+    })?;
+    assert!(
+        summary
+            .ends_with("\n- comment_density: 2 of the 6 code lines this change adds are comments"),
+        "{summary}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_binary_file_no_check_read_is_counted_beside_the_secret_rule() -> Test {
     let summary = proved_summary(|git| with_files(git, "pass", &[("seed.db", "\0key")]))?;
     assert!(
