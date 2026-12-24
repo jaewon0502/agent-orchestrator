@@ -1236,10 +1236,12 @@ pub enum MessageKey {
     UndoRefusedMainMoved,
     #[serde(rename = "violation.no_success_proof")]
     ViolationNoSuccessProof,
+    #[serde(rename = "route.skip.infra_rest")]
+    RouteSkipInfraRest,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 610] = [
+    pub const ALL: [MessageKey; 611] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1850,6 +1852,7 @@ impl MessageKey {
         MessageKey::ConfirmGoalSetAuto,
         MessageKey::UndoRefusedMainMoved,
         MessageKey::ViolationNoSuccessProof,
+        MessageKey::RouteSkipInfraRest,
     ];
 
     /// The JSON value.
@@ -2525,6 +2528,7 @@ impl MessageKey {
             MessageKey::ConfirmGoalSetAuto => "confirm.goal_set_auto",
             MessageKey::UndoRefusedMainMoved => "undo.refused.main_moved",
             MessageKey::ViolationNoSuccessProof => "violation.no_success_proof",
+            MessageKey::RouteSkipInfraRest => "route.skip.infra_rest",
         }
     }
 
@@ -3176,6 +3180,7 @@ impl MessageKey {
             MessageKey::ConfirmGoalSetAuto => &["goal_id"],
             MessageKey::UndoRefusedMainMoved => &[],
             MessageKey::ViolationNoSuccessProof => &["milestone"],
+            MessageKey::RouteSkipInfraRest => &[],
         }
     }
 
@@ -3794,6 +3799,7 @@ impl MessageKey {
             MessageKey::ConfirmGoalSetAuto => &[],
             MessageKey::UndoRefusedMainMoved => &[],
             MessageKey::ViolationNoSuccessProof => &[],
+            MessageKey::RouteSkipInfraRest => &[],
         }
     }
 }

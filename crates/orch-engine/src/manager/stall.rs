@@ -476,6 +476,7 @@ impl World<'_> {
                     let off = &self.unavailable;
                     applied::keep_shares(
                         self.conn,
+                        &card.goal_id,
                         &mut config.workers,
                         &config.quota,
                         off,

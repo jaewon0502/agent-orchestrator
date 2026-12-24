@@ -934,8 +934,8 @@ fn leave(watch: &ForegroundWatch, paths: &StatePaths) {
     );
 }
 
-/// `orch`: the screen, or the status without a terminal (§22.4).
-pub(crate) fn open(place: &Place) -> Reply {
+/// `orch`: the screen, or the status without a terminal (§22.4). `mouse` goes before the setting.
+pub(crate) fn open(place: &Place, mouse: Option<bool>) -> Reply {
     if !at_terminal() {
         return light::status(false);
     }
@@ -986,6 +986,7 @@ pub(crate) fn open(place: &Place) -> Reply {
         terminal::Options {
             no_save: !place.home.as_deref().is_some_and(display_settings_ok),
             at_keyboard: Some(at_the_keyboard),
+            mouse,
             ..terminal::Options::default()
         },
     );
@@ -1021,7 +1022,7 @@ pub(crate) fn resume(place: &Place) -> Reply {
     if !at_terminal() {
         return refuse(Msg::SayNoTerminal, &[]);
     }
-    open(place)
+    open(place, None)
 }
 
 /// `orch "<sentence>"` (§22.4), as typed in the screen's input. One bare ASCII word is a

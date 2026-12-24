@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub(crate) const USAGE: &str = "orch\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop [--card <id> | --offering <id> | --vendor <name>]\norch pause\norch resume [--card <id> | --offering <id> | --vendor <name>]";
+pub(crate) const USAGE: &str = "orch [--mouse | --no-mouse]\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop [--card <id> | --offering <id> | --vendor <name>]\norch pause\norch resume [--card <id> | --offering <id> | --vendor <name>]";
 
 /// The language of what is said before any status is read: the system's, which is also what the
 /// settings start with (§32.2).

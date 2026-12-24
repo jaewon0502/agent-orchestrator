@@ -6355,6 +6355,26 @@ fn new_work_follows_the_save_order_and_leaves_the_kept_share_alone() {
     assert_eq!(started(1).as_deref(), Some(CRITIC));
     seen("anthropic", "seven_day", 0.85);
     assert_eq!(started(2), None);
+    // The share a person chose for this goal alone goes before the setting (§25.2 `l`), and what
+    // orch filled in by itself does not.
+    let design = |origin: &str| {
+        f.conn
+            .execute_batch(&format!(
+                "DELETE FROM blueprints;
+                 INSERT INTO blueprints (goal_id, version, hash, form, approval_mode, summary_json,
+                    contracts_json, field_origins_json, quality_json, origin, confirmed_at, created_at)
+                 SELECT goal_id, 1, 'h', 'cli', 'review_important', '{{}}',
+                    '{{\"work\":{{\"limits\":{{\"human_reserve_pct\":10}}}}}}',
+                    '{{\"contracts.work.limits.preset\":\"{origin}\"}}', '{{}}', 'model', 1, 1
+                 FROM cards WHERE id = '{CARD}'"
+            ))
+            .unwrap();
+    };
+    design("ai_auto");
+    assert_eq!(reason(&f, CARD, clock.now()), "environment:no_route");
+    design("human");
+    assert_ne!(reason(&f, CARD, clock.now()), "environment:no_route");
+    f.conn.execute("DELETE FROM blueprints", []).unwrap();
     assert_eq!(reason(&f, CARD, clock.now()), "environment:no_route");
     let next = orch_engine::manager::stall::next_retry(&f.conn, clock.now()).unwrap();
     assert_eq!(next, Some(Fixed.now() + 600.));

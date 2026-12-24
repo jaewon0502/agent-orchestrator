@@ -1022,6 +1022,16 @@ fn a_terminated_screen_gives_the_terminal_back() {
     assert!(text.rfind(up) < text.rfind(down), "{text}");
     // The manager goes on without the screen.
     assert_eq!(home.types(&["status"]).ends().0, 0);
+
+    // §26.13: the option decides for its run.
+    for (option, on) in [("--mouse", true), ("--no-mouse", false)] {
+        let mut orch = home.types(&[option]);
+        orch.opens();
+        orch.types("q");
+        let (code, text) = orch.ends();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(text.contains("\u{1b}[?1000h"), on, "{option}");
+    }
 }
 
 #[test]
