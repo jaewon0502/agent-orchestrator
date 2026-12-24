@@ -16,6 +16,7 @@ use super::cli::{Failure, Request, Response, Workspace};
 use super::diff_view::{self, DiffView};
 use super::ports::{Review, Verdict, WorkerFailure};
 use super::worker_status::clean_text;
+use crate::gitops::Canonical;
 use crate::model::{CardSpec, kind_str};
 use crate::router::same_model;
 
@@ -62,7 +63,7 @@ fn cap(text: &str, limit: usize) -> (&str, bool) {
 }
 
 /// judge.py `_section`.
-fn section(text: &str, limit: usize, marker: &str) -> String {
+pub(super) fn section(text: &str, limit: usize, marker: &str) -> String {
     let cleaned = diff_view::clean(text, marker);
     let (text, was_cut) = cap(cleaned.trim(), limit);
     let mut out = text.to_owned();
@@ -75,7 +76,12 @@ fn section(text: &str, limit: usize, marker: &str) -> String {
     out
 }
 
-fn wrap<'a>(out: &mut String, label: &str, marker: &str, lines: impl IntoIterator<Item = &'a str>) {
+pub(super) fn wrap<'a>(
+    out: &mut String,
+    label: &str,
+    marker: &str,
+    lines: impl IntoIterator<Item = &'a str>,
+) {
     out.push_str(&format!("\n<<untrusted-{marker} from={label}>>\n"));
     for line in lines {
         out.push_str(diff_view::PREFIX);
@@ -276,9 +282,9 @@ fn parse(text: &str, root: &Path) -> Result<(bool, Details), WorkerFailure> {
     Ok((pass, (findings, tests)))
 }
 
-struct Snapshot(tempfile::TempDir);
+pub(super) struct Snapshot(tempfile::TempDir);
 
-type Fingerprint = BTreeMap<PathBuf, (u64, u64, Option<[u8; 32]>)>;
+pub(super) type Fingerprint = BTreeMap<PathBuf, (u64, u64, Option<[u8; 32]>)>;
 
 fn open(path: &Path) -> io::Result<File> {
     File::options()
@@ -289,8 +295,22 @@ fn open(path: &Path) -> io::Result<File> {
 
 impl Snapshot {
     fn create(job: &Review<'_>, workspace: &Workspace) -> Result<Self, WorkerFailure> {
+        Self::of_tree(job.git, Some(job.tree), "judge-", workspace)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    /// A private copy of `tree` without the harness's rule files; empty without a tree.
+    pub(super) fn of_tree(
+        git: &Canonical,
+        tree: Option<&str>,
+        prefix: &str,
+        workspace: &Workspace,
+    ) -> Result<Self, WorkerFailure> {
         let tmp = std::env::temp_dir().canonicalize().map_err(|_| Transient)?;
-        if tmp.starts_with(job.git.path.canonicalize().map_err(|_| Transient)?)
+        if tmp.starts_with(git.path.canonicalize().map_err(|_| Transient)?)
             || workspace
                 .refuse_links_into
                 .iter()
@@ -299,19 +319,20 @@ impl Snapshot {
             return Err(Drift);
         }
         let dir = tempfile::Builder::new()
-            .prefix("judge-")
+            .prefix(prefix)
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(tmp)
             .map_err(|_| Transient)?;
-        job.git
-            .archive_snapshot(job.tree, dir.path(), Some(&|p| workspace.hidden(p)))
-            .map_err(|_| Transient)?;
+        if let Some(tree) = tree {
+            git.archive_snapshot(tree, dir.path(), Some(&|p| workspace.hidden(p)))
+                .map_err(|_| Transient)?;
+        }
         Ok(Self(dir))
     }
 
     // On entry make the snapshot read-only. On exit require the same set
     // of entries, modes and contents, rejecting links and special files.
-    fn fingerprint(&self, seal: bool) -> io::Result<Fingerprint> {
+    pub(super) fn fingerprint(&self, seal: bool) -> io::Result<Fingerprint> {
         let root = self.0.path();
         let mut pending = vec![root.to_path_buf()];
         let mut state = BTreeMap::new();
@@ -439,7 +460,7 @@ pub fn run(
     Ok((Verdict { pass, served_model }, details))
 }
 
-fn refusal(failure: Failure) -> WorkerFailure {
+pub(super) fn refusal(failure: Failure) -> WorkerFailure {
     match failure {
         Failure::Task => VerifierError,
         Failure::Infra(f) => f,
@@ -476,7 +497,7 @@ pub fn run_measured(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, Run};
+    use crate::gitops::{CollectOpts, Git, GitOptions, Run};
     use crate::model::{Acceptance, Card, CardKind, CardState};
     use crate::router::Offering;
     use std::os::unix::fs::symlink;

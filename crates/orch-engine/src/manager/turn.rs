@@ -33,6 +33,7 @@ type Enter = Box<dyn Fn(u32) -> Option<Box<dyn Send>> + Send>;
 /// Tells the supervisor, once, that the turn's init event passed the adapter's
 /// init check: the §17.3 "stable" signal (schedule._on_attempt_init).
 type Initialized = Box<dyn Fn() + Send>;
+type Heard = Box<dyn Fn(super::live::Output) + Send>;
 
 const PROBE_BUDGET: Duration = Duration::from_secs(30);
 const USAGE: &[&str] = &["usage", "--output-format", "json"];
@@ -107,6 +108,7 @@ pub struct Subscription<A, G> {
     observe: Observer<G>,
     enter: Option<Enter>,
     initialized: Option<Initialized>,
+    output: Option<Heard>,
     google: Option<Reservation>,
     consumed: bool,
 }
@@ -230,9 +232,22 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             observe,
             enter: None,
             initialized: None,
+            output: None,
             google,
             consumed: false,
         }))
+    }
+
+    /// Whether a reserved Google seat is logged in, by the check each turn starts with. No
+    /// model is called. The operating system's Claude login has no such check: always `Ok`.
+    ///
+    /// # Errors
+    /// `LoginRequired` when no seat is logged in; `LimitReached` is a login without quota.
+    pub fn check_login(mut self) -> Result<()> {
+        match self.google.as_mut() {
+            Some(reserved) => self.session.authenticate(reserved, PROBE_BUDGET),
+            None => Ok(()),
+        }
     }
 
     /// Call `enter` with each turn's leader right after it spawns. Its guard
@@ -249,6 +264,13 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         self
     }
 
+    /// Hear each line of the turn once its own checks took it, on the turn's thread.
+    #[must_use]
+    pub fn with_output(mut self, heard: impl Fn(super::live::Output) + Send + 'static) -> Self {
+        self.output = Some(Box::new(heard));
+        self
+    }
+
     /// Supply registered secrets for live output checks (DESIGN §6.4).
     /// Pattern-only matches in repository fixtures never abort a running turn.
     #[must_use]
@@ -261,6 +283,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         &mut self,
         req: Request<'_>,
         role: Role,
+        schema: Option<&str>,
     ) -> std::result::Result<Response, Failure> {
         if std::mem::replace(&mut self.consumed, true) || req.offering != &self.session.offering {
             return Err(Failure::Infra(Drift));
@@ -275,7 +298,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         let google = lease.as_ref().map(|r| (r.provider, &r.seat));
         let temp = run.scratch().map_err(Failure::Infra)?;
         let launch = run
-            .launch(&req, role, temp.path(), google.map(|(_, s)| s))
+            .launch(&req, role, schema, temp.path(), google.map(|(_, s)| s))
             .map_err(Failure::Infra)?;
         let mut input = run.adapter.encode_user_message(req.prompt);
         if input.is_empty() || input.contains(['\r', '\n']) {
@@ -312,6 +335,10 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                 },
                 |line| {
                     stream.line(&run.adapter, &launch, line, &run.live)?;
+                    if let Some(heard) = &self.output {
+                        let events = run.adapter.parse_stdout_line(line);
+                        heard(super::live::Output::now(line, events));
+                    }
                     // Only an init that passed its check sets this (a failed
                     // or second one fails the turn); `seen` reports it once.
                     if stream.initialized
@@ -385,11 +412,19 @@ impl<A: WorkerAdapter, G> Adapter for Subscription<A, G> {
     }
 
     fn invoke(&mut self, req: Request<'_>) -> std::result::Result<Response, Failure> {
-        self.invoke_role(req, Role::R1)
+        self.invoke_role(req, Role::R1, None)
     }
 
     fn invoke_verifier(&mut self, req: Request<'_>) -> std::result::Result<Response, Failure> {
-        self.invoke_role(req, Role::R0)
+        self.invoke_role(req, Role::R0, None)
+    }
+
+    fn invoke_plan(
+        &mut self,
+        req: Request<'_>,
+        schema: &str,
+    ) -> std::result::Result<Response, Failure> {
+        self.invoke_role(req, Role::R0, Some(schema))
     }
 }
 
@@ -444,6 +479,7 @@ impl<A: WorkerAdapter> Session<A> {
         &self,
         req: &Request<'_>,
         role: Role,
+        schema: Option<&str>,
         tmp: &Path,
         seat: Option<&Seat>,
     ) -> Result<Launch> {
@@ -477,7 +513,7 @@ impl<A: WorkerAdapter> Session<A> {
         spec.effort = req.effort.map(str::to_owned);
         spec.stream_input = true;
         spec.write_deny = req.write_deny.to_vec();
-        spec.json_schema = Some(events::schema(role));
+        spec.json_schema = Some(schema.map_or_else(|| events::schema(role), str::to_owned));
         let version = self
             .exe
             .parent()
@@ -645,7 +681,7 @@ impl<A: WorkerAdapter> Session<A> {
             write_deny: &[],
             timeout,
         };
-        let launch = self.launch(&req, Role::R0, temp.path(), Some(seat))?;
+        let launch = self.launch(&req, Role::R0, None, temp.path(), Some(seat))?;
         let mut cmd = self.command(&launch);
         cmd.args(args);
         let mut text = String::new();

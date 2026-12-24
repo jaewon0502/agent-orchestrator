@@ -15,7 +15,7 @@
 //!      -> blind `Judge` -> merge queue -> canonical `refs/heads/main` commit -> goal `done`)
 //!    - M1 CLI proof preview (`phase0::proof::run_cli_proofs`, `proof`, `proof_text`,
 //!      `Snapshot.goals[..].preview_ready == true`)
-//!    - Screen 5 completion briefing (`generate_goal_done_briefing`, `briefing`,
+//!    - Screen 5 completion briefing (made by the last merge, `briefing`,
 //!      `briefing_mark_read`)
 //!    - Reversible landing (`landing_apply` -> source `orch/<goal_id>` branch)
 //!    - Reversible goal undo (`undo_goal` through plain `Board` running real
@@ -26,7 +26,7 @@
 //!    - Control settings (`settings`, `settings_set`) & `doctor` query.
 //!
 //! 2. `resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispatch`:
-//!    - Real `Resident::open` + `serve_humans_with_board(Board::reading(...).with_lease_ttl(80ms))`
+//!    - Real `Resident::open` + `serve_humans_with_board(Board::reading(...).with_lease_ttl(2s))`
 //!      + `set_run_mode(RunMode::Foreground)`
 //!    - Real `EngineLink<SocketClient>` takes a foreground screen lease and drops; lease expires
 //!      to `LeaseState::Lost` -> `Resident::step` durably pauses (`paused_reason = "lease_lost"`),
@@ -66,6 +66,7 @@ use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions, Stoppe
 use orch_engine::manager::Engine;
 use orch_engine::manager::apply;
 use orch_engine::manager::claim::Claim;
+use orch_engine::manager::live::Output;
 use orch_engine::manager::ports::{
     Check as EngineCheck, CheckResult, Checker, Clock, Judge, LiveJudge, Ports, Review, Verdict,
     Work, WorkResult, Worker, WorkerFailure,
@@ -84,10 +85,9 @@ use orch_engine::phase0::session::{set_plan_preview, set_questions, update_prepa
 use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
 use orch_engine::uxview::EngineFacts;
-use orch_engine::uxview::briefing::generate_goal_done_briefing;
 use orch_engine::uxview::doctor::{DoctorInputs, doctor_report, save_last_report};
 use orch_engine::uxview::peek::PeekStore;
-use orch_store::v4;
+use orch_engine::uxview::peek::harness_event::{Event, EventBody};
 use orch_store::write::kv_set;
 use orch_tui::link::{EngineLink, LinkAccess, LinkError, ProofTarget, Sync};
 use serde_json::Value;
@@ -1065,29 +1065,24 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
     // -------------------------------------------------------------------------
     // 6. Screen 5: Completion Briefing + MarkRead + LandingApply + UndoGoal
     // -------------------------------------------------------------------------
-    let gid_brief = goal_id.clone();
-    let brief_id_holder = Arc::new(Mutex::new(String::new()));
-    let brief_id_out = Arc::clone(&brief_id_holder);
-    eng.on_db(move |conn| {
-        orch_store::write(conn, |tx| {
-            v4::set_goal_phase(tx, &gid_brief, "briefing", NOW + 29.0)
-        })
-        .unwrap();
-        let brief = generate_goal_done_briefing(conn, &gid_brief, 0.25, NOW + 30.0)
-            .unwrap()
-            .expect("goal done briefing");
-        assert_eq!(brief.stats.cards_done, 1);
-        *brief_id_out.lock().unwrap() = brief.briefing_id;
-    });
+    // The last merge made the completion briefing on its own and moved the goal from
+    // `running` to `briefing` (DESIGN.md §25.0).
     poll_until(&mut link, |s| {
-        s.goals
-            .iter()
-            .any(|g| g.goal_id == goal_id && g.phase == GoalPhase::Briefing)
-            && s.unread_briefings > 0
+        s.goals.iter().any(|g| {
+            g.goal_id == goal_id && g.phase == GoalPhase::Briefing && g.briefing_id.is_some()
+        }) && s.unread_briefings > 0
     });
-    let brief_id = brief_id_holder.lock().unwrap().clone();
+    let brief_id = link
+        .snapshot()
+        .unwrap()
+        .goals
+        .iter()
+        .find(|g| g.goal_id == goal_id)
+        .and_then(|g| g.briefing_id.clone())
+        .unwrap();
     let brief = link.briefing(&brief_id).unwrap();
     assert_eq!(brief.goal_id.as_deref(), Some(goal_id.as_str()));
+    assert_eq!(brief.stats.cards_done, 1);
     assert_eq!(
         link.act(&plain_req(
             "e2e-brief-read",
@@ -1237,7 +1232,14 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         .find(|a| a.offering_id == "human")
         .expect("human attempt");
     assert_eq!(human_attempt.offering_id, "human");
-    assert_eq!(human_attempt.outcome.as_deref(), Some("ok"));
+    assert_eq!(human_attempt.role, "chore");
+    assert_eq!(human_attempt.outcome.as_deref(), Some("succeeded"));
+    assert!(
+        orch_store::work::attempt_end_mark(&ro, &human_attempt.id)
+            .unwrap()
+            .is_some(),
+        "human workspace fix must persist EndMark"
+    );
     let human_tree = human_attempt.result_tree.as_deref().unwrap();
     assert_eq!(
         run_git(
@@ -1301,6 +1303,25 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
 #[derive(Default)]
 struct RecordingPool {
     started: Arc<Mutex<Vec<String>>>,
+    printed: Vec<(String, Output)>,
+}
+
+/// What a worker printed: a tool call and its account's use of one limit.
+fn worker_output() -> Output {
+    let body = |v| Event::new("claude", serde_json::from_value::<EventBody>(v).unwrap());
+    Output {
+        at: NOW + 1.0,
+        line: "raw worker line".into(),
+        events: vec![
+            body(serde_json::json!({
+                "event": "tool_use", "name": "Read", "input": {"file_path": "t.txt"},
+            })),
+            body(serde_json::json!({
+                "event": "rate_limit", "status": "allowed", "window": "five_hour",
+                "utilization": 0.4, "resets_at": NOW + 900.0,
+            })),
+        ],
+    }
 }
 
 impl Pool for RecordingPool {
@@ -1315,11 +1336,17 @@ impl Pool for RecordingPool {
             .lock()
             .unwrap()
             .push(claim.work().card.id.clone());
+        self.printed
+            .push((claim.work().attempt_id.to_owned(), worker_output()));
         Ok(())
     }
 
     fn try_join(&mut self) -> Option<Completion> {
         None
+    }
+
+    fn heard(&mut self) -> Vec<(String, Output)> {
+        std::mem::take(&mut self.printed)
     }
 }
 
@@ -1426,6 +1453,7 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     let started = Arc::new(Mutex::new(Vec::new()));
     let pool = RecordingPool {
         started: Arc::clone(&started),
+        printed: Vec::new(),
     };
     let sock = paths.human_socket();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1452,7 +1480,7 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
             let mut resident =
                 Resident::open(&paths_mgr, "R1", &python, pool, &mut measure, &clock).unwrap();
             let board = Board::reading(ctrl_mgr, Some("en_US.UTF-8".to_owned()))
-                .with_lease_ttl(Duration::from_millis(250));
+                .with_lease_ttl(Duration::from_secs(2));
             resident
                 .serve_humans_with_board(allow_all_opts(), board)
                 .unwrap();
@@ -1471,13 +1499,14 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     };
 
     // 1. First foreground screen connects and holds the real screen lease, then stops renewing
-    //    (simulating a hung/frozen foreground TUI) so the 150ms lease TTL genuinely expires.
+    //    (simulating a hung/frozen foreground TUI) so the lease genuinely expires. The TTL is
+    //    longer than a client takes to connect again, as the real 15 s are.
     let mut link1 = connect_screen(&sock, true);
     assert!(link1.client_mut().has_lease());
 
-    // 2. Wait past the 250ms TTL so the foreground lease genuinely expires (`LeaseState::Lost`),
+    // 2. Wait past the TTL so the foreground lease genuinely expires (`LeaseState::Lost`),
     //    then enable `Resident::step` — Resident must auto-pause and block dispatching C00001.
-    thread::sleep(Duration::from_millis(340));
+    thread::sleep(Duration::from_millis(2100));
     step_gate.store(true, Ordering::Release);
     drop(link1);
 
@@ -1544,6 +1573,37 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     }
     let dispatched: BTreeSet<String> = started.lock().unwrap().iter().cloned().collect();
     assert!(dispatched.contains("C00001"));
+
+    // 4. What the worker prints reaches the screen: its activity, the limit it reports and the
+    //    timeline and raw log of its attempt.
+    let shown_deadline = Instant::now() + Duration::from_secs(5);
+    let attempt = loop {
+        let _ = link3.poll().unwrap();
+        let _ = link3.client_mut().renew_lease();
+        if let Some(s) = link3.snapshot()
+            && let Some(card) = s.cards.iter().find(|c| c.card_id == "C00001")
+            && let Some(line) = &card.activity
+            && line.object.as_ref().is_some_and(|o| o.text == "t.txt")
+            && s.limits
+                .iter()
+                .any(|l| l.account == "anthropic:subscription" && l.used_pct == Some(40.0))
+        {
+            assert_eq!(line.tool_calls, 1);
+            break card.attempt_id.clone().unwrap();
+        }
+        assert!(
+            Instant::now() < shown_deadline,
+            "the worker's output is not on the screen; latest={:?}",
+            link3.snapshot()
+        );
+        thread::sleep(Duration::from_millis(15));
+    };
+    let peek = link3.peek("C00001", &attempt, Instant::now()).unwrap();
+    assert_eq!(peek.view().entries.len(), 2);
+    assert_eq!(
+        link3.raw_log(&peek, 0).unwrap().lines[0].text,
+        "raw worker line"
+    );
 
     stop_flag.store(true, Ordering::Relaxed);
     ready_tx.join().unwrap();

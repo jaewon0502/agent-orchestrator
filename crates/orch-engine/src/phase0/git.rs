@@ -214,9 +214,9 @@ pub(super) mod testing {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let (fault, hang) = (dir.join("fault"), dir.join("hang"));
-        std::fs::write(
-            bin.join("git"),
-            format!(
+        install(
+            &bin.join("git"),
+            &format!(
                 "#!/bin/sh\n\
                  printf 'allow=[%s] lazy=[%s] %s\\n' \"${{GIT_ALLOW_PROTOCOL-unset}}\" \
                  \"${{GIT_NO_LAZY_FETCH-unset}}\" \"$*\" >> '{log}'\n\
@@ -233,12 +233,28 @@ pub(super) mod testing {
                 hang = hang.display(),
                 real = real.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut dirs = vec![bin];
         dirs.extend(std::env::split_paths(&path));
         std::env::join_paths(dirs).unwrap()
+    }
+
+    /// Writes an executable script through `sh`, so this process never holds it open for
+    /// writing. On Linux a file open for writing cannot be run (ETXTBSY), and a test thread
+    /// that forks while `fs::write` has it open passes that descriptor to its child until the
+    /// child execs.
+    pub(in crate::phase0) fn install(path: &Path, text: &str) {
+        let status = Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
+                "sh",
+                text,
+            ])
+            .arg(path)
+            .status()
+            .expect("sh ran");
+        assert!(status.success(), "wrote {}", path.display());
     }
 
     /// Runs the test `name` of this binary alone in a child process whose PATH starts with the
@@ -343,23 +359,21 @@ pub(super) mod testing {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::time::Instant;
 
+    use super::testing::install;
     use super::*;
 
     /// A git that answers `version` like a real one and runs `body` for any other command.
     fn fake_git(dir: &Path, body: &str) -> Git {
         let path = dir.join("git");
-        fs::write(
+        install(
             &path,
-            format!(
+            &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\
                  if [ \"$last\" = version ]; then echo 'git version 2.45.0'; exit 0; fi\n{body}\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let opts = GitOptions {
             binary: Some(path),
             ..GitOptions::default()

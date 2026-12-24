@@ -202,6 +202,17 @@ impl Feed {
                 next.banners.push(banner.clone());
             }
         }
+        // The database holds no activity: the last one told stays while the attempt does.
+        for card in next.cards.iter_mut().filter(|c| c.attempt_id.is_some()) {
+            let shown = self
+                .current
+                .cards
+                .iter()
+                .find(|c| c.card_id == card.card_id);
+            card.activity = shown
+                .filter(|c| c.attempt_id == card.attempt_id)
+                .and_then(|c| c.activity.clone());
+        }
         let quota_deadline = next_quota_deadline(conn, facts, &next.limits, now)?;
         let bodies = diff(&self.current, &next);
         let mut seq = self.current.seq;

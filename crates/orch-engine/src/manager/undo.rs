@@ -656,6 +656,30 @@ fn run_undo_junit_check(worktree: &Path, criterion: &DoneCriterion, display: &st
     criteria::evaluate(criterion, Some(&report), &[], Some(out.exit_code)).passed
 }
 
+/// The seed check of a design that is about to be prepared (§25.3 step 4), run the same way as
+/// the checks of a revert. A check of a kind this machine cannot run fails.
+pub(super) fn run_seed_check(worktree: &Path, spec: &VerificationSpec) -> bool {
+    let kind = spec.checks.iter().find_map(|c| match c {
+        Check::SmokeCliCheck(s) if s.check_id == spec.seed_check && !s.command.argv.is_empty() => {
+            Some(UndoCheckKind::SmokeCli {
+                command: s.command.clone(),
+                stdin: s.stdin.clone(),
+                expect_exit: s.expect_exit,
+                stdout_contains: s.stdout_contains.clone(),
+                stdout_json_keys: s.stdout_json_keys.clone(),
+            })
+        }
+        _ => None,
+    });
+    kind.is_some_and(|kind| {
+        let item = UndoCheckItem {
+            is_full_only: false,
+            kind,
+        };
+        run_undo_check_item(worktree, &item).unwrap_or(false)
+    })
+}
+
 fn run_undo_check_item(worktree: &Path, item: &UndoCheckItem) -> Result<bool, UndoError> {
     match &item.kind {
         UndoCheckKind::JUnit { criterion, display } => {
