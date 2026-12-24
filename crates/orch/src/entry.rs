@@ -273,6 +273,8 @@ impl Place {
         let info = inspect(&self.cwd.to_string_lossy(), &self.guard());
         match info.kind {
             FolderKind::Git | FolderKind::Plain | FolderKind::Empty => Ok(info),
+            // Without a usable git every Git folder looks broken.
+            _ if !self.probe().git_ok() => Err(refuse(Msg::OpenNoGit, &[])),
             _ => Err(failed(self, &InstallError::FolderRefused)),
         }
     }

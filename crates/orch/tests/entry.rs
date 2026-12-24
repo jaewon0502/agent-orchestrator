@@ -693,6 +693,22 @@ fn a_subfolder_works_with_the_python_of_its_repository() {
     assert_eq!(orch.ends().0, 0);
 }
 
+/// §23.1: without a git it can use, orch cannot tell what a repository is.
+#[test]
+fn an_old_git_is_named_and_not_the_folder() {
+    let home = Home::new();
+    home.claude();
+    home.repository();
+    script(
+        &home.0.join("bin/git"),
+        "#!/bin/sh\necho 'git version 2.34.1'\n",
+    );
+    let (code, text) = home.types(&[]).ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&ko("open_no_git")), "{text}");
+    assert!(home.untouched());
+}
+
 /// A manager that was killed left a worker in another folder. Only a manager for that folder
 /// settles it, so the person is told which one it is.
 #[test]

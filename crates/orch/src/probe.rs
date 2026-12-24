@@ -334,7 +334,9 @@ impl Probe {
         }
     }
 
-    fn git_ok(&self) -> bool {
+    /// Whether there is a git that orch can use.
+    #[must_use]
+    pub fn git_ok(&self) -> bool {
         self.find("git")
             .and_then(|exe| self.ask(&exe, &["--version"], LIMIT))
             .and_then(|(ok, text)| parse_git_version(text.as_bytes()).filter(|_| ok))
