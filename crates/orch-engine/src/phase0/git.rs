@@ -178,6 +178,8 @@ pub(super) mod testing {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use crate::test_program::install;
+
     thread_local! {
         pub(super) static DEADLINE_CAP: Cell<Option<Duration>> = const { Cell::new(None) };
     }
@@ -237,24 +239,6 @@ pub(super) mod testing {
         let mut dirs = vec![bin];
         dirs.extend(std::env::split_paths(&path));
         std::env::join_paths(dirs).unwrap()
-    }
-
-    /// Writes an executable script through `sh`, so this process never holds it open for
-    /// writing. On Linux a file open for writing cannot be run (ETXTBSY), and a test thread
-    /// that forks while `fs::write` has it open passes that descriptor to its child until the
-    /// child execs.
-    pub(in crate::phase0) fn install(path: &Path, text: &str) {
-        let status = Command::new("sh")
-            .args([
-                "-c",
-                r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
-                "sh",
-                text,
-            ])
-            .arg(path)
-            .status()
-            .expect("sh ran");
-        assert!(status.success(), "wrote {}", path.display());
     }
 
     /// Runs the test `name` of this binary alone in a child process whose PATH starts with the
@@ -361,8 +345,8 @@ mod tests {
     use std::fs;
     use std::time::Instant;
 
-    use super::testing::install;
     use super::*;
+    use crate::test_program::install;
 
     /// A git that answers `version` like a real one and runs `body` for any other command.
     fn fake_git(dir: &Path, body: &str) -> Git {

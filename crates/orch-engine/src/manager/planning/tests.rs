@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -14,6 +13,7 @@ use crate::human::handler::Board;
 use crate::manager::resident::tests::{Nothing, StepClock, Test, apply_policy, registered};
 use crate::manager::resident::{Resident, Step as Tick};
 use crate::phase0::session::StartSessionRequest;
+use crate::test_program::install;
 
 const QUESTIONS: &str = r#"{"questions":[{"topic":"scope","prompt":"Where do notes live?","options":["A file","A database","Memory"]}]}"#;
 const NO_QUESTIONS: &str = r#"{"questions":[]}"#;
@@ -164,8 +164,7 @@ impl Room {
     }
 
     fn python_exits(&self, code: i32) -> Test {
-        fs::write(&self.python, format!("#!/bin/sh\nexit {code}\n"))?;
-        fs::set_permissions(&self.python, fs::Permissions::from_mode(0o755))?;
+        install(&self.python, &format!("#!/bin/sh\nexit {code}\n"));
         Ok(())
     }
 
