@@ -311,6 +311,9 @@ impl Home {
         // It would keep the machine awake; this one only says that it was asked to.
         let awake = format!("#!/bin/sh\necho \"$@\" >> '{at}/awake'\n");
         script(&home.0.join("bin/caffeinate"), &awake);
+        // It notes what it was asked to open and ends at once.
+        let editor = format!("#!/bin/sh\necho \"$1\" > '{at}/ran/edited'\n");
+        script(&home.0.join("bin/editor"), &editor);
         let person = "[user]\n\tname = 김하나\n\temail = hana@example.invalid\n";
         fs::write(home.0.join(".gitconfig"), person).unwrap();
         for name in ["python3", "python"] {
@@ -356,6 +359,7 @@ impl Home {
             .env("HOME", &self.0)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("SHELL", "/bin/sh")
+            .env("EDITOR", "editor")
             .env("TERM", "xterm-256color")
             .env("LANG", "ko_KR.UTF-8")
             .env("ORCH_TEST_IDLE_HOST", "1")
@@ -1156,11 +1160,12 @@ fn a_persons_own_fix_that_fails_says_why_and_is_taken_once_it_passes() {
     let mut orch = home.running();
     home.until("the hold", |s| s["goals"][0]["held"] == 1);
     orch.goes("\r", "action.hold_workspace_done.label");
-    // The page tells the folder.
-    let told = |p: &str| p.contains("/human/C00002");
-    let page = orch.picks("action.hold_open_workspace.label", told);
-    let mut words = page.split_whitespace();
-    let folder = Path::new(words.find(|w| w.ends_with("/human/C00002")).unwrap());
+    // The folder opens in the person's editor, which says here where it is.
+    let back = |p: &str| has(p, "ui.operate.edit.folder_closed");
+    orch.picks("action.hold_open_workspace.label", back);
+    let folder = fs::read_to_string(home.0.join("ran/edited")).unwrap();
+    let folder = Path::new(folder.trim());
+    assert!(folder.ends_with("human/C00002"), "{folder:?}");
     fs::create_dir_all(folder.join("src/notes")).unwrap();
     fs::write(folder.join("src/notes/add.py"), "whole\n").unwrap();
 
