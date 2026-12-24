@@ -1979,7 +1979,7 @@ impl Operate {
     /// no engine, so nothing else is asked for.
     fn readable(&mut self, lines: Option<(usize, usize)>, now: Instant) -> bool {
         // The text can have taken the place of the one that was read.
-        if !self.painted.get() || now.saturating_duration_since(self.shown_since) < SETTLE {
+        if !self.painted.get() || !self.read(now) {
             self.tell(T::Changed);
             return false;
         }
