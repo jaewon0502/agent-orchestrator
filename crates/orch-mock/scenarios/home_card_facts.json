@@ -1,5 +1,5 @@
 {
-  "about": "Cards that do not move, with the facts the engine stores (DESIGN.md §27.3): a card held after three strikes with the reason of its hold, a card that waits for it, a ready card that is tried again at `retry_at`, and a ready card the person's worker limit keeps waiting, which starts after 30 seconds and then has no reason. The diagnosis of the held card names 20 failed tests of its last attempt and counts the three it leaves out (§27.10).",
+  "about": "Cards that do not move, with the facts the engine stores (DESIGN.md §27.3): a card held after three strikes with the reason of its hold, its pinned test card and a card that waits for it, a ready card that is tried again at `retry_at`, and a ready card the person's worker limit of one keeps waiting while another card runs. After 30 seconds that card goes to its checks, the ready one starts in its place and then has no reason. The diagnosis of the held card names 20 failed tests of its last attempt and counts the three it leaves out (§27.10).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -35,6 +35,33 @@
         "actions_pending": 0
       },
       "roles": [
+        {
+          "role": "test",
+          "order": [
+            "offering-d"
+          ],
+          "active": [
+            "offering-d"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "1.0.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-c",
+              "reported": "model-c",
+              "served": [
+                "model-c"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 1
+        },
         {
           "role": "build",
           "order": [
@@ -95,7 +122,13 @@
           "running_attempts": 0
         }
       ],
-      "workers_by_model": [],
+      "workers_by_model": [
+        {
+          "label": "model-c",
+          "vendor": "anthropic",
+          "running": 1
+        }
+      ],
       "verify_share": {
         "target": 0.7,
         "actual": null
@@ -103,7 +136,7 @@
     },
     "counters": {
       "merged_today": 2,
-      "running": 0,
+      "running": 1,
       "judging": 0,
       "merge_queue": 0,
       "held": 1,
@@ -141,9 +174,9 @@
           },
           {
             "milestone": "M2",
-            "total": 2,
+            "total": 4,
             "merged": 0,
-            "running": 0,
+            "running": 1,
             "held": 0
           },
           {
@@ -154,7 +187,7 @@
             "held": 0
           }
         ],
-        "cards_total": 7,
+        "cards_total": 9,
         "cards_merged": 2,
         "started_at": 1765396400.0,
         "updated_at": 1765399940.0,
@@ -255,7 +288,12 @@
         "model": null,
         "place": null,
         "elapsed_s": null,
-        "hold": null
+        "hold": null,
+        "stall": {
+          "class": "order",
+          "reason": "awaits_build",
+          "blocked_by": "C00014"
+        }
       },
       {
         "card_id": "C00014",
@@ -390,6 +428,98 @@
         }
       },
       {
+        "card_id": "C00018",
+        "goal_id": "G1",
+        "lineage_id": "L18",
+        "lineage_name": {
+          "text": "메모 검색 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "메모 검색 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M2",
+        "state": "running",
+        "activity": {
+          "at": 1765399997.0,
+          "verb": "editing",
+          "object": {
+            "text": "tests/test_search.py",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 5
+        },
+        "attempt_id": "A00034",
+        "attempt_mode": "normal",
+        "arena_peer": null,
+        "one_way": [],
+        "route": "offering-d",
+        "model": {
+          "harness": "claude",
+          "cli_version": "1.0.0",
+          "vendor": "anthropic",
+          "alias": null,
+          "requested": "model-c",
+          "reported": "model-c",
+          "served": [
+            "model-c"
+          ],
+          "confidence": "cli_reported",
+          "effort": null,
+          "mismatch": false
+        },
+        "place": "local",
+        "elapsed_s": 40,
+        "hold": null
+      },
+      {
+        "card_id": "C00019",
+        "goal_id": "G1",
+        "lineage_id": "L19",
+        "lineage_name": {
+          "text": "메모 검색",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "메모 검색",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "feature",
+        "milestone": "M2",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null,
+        "stall": {
+          "class": "order",
+          "reason": "dependency",
+          "blocked_by": "C00018"
+        }
+      },
+      {
         "card_id": "C00017",
         "goal_id": "G1",
         "lineage_id": "L17",
@@ -488,6 +618,63 @@
       "event": {
         "kind": "card_upsert",
         "card": {
+          "card_id": "C00018",
+          "goal_id": "G1",
+          "lineage_id": "L18",
+          "lineage_name": {
+            "text": "메모 검색 수락 테스트",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "메모 검색 수락 테스트",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "test",
+          "playbook": "feature",
+          "milestone": "M2",
+          "state": "checking",
+          "activity": {
+            "at": 1765400030.0,
+            "verb": "checking",
+            "object": null,
+            "stage": null,
+            "idle_s": 0,
+            "tool_calls": 0
+          },
+          "attempt_id": "A00034",
+          "attempt_mode": "normal",
+          "arena_peer": null,
+          "one_way": [],
+          "route": "offering-d",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-c",
+            "reported": "model-c",
+            "served": [
+              "model-c"
+            ],
+            "confidence": "cli_reported",
+            "effort": null,
+            "mismatch": false
+          },
+          "place": "local",
+          "elapsed_s": 70,
+          "hold": null
+        }
+      }
+    },
+    {
+      "after_s": 30,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
           "card_id": "C00017",
           "goal_id": "G1",
           "lineage_id": "L17",
@@ -515,11 +702,11 @@
             "idle_s": 0,
             "tool_calls": 1
           },
-          "attempt_id": "A00034",
+          "attempt_id": "A00035",
           "attempt_mode": "normal",
           "arena_peer": null,
           "one_way": [],
-          "route": "offering-c",
+          "route": "offering-d",
           "model": {
             "harness": "claude",
             "cli_version": "1.0.0",
@@ -573,7 +760,7 @@
             },
             {
               "milestone": "M2",
-              "total": 2,
+              "total": 4,
               "merged": 0,
               "running": 0,
               "held": 0
@@ -586,27 +773,13 @@
               "held": 0
             }
           ],
-          "cards_total": 7,
+          "cards_total": 9,
           "cards_merged": 2,
           "started_at": 1765396400.0,
           "updated_at": 1765400030.0,
           "interrupted": false,
           "preview_ready": false,
           "briefing_id": null
-        }
-      }
-    },
-    {
-      "after_s": 30,
-      "event": {
-        "kind": "counters",
-        "counters": {
-          "merged_today": 2,
-          "running": 1,
-          "judging": 0,
-          "merge_queue": 0,
-          "held": 1,
-          "waiting_human": 1
         }
       }
     }
@@ -1127,7 +1300,7 @@
           "params": []
         }
       ],
-      "blocked_dependents": 3,
+      "blocked_dependents": 1,
       "recommended_route": {
         "offering_id": "offering-b",
         "vendor": "google",

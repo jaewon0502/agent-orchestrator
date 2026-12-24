@@ -615,7 +615,38 @@ fn a_card_that_does_not_move_says_why_with_the_engines_own_facts() {
             c.state
         );
     }
-    assert!(stalled >= 4 && reasons >= 1, "{stalled} {reasons}");
+    let (mut limited, mut later) = (0, 0);
+    for name in scenario_names().unwrap() {
+        let states = states_of(&name);
+        for st in &states {
+            // The lowest worker limit is 1, so a card waits for it only while a worker runs.
+            let waits = |c: &&CardRow| {
+                c.stall
+                    .as_ref()
+                    .is_some_and(|s| s.reason == StallCode::WorkerLimit)
+            };
+            if let Some(c) = st.cards.iter().find(waits) {
+                limited += 1;
+                assert!(
+                    st.counters.running >= 1,
+                    "{name} seq {}: {} waits for the worker limit and nothing runs",
+                    st.seq,
+                    c.card_id
+                );
+            }
+        }
+        // A time already past keeps no card back, so the engine does not send it.
+        for (c, at) in states[0]
+            .cards
+            .iter()
+            .filter_map(|c| c.retry_at.map(|t| (c, t)))
+        {
+            later += 1;
+            assert!(at > states[0].at, "{name} {}: {at} is past", c.card_id);
+        }
+    }
+    assert!(limited >= 1 && later >= 1, "{limited} {later}");
+    assert!(stalled >= 6 && reasons >= 1, "{stalled} {reasons}");
 }
 
 #[test]
@@ -637,12 +668,39 @@ fn home_card_facts_shows_the_facts_and_drops_the_reason_when_the_card_moves() {
     assert_eq!(
         why(&mock),
         [
+            // A pinned test card merges with its build, which is held.
+            line("C00013 order:awaits_build", Some("C00014")),
             line("C00014 implementation:held_strikes", None),
             line("C00015 order:dependency", Some("C00014")),
             line("C00016 environment:retry_at", None),
+            line("C00019 order:dependency", Some("C00018")),
             line("C00017 person:worker_limit", None),
         ]
     );
+    // The person allows one worker, and one runs.
+    let running = |m: &MockEngine| -> Vec<String> {
+        let on = |c: &&CardRow| c.state == CardState::Running;
+        let ids: Vec<String> = m
+            .state()
+            .cards
+            .iter()
+            .filter(on)
+            .map(|c| c.card_id.clone())
+            .collect();
+        let o = &m.state().orchestration;
+        let n = ids.len() as i64;
+        assert_eq!(
+            (
+                m.state().counters.running,
+                o.workers_by_model.iter().map(|w| w.running).sum::<i64>(),
+                o.roles.iter().map(|r| r.running_attempts).sum::<i64>(),
+            ),
+            (n, n, n),
+            "the counts follow the cards"
+        );
+        ids
+    };
+    assert_eq!(running(&mock), ["C00018"]);
     let retry = |m: &MockEngine| m.state().cards.iter().find_map(|c| c.retry_at);
     assert_eq!(retry(&mock).map(|t| t - mock.now()), Some(90.0));
     let d: FailureDiagnosis = serde_json::from_value(
@@ -655,6 +713,13 @@ fn home_card_facts_shows_the_facts_and_drops_the_reason_when_the_card_moves() {
         (last.failed_tests.len(), last.failed_tests_left_out),
         (AttemptBrief::FAILED_TESTS_MAX, Some(3))
     );
+    let waiting = why(&mock);
+    let on_it = line("C00015 order:dependency", Some("C00014"));
+    assert_eq!(
+        d.blocked_dependents,
+        waiting.iter().filter(|w| **w == on_it).count() as i64,
+        "only the waiting card depends on it: a ready card waits for no other"
+    );
     mock.play_to_end().unwrap();
     let started = mock
         .state()
@@ -665,9 +730,10 @@ fn home_card_facts_shows_the_facts_and_drops_the_reason_when_the_card_moves() {
     assert_eq!(
         (started.state, &started.stall),
         (CardState::Running, &None),
-        "the place it waited for is free"
+        "the worker before it is done"
     );
-    assert_eq!(why(&mock).len(), 3);
+    assert_eq!(running(&mock), ["C00017"], "still one worker");
+    assert_eq!(why(&mock).len(), 5);
 }
 
 #[test]
