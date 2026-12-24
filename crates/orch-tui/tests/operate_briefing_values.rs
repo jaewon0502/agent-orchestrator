@@ -255,3 +255,52 @@ fn a_preview_that_went_away_leaves_no_command_to_copy() {
     assert!(copied.lock().unwrap().is_empty());
     assert!(r.none_sent());
 }
+
+/// The engine joins the arguments of a proof's command as `shlex.join` does. One with a line
+/// break or a terminal control in it would be copied otherwise than it reads.
+#[test]
+fn the_command_of_a_proof_is_copied_exactly_or_not_offered() {
+    let quoted = r#"python -c 'print(1); print('"'"'added'"'"')'"#;
+    let long = format!("python -m notes add '{}  end'", "오늘 할 일 ".repeat(30));
+    let broken = "python -c 'import sys\nprint(1)'";
+    let hidden = "python -m notes '\u{1b}[8msecret\u{202e}'";
+    let all = [quoted, &long, broken, hidden, "python -m notes"];
+    let mut r = briefed(|b| {
+        b["outputs"] = json!([]);
+        b["actions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|a| a["copy"].is_null());
+        let proofs = b["proof"]["artifacts"].as_array_mut().unwrap();
+        let one = proofs[0].clone();
+        *proofs = (1..)
+            .zip(all)
+            .map(|(n, display)| {
+                let mut proof = one.clone();
+                proof["artifact_id"] = json!(format!("pa-{n}"));
+                proof["command"] = json!({"argv": ["x"], "cwd": ".", "env": [],
+                    "timeout_s": 60, "display": display});
+                proof
+            })
+            .collect();
+    });
+    let copied = keep_copies(&mut r);
+    r.key('5');
+    r.until_shown(ko(T::PickCopy));
+    r.settle();
+    let shown = r.draw();
+    let offered = [quoted, &long, "python -m notes"];
+    for (n, text) in (1..).zip(offered) {
+        assert!(
+            joined(&shown).contains(&joined(&format!("{n} {text}"))),
+            "{shown}"
+        );
+    }
+    assert!(!shown.contains("import sys") && !shown.contains("secret"));
+    for key in ['1', '2', '3', '4'] {
+        r.key(key);
+        r.settle();
+    }
+    assert_eq!(*copied.lock().unwrap(), offered);
+    assert!(r.none_sent());
+}

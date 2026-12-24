@@ -15,10 +15,10 @@ use crate::{
     },
 };
 use orch_contract::{
-    ActionKind, ActionResult, ActionSpec, Briefing, CardState, DiffFile, DiffView, DisplayText,
-    GoalPhase as Phase, LandingStateKind, LandingTarget, Locale, MessageKey, MessageRef,
-    MetricValue, OutputBlock, PlainMessageRef, ProofArtifact, ProofKind, TargetRef, TodoItem,
-    TodoKind, ids::Kind,
+    ActionKind, ActionResult, ActionSpec, Banner, Briefing, CardRow, CardState, DiffFile, DiffView,
+    DisplayText, GoalPhase as Phase, HoldKind, LandingStateKind, LandingTarget, Locale, MessageKey,
+    MessageRef, MetricValue, OutputBlock, PlainMessageRef, ProofArtifact, ProofKind, TargetRef,
+    TodoItem, TodoKind, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -54,6 +54,8 @@ pub(super) static PAGE: Module = Module {
 const LANDING: &str = "landing";
 const UNDO: &str = "undo";
 const COPY: &str = "copy";
+/// The kind of the banner that says why an undo was refused.
+const REFUSED_UNDO: &str = "undo";
 const PROOF: &str = "proof:";
 const DIFF: &str = "diff";
 const DIFF_FILE: &str = "diff:";
@@ -129,12 +131,37 @@ fn landing_row<'a>(v: &View<'a>) -> Option<&'a TodoItem> {
     row(v, TodoKind::LandingPending, &goal)
 }
 
+fn goal_banner<'a>(v: &View<'a>) -> Option<&'a Banner> {
+    let id = format!("landing:{}", v.goal.goal_id);
+    v.snapshot.banners.iter().find(|b| b.banner_id == id)
+}
+
 /// The engine's word on the last landing. It is newer than the briefing and says why a branch
 /// was used instead of the default one.
 fn landing_banner<'a>(v: &View<'a>) -> Option<&'a MessageRef> {
-    let id = format!("landing:{}", v.goal.goal_id);
-    let mut banners = v.snapshot.banners.iter();
-    banners.find(|b| b.banner_id == id).map(|b| &b.message)
+    goal_banner(v)
+        .filter(|b| b.kind != REFUSED_UNDO)
+        .map(|b| &b.message)
+}
+
+/// Why an accepted undo was not carried out after all (§11.2). The engine puts it in the place
+/// of the landing's banner, so it says nothing about the landing.
+fn undo_refusal<'a>(v: &View<'a>) -> Option<&'a MessageRef> {
+    goal_banner(v)
+        .filter(|b| b.kind == REFUSED_UNDO)
+        .map(|b| &b.message)
+}
+
+/// The cards whose merge a person undid. The briefing was written before that.
+fn undone<'a>(v: &View<'a>) -> Vec<&'a str> {
+    let held = |c: &&CardRow| {
+        let kind = c.hold.as_ref().map(|h| h.hold_kind);
+        c.goal_id == v.goal.goal_id
+            && c.state == CardState::Held
+            && kind == Some(HoldKind::HumanUndo)
+    };
+    let cards = v.snapshot.cards.iter().filter(held);
+    cards.map(|c| c.card_id.as_str()).collect()
 }
 
 fn content(v: &View) -> Value {
@@ -152,7 +179,8 @@ fn content(v: &View) -> Value {
         "merged": merged,
         "landing": landing_row(v),
         "unread": unread(v),
-        "banner": landing_banner(v),
+        "banner": goal_banner(v),
+        "undone": undone(v),
         "found": v.json(),
         "failed": v.failed,
         "follow_up": follow_up(v),
@@ -450,6 +478,8 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
         }
         Open::Undo => {
             heading(l, T::PickUndo, out);
+            refused_undo_line(v, out);
+            undone_line(v, out);
             let all = undos(v, &b);
             for (n, action) in all.iter().enumerate() {
                 let (name, what) = if *action == ActionKind::UndoLastMerge {
@@ -546,6 +576,31 @@ fn changes(l: Locale, d: &DiffView, row: usize, single: bool, out: &mut Lines) -
     focus.filter(|_| !single)
 }
 
+/// The checks of an undo can end minutes after the engine took it, so its page says what came of
+/// it: the reason of a refusal, or the cards it put on hold.
+fn refused_undo_line(v: &View, out: &mut Lines) {
+    if let Some(why) = undo_refusal(v) {
+        let l = v.locale;
+        let text = format!("  {} · {}", T::Rejected.text(l), notice(l, why));
+        out.push(Line::from(span(text, RED)));
+    }
+}
+
+fn undone_line(v: &View, out: &mut Lines) {
+    let cards = undone(v);
+    if !cards.is_empty() {
+        let cards = list(cards.into_iter().map(str::to_owned), "");
+        let text = format!("  {} · {cards}", T::HeldUndo.text(v.locale));
+        out.push(Line::from(span(text, GOLD)));
+    }
+}
+
+/// The briefing is written before the landing, and nothing writes it again after it.
+fn landed_since(v: &View, b: &Briefing) -> bool {
+    let state = b.landing.as_ref().map(|landing| landing.state);
+    v.goal.phase == Phase::Landed && state != Some(LandingStateKind::Landed)
+}
+
 fn none_left(l: Locale, empty: bool, out: &mut Lines) {
     if empty {
         out.push(Line::from(span(T::NotNow.text(l), GOLD)));
@@ -597,7 +652,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
             }
         }
     }
-    results(l, b, out);
+    results(v, b, out);
     heading(l, T::TrustedBase, out);
     if let Some(base) = &b.trusted_base {
         let tests = format!(
@@ -647,10 +702,11 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         }
     }
     heading(l, T::MyRepo, out);
+    refused_undo_line(v, out);
     // The engine's banner is newer than the briefing and says why a branch was used instead.
     if let Some(banner) = landing_banner(v) {
         out.push(Line::from(span(format!("  {}", notice(l, banner)), WHITE)));
-    } else if let Some(landing) = &b.landing {
+    } else if let Some(landing) = b.landing.as_ref().filter(|_| !landed_since(v, b)) {
         let state = match landing.state {
             LandingStateKind::NotLanded => T::NotLanded,
             LandingStateKind::Landing => T::LandingNow,
@@ -671,10 +727,12 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
             WHITE,
         )));
     } else {
-        out.push(Line::from(span(
-            format!("  {}", T::NotLanded.text(l)),
-            WHITE,
-        )));
+        let state = if landed_since(v, b) {
+            T::Landed
+        } else {
+            T::NotLanded
+        };
+        out.push(Line::from(span(format!("  {}", state.text(l)), WHITE)));
     }
     // Shown for the person to type. The screen runs nothing (§25.6).
     for command in b.actions.iter().filter_map(|a| a.copy.as_ref()) {
@@ -792,7 +850,8 @@ fn percent(share: f64) -> String {
     format!("{:.0}%", share * 100.0)
 }
 
-fn results(l: Locale, b: &Briefing, out: &mut Lines) {
+fn results(v: &View, b: &Briefing, out: &mut Lines) {
+    let l = v.locale;
     heading(l, T::Results, out);
     let s = &b.stats;
     let minutes = match s.duration_s / 60 {
@@ -814,6 +873,7 @@ fn results(l: Locale, b: &Briefing, out: &mut Lines) {
         ),
         TEXT,
     )));
+    undone_line(v, out);
     let none = T::NotGiven.text(l);
     let models = s.models.iter().map(|m| {
         // Asked for, but no CLI said that this model answered (§4.6).
