@@ -83,9 +83,11 @@ except Exception:
 "#;
 /// The `sitecustomize` of a check. An editable install (`uv sync`, `pip install -e`) sends
 /// imports to the person's folder: here they go to the same place in the copy, for the test
-/// process and for each Python that it starts, and the environment stays as it is. A path
-/// keeps its rank, so nothing in the copy comes before the standard library. A finder it does
-/// not know can still load the person's code; the file `outside` then says so.
+/// process and for each Python that it starts with this `PYTHONPATH`, and the environment
+/// stays as it is. A path keeps its rank, so nothing in the copy comes before the standard
+/// library. A module that git ignores (a version file, a built extension) is in no tree, so
+/// one that the copy lacks is taken from the person's folder. A finder it does not know can
+/// still load the person's code; the file `outside` then says so.
 const FROM_COPY: &str = r#"import atexit, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -109,16 +111,45 @@ def moved(path):
     return path
 
 
+def ignored(files):
+    import subprocess
+
+    files = {os.fsencode(os.path.realpath(at)) for at in files}
+    ask = ["git", "-C", SOURCE, "check-ignore", "-z", "--stdin"]
+    try:
+        run = subprocess.run(
+            ask, input=b"\0".join(files), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+    except OSError:
+        return False
+    return files <= set(run.stdout.split(b"\0"))
+
+
+class Ignored:
+    @staticmethod
+    def find_spec(name, path=None, target=None):
+        from importlib.machinery import PathFinder
+
+        places = []
+        for at in sys.path if path is None else path:
+            here = os.path.relpath(os.path.realpath(at), COPY)
+            if here.split(os.sep)[0] != os.pardir:
+                places.append(os.path.join(SOURCE, here))
+        spec = PathFinder.find_spec(name, places) if places else None
+        if spec and spec.has_location and ignored([spec.origin]):
+            return spec
+
+
 @atexit.register
 def look():
-    for module in list(sys.modules.values()):
-        at = getattr(module, "__dict__", {}).get("__file__")
-        if isinstance(at, str) and moved(at) != at:
-            open(os.path.join(HERE, "outside"), "w").close()
-            break
+    files = [getattr(m, "__dict__", {}).get("__file__") for m in list(sys.modules.values())]
+    files = [at for at in files if isinstance(at, str) and moved(at) != at]
+    if files and not ignored(files):
+        open(os.path.join(HERE, "outside"), "w").close()
 
 
 sys.path[:] = map(moved, sys.path)
+sys.meta_path.append(Ignored)
 tables = []
 for name, module in list(sys.modules.items()):
     if name.startswith("__editable__"):  # setuptools
@@ -1458,6 +1489,12 @@ def test_slow():
             &Default::default(),
         )
         .unwrap();
+        let source = root.path().join("source");
+        git.run(
+            &["init", "-q", source.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
         let git = Canonical::new(git, &bare);
         let write = |folder: &str, value: u32| {
             let folder = root.path().join(folder);
@@ -1482,11 +1519,10 @@ def test_value():
             .unwrap();
             folder
         };
-        let tree = git
-            .collect_tree(&write("work", 2), &CollectOpts::default())
-            .unwrap();
+        let work = write("work", 2);
+        let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
         // The person's own files, with the same tests.
-        let source = write("source", 1);
+        write("source", 1);
         let src = source.join("src");
         let check = DoneCriterion {
             runner: PYTEST.into(),
@@ -1497,16 +1533,16 @@ def test_value():
                 skipped: 0,
             },
         };
-        let run = || {
+        let run = |tree: &str| {
             let local = Local::new(&venv.python)
                 .unwrap()
                 .with_source(Some(source.clone()));
-            local.run(&git, &tree, &check, false)
+            local.run(&git, tree, &check, false)
         };
         let pth = venv.site.join("project.pth");
         // A path, as uv and hatchling write it, and then a finder, as setuptools does.
         fs::write(&pth, format!("{}\n", src.display())).unwrap();
-        assert_eq!(run().ok().unwrap().report.passed(), 1);
+        assert_eq!(run(&tree).ok().unwrap().report.passed(), 1);
         let finder = |table: &str| {
             format!(
                 "import sys\nfrom importlib.util import spec_from_file_location as spec\n\
@@ -1521,10 +1557,25 @@ def test_value():
         fs::write(&pth, "import __editable___project_finder\n").unwrap();
         let module = venv.site.join("__editable___project_finder.py");
         fs::write(&module, finder("MAPPING")).unwrap();
-        assert_eq!(run().ok().unwrap().report.passed(), 1);
+        assert_eq!(run(&tree).ok().unwrap().report.passed(), 1);
         // One that cannot be sent to the copy proves nothing about the checked tree.
         fs::write(&module, finder("OTHER")).unwrap();
-        assert_eq!(run().err(), Some(Problem::Infra));
+        assert_eq!(run(&tree).err(), Some(Problem::Infra));
+
+        // What a build wrote is in no tree. The person's is taken only if git ignores it: a
+        // file that the checked tree should hold has to be missed.
+        fs::write(&pth, format!("{}\n", src.display())).unwrap();
+        fs::write(
+            work.join("src/pkg/__init__.py"),
+            "from ._version import VALUE\n",
+        )
+        .unwrap();
+        fs::write(src.join("pkg/_version.py"), "VALUE = 2\n").unwrap();
+        let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
+        let passes = || run(&tree).is_ok_and(|run| run.report.passed() == 1);
+        assert!(!passes());
+        fs::write(source.join(".gitignore"), "_version.py\n").unwrap();
+        assert!(passes());
     }
 
     #[test]
