@@ -568,7 +568,7 @@ pub(super) fn runner(
         .map_err(|_| Error::Invalid("local pytest preflight failed"))
 }
 
-pub(super) fn full_test(
+pub(crate) fn full_test(
     conn: &orch_store::Connection,
     repo: &str,
 ) -> Result<Option<crate::criteria::DoneCriterion>> {

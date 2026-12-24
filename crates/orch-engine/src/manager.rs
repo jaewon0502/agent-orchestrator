@@ -64,7 +64,7 @@ pub(crate) mod tokens;
 pub mod turn;
 pub mod undo;
 pub mod watch;
-mod worker_failure;
+pub(crate) mod worker_failure;
 pub mod worker_status;
 
 /// The key and the kind of the notice that a background job of unattended mode is gone.

@@ -379,6 +379,7 @@ impl Adapter for Fake<'_> {
                 output: 20,
                 cache_read: 5,
                 cache_write: 0,
+                usd_micros: None,
             }
         } else {
             Usage::default()

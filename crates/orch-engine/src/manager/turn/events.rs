@@ -369,8 +369,10 @@ pub(super) fn contains_registered_secret(text: &str, live: &crate::redact::Redac
 }
 
 /// The counts of a result, with the served model that answers for `model`.
-fn usage(served: &[String], counts: Option<orch_harness::Usage>, model: &str) -> Usage {
-    let u = counts.unwrap_or_default();
+fn usage(result: &ResultEvent, model: &str) -> Usage {
+    let u = result.usage.unwrap_or_default();
+    let served = &result.served_models;
+    let cost = result.cost_usd.filter(|usd| (0.0..1e9).contains(usd));
     Usage {
         served_model: served
             .iter()
@@ -382,6 +384,8 @@ fn usage(served: &[String], counts: Option<orch_harness::Usage>, model: &str) ->
         output: u.output_tokens,
         cache_read: u.cache_read_tokens,
         cache_write: u.cache_write_tokens,
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        usd_micros: cost.map(|usd| (usd * 1e6).round() as u64),
     }
 }
 
@@ -469,7 +473,7 @@ impl Stream {
     pub fn spent(&self, model: &str) -> Option<Usage> {
         let result = self.result.as_ref()?;
         result.usage?;
-        Some(usage(&result.served_models, result.usage, model)).filter(|u| u.ledger().is_some())
+        Some(usage(result, model)).filter(|u| u.ledger().is_some())
     }
 
     /// Whether the CLI gave its answer and does nothing for this turn any more. What ends the
@@ -806,6 +810,7 @@ impl Stream {
             if ok {
                 // No free-form fallback. A report must be the final structured
                 // answer, not an intermediate tool message or model prose.
+                let usage = usage(&result, model);
                 let report = result.structured.ok_or(Failure::Task)?;
                 if launch.role == Some(Role::R1) && parse_worker_status(&report).is_none() {
                     return Err(Failure::Task);
@@ -814,7 +819,6 @@ impl Stream {
                     Value::String(s) => s,
                     obj => obj.to_string(),
                 };
-                let usage = usage(&result.served_models, result.usage, model);
                 if usage.ledger().is_none() {
                     return Err(Failure::Infra(Drift));
                 }

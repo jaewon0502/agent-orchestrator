@@ -940,10 +940,11 @@ fn spent(
     now: f64,
 ) -> Result<()> {
     if let Some(usage) = usage.and_then(Usage::ledger) {
+        let paid = orch_store::routes::spends_credits(conn, &offering.id, now)?;
         let row = work::LedgerRow {
             attempt_id: None,
             offering_id: &offering.id,
-            usage,
+            usage: super::end_mark::priced(usage, paid),
             duration_s: Some(elapsed),
         };
         orch_store::write(conn, |tx| {

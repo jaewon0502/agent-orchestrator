@@ -203,10 +203,10 @@ fn m1_preview_row(goal_id: &str, preview: &Preview) -> TodoItem {
 pub(super) struct Phase0Row {
     kind: TodoKind,
     goal_id: String,
-    created_at: f64,
+    pub created_at: f64,
     actions: Vec<ActionSpec>,
     /// The next step of the engine waits for an account (§25.1).
-    no_route: bool,
+    pub no_route: bool,
 }
 
 fn open_screen(query: &str, label: MessageKey) -> ActionSpec {
@@ -587,7 +587,11 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         let item = skills_confirm_row(skills);
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
-    for item in news {
+    let told = inputs.trouble.iter().cloned();
+    for item in news
+        .into_iter()
+        .chain(told.filter(|i| i.urgency == Urgency::Fyi))
+    {
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
     let mut fyi: Vec<TodoItem> = fyi_rows.into_values().collect();
@@ -896,12 +900,21 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
         _ => return None,
     };
     let level = serde_json::from_value(serde_json::Value::String(n.level.clone())).ok()?;
+    let title = match (kind, n.target_id.as_deref()) {
+        (TodoKind::CliRefused, Some(cli)) => {
+            trouble::about_cli(MessageKey::TodoCliRefusedCliTitle, cli)
+        }
+        (TodoKind::CliStopped, Some(cli)) => {
+            trouble::about_cli(MessageKey::TodoCliStoppedCliTitle, cli)
+        }
+        _ => message(key, &[], Vec::new()),
+    };
     let mut item = row(
         n.key.clone(),
         kind,
         level,
         None,
-        message(key, &[], Vec::new()),
+        title,
         n.created_at,
         actions,
     );
@@ -921,9 +934,14 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
 
 fn list_files(files: &[&str]) -> ActionSpec {
     let argv = ["ls", "-ld"].iter().chain(files);
+    copy_command(argv.map(|&arg| arg.to_owned()).collect(), ".")
+}
+
+/// `Enter` copies the command that shows the person what the row is about.
+fn copy_command(argv: Vec<String>, cwd: &str) -> ActionSpec {
     let mut run = CommandSpec {
-        argv: argv.map(|&arg| arg.to_owned()).collect(),
-        cwd: ".".to_owned(),
+        argv,
+        cwd: cwd.to_owned(),
         env: Vec::new(),
         timeout_s: 10,
         display: String::new(),

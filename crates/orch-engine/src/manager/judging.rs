@@ -550,13 +550,14 @@ impl Engine<'_> {
         // Its role tells it from the worker's own, so without that column it names none.
         if let Some(usage) = spend.as_ref().and_then(super::cli::Usage::ledger) {
             let tagged = orch_store::user_version(self.conn)? >= 4;
+            let now = self.now();
+            let paid = orch_store::routes::spends_credits(self.conn, &o.id, now)?;
             let row = work::LedgerRow {
                 attempt_id: tagged.then_some(a.id.as_str()),
                 offering_id: &o.id,
-                usage,
+                usage: super::end_mark::priced(usage, paid),
                 duration_s: Some(took),
             };
-            let now = self.now();
             write(self.conn, |tx| {
                 let ledger_id = work::ledger_append(tx, &row, now)?;
                 if tagged {

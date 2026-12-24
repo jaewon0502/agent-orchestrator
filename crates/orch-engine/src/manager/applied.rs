@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use orch_store::routes::Unavailable;
 use orch_store::{Connection, StoreError};
 
-use super::engine::{Error, Result};
+use super::engine::{Error, Result, stopped};
 use super::live;
 use crate::admission::{GIB, Mode};
 use crate::events;
@@ -246,6 +246,70 @@ pub(crate) fn unavailable(
         off.credits.clear();
     }
     Ok(off)
+}
+
+/// `None` while an applied route that is on has some of its limit left for new work. Else when
+/// the first of them has again, if that is known.
+pub(crate) fn limits_reached(
+    conn: &Connection,
+    now: f64,
+) -> std::result::Result<Option<Option<f64>>, StoreError> {
+    let Ok(config) = routes(conn, "build") else {
+        return Ok(None);
+    };
+    let stops = orch_store::read::active_stops(conn)?;
+    let on = |o: &Offering, off: &Unavailable| {
+        !off.disabled.contains(&o.id)
+            && !stopped(&stops, "offering", &o.id)
+            && !stopped(&stops, "vendor", &o.model_vendor)
+    };
+    let left = |at: f64| -> std::result::Result<Vec<Offering>, StoreError> {
+        let off = unavailable(conn, at)?;
+        let mut routes = config.all.clone();
+        routes.retain(|o| {
+            on(o, &off)
+                && (off.credits.contains(&o.limit_owner) || !off.used_up(&o.limit_owner, &o.model))
+        });
+        keep_shares(conn, &mut routes, &config.quota, &off, at)?;
+        Ok(routes)
+    };
+    let off = unavailable(conn, now)?;
+    if !config.all.iter().any(|o| on(o, &off)) || !left(now)?.is_empty() {
+        return Ok(None);
+    }
+    let mut resets = "SELECT exhausted_until AS at FROM limit_state WHERE at > ?1".to_owned();
+    if orch_store::user_version(conn)? >= 4 {
+        resets += " UNION SELECT resets_at AS at FROM quota_observations WHERE at > ?1";
+    }
+    let mut resets = conn.prepare(&format!("{resets} ORDER BY at"))?;
+    let resets = resets.query_map([now], |r| r.get(0))?;
+    for at in resets.collect::<std::result::Result<Vec<f64>, _>>()? {
+        if !left(at)?.is_empty() {
+            return Ok(Some(Some(at)));
+        }
+    }
+    Ok(Some(None))
+}
+
+/// The CLIs of the applied routes that go on with bought credits past their plan (§12), and
+/// since when.
+pub(crate) fn on_credits(
+    conn: &Connection,
+    now: f64,
+) -> std::result::Result<Vec<(String, f64)>, StoreError> {
+    let off = unavailable(conn, now)?;
+    let mut found = Vec::new();
+    if off.credits.is_empty() {
+        return Ok(found);
+    }
+    for o in active_offerings(conn).unwrap_or_default().into_values() {
+        if off.on_credits(&o.limit_owner, &o.model)
+            && let Some(since) = orch_store::routes::credits_since(conn, &o.limit_owner)?
+        {
+            found.push((o.harness, since));
+        }
+    }
+    Ok(found)
 }
 
 /// Leave the workers whose account may take new work, by what was last seen of its limits

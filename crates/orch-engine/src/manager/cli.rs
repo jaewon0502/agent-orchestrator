@@ -86,6 +86,8 @@ pub struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// What the CLI says the turn costs at the prices of the API, in millionths of a dollar.
+    pub usd_micros: Option<u64>,
 }
 
 impl Usage {
@@ -104,7 +106,8 @@ impl Usage {
             tokens_out: self.output.try_into().ok()?,
             cache_read_tokens: self.cache_read.try_into().ok()?,
             cache_write_tokens: self.cache_write.try_into().ok()?,
-            usd_est: None,
+            #[allow(clippy::cast_precision_loss)]
+            usd_est: self.usd_micros.map(|n| n as f64 / 1e6),
         })
     }
 }

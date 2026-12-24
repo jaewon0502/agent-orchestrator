@@ -58,6 +58,13 @@ pub(super) fn measured<'a>(used: Option<&Usage<'a>>) -> Option<Usage<'a>> {
     used.filter(|u| **u != Usage::default()).cloned()
 }
 
+/// What a run used, with its cost only when bought credits `paid` for it: the plan's own use is
+/// counted in tokens (§12).
+pub(super) fn priced(mut used: Usage<'_>, paid: bool) -> Usage<'_> {
+    used.usd_est = used.usd_est.filter(|_| paid);
+    used
+}
+
 /// §12: one ledger row per run, however it ended, with the card's kind as its role.
 pub(super) fn charge(
     tx: &Transaction<'_>,
@@ -160,6 +167,12 @@ impl EndMark {
             Source::PolicyBlock(vendor, routes, used) => (used, Some((vendor, routes))),
             Source::Restart(started) => (started.then(Usage::default), None),
         };
+        let attempt = read::get_attempt(tx, id)?;
+        let paid = match &attempt {
+            Some(a) => orch_store::routes::spends_credits(tx, &a.offering_id, now)?,
+            None => false,
+        };
+        let used = used.map(|u| priced(u, paid));
         if !work::finish_attempt(
             tx,
             id,
@@ -177,15 +190,12 @@ impl EndMark {
         if seen {
             super::worker_failure::note_route(tx, &c.id, id, self, now)?;
         }
-        if let Some(a) = read::get_attempt(tx, id)? {
-            // The ledger has no column for paid use yet (§12), so the end's event keeps it.
-            if orch_store::routes::spends_credits(tx, &a.offering_id, now)? {
-                payload["paid"] = true.into();
-            }
-            if let Some(usage) = &used {
-                let duration = seen.then(|| (now - a.started_at).max(0.0));
-                charge(tx, &a, usage.clone(), duration, now)?;
-            }
+        if paid {
+            payload["paid"] = true.into();
+        }
+        if let (Some(a), Some(usage)) = (&attempt, &used) {
+            let duration = seen.then(|| (now - a.started_at).max(0.0));
+            charge(tx, a, usage.clone(), duration, now)?;
         }
         if self.result_tree.as_ref().is_some_and(|s| !s.is_empty())
             && read::kv_get(tx, &key(c, "resume_seed"))?.is_some()

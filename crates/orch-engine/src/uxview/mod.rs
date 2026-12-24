@@ -236,6 +236,22 @@ fn cut(text: &mut DisplayText) {
     }
 }
 
+/// `at` on the person's clock, with its day when that is not the one of `now`.
+fn local_time(at: f64, now: f64) -> String {
+    #[allow(clippy::cast_possible_truncation)]
+    let t = at.floor() as libc::time_t;
+    // SAFETY: `tm` is a plain C struct that `localtime_r` fills; an all-zero one is valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to live locals; `localtime_r` keeps neither.
+    unsafe { libc::localtime_r(&raw const t, &raw mut tm) };
+    let clock = format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+    if day_start(at) == day_start(now) {
+        clock
+    } else {
+        format!("{:02}-{:02} {clock}", tm.tm_mon + 1, tm.tm_mday)
+    }
+}
+
 /// The local midnight that starts the day `now` falls in (`Counters.merged_today`). When the
 /// local time cannot be read, the UTC day.
 pub(crate) fn day_start(now: f64) -> f64 {

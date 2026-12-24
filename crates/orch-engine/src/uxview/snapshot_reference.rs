@@ -359,7 +359,7 @@ fn reference_snapshot(
         phase0: phase0_rows,
         failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
         previews: todo::m1_previews(conn, &goal_rows)?,
-        trouble: todo::trouble::rows(conn)?,
+        trouble: todo::trouble::rows(conn, None, now)?,
         single_judge: BTreeMap::new(),
         packages: crate::manager::packages::shown(conn)?,
     });

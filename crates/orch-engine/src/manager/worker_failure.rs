@@ -17,6 +17,8 @@ use crate::router::Offering;
 
 /// The reason of an offering that refused the content of several cards in a row (§4.4).
 pub const REFUSED_REASON: &str = "the provider refused the content of several cards";
+/// The reason of an offering whose model the provider does not have for this account (§4.4).
+pub(crate) const MODEL_GONE_REASON: &str = "requested model unavailable";
 /// A 429 while the plan has something left: the content is suspected, not the route (§4.4).
 const QUOTA_LEFT: &str = "agy 429 with quota left";
 
@@ -167,7 +169,7 @@ impl WorkerFailure {
             Self::Killed => (Outcome::Transient, "worker was killed from outside"),
             Self::NotStarted => (Outcome::Transient, "the CLI could not be started"),
             Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REASON),
-            Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
+            Self::ModelUnavailable => (Outcome::ModelUnavailable, MODEL_GONE_REASON),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
             Self::Drift | Self::WrongVersion => (Outcome::HarnessDrift, DRIFT_REASON),
             Self::UpgradeRequired => (Outcome::HarnessDrift, UPGRADE_REASON),

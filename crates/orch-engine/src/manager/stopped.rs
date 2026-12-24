@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::claim::StopKind;
 use super::cli::Usage;
-use super::end_mark::{charge, measured};
+use super::end_mark::{charge, measured, priced};
 use super::engine::{Engine, LOCK, Result, event, key, state};
 use crate::events::Level;
 use crate::gitops::WIP_PREFIX;
@@ -48,9 +48,11 @@ impl Engine<'_> {
         (outcome, reason): End,
         used: Option<&Usage>,
     ) -> Result<()> {
-        let used = used.map(|u| u.ledger().unwrap_or_default());
+        let now = self.now();
         let a = read::get_attempt(self.conn, id)?
             .ok_or(super::engine::Error::Invalid("stale worker completion"))?;
+        let paid = orch_store::routes::spends_credits(self.conn, &a.offering_id, now)?;
+        let used = used.map(|u| priced(u.ledger().unwrap_or_default(), paid));
         // A stop must not fail on its snapshot: without one, the earlier snapshot is
         // still the work to continue from.
         let tree = tree.and_then(|tree| self.anchor(id, base, &tree).ok());
@@ -65,7 +67,6 @@ impl Engine<'_> {
         let held = read::active_stops(self.conn)?
             .iter()
             .any(|s| s.scope == "all" || (s.scope == "card" && s.target.as_deref() == Some(&c.id)));
-        let now = self.now();
         write(self.conn, |tx| {
             if !finish_attempt(
                 tx,

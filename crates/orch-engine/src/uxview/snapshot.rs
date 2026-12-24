@@ -370,6 +370,17 @@ fn with_stalls(
             *since = since.min(stalled.since);
         }
     }
+    // Since when some work finds no route: a card, or the planning of a goal.
+    let waiting = listed_cards
+        .iter()
+        .filter_map(|c| stalls.get(&c.head.id))
+        .filter(|s| s.why == Stall::NoRoute)
+        .map(|s| s.since);
+    let planning = phase0_rows
+        .iter()
+        .filter(|r| r.no_route)
+        .map(|r| r.created_at);
+    let waits_since = waiting.chain(planning).reduce(f64::min);
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
@@ -385,7 +396,7 @@ fn with_stalls(
         phase0: phase0_rows,
         failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
         previews: todo::m1_previews(conn, &goal_rows)?,
-        trouble: todo::trouble::rows(conn)?,
+        trouble: todo::trouble::rows(conn, waits_since, now)?,
         single_judge,
         packages: crate::manager::packages::shown(conn)?,
     });

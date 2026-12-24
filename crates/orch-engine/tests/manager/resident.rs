@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use orch_contract::{MessageKey, Scalar};
 use orch_engine::admission::{
     H_WINDOW_S, MAC_PERIOD_S, MAX_WAIT_S, Mode, SHED_INTERVAL_S, STABLE_S, prior_peak,
 };
@@ -6381,14 +6382,98 @@ fn bought_credits_are_spent_only_when_no_other_account_can_take_the_card() {
     // The plan of the other account is there, so nothing is bought.
     resident.step(&mut judge).unwrap();
     assert_eq!(on(1), WRITER);
-    pool.finish(1, WorkResult::Infra(WorkerFailure::LimitReached));
+    let cost = |result: WorkResult| {
+        let usage = Usage {
+            output: 7,
+            usd_micros: Some(1_250_000),
+            ..Usage::default()
+        };
+        let facts = Facts {
+            usage: Some(usage),
+            ..Facts::default()
+        };
+        WorkResult::Observed(Box::new(result), Box::new(facts))
+    };
+    pool.finish(1, cost(WorkResult::Infra(WorkerFailure::LimitReached)));
     resident.step(&mut judge).unwrap();
     resident.step(&mut judge).unwrap();
     assert_eq!(on(2), CRITIC);
     assert_eq!(paid("attempt_finished"), [Some(true), None]);
-    pool.finish(2, blocked());
+    // The person is told as long as it lasts, and no work waits for a limit.
+    let news = told(&f.conn, Fixed.now());
+    assert_eq!(news.len(), 1, "{news:?}");
+    assert_eq!(news[0].item_id, "paid_credits:claude");
+    assert_eq!(news[0].title.key, MessageKey::TodoPaidCreditsTitle);
+    assert!(told(&f.conn, Fixed.now() + 9001.).is_empty());
+    pool.finish(2, cost(WorkResult::Infra(WorkerFailure::Transient)));
     resident.step(&mut judge).unwrap();
     assert_eq!(paid("attempt_finished"), [Some(true), None, Some(true)]);
+    // Only what credits paid for has a price, in the ledger and on the attempt.
+    let rows = |sql: &str| -> Vec<(Option<bool>, Option<f64>)> {
+        let mut q = f.conn.prepare(sql).unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        rows("SELECT paid, usd_est FROM ledger WHERE tokens_out = 7 ORDER BY id"),
+        [(Some(false), None), (Some(true), Some(1.25))]
+    );
+    assert_eq!(
+        rows("SELECT NULL, usd_est FROM attempts WHERE tokens_out = 7 ORDER BY started_at, id"),
+        [(None, None), (None, Some(1.25))]
+    );
+}
+
+/// The rows a screen shows only to tell something, at `now`.
+fn told(conn: &Connection, now: f64) -> Vec<orch_contract::TodoItem> {
+    use orch_engine::uxview::{EngineFacts, TodoVersions, explained};
+    let facts = EngineFacts::new("run-1", now);
+    let snap = explained(conn, &facts, now, &mut TodoVersions::new()).unwrap();
+    snap.todo.fyi
+}
+
+/// §27.4 `limits_exhausted`: one row while work waits and no account has any limit left, with the
+/// time the first one has again.
+#[test]
+fn work_that_waits_for_the_limit_of_every_account_is_told_once() {
+    let mut f = Registered::with_routes(TWO_ACCOUNTS);
+    let now = Fixed.now();
+    f.conn
+        .execute("UPDATE cards SET state = 'ready', updated_at = 5.0", [])
+        .unwrap();
+    let owner = |id: &str| -> String {
+        let sql = "SELECT limit_owner FROM offerings WHERE id = ?1";
+        f.conn.query_row(sql, [id], |r| r.get(0)).unwrap()
+    };
+    let owners = [owner(CRITIC), owner("codex.codex_chatgpt.writer.high")];
+    let mut spent = |owner: &str, until: f64| {
+        orch_store::write(&mut f.conn, |tx| {
+            orch_store::routes::exhaust(tx, owner, "", until, now)
+        })
+        .unwrap();
+    };
+    spent(&owners[0], now + 7200.);
+    let db = f.paths.db();
+    let conn = orch_store::open(&db).unwrap();
+    assert!(told(&conn, now).is_empty());
+    spent(&owners[1], now + 60.);
+    let news = told(&conn, now);
+    assert_eq!(news.len(), 1, "{news:?}");
+    assert_eq!(news[0].item_id, "limits_exhausted:all");
+    assert_eq!((news[0].created_at, news[0].actions.len()), (5.0, 0));
+    assert_eq!(news[0].title.key, MessageKey::TodoLimitsExhaustedTitle);
+    let Scalar::Str(at) = &news[0].title.args["resets_local"] else {
+        panic!("no time: {:?}", news[0].title);
+    };
+    assert!(at.contains(':'), "{at}");
+    // One account is back.
+    assert!(told(&conn, now + 61.).is_empty());
+    // Nothing waits.
+    conn.execute("UPDATE cards SET state = 'cancelled'", [])
+        .unwrap();
+    assert!(told(&conn, now).is_empty());
 }
 
 /// §12: the run that uses up what the account had still spent bought credits.

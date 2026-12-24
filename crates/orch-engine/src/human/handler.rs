@@ -871,7 +871,15 @@ impl Board {
         self.control.as_ref()?.lang.as_deref()
     }
 
-    /// The rows that wait for a decision, as the screens were last shown them.
+    /// All to-do rows, as the screens were last shown them.
+    pub(crate) fn rows(&self) -> Vec<TodoItem> {
+        lock(&self.feed).as_ref().map_or_else(Vec::new, |feed| {
+            let todo = &feed.snapshot().todo;
+            todo.decide_now.iter().chain(&todo.fyi).cloned().collect()
+        })
+    }
+
+    /// Those of [`Self::rows`] that wait for a decision.
     pub(crate) fn decide_now(&self) -> Vec<TodoItem> {
         lock(&self.feed)
             .as_ref()

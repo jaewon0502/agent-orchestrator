@@ -126,6 +126,7 @@ impl Adapter for Observe {
                 cache_read: 10,
                 cache_write: 0,
                 served_model: (offering.harness == "claude").then(|| offering.model.clone()),
+                usd_micros: None,
             }
         );
         Ok(response)
@@ -455,6 +456,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         cache_read: 10,
         cache_write: 0,
         served_model: served_model.clone(),
+        usd_micros: None,
     });
     assert_eq!(
         review(""),

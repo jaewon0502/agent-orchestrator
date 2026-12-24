@@ -5,15 +5,16 @@ use std::collections::BTreeMap;
 
 use orch_contract::ids::Kind;
 use orch_contract::{
-    ActionKind, ActionSpec, ChoiceOption, ConfirmNeed, Level, MessageKey, ParamSpec,
-    PlainMessageRef, Scalar, TargetRef, TodoItem, TodoKind,
+    ActionKind, ActionSpec, ChoiceOption, ConfirmNeed, Level, MessageKey, MessageRef, ParamSpec,
+    PlainMessageRef, RouteSkip, Scalar, TargetRef, TodoItem, TodoKind, Urgency,
 };
-use orch_store::{Connection, StoreError, read};
+use orch_store::{Connection, StoreError, read, work};
 
-use super::{action, item_id, message, row};
-use crate::hold_actions::{DRIFT_REASON, leak_disabled};
+use super::{action, copy_command, item_id, message, row};
+use crate::hold_actions::{DRIFT_REASON, UPGRADE_REASON, leak_disabled};
 use crate::manager::logins::waits_for_login;
-use crate::manager::stall;
+use crate::manager::worker_failure::{MODEL_GONE_REASON, REFUSED_REASON};
+use crate::manager::{applied, runtime, stall};
 use crate::router::{Offering, lacks_cross_verifier, same_model};
 
 /// A configured route that is off, and since when.
@@ -49,7 +50,12 @@ fn routes_off(conn: &Connection) -> Result<Vec<Off>, StoreError> {
     Ok(off)
 }
 
-pub(in crate::uxview) fn rows(conn: &Connection) -> Result<Vec<TodoItem>, StoreError> {
+/// The rows at `now`. `waits_since`: since when some work finds no route that takes it.
+pub(in crate::uxview) fn rows(
+    conn: &Connection,
+    waits_since: Option<f64>,
+    now: f64,
+) -> Result<Vec<TodoItem>, StoreError> {
     let off = routes_off(conn)?;
     let mut logins: BTreeMap<&str, f64> = BTreeMap::new();
     let mut stopped: BTreeMap<&str, (f64, Vec<&str>)> = BTreeMap::new();
@@ -70,22 +76,119 @@ pub(in crate::uxview) fn rows(conn: &Connection) -> Result<Vec<TodoItem>, StoreE
         .into_iter()
         .map(|(harness, (since, routes))| stopped_row(harness, since, &routes));
     let baselines = stall::unusable_baselines(conn)?;
-    let baselines = baselines.iter().map(|(repo, since)| {
-        row(
-            item_id(TodoKind::BaselineBlocked, repo),
-            TodoKind::BaselineBlocked,
-            Level::High,
-            TargetRef::new(Kind::Repo, repo).ok(),
-            message(MessageKey::TodoBaselineBlockedTitle, &[], Vec::new()),
-            *since,
-            Vec::new(),
-        )
-    });
+    let baselines = baselines
+        .iter()
+        .map(|(repo, since)| baseline_row(conn, repo, *since))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(logins
         .chain(stopped)
         .chain(judge_row(conn, &off)?)
         .chain(baselines)
+        .chain(off.iter().filter_map(off_row))
+        .chain(limits_row(conn, waits_since, now)?)
+        .chain(credits_rows(conn, now)?)
         .collect())
+}
+
+/// A row that only tells something.
+fn told(kind: TodoKind, about: &str, title: MessageKey, arg: Option<(&str, &str)>) -> TodoItem {
+    let args: Vec<_> = arg
+        .iter()
+        .map(|(name, value)| (*name, Scalar::Str((*value).to_owned())))
+        .collect();
+    let mut item = row(
+        item_id(kind, about),
+        kind,
+        Level::Warn,
+        None,
+        message(title, &args, Vec::new()),
+        0.0,
+        Vec::new(),
+    );
+    item.urgency = Urgency::Fyi;
+    item
+}
+
+/// A route the manager switched off by itself (§27.4 `route_off`). A lost login and a CLI that
+/// stopped have a row for all their routes, and the person knows what they switched off.
+fn off_row(route: &Off) -> Option<TodoItem> {
+    let why = match route.reason.as_str() {
+        _ if route.leaked => MessageKey::RouteOffSecretLeaked,
+        REFUSED_REASON => MessageKey::RouteOffContentRefused,
+        MODEL_GONE_REASON => MessageKey::RouteOffModelGone,
+        reason if reason.starts_with(UPGRADE_REASON) => MessageKey::RouteOffCliChanged,
+        _ => return None,
+    };
+    let id = route.id.as_str();
+    let title = MessageKey::TodoOfferingOffTitle;
+    let mut item = told(TodoKind::OfferingOff, id, title, Some(("offering_id", id)));
+    item.created_at = route.since;
+    // One off after a leak is not turned on from here.
+    if !route.leaked {
+        item.actions = vec![turn_on(&[id])];
+    }
+    item.route_off = Some(RouteSkip {
+        offering_id: id.to_owned(),
+        reason: message(why, &[], Vec::new()),
+    });
+    Some(item)
+}
+
+/// Work waits, and no account that could take it has any of its limit left.
+fn limits_row(
+    conn: &Connection,
+    waits_since: Option<f64>,
+    now: f64,
+) -> Result<Option<TodoItem>, StoreError> {
+    let Some(since) = waits_since else {
+        return Ok(None);
+    };
+    let Some(back) = applied::limits_reached(conn, now)? else {
+        return Ok(None);
+    };
+    let back = back.map(|at| crate::uxview::local_time(at, now));
+    let title = match back {
+        Some(_) => MessageKey::TodoLimitsExhaustedTitle,
+        None => MessageKey::TodoLimitsExhaustedUnknownTitle,
+    };
+    let arg = back.as_deref().map(|at| ("resets_local", at));
+    let mut item = told(TodoKind::LimitsExhausted, "all", title, arg);
+    item.created_at = since;
+    Ok(Some(item))
+}
+
+/// The CLIs whose account goes on with bought credits past its plan (§12).
+fn credits_rows(conn: &Connection, now: f64) -> Result<Vec<TodoItem>, StoreError> {
+    let mut since: BTreeMap<String, f64> = BTreeMap::new();
+    for (harness, at) in applied::on_credits(conn, now)? {
+        let first = since.entry(harness).or_insert(at);
+        *first = first.min(at);
+    }
+    let rows = since.into_iter().map(|(harness, at)| {
+        let arg = Some(("harness", harness.as_str()));
+        let title = MessageKey::TodoPaidCreditsTitle;
+        let mut item = told(TodoKind::PaidCredits, &harness, title, arg);
+        item.created_at = at;
+        item
+    });
+    Ok(rows.collect())
+}
+
+/// The repository's own tests cannot run on its main branch: `Enter` copies the command that
+/// runs them in the person's folder.
+fn baseline_row(conn: &Connection, repo: &str, since: f64) -> Result<TodoItem, StoreError> {
+    let folder = work::get_repo(conn, repo)?.map(|r| r.source_path);
+    let tests = runtime::full_test(conn, repo).ok().flatten();
+    let run = folder.zip(tests).map(|(cwd, t)| copy_command(t.argv, &cwd));
+    Ok(row(
+        item_id(TodoKind::BaselineBlocked, repo),
+        TodoKind::BaselineBlocked,
+        Level::High,
+        TargetRef::new(Kind::Repo, repo).ok(),
+        message(MessageKey::TodoBaselineBlockedTitle, &[], Vec::new()),
+        since,
+        run.into_iter().collect(),
+    ))
 }
 
 /// Some build has no judge of another model left (§8.4 decision 3), because a person stopped
@@ -145,6 +248,12 @@ fn judge_row(conn: &Connection, off: &[Off]) -> Result<Option<TodoItem>, StoreEr
     )))
 }
 
+/// A title that names the CLI.
+pub(super) fn about_cli(title: MessageKey, harness: &str) -> MessageRef {
+    let harness = Scalar::Str(harness.to_owned());
+    message(title, &[("harness", harness)], Vec::new())
+}
+
 /// Nothing runs on this CLI since it did something unexpected (§5). Another version of it
 /// brings its routes back; the person can turn one on before that.
 fn stopped_row(harness: &str, since: f64, routes: &[&str]) -> TodoItem {
@@ -153,7 +262,7 @@ fn stopped_row(harness: &str, since: f64, routes: &[&str]) -> TodoItem {
         TodoKind::CliStopped,
         Level::High,
         None,
-        message(MessageKey::TodoCliStoppedTitle, &[], Vec::new()),
+        about_cli(MessageKey::TodoCliStoppedCliTitle, harness),
         since,
         vec![turn_on(routes)],
     )
@@ -162,19 +271,18 @@ fn stopped_row(harness: &str, since: f64, routes: &[&str]) -> TodoItem {
 /// `Enter` opens the CLI's own login (§6.3); a person who logged in elsewhere has it asked again.
 fn login_row(harness: &str, since: f64) -> TodoItem {
     let (kind, title) = if harness == "agy" {
-        (TodoKind::AgyLogin, MessageKey::TodoAgyLoginTitle)
+        let title = message(MessageKey::TodoAgyLoginTitle, &[], Vec::new());
+        (TodoKind::AgyLogin, title)
     } else {
-        (
-            TodoKind::CredentialMissing,
-            MessageKey::TodoCredentialMissingTitle,
-        )
+        let title = about_cli(MessageKey::TodoCredentialMissingCliTitle, harness);
+        (TodoKind::CredentialMissing, title)
     };
     row(
         item_id(kind, harness),
         kind,
         Level::High,
         None,
-        message(title, &[], Vec::new()),
+        title,
         since,
         vec![connect(harness), recheck(harness)],
     )

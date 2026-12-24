@@ -154,6 +154,18 @@ pub fn note_credits(
     write::kv_set(tx, &key, &json!({ "until": until }), now)
 }
 
+/// When the note of [`note_credits`] on `owner` was made.
+///
+/// # Errors
+/// A database failure.
+pub fn credits_since(conn: &Connection, owner: &str) -> Result<Option<f64>, StoreError> {
+    let key = format!("{CREDITS}{owner}");
+    let since = conn.query_row("SELECT updated_at FROM kv WHERE key = ?1", [key], |r| {
+        r.get(0)
+    });
+    Ok(since.optional()?)
+}
+
 /// Whether work on `offering` costs bought credits now (§12).
 ///
 /// # Errors

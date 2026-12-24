@@ -1486,7 +1486,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if !notify::wanted(&policy.alerts) {
             return Ok(notify::forget(&mut self.conn, now)?);
         }
-        let rows = board.decide_now();
+        let rows = board.rows();
         let locale = crate::uxview::locale_of(policy.ui.locale, board.lang());
         let told = notify::due(&mut self.conn, &policy.alerts, &rows, now)?;
         self.telling = platform.tell(&policy.alerts, locale, told);
