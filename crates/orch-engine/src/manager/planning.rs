@@ -472,7 +472,9 @@ impl Planning {
             .name("orch-plan".to_owned())
             .spawn(move || {
                 if let Some(source) = source {
-                    if source.import(&call.git).is_err() {
+                    // With a `main` already there the goal is planned from that, and the seed
+                    // says what is wrong with the person's branch.
+                    if source.import(&call.git).is_err() && call.tree.is_none() {
                         let answer = Err(WorkerFailure::Transient);
                         return (
                             planner,
@@ -569,7 +571,7 @@ fn current(conn: &Connection, goal_id: &str, step: Step) -> Result<Option<String
     ))
 }
 
-/// The person's repository, while the canonical `main` is still to be made from it.
+/// The person's repository, while nothing else depends on where the canonical `main` is.
 struct Source {
     folder: PathBuf,
     branch: String,
@@ -577,13 +579,24 @@ struct Source {
 }
 
 impl Source {
-    /// Nothing for a new project, or once there is a `main`.
+    /// Nothing for a new project, or while the merges of another goal go onto `main`.
     fn to_import(
         conn: &Connection,
         cx: &Context<'_>,
         session: &Phase0Session,
     ) -> Result<Option<Self>> {
-        if session.folder.kind == orch_contract::FolderKind::Empty || main_tree(cx.git).is_some() {
+        if session.folder.kind == orch_contract::FolderKind::Empty {
+            return Ok(None);
+        }
+        let taken: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM goals WHERE repo_id = ?1 AND id != ?2 \
+                 AND state = 'active' AND phase IN ('preparing', 'launching', 'running'))",
+                [cx.repo, &session.goal_id],
+                |r| r.get(0),
+            )
+            .map_err(orch_store::StoreError::from)?;
+        if taken {
             return Ok(None);
         }
         let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
