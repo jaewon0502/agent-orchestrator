@@ -202,6 +202,41 @@ mod tests {
     }
 
     #[test]
+    fn a_dependency_file_is_named_for_its_entries_and_not_for_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = repo(tmp.path());
+        let package = |rest: &str| format!("{{\"dependencies\": {{}}{rest}}}");
+        let old = tree(
+            &git,
+            &[
+                ("package.json", package("").as_bytes()),
+                ("web/package.json", package("").as_bytes()),
+                ("uv.lock", b"version = 1\n"),
+            ],
+        );
+        let new = tree(
+            &git,
+            &[
+                (
+                    "package.json",
+                    package(", \"scripts\": {\"a\": \"b\"}").as_bytes(),
+                ),
+                (
+                    "web/package.json",
+                    b"{\"dependencies\": {\"left-pad\": \"1\"}}",
+                ),
+                // What cannot be read as text cannot be shown to be harmless.
+                ("requirements.txt", b"\xff\xfe"),
+            ],
+        );
+        let delta = git.changes::<&str>(&old, &new, &[]).unwrap();
+        assert_eq!(
+            dependencies(&git, &delta).unwrap(),
+            ["requirements.txt", "uv.lock", "web/package.json"]
+        );
+    }
+
+    #[test]
     fn ownership_and_acceptance_have_different_case_rules() {
         let tmp = tempfile::tempdir().unwrap();
         let git = repo(tmp.path());

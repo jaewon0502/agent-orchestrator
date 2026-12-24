@@ -347,15 +347,8 @@ pub fn load_configured_undo_checks(
                             kind: UndoCheckKind::Unsupported,
                         });
                     }
-                    Check::MetricCheck(m) => {
-                        seen_ids.insert(m.check_id.clone());
-                        let is_full_only = full_ids.contains(m.check_id.as_str());
-                        checks.push(UndoCheckItem {
-                            check_id: m.check_id,
-                            is_full_only,
-                            kind: UndoCheckKind::Unsupported,
-                        });
-                    }
+                    // A lower score is what undoing an improvement means, and no fault.
+                    Check::MetricCheck(_) => {}
                     _ => {
                         checks.push(UndoCheckItem {
                             check_id: "unknown".to_owned(),

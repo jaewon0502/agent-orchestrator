@@ -218,6 +218,8 @@ mod tests {
             files.join("pytest.ini"),
             "[pytest]\ntestpaths=qa/./unit\npython_files=check_*.py\naddopts=--doctest-glob=*.rst\n",
         )?;
+        fs::write(files.join("requirements.txt"), "attrs\n")?;
+        fs::write(files.join("package.json"), "{\"scripts\": {}}")?;
         let snapshot = || git.collect_tree(&files, &CollectOpts::default());
         let start = snapshot()?;
 
@@ -225,8 +227,11 @@ mod tests {
         // doctest plugin would inspect the prose for examples.
         fs::write(files.join("src/myfw/test/client.py"), "product")?;
         fs::write(files.join("qa/unit/guide.rst"), "documentation")?;
+        fs::write(files.join("package.json"), "{\"scripts\": {\"a\": \"b\"}}")?;
         let expected = snapshot()?;
         fs::write(files.join("pytest.ini"), "[pytest]\n")?;
+        // A package the last worker added by itself is asked for, and not carried on (§25.5).
+        fs::write(files.join("requirements.txt"), "attrs\npandas\n")?;
         for dir in ["qa/unit", "card", "full"] {
             fs::write(files.join(dir).join("check_x.py"), "changed")?;
         }
@@ -277,7 +282,8 @@ mod tests {
                 "card/check_x.py",
                 "full/check_x.py",
                 "pytest.ini",
-                "qa/unit/check_x.py"
+                "qa/unit/check_x.py",
+                "requirements.txt"
             ]
         );
         assert_eq!(tree, expected);

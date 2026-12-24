@@ -1,6 +1,6 @@
 //! The manager proves each finished milestone on the merged `main`, and the result of a card
 //! that names a proof with the checks of that card (DESIGN.md §25.5, §27.8 rules 6 and 9). The
-//! commands run twice in a throwaway checkout, those of a milestone on a thread of their own
+//! commands run in a throwaway checkout, those of a milestone on a thread of their own
 //! and one milestone at a time; the manager's thread stores the bundle.
 
 use std::collections::BTreeMap;
@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
-use orch_contract::{Milestone, MockBoundary, PlaybookKind, ProofBundle, ProofPath, ProofStep};
+use orch_contract::{
+    Blueprint, Check, MetricValue, Milestone, MockBoundary, PlaybookKind, ProofBundle, ProofPath,
+    ProofStep,
+};
 use orch_store::{Connection, v4};
 use serde_json::{Value, json};
 
@@ -21,6 +24,7 @@ use crate::gitops::Canonical;
 use crate::loopback;
 use crate::model::Card;
 use crate::phase0::gate;
+use crate::phase0::proof::metric::Score;
 use crate::phase0::proof::{
     CliProofRunRequest, ProofSelector, bundle_gate_passed, execute_cli_proofs, load_bundle,
     store_bundle,
@@ -56,6 +60,7 @@ struct Job {
     playbook: PlaybookKind,
     steps: Vec<ProofStep>,
     mocks: Vec<MockBoundary>,
+    scores: Vec<Score>,
     now: f64,
 }
 
@@ -85,6 +90,7 @@ impl Job {
                 work_dir: &work_dir,
                 steps: &self.steps,
                 mocks: &self.mocks,
+                scores: &self.scores,
                 now: self.now,
             },
             stopped,
@@ -144,6 +150,7 @@ impl CardProofs {
                 |r| r.get(0),
             )
             .map_err(orch_store::StoreError::from)?;
+        let milestone = stage.map_or(Milestone::M1, |m| m.milestone);
         Ok(Some(Self {
             named: named.len(),
             made: OnceLock::new(),
@@ -152,9 +159,10 @@ impl CardProofs {
                 bundle_id: format!("{}-{}", card.id, made + 1),
                 goal_id: card.goal_id.clone(),
                 card_id: Some(card.id.clone()),
-                milestone: stage.map_or(Milestone::M1, |m| m.milestone),
+                milestone,
                 sha: git.commit_for_tree(tree, Some(base))?,
                 playbook: playbook(conn, &card.goal_id)?,
+                scores: scores(conn, design.as_ref(), &card.goal_id, milestone, &steps)?,
                 steps,
                 mocks: loopback::mocks(conn, &card.repo_id)?,
                 now,
@@ -164,7 +172,11 @@ impl CardProofs {
 
     /// The commands with what they have to show, for the key of a check's result.
     pub(super) fn inputs(&self) -> Value {
-        json!([self.named, self.job.steps])
+        let scores = self.job.scores.iter();
+        let scores: Vec<_> = scores
+            .map(|s| json!([s.check, s.confirm, s.baseline, s.measures]))
+            .collect();
+        json!([self.named, self.job.steps, scores])
     }
 
     /// Run them. An error is trouble of this machine.
@@ -225,7 +237,7 @@ pub(super) fn facts(conn: &Connection, git: &Canonical, card: &str, tree: &str) 
         return Ok(String::new());
     }
     let mut out = format!(
-        "\nDriving proofs the manager ran twice on this exact change, commit {}:\n",
+        "\nDriving proofs the manager ran on this exact change, commit {}:\n",
         bundle.sha
     );
     for a in &bundle.artifacts {
@@ -252,6 +264,73 @@ pub(super) fn facts(conn: &Connection, git: &Canonical, card: &str, tree: &str) 
         out.push_str(&format!("Not shown yet: {missed}\n"));
     }
     Ok(out)
+}
+
+/// The scores that show the metric steps among `steps` in `milestone` (§8.7). The first
+/// milestone measures where the work starts, on the folds of the experiments and on those kept
+/// for the last one. The second has to beat that on the former, the third on the latter.
+fn scores(
+    conn: &Connection,
+    design: Option<&Blueprint>,
+    goal_id: &str,
+    milestone: Milestone,
+    steps: &[ProofStep],
+) -> Result<Vec<Score>> {
+    let mut found = Vec::new();
+    let checks = design.map_or(&[][..], |bp| &bp.contracts.verification.checks);
+    for step in steps {
+        let check = checks.iter().find_map(|c| match c {
+            Check::MetricCheck(m) if Some(&m.check_id) == step.expect.metric_check.as_ref() => {
+                Some(m)
+            }
+            _ => None,
+        });
+        let Some(check) = check else { continue };
+        let measures = milestone == Milestone::M1;
+        let folds: &[bool] = match milestone {
+            Milestone::M1 => &[false, true],
+            Milestone::M3 => &[true],
+            _ => &[false],
+        };
+        for &confirm in folds {
+            let baseline = match check.baseline {
+                None if !measures => measured(conn, goal_id, &check.metric_name, confirm)?,
+                given => given,
+            };
+            if measures || baseline.is_some() {
+                found.push(Score {
+                    proof_id: step.proof_id.clone(),
+                    check: check.clone(),
+                    confirm,
+                    baseline,
+                    measures,
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What the first milestone reached before any experiment.
+fn measured(conn: &Connection, goal_id: &str, metric: &str, confirm: bool) -> Result<Option<f64>> {
+    let mut st = conn
+        .prepare(
+            "SELECT a.metric_json FROM proof_artifacts a JOIN proof_bundles b ON b.id = a.bundle_id
+                WHERE b.goal_id = ?1 AND b.milestone = 'M1' AND b.card_id IS NULL
+                AND a.status = 'pass' AND a.metric_json IS NOT NULL ORDER BY a.id",
+        )
+        .map_err(orch_store::StoreError::from)?;
+    let rows = st
+        .query_map([goal_id], |r| r.get::<_, String>(0))
+        .map_err(orch_store::StoreError::from)?;
+    for row in rows {
+        let json = row.map_err(orch_store::StoreError::from)?;
+        let taken: Option<MetricValue> = serde_json::from_str(&json).ok();
+        if let Some(m) = taken.filter(|m| m.name == metric && m.fold == Score::fold(confirm)) {
+            return Ok(Some(m.value));
+        }
+    }
+    Ok(None)
 }
 
 fn playbook(conn: &Connection, goal_id: &str) -> Result<PlaybookKind> {
@@ -357,6 +436,7 @@ impl Proofs {
                     None => git.rev_parse(crate::mergeq::MAIN_REF)?,
                 };
                 let cancel = Arc::new(AtomicBool::new(false));
+                let design = gate::design(conn, &goal_id)?;
                 let job = Job {
                     state_root: paths.root.clone(),
                     bundle_id: bundle_id(conn, &goal_id, milestone)?,
@@ -365,6 +445,7 @@ impl Proofs {
                     milestone,
                     sha,
                     playbook: playbook(conn, &goal_id)?,
+                    scores: scores(conn, design.as_ref(), &goal_id, milestone, &steps)?,
                     steps,
                     mocks: loopback::mocks(conn, repo)?,
                     now,
@@ -407,12 +488,13 @@ mod tests {
     use crate::manager::codec::card_from_row;
     use crate::manager::execution;
     use crate::manager::local::{Local, test_python};
-    use crate::manager::ports::{Check, CheckResult};
+    use crate::manager::ports::{Check as Asked, CheckResult};
     use crate::manager::previews::tests::{blueprint, shows, step};
     use crate::manager::resident::tests::{Test, commit_main, registered};
     use crate::manager::runtime;
     use crate::mergeq::MAIN_REF;
     use crate::phase0::blueprint::save_blueprint;
+    use orch_contract::{DatasetRef, FoldPlan, Improvement, MetricCheck, ProofKind, ScorerRef};
 
     #[test]
     fn a_card_that_names_a_proof_passes_only_when_its_own_result_shows_it() -> Test {
@@ -448,7 +530,7 @@ mod tests {
             card.spec.proofs = ids.iter().map(|&id| id.to_owned()).collect();
             let base = git.commit_for_tree(&base, None)?;
             let proofs = CardProofs::of(&db, &git, &paths, &card, (tree, &base), 5.0)?;
-            let job = Check {
+            let job = Asked {
                 git: &git,
                 card: &card,
                 attempt_id: "A00001",
@@ -521,6 +603,86 @@ mod tests {
         let proofs = CardProofs::of(&db, &git, &paths, &card, (&main, &main), 5.0)?;
         let proved = proofs.ok_or("proofs")?.run(&git, &|| false)?;
         assert!(matches!(proved, Proved::Undecided(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_milestone_measures_what_the_others_have_to_beat() -> Test {
+        let dir = tempfile::tempdir()?;
+        let paths = registered(dir.path())?;
+        let mut db = orch_store::open(paths.db())?;
+        let mut proof = shows();
+        proof.kind = ProofKind::Metric;
+        proof.expect.metric_check = Some("metric-1".to_owned());
+        let mut design = blueprint(vec![proof.clone()])?;
+        let check = MetricCheck {
+            check_id: "metric-1".to_owned(),
+            predict: proof.command.clone().ok_or("no command")?,
+            scorer: ScorerRef {
+                scorer_id: "f1".to_owned(),
+                sha256: "a".to_owned(),
+            },
+            holdout: DatasetRef {
+                dataset_id: "labels".to_owned(),
+                sha256: "b".to_owned(),
+            },
+            metric_name: "f1".to_owned(),
+            direction: "maximize".to_owned(),
+            baseline: None,
+            improvement: Improvement {
+                mode: "seed_std_k".to_owned(),
+                k: 2.0,
+            },
+            seeds: 3,
+            folds: FoldPlan {
+                select: vec![0],
+                confirm: vec![1],
+            },
+        };
+        let checks = &mut design.contracts.verification.checks;
+        checks.push(Check::MetricCheck(check));
+        let wanted = |db: &Connection, milestone| -> Test<Vec<_>> {
+            let of = scores(
+                db,
+                Some(&design),
+                "G1",
+                milestone,
+                std::slice::from_ref(&proof),
+            )?;
+            let line = |s: &Score| (s.confirm, s.baseline, s.measures);
+            Ok(of.iter().map(line).collect())
+        };
+        let both = [(false, None, true), (true, None, true)];
+        assert_eq!(wanted(&db, Milestone::M1)?, both);
+        // Nothing is measured yet, so nothing can be beaten.
+        assert_eq!(wanted(&db, Milestone::M2)?, []);
+
+        for (n, value) in [(1, 0.5), (2, 0.9)] {
+            let metric = |fold: &str, value| {
+                json!({"name": "f1", "value": value, "baseline": null, "noise_band": 0.0,
+                    "fold": fold})
+                .to_string()
+            };
+            orch_store::write(&mut db, |tx| {
+                tx.execute(
+                    "INSERT INTO proof_bundles (id, goal_id, milestone, sha, playbook, created_at)
+                        VALUES (?1, 'G1', 'M1', 'abc', 'hillclimb', 1)",
+                    [format!("G1-M1-{n}")],
+                )?;
+                for (fold, value) in [("select", value), ("confirm", value + 0.05)] {
+                    tx.execute(
+                        "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json,
+                            how_json, status, sha, metric_json, created_at)
+                            VALUES (?1, 'p1', 'metric', '{}', '{}', 'pass', 'abc', ?2, 1)",
+                        (format!("G1-M1-{n}"), metric(fold, value)),
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        // The first measurement stays the baseline, each kind of fold with its own.
+        assert_eq!(wanted(&db, Milestone::M2)?, [(false, Some(0.5), false)]);
+        assert_eq!(wanted(&db, Milestone::M3)?, [(true, Some(0.55), false)]);
         Ok(())
     }
 }

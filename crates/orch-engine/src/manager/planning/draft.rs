@@ -9,13 +9,13 @@ use std::path::Path;
 use orch_contract::{
     ApprovalMode, ArtifactForm, Blueprint, CardKind, Check, CheckScope, CommandSpec,
     CommonContracts, DisplayText, EnvConfig, EnvPolicy, EnvVar, EstimateTier, EtaEstimate,
-    FeatureArea, FeatureMapChecks, FieldOrigin, FreeDesign, FreeSection, GpuNeed, GpuPolicy,
-    HttpProbe, JUnitCheck, JunitExpect, LandingPlan, LandingTarget, LimitPlan, LimitPreset,
-    LimitSafety, MessageKey, MessageRef, MetricScoring, Milestone, MilestonePlan, MockBoundary,
-    NetworkNeed, NetworkPolicy, PlanCard, PlanPreview, PlaybookKind, ProofExpect, ProofKind,
-    ProofPath, ProofStep, Question, QuestionOption, QuestionTopic, Scalar, SkeletonEntry,
-    SkeletonKind, SmokeCliCheck, TextOrigin, Toolchain, VerificationSpec, Violation, WorkPlan,
-    WorkZone,
+    FeatureArea, FeatureMapChecks, FieldOrigin, FoldPlan, FreeDesign, FreeSection, GpuNeed,
+    GpuPolicy, HttpProbe, Improvement, JUnitCheck, JunitExpect, LandingPlan, LandingTarget,
+    LimitPlan, LimitPreset, LimitSafety, MessageKey, MessageRef, MetricCheck, MetricScoring,
+    Milestone, MilestonePlan, MockBoundary, NetworkNeed, NetworkPolicy, PlanCard, PlanPreview,
+    PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question, QuestionOption,
+    QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin, Toolchain,
+    VerificationSpec, Violation, WorkPlan, WorkZone,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -26,6 +26,7 @@ use crate::diff::valid_relative_path;
 use crate::loopback::{valid_mock, valid_route};
 use crate::model::CardSpec;
 use crate::phase0::proof::PROBES_MAX;
+use crate::phase0::proof::metric::{self, Datasets};
 use crate::stacks::{FULL_CHECK, Stack};
 use crate::{pasted, playbooks, protected};
 
@@ -36,6 +37,11 @@ const TEXT_MAX: usize = 4_000;
 const PROOF_TIMEOUT_S: u64 = 60;
 /// Go and Rust build the program first.
 const PROOF_BUILD_TIMEOUT_S: u64 = 300;
+/// How often a metric is taken, each time with another seed (§8.7).
+const METRIC_SEEDS: i64 = 3;
+/// A gain counts beyond this many standard deviations of the seeds.
+const METRIC_NOISE: f64 = 2.0;
+const METRIC_NAME_MAX: usize = 60;
 
 /// A draft that is not the asked JSON, or says something the contract cannot hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +230,18 @@ struct ProofDraft {
     /// What to ask of a program that serves HTTP; without it the program runs and ends.
     #[serde(default)]
     http: Option<Vec<RequestDraft>>,
+    /// The number its predictions are scored by. Asked for only when there is a script.
+    #[serde(default)]
+    metric: Option<MetricDraft>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetricDraft {
+    name: String,
+    direction: String,
+    scorer: String,
+    holdout: String,
 }
 
 #[derive(Deserialize)]
@@ -235,7 +253,7 @@ struct RequestDraft {
 }
 
 /// `stacks` are the test runners the design may choose from.
-pub(super) fn blueprint_schema(stacks: &[Stack]) -> String {
+pub(super) fn blueprint_schema(stacks: &[Stack], datasets: &Datasets) -> String {
     let names = |all: &[&'static str]| choice(all);
     let forms: Vec<_> = ArtifactForm::ALL.iter().map(|f| f.as_str()).collect();
     let kinds: Vec<_> = SkeletonKind::ALL.iter().map(|k| k.as_str()).collect();
@@ -273,6 +291,20 @@ pub(super) fn blueprint_schema(stacks: &[Stack]) -> String {
         let runners: Vec<_> = stacks.iter().map(|s| s.runner()).collect();
         draft["runner"] = names(&runners);
     }
+    if datasets.complete() {
+        let known = |all: &[String]| choice(&all.iter().map(String::as_str).collect::<Vec<_>>());
+        let metric = optional(object(json!({
+            "name": text(),
+            "direction": names(&["maximize", "minimize"]),
+            "scorer": known(&datasets.scorers),
+            "holdout": known(&datasets.holdouts),
+        })));
+        let proof = &mut draft["milestones"]["items"]["properties"]["proofs"]["items"];
+        proof["properties"]["metric"] = metric;
+        if let Some(required) = proof["required"].as_array_mut() {
+            required.push(json!("metric"));
+        }
+    }
     object(draft).to_string()
 }
 
@@ -288,6 +320,8 @@ pub(super) struct Base<'a> {
     pub python: &'a Path,
     /// The test runners to choose from, the usual one first. Never empty.
     pub stacks: Vec<Stack>,
+    /// What a metric can be scored with. Empty for a playbook without one.
+    pub datasets: Datasets,
     pub now: f64,
 }
 
@@ -347,6 +381,7 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut proofs = Vec::new();
+    let mut metrics = Vec::new();
     let mut milestones = Vec::new();
     for stage in Milestone::ALL {
         let mut found = draft.milestones.iter().filter(|m| m.milestone == stage);
@@ -355,9 +390,17 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         };
         let mut ids = Vec::new();
         for (p, n) in m.proofs.iter().zip(1..) {
-            let kind = if serves(p) { "http" } else { "cli" };
+            let kind = match &p.metric {
+                Some(_) => "metric",
+                None if serves(p) => "http",
+                None => "cli",
+            };
             let id = format!("{}-{kind}-{n}", stage.as_str().to_ascii_lowercase());
-            proofs.push(proof(p, &id, stack, python)?);
+            let step = proof(p, &id, stack, python)?;
+            proofs.push(match &p.metric {
+                Some(asked) => scored(asked, step, &mut metrics, &base.datasets)?,
+                None => step,
+            });
             ids.push(id);
         }
         milestones.push(MilestonePlan {
@@ -425,7 +468,7 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         form_label: None,
         summary,
         contracts: CommonContracts {
-            verification: verification(&zones, proofs, template, stack, python),
+            verification: verification(&zones, proofs, metrics, template, stack, python),
             environment: environment(base, stack, mocks),
             work: WorkPlan {
                 zones,
@@ -607,11 +650,86 @@ fn proof(draft: &ProofDraft, id: &str, stack: Stack, python: &str) -> Result<Pro
     })
 }
 
-/// The checks of every assembled blueprint: the test tool runs, and the whole test suite. The
-/// commands follow from the runner, so there is nothing else here for a draft to choose.
+/// The proof whose command writes predictions, with its check among `checks`: the milestones
+/// that take the same score share one, and so its baseline.
+fn scored(
+    draft: &MetricDraft,
+    mut step: ProofStep,
+    checks: &mut Vec<MetricCheck>,
+    datasets: &Datasets,
+) -> Result<ProofStep, Malformed> {
+    let name = crate::redact::redact(draft.name.trim());
+    if name.is_empty()
+        || name.chars().count() > METRIC_NAME_MAX
+        || name.chars().any(char::is_control)
+        || !matches!(draft.direction.as_str(), "maximize" | "minimize")
+    {
+        return Err(Malformed("a metric needs a short name and a direction"));
+    }
+    let (scorer, holdout) = datasets
+        .pin(&draft.scorer, &draft.holdout)
+        .ok_or(Malformed(
+            "a metric needs a scoring script and a holdout of the lists",
+        ))?;
+    let mut predict = step
+        .command
+        .take()
+        .filter(|_| step.kind == ProofKind::CliTranscript)
+        .ok_or(Malformed("a metric needs a command that ends by itself"))?;
+    predict.timeout_s = metric::TIMEOUT_S;
+    let check = MetricCheck {
+        check_id: format!("metric-{}", checks.len() + 1),
+        predict: predict.clone(),
+        scorer,
+        holdout,
+        metric_name: name,
+        direction: draft.direction.clone(),
+        baseline: None,
+        improvement: Improvement {
+            mode: "seed_std_k".to_owned(),
+            k: METRIC_NOISE,
+        },
+        seeds: METRIC_SEEDS,
+        folds: FoldPlan {
+            select: vec![0, 1, 2, 3],
+            confirm: vec![4],
+        },
+    };
+    let same = |c: &&MetricCheck| {
+        MetricCheck {
+            check_id: c.check_id.clone(),
+            ..check.clone()
+        } == **c
+    };
+    let id = match checks.iter().find(same) {
+        Some(known) => known.check_id.clone(),
+        None => {
+            let id = check.check_id.clone();
+            checks.push(check);
+            id
+        }
+    };
+    step.kind = ProofKind::Metric;
+    step.command = Some(predict);
+    step.stdin = None;
+    step.expect = ProofExpect {
+        http: Vec::new(),
+        dom: Vec::new(),
+        exit_code: None,
+        stdout_contains: Vec::new(),
+        metric_check: Some(id),
+        limits: None,
+    };
+    Ok(step)
+}
+
+/// The checks of every assembled blueprint: the test tool runs, and the whole test suite, with
+/// the scores its proofs take. The commands follow from the runner, so there is nothing else
+/// here for a draft to choose.
 fn verification(
     zones: &[WorkZone],
     proofs: Vec<ProofStep>,
+    metrics: Vec<MetricCheck>,
     template: &playbooks::Template,
     stack: Stack,
     python: &str,
@@ -632,7 +750,7 @@ fn verification(
     };
     VerificationSpec {
         spec_version: 1,
-        checks: vec![
+        checks: [
             Check::SmokeCliCheck(SmokeCliCheck {
                 check_id: SEED_CHECK.to_owned(),
                 command: CommandSpec {
@@ -658,7 +776,10 @@ fn verification(
                 },
                 scope: CheckScope::Full,
             }),
-        ],
+        ]
+        .into_iter()
+        .chain(metrics.into_iter().map(Check::MetricCheck))
+        .collect(),
         seed_check: SEED_CHECK.to_owned(),
         full_test: vec![FULL_CHECK.to_owned()],
         m1_checks: vec![FULL_CHECK.to_owned()],

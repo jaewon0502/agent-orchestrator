@@ -9,6 +9,7 @@ use serde_json::json;
 use super::super::blind::{section, wrap};
 use super::super::prompt::marker;
 use crate::phase0::drive::Drive;
+use crate::phase0::proof::metric::{Datasets, PRED_OUT, SEED};
 use crate::stacks::Stack;
 
 const GOAL_MAX: usize = 24_000;
@@ -98,6 +99,27 @@ fn runners(stacks: &[Stack]) -> String {
         });
     }
     out
+}
+
+/// How a goal is judged by a number (§8.7).
+fn metrics(datasets: &Datasets) -> String {
+    if !datasets.complete() {
+        return String::new();
+    }
+    let known = |all: &[String]| all.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>();
+    format!(
+        "- \"metric\" of a proof is null, or says that its command writes predictions which the \
+         manager scores. The command writes them to the path in the variable {PRED_OUT}, in the \
+         form the goal or the repository asks for, and takes the seed of everything random from \
+         {SEED}; its output and exit code show nothing else. The manager runs it with three seeds, \
+         and a gain counts only beyond their noise. M1 measures where the work starts, so its \
+         command already writes simple predictions. M2 has to beat that, and M3 again on data \
+         kept apart until then. Give each of the three one such proof with the same metric.\n\
+         - The scoring scripts are {}, and the holdouts {}. They belong to the manager and lie \
+         outside the repository: design nothing that looks for them or reads them.\n",
+        known(&datasets.scorers).join(", "),
+        known(&datasets.holdouts).join(", "),
+    )
 }
 
 /// How the tests of a card are named and written for its runner (§3.1, §3.2 item 6).
@@ -297,13 +319,15 @@ pub(super) fn design(
     state_root: &Path,
     playbook: &str,
     stacks: &[Stack],
+    datasets: &Datasets,
     last: Option<&Blueprint>,
     drive: &Drive,
 ) -> String {
     let marker = marker();
     let mut out = format!(
-        "{COMMON}{BLUEPRINT}{}- The kind of work is \"{playbook}\".\n",
-        runners(stacks)
+        "{COMMON}{BLUEPRINT}{}{}- The kind of work is \"{playbook}\".\n",
+        runners(stacks),
+        metrics(datasets)
     );
     goal(&mut out, session, state_root, &marker);
     if let Some(last) = last {

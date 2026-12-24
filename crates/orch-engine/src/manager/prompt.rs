@@ -230,7 +230,7 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
     }
     if !spec.proofs.is_empty() {
         lines.push(
-            "\nDriving proofs the manager will run twice on your result. The goal above gives \
+            "\nDriving proofs the manager will run on your result. The goal above gives \
              the command of each and what it has to show"
                 .into(),
         );

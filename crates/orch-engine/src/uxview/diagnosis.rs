@@ -1928,6 +1928,7 @@ mod tests {
                 MessageKey::DiagnosisBlockedMissingSubtask,
             ),
             ("missing_env", MessageKey::DiagnosisBlockedMissingEnv),
+            ("missing_dependency", MessageKey::DiagnosisBlockedMissingEnv),
             // Nothing is made up for a reason that is not known.
             ("", MessageKey::BriefItemUnhold),
         ] {
@@ -1939,6 +1940,16 @@ mod tests {
                 .unwrap();
             assert_eq!(rows.load("C00001").summary.0.key, key, "{reason}");
         }
+
+        // A package that could not be installed: the end of what its manager printed.
+        let before = rows.load("C00001").log_tail.len();
+        let facts = serde_json::json!({"install_log": ["no matching version", "exit 1"]});
+        rows.conn
+            .execute("UPDATE cards SET hold_facts = ?1", [facts.to_string()])
+            .unwrap();
+        let log = rows.load("C00001").log_tail;
+        assert_eq!(texts(&log[before..]), ["no matching version", "exit 1"]);
+        assert!(log[before..].iter().all(|l| l.origin == TextOrigin::Worker));
     }
 
     #[test]

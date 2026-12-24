@@ -1231,6 +1231,7 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
         playbook_auto: true,
         python: Path::new("/opt/python"),
         stacks: vec![Stack::Pytest],
+        datasets: Datasets::default(),
         now: 1.0,
     };
     let bp = draft::blueprint(&design("Notes"), &base).map_err(|e| e.0)?;
@@ -1270,6 +1271,92 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
     assert_eq!(specs[1].done_criteria.len(), 1);
     let refused = naming("m1-cli-2")?.expect_err("not in the design");
     assert_eq!(refused[0].code.as_str(), "unknown_ref");
+    Ok(())
+}
+
+#[test]
+fn a_goal_of_a_number_is_designed_with_the_scripts_there_are() -> Test {
+    let dir = tempfile::tempdir()?;
+    let paths = registered(dir.path())?;
+    let base = |datasets| draft::Base {
+        goal_id: "G1",
+        version: 1,
+        approval_mode: ApprovalMode::Auto,
+        playbook: PlaybookKind::Hillclimb,
+        playbook_reason: plan_violation("x").message,
+        playbook_auto: true,
+        python: Path::new("/opt/python"),
+        stacks: vec![Stack::Pytest],
+        datasets,
+        now: 1.0,
+    };
+    let mut answer: serde_json::Value = serde_json::from_str(&design("Spam"))?;
+    let metric = json!({
+        "path": "success", "argv": ["python", "-m", "spam"], "stdin": null, "exit_code": 0,
+        "stdout_contains": [], "metric": {
+            "name": "f1", "direction": "maximize", "scorer": "f1", "holdout": "labels.csv",
+        },
+    });
+    for stage in 0..3 {
+        answer["milestones"][stage]["proofs"] = json!([metric]);
+    }
+    let answer = answer.to_string();
+
+    // Without a script there is nothing to choose, and nothing is asked for.
+    let none = Datasets::of(&paths);
+    assert!(!draft::blueprint_schema(&[Stack::Pytest], &none).contains("\"metric\""));
+    assert!(draft::blueprint(&answer, &base(none)).is_err());
+
+    std::fs::create_dir(paths.datasets())?;
+    std::fs::write(paths.datasets().join("f1.py"), "print(1)")?;
+    std::fs::write(paths.datasets().join("labels.csv"), "1")?;
+    let known = Datasets::of(&paths);
+    let schema = draft::blueprint_schema(&[Stack::Pytest], &known);
+    assert!(schema.contains(r#""scorer":{"enum":["f1"]"#), "{schema}");
+    let bp = draft::blueprint(&answer, &base(known)).map_err(|e| e.0)?;
+    assert_eq!(validate_blueprint(&bp), []);
+    // The three proofs take one score, so that the later ones have a baseline.
+    let checks = bp.contracts.verification.checks.iter();
+    let metrics: Vec<_> = checks
+        .filter_map(|c| match c {
+            orch_contract::Check::MetricCheck(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    let [check] = &metrics[..] else {
+        return Err(format!("{metrics:?}").into());
+    };
+    assert_eq!(check.predict.argv, ["/opt/python", "-m", "spam"]);
+    assert_eq!((check.seeds, check.baseline), (3, None));
+    let proofs = &bp.contracts.verification.proofs;
+    let ids: Vec<_> = proofs.iter().map(|p| p.proof_id.as_str()).collect();
+    assert_eq!(ids, ["m1-metric-1", "m2-metric-1", "m3-metric-1"]);
+    assert!(proofs.iter().all(|p| {
+        p.kind == orch_contract::ProofKind::Metric
+            && p.expect.metric_check.as_ref() == Some(&check.check_id)
+    }));
+
+    // The goal says where it is scored, which the badge of its row shows.
+    let mut db = orch_store::open(paths.db())?;
+    let scoring = |db: &Connection| -> Test<Option<String>> {
+        Ok(db.query_row(
+            "SELECT metric_scoring FROM goals WHERE id = 'G1'",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    save_blueprint(&mut db, &bp).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(scoring(&db)?.as_deref(), Some("local"));
+    let plain = draft::blueprint(
+        &design("Notes"),
+        &draft::Base {
+            version: 2,
+            playbook: PlaybookKind::Feature,
+            ..base(Datasets::default())
+        },
+    );
+    save_blueprint(&mut db, &plain.map_err(|e| e.0)?).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(scoring(&db)?, None);
     Ok(())
 }
 
@@ -2418,6 +2505,7 @@ fn a_design_names_a_runner_of_the_choices_and_its_cards_run_with_it() -> Test {
         playbook_auto: true,
         python: Path::new("/opt/python"),
         stacks,
+        datasets: Datasets::default(),
         now: 1.0,
     };
     let refused = draft::blueprint(&rust_design(), &base(vec![Stack::Pytest]));
@@ -2451,6 +2539,7 @@ fn a_design_can_show_a_server_and_name_the_services_it_calls() -> Test {
         playbook_auto: true,
         python: Path::new("/opt/python"),
         stacks: vec![Stack::Pytest],
+        datasets: Datasets::default(),
         now: 1.0,
     };
     let served = |http: serde_json::Value, outside: serde_json::Value| {

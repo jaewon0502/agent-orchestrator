@@ -149,6 +149,13 @@ impl StatePaths {
         self.root.join("sockets").join("worker").join("wrk.sock")
     }
 
+    /// The scoring scripts and the holdouts of metrics, which no worker is given (§8.7). The
+    /// person puts them there.
+    #[must_use]
+    pub fn datasets(&self) -> PathBuf {
+        self.root.join("datasets")
+    }
+
     #[must_use]
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")

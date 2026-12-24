@@ -348,10 +348,23 @@ pub fn save_blueprint(conn: &mut Connection, bp: &Blueprint) -> Result<Blueprint
     let now = bp.created_at;
     orch_store::write(conn, |tx| {
         v4::insert_blueprint(tx, &row)?;
+        tx.execute(
+            "UPDATE goals SET metric_scoring = ?2 WHERE id = ?1",
+            (&stored.goal_id, scoring(&stored)),
+        )?;
         hold_countdown(tx, &stored.goal_id, now)
     })?;
     stored.eta = derive_blueprint_eta(conn)?;
     Ok(stored)
+}
+
+/// Where the metrics of the design are scored, which the badge of its goal shows (§26.1).
+fn scoring(bp: &Blueprint) -> Option<&'static str> {
+    let verification = &bp.contracts.verification;
+    let mut checks = verification.checks.iter();
+    checks
+        .any(|c| matches!(c, Check::MetricCheck(_)))
+        .then(|| verification.metric_scoring.as_str())
 }
 
 /// Load a [`Blueprint`] for `ux_query("blueprint", {goal_id, version?})`.

@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use orch_contract::{
     ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LimitSafety,
-    MessageKey, MessageRef, Phase0Session, PlanPreview, PrepareProgress, PrepareStep, ProofBundle,
-    Scalar, StepStatus, Violation,
+    MessageKey, MessageRef, Phase0Session, PlanPreview, PlaybookKind, PrepareProgress, PrepareStep,
+    ProofBundle, Scalar, StepStatus, Violation,
 };
 use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
@@ -45,6 +45,7 @@ use crate::phase0::blueprint::{
 use crate::phase0::drive::{self, COUNTDOWN_S, Drive, Step};
 use crate::phase0::folder::{self, FolderGuard};
 use crate::phase0::gate;
+use crate::phase0::proof::metric::Datasets;
 use crate::phase0::proof::{ProofSelector, load_bundle};
 use crate::phase0::seed::{self, SeedError, SeedRequest, initial_steps, prepare_seed_in, set_step};
 use crate::phase0::session::{self, LaunchMode, SessionError};
@@ -668,10 +669,12 @@ impl Planning {
             Step::Blueprint => {
                 let playbook = goal_playbook(conn, goal)?.0;
                 let stacks = design_stacks(conn, cx, &s.folder)?;
+                let datasets = datasets(cx, playbook);
                 let last = goal.blueprint.as_ref();
+                let kind = playbook.as_str();
                 (
-                    draft::blueprint_schema(&stacks),
-                    prompt::design(s, root, playbook.as_str(), &stacks, last, &state),
+                    draft::blueprint_schema(&stacks, &datasets),
+                    prompt::design(s, root, kind, &stacks, &datasets, last, &state),
                 )
             }
             Step::Cards => {
@@ -986,8 +989,17 @@ fn base<'a>(
         playbook_auto,
         python: cx.python,
         stacks: design_stacks(conn, cx, &goal.session.folder)?,
+        datasets: datasets(cx, playbook),
         now,
     })
+}
+
+/// What a metric of the design can be scored with (§8.7).
+fn datasets(cx: &Context<'_>, playbook: PlaybookKind) -> Datasets {
+    match playbook {
+        PlaybookKind::Hillclimb => Datasets::of(cx.paths),
+        _ => Datasets::default(),
+    }
 }
 
 /// The screen needs a design to act on. A person changes the one they have, or the engine's
@@ -1032,7 +1044,11 @@ fn take_blueprint(
         next.guardrails.clone_from(&last.guardrails);
         next.arena.clone_from(&last.arena);
     }
-    let violations = validate_blueprint(&next);
+    let mut violations = validate_blueprint(&next);
+    if !base.datasets.complete() {
+        // Another draft cannot name a script that is not there; the person can add one.
+        violations.retain(|v| v.message.key != MessageKey::ViolationHillclimbNeedsMetric);
+    }
     if !violations.is_empty() && !last_try {
         let problems = violations.iter().map(hint).collect();
         return note(conn, &s.goal_id, state, problems, now);

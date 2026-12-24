@@ -282,6 +282,7 @@ http.server.HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), App).serve
                     base_url_env: "WEATHER_URL".to_owned(),
                     fixture_dir: "tests/weather".to_owned(),
                 }],
+                scores: &[],
                 now: 500.0,
             },
             &|| false,

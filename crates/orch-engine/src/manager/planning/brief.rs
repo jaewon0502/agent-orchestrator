@@ -5,12 +5,13 @@
 //! Nothing here comes from a worker, and nothing says which model wrote the design, so the
 //! judge stays blind (§8.2). The text is bounded; whatever does not fit is named.
 
-use orch_contract::{AnswerChoice, Blueprint, ProofStep, Question};
+use orch_contract::{AnswerChoice, Blueprint, Check, ProofStep, Question};
 use orch_store::{Connection, read, v4};
 
 use super::super::engine::Result;
 use crate::phase0::blueprint::load_blueprint;
 use crate::phase0::drive;
+use crate::phase0::proof::metric::{PRED_OUT, SEED};
 
 /// The whole brief, in UTF-8 bytes. The worker's and the judge's goal blocks hold this much.
 pub(crate) const BRIEF_MAX: usize = 24_000;
@@ -69,7 +70,7 @@ fn answers(questions: &[Question], max: usize) -> Vec<String> {
     lines
 }
 
-fn shown(proof: &ProofStep) -> Option<String> {
+fn shown(proof: &ProofStep, checks: &[Check]) -> Option<String> {
     let command = proof.command.as_ref()?;
     let mut expect = Vec::new();
     if let Some(code) = proof.expect.exit_code {
@@ -82,6 +83,27 @@ fn shown(proof: &ProofStep) -> Option<String> {
             .iter()
             .map(|s| format!("output contains {s:?}")),
     );
+    expect.extend(proof.expect.http.iter().map(|asked| {
+        let holds = asked.body_contains.as_ref();
+        let holds = holds.map_or_else(String::new, |text| format!(" and contains {text:?}"));
+        let (method, path, status) = (&asked.method, &asked.path, asked.expect_status);
+        format!("{method} {path} at the port in PORT gives {status}{holds}")
+    }));
+    expect.extend(checks.iter().filter_map(|c| match c {
+        Check::MetricCheck(m) if Some(&m.check_id) == proof.expect.metric_check.as_ref() => {
+            let better = if m.direction == "minimize" {
+                "lower"
+            } else {
+                "higher"
+            };
+            Some(format!(
+                "writes its predictions to the path in {PRED_OUT} and takes its random seed from \
+                 {SEED}; the manager scores {}, {better} is better",
+                m.metric_name
+            ))
+        }
+        _ => None,
+    }));
     let (id, command) = (&proof.proof_id, &command.display);
     Some(format!("{id}: {command} ({})", expect.join("; ")))
 }
@@ -103,7 +125,7 @@ fn design(bp: &Blueprint, max: usize) -> Vec<String> {
                 .proofs
                 .iter()
                 .filter(|p| m.proofs.contains(&p.proof_id))
-                .filter_map(shown)
+                .filter_map(|p| shown(p, &bp.contracts.verification.checks))
                 .map(|text| item(&format!("{name} shows"), &text, max)),
         );
     }

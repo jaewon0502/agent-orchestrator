@@ -854,7 +854,7 @@ def test_red():
 
 #[cfg(test)]
 #[path = "../../tests/support/pytest.rs"]
-pub(super) mod test_python;
+pub(crate) mod test_python;
 
 #[cfg(test)]
 pub(super) struct TestLocal {

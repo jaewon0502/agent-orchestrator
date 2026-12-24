@@ -32,6 +32,7 @@ use crate::redact::redact;
 use crate::state::StatePaths;
 
 mod http;
+pub(crate) mod metric;
 
 /// Maximum UTF-8 bytes allowed in `ProofArtifact::excerpt` (`orch-tui` `link::proof`).
 pub const MAX_EXCERPT_BYTES: usize = 4096;
@@ -507,6 +508,8 @@ pub struct CliProofRunRequest<'a> {
     pub steps: &'a [ProofStep],
     /// The services the product does not call here (§24.2).
     pub mocks: &'a [MockBoundary],
+    /// The scores of the metric steps.
+    pub scores: &'a [metric::Score],
     pub now: f64,
 }
 
@@ -598,6 +601,17 @@ pub(crate) fn execute_cli_proofs(
     let mut used_filenames = HashSet::new();
     let run_nonce = next_proof_run_nonce();
     for (idx, step) in req.steps.iter().enumerate() {
+        let safe_name = unique_proof_filename(
+            req.bundle_id,
+            run_nonce,
+            &step.proof_id,
+            idx,
+            &mut used_filenames,
+        );
+        if step.kind == ProofKind::Metric {
+            artifacts.extend(metric::prove(req, step, idx, &safe_name, stopped)?);
+            continue;
+        }
         let Some(cmd) = driven_command(step) else {
             artifacts.push(not_run(req, step, idx));
             continue;
@@ -608,13 +622,6 @@ pub(crate) fn execute_cli_proofs(
         let last = if !run2.passed { run2 } else { run1 };
         let status = if passed { "pass" } else { "fail" }.to_owned();
 
-        let safe_name = unique_proof_filename(
-            req.bundle_id,
-            run_nonce,
-            &step.proof_id,
-            idx,
-            &mut used_filenames,
-        );
         let rel_file = format!("proofs/{}/{safe_name}.txt", req.goal_id);
         let cleaned_transcript = format_cleaned_transcript(last);
         write_safe_proof_file(req.state_root, req.goal_id, &safe_name, &cleaned_transcript)?;
@@ -722,18 +729,7 @@ fn run_round(
         .prefix("orch-proof-run-")
         .tempdir()?;
     let stubs = Stubs::start(req.mocks, req.work_dir)?;
-    let round = Round {
-        tree: scratch.path().join("tree"),
-        home: scratch.path().join("home"),
-        tmp: scratch.path().join("tmp"),
-        project: Cache::of(&StatePaths::new(req.state_root))
-            .project(req.work_dir)
-            .with_stubs(&stubs),
-    };
-    copy_tree(req.work_dir, &round.tree)?;
-    round.project.attach(&round.tree)?;
-    fs::create_dir(&round.home)?;
-    fs::create_dir(&round.tmp)?;
+    let round = Round::new(req, scratch.path(), &stubs)?;
     Ok(req
         .steps
         .iter()
@@ -744,7 +740,14 @@ fn run_round(
             if step.kind == ProofKind::HttpCheck {
                 return http::run(&round, step, cmd, stopped);
             }
-            run_one_cli_step(&round, cmd, step.stdin.as_deref(), &step.expect, stopped)
+            run_one_cli_step(
+                &round,
+                cmd,
+                step.stdin.as_deref(),
+                &step.expect,
+                MAX_CLI_TIMEOUT_S,
+                stopped,
+            )
         })
         .collect())
 }
@@ -845,6 +848,25 @@ struct Round {
     project: Project,
 }
 
+impl Round {
+    /// A copy of the tree of `req` in the empty folder `scratch`.
+    fn new(req: &CliProofRunRequest<'_>, scratch: &Path, stubs: &Stubs) -> std::io::Result<Self> {
+        let round = Self {
+            tree: scratch.join("tree"),
+            home: scratch.join("home"),
+            tmp: scratch.join("tmp"),
+            project: Cache::of(&StatePaths::new(req.state_root))
+                .project(req.work_dir)
+                .with_stubs(stubs),
+        };
+        copy_tree(req.work_dir, &round.tree)?;
+        round.project.attach(&round.tree)?;
+        fs::create_dir(&round.home)?;
+        fs::create_dir(&round.tmp)?;
+        Ok(round)
+    }
+}
+
 /// A command of the design, ready to start in the tree of the round. It leads a process group
 /// of its own, which [`end`] ends.
 fn command(round: &Round, cmd: &CommandSpec) -> Result<Command, String> {
@@ -893,11 +915,13 @@ fn end(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// `longest` is the most seconds the command may ask for.
 fn run_one_cli_step(
     round: &Round,
     cmd: &CommandSpec,
     stdin_text: Option<&str>,
     expect: &orch_contract::ProofExpect,
+    longest: u64,
     stopped: &dyn Fn() -> bool,
 ) -> CliExecution {
     let mut proc = match command(round, cmd) {
@@ -929,7 +953,7 @@ fn run_one_cli_step(
         }
     };
 
-    let timeout = Duration::from_secs(cmd.timeout_s.clamp(1, MAX_CLI_TIMEOUT_S));
+    let timeout = Duration::from_secs(cmd.timeout_s.clamp(1, longest));
     let deadline = Instant::now() + timeout;
 
     if let Some(input) = stdin_text.map(str::to_owned)
@@ -1777,6 +1801,7 @@ mod tests {
                 work_dir: &work_dir,
                 steps: &steps,
                 mocks: &[],
+                scores: &[],
                 now: 500.0,
             },
         )
@@ -1851,6 +1876,7 @@ mod tests {
                 work_dir: &work_dir,
                 steps: &flaky_steps,
                 mocks: &[],
+                scores: &[],
                 now: 501.0,
             },
         )
@@ -1918,6 +1944,7 @@ mod tests {
                 work_dir: &work_dir,
                 steps: &steps,
                 mocks: &[],
+                scores: &[],
                 now: 500.0,
             },
             &|| false,
@@ -1980,6 +2007,7 @@ mod tests {
                 work_dir: &work_dir,
                 steps: &make_step("FIRST_OUTPUT"),
                 mocks: &[],
+                scores: &[],
                 now: 100.0,
             },
         )
@@ -1997,6 +2025,7 @@ mod tests {
                 work_dir: &work_dir,
                 steps: &make_step("SECOND_OUTPUT"),
                 mocks: &[],
+                scores: &[],
                 now: 200.0,
             },
         )
@@ -2048,7 +2077,14 @@ mod tests {
             limits: None,
         };
         let started = Instant::now();
-        let exec = run_one_cli_step(&round, &cmd_ignore, Some(&big_stdin), &expect, &|| false);
+        let exec = run_one_cli_step(
+            &round,
+            &cmd_ignore,
+            Some(&big_stdin),
+            &expect,
+            MAX_CLI_TIMEOUT_S,
+            &|| false,
+        );
         assert!(exec.timed_out);
         assert!(!exec.passed);
         assert!(
@@ -2079,7 +2115,14 @@ mod tests {
             limits: None,
         };
         let started2 = Instant::now();
-        let exec2 = run_one_cli_step(&round, &cmd_bg, None, &expect_bg, &|| false);
+        let exec2 = run_one_cli_step(
+            &round,
+            &cmd_bg,
+            None,
+            &expect_bg,
+            MAX_CLI_TIMEOUT_S,
+            &|| false,
+        );
         assert!(!exec2.timed_out);
         assert!(
             exec2.passed,
@@ -2146,6 +2189,7 @@ mod tests {
                 work_dir: &work_dir,
                 steps: &steps_bg,
                 mocks: &[],
+                scores: &[],
                 now: 300.0,
             },
         )

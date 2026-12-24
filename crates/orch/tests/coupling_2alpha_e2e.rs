@@ -1061,6 +1061,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
                 playbook: PlaybookKind::Feature,
                 steps: &[step],
                 mocks: &[],
+                scores: &[],
                 now: NOW + 25.0,
             },
         )
