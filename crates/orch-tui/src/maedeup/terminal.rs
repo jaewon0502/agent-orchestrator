@@ -5,7 +5,12 @@ use crate::interaction::terminal::restore_before_signals;
 use ratatui::{
     Terminal,
     backend::{Backend, TestBackend},
-    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    crossterm::{
+        cursor::Show,
+        event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+        execute,
+        terminal::{LeaveAlternateScreen, disable_raw_mode},
+    },
     layout::Size,
     text::Span,
 };
@@ -209,6 +214,15 @@ pub(super) fn blank<B: Backend>(backend: B) -> Result<Terminal<B>, B::Error> {
     Ok(terminal)
 }
 
+/// Give the terminal back when a signal ends the read-only view. Unlike `ratatui::restore` it shows
+/// the cursor, and it says nothing of a failure: the terminal may be gone, and a report that cannot
+/// be written would panic before the signal ends the program.
+fn leave() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = execute!(io::stdout(), Show);
+}
+
 pub fn run(
     mut ui: Maedeup,
     agents: &LocalAgents,
@@ -253,7 +267,7 @@ pub fn run(
     let tick = || (start.elapsed().as_millis() / 100) as u64;
     let mut next = (!agents.is_empty()).then_some(start);
     let mut elapsed = 0;
-    restore_before_signals(Some(Box::new(ratatui::restore)));
+    restore_before_signals(Some(Box::new(leave)));
     let ended = ratatui::run(|terminal| -> io::Result<()> {
         loop {
             if let Some(feed) = feed.as_mut() {
@@ -325,7 +339,125 @@ pub fn run(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::{
+        fs::File,
+        io::Read,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{OpenOptionsExt, PermissionsExt, symlink},
+            process::ExitStatusExt,
+        },
+        process::{Child, Command, ExitStatus, Stdio},
+    };
+
+    /// The read-only view of the tests below, in a process that a signal can end.
+    #[test]
+    fn child_with_the_read_only_view() {
+        if env::var_os("ORCH_TEST_READ_ONLY_VIEW").is_none() {
+            return;
+        }
+        let options = Options {
+            no_save: true,
+            still: true,
+            ..Options::default()
+        };
+        run(
+            Maedeup::from_snapshot(None),
+            &LocalAgents::default(),
+            options,
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    /// The view at a terminal of its own, once its first frame is up, and that terminal.
+    fn view() -> (Child, File) {
+        let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        // Another test may start a program meanwhile, which must not keep this terminal open.
+        rustix::io::fcntl_setfd(&terminal, rustix::io::FdFlags::CLOEXEC).unwrap();
+        grantpt(&terminal).unwrap();
+        unlockpt(&terminal).unwrap();
+        let name = ptsname(&terminal, Vec::new()).unwrap();
+        let end = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(OpenptFlags::NOCTTY.bits() as i32)
+            .open(std::ffi::OsStr::from_bytes(name.as_bytes()))
+            .unwrap();
+        let end = || Stdio::from(end.try_clone().unwrap());
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "maedeup::terminal::tests::child_with_the_read_only_view",
+                "--nocapture",
+            ])
+            .env("ORCH_TEST_READ_ONLY_VIEW", "1")
+            .stdin(end())
+            .stdout(end())
+            .stderr(end())
+            .spawn()
+            .unwrap();
+        let mut terminal = File::from(terminal);
+        let (mut seen, mut byte) = (Vec::new(), [0]);
+        // The cursor is hidden after the first frame.
+        while !seen.ends_with(HIDE) {
+            terminal.read_exact(&mut byte).unwrap();
+            seen.push(byte[0]);
+        }
+        assert!(seen.windows(UP.len()).any(|w| w == UP));
+        (child, terminal)
+    }
+
+    const UP: &[u8] = b"\x1b[?1049h";
+    const HIDE: &[u8] = b"\x1b[?25l";
+
+    fn signal(child: &Child, name: &str) {
+        let kill = [format!("-{name}"), child.id().to_string()];
+        assert!(Command::new("kill").args(kill).status().unwrap().success());
+    }
+
+    /// Wait for the end without waiting for ever.
+    fn end(mut child: Child) -> Option<ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+
+    #[test]
+    fn a_signal_ends_the_read_only_view_with_the_cursor_shown() {
+        for (name, number) in [("HUP", 1), ("INT", 2), ("TERM", 15)] {
+            let (child, mut terminal) = view();
+            signal(&child, name);
+            let mut after = Vec::new();
+            // Linux reports the end of the other side as an error.
+            let _ = terminal.read_to_end(&mut after);
+            let after = String::from_utf8_lossy(&after);
+            let ended = end(child).expect(name);
+            assert_eq!(ended.signal(), Some(number), "{name} {after:?}");
+            let last = |mode| after.rfind(mode);
+            assert!(last("\x1b[?1049l").is_some(), "{name} {after:?}");
+            assert!(last("\x1b[?25h") > last("\x1b[?25l"), "{name} {after:?}");
+        }
+    }
+
+    /// Closing the window takes the terminal away first, so nothing can be written any more.
+    #[test]
+    fn a_closed_terminal_ends_the_read_only_view_by_its_signal() {
+        let (child, terminal) = view();
+        drop(terminal);
+        signal(&child, "HUP");
+        let ended = end(child).expect("still open");
+        assert_eq!(ended.signal(), Some(1), "{ended}");
+    }
 
     #[test]
     fn save_is_private_and_preserves_an_external_edit_or_symlink() -> io::Result<()> {
