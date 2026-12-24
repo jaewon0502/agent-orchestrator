@@ -20,9 +20,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, JudgeDiversity,
-    LandingTarget, LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview,
-    PrepareProgress, PrepareStep, ProofBundle, Scalar, StepStatus, Violation,
+    ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LandingTarget,
+    LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, PrepareProgress, PrepareStep,
+    ProofBundle, Scalar, StepStatus, Violation,
 };
 use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
@@ -32,11 +32,11 @@ use super::applied;
 use super::blind::{Snapshot, refusal};
 use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::engine::{Error, Result, offering_available};
+use super::finish;
 use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
 use crate::estimate;
 use crate::gitops::Canonical;
-use crate::human::handler::judge_diversity;
 use crate::intake::Note;
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
@@ -999,12 +999,10 @@ fn take_blueprint(
 fn landing_choice(conn: &Connection) -> (LandingTarget, Vec<LandingTarget>) {
     let control = applied::control_of(conn);
     let mut available = vec![LandingTarget::Branch];
-    if control.as_ref().is_some_and(|c| {
-        matches!(
-            judge_diversity(c),
-            JudgeDiversity::CrossVendor | JudgeDiversity::SameVendorDiffModel
-        )
-    }) {
+    if control
+        .as_ref()
+        .is_some_and(|c| finish::judged_by_another(c))
+    {
         available.push(LandingTarget::Main);
     }
     let wanted = control.map_or(LandingTarget::Branch, |c| c.policy.landing.default);

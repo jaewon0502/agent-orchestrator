@@ -1,19 +1,24 @@
 //! A finished goal goes into the person's repository, and the landing is written down
-//! (DESIGN.md §25.6).
+//! (DESIGN.md §25.6). A person's choice and Auto (§24.3) both land here.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use orch_contract::{
-    Banner, DisplayText, LandingStateKind, LandingTarget, MessageKey, MessageRef, Scalar,
-    TextOrigin, UxEventBody,
+    Banner, DisplayText, JudgeDiversity, LandingStateKind, LandingTarget, MessageKey, MessageRef,
+    Scalar, TextOrigin, UxEventBody,
 };
 use orch_store::work::RepoRow;
-use orch_store::{Connection, StoreError, read, v4, work};
+use orch_store::{Connection, StoreError, Transaction, read, v4, work};
+use serde_json::json;
 
+use super::applied;
+use super::engine::event;
 use super::landing::{self, FallbackReason, LandingError, LandingOutcome, LandingRequest};
-use crate::human::handler::count_dirty_files;
+use crate::events::Level;
+use crate::human::handler::{count_dirty_files, judge_diversity};
 use crate::phase0::folder::FolderGuard;
+use crate::policy::control::ControlConfig;
 
 /// What the next landing of a goal starts from.
 pub(crate) struct Start {
@@ -166,10 +171,29 @@ pub(crate) fn land(
         }
         Err(why) => return Ok((End::Refused(why), Vec::new())),
     };
-    let landed = matches!(end, End::Landed);
     let mut events = orch_store::write(conn, |tx| {
-        let mut events = Vec::with_capacity(tried.len() + 1);
-        for (target, branch, sha) in &tried {
+        let events = record(tx, start, &tried, now)?;
+        if matches!(end, End::Landed) {
+            v4::set_goal_phase(tx, &start.goal_id, "landed", now)?;
+        }
+        Ok(events)
+    })?;
+    events.push(banner(&start.goal_id, message));
+    Ok((end, events))
+}
+
+/// A target that was tried, the ref there, and the commit now on it unless it failed.
+type Tried = (LandingTarget, String, Option<String>);
+
+fn record(
+    tx: &Transaction<'_>,
+    start: &Start,
+    tried: &[Tried],
+    now: f64,
+) -> Result<Vec<UxEventBody>, StoreError> {
+    tried
+        .iter()
+        .map(|(target, branch, sha)| {
             v4::insert_landing(
                 tx,
                 &v4::NewLanding {
@@ -185,7 +209,7 @@ pub(crate) fn land(
                 },
             )?;
             let rows = v4::list_landings(tx, &start.goal_id)?.len();
-            events.push(UxEventBody::Landing {
+            Ok(UxEventBody::Landing {
                 goal_id: start.goal_id.clone(),
                 landing_seq: i64::try_from(rows).unwrap_or(i64::MAX),
                 target: *target,
@@ -194,15 +218,79 @@ pub(crate) fn land(
                 } else {
                     LandingStateKind::Failed
                 },
-            });
+            })
+        })
+        .collect()
+}
+
+/// Whether the settings leave a goal more than its own model to judge it. With one model it
+/// lands on a branch only (§23.1).
+pub(super) fn judged_by_another(config: &ControlConfig) -> bool {
+    matches!(
+        judge_diversity(config),
+        JudgeDiversity::CrossVendor | JudgeDiversity::SameVendorDiffModel
+    )
+}
+
+/// Land the finished goals of `repo` that are in Auto where their design says (§24.3). One that
+/// is refused stays with the person: its failed row keeps this from trying it again.
+pub(super) fn land_alone(
+    conn: &mut Connection,
+    repo: &str,
+    guard: &FolderGuard,
+    now: f64,
+) -> Result<Vec<UxEventBody>, StoreError> {
+    let mut events = Vec::new();
+    for (goal_id, target) in waiting_in_auto(conn, repo)? {
+        let to_main = target == LandingTarget::Main;
+        if to_main && !applied::control_of(conn).is_some_and(|c| judged_by_another(&c)) {
+            continue;
         }
-        if landed {
-            v4::set_goal_phase(tx, &start.goal_id, "landed", now)?;
-        }
-        Ok(events)
+        let Some(start) = Start::of(conn, &goal_id, guard)? else {
+            continue;
+        };
+        let (end, landed) = land(conn, &start, target, guard, now)?;
+        events.extend(landed);
+        let End::Refused(why) = end else {
+            continue;
+        };
+        events.extend(orch_store::write(conn, |tx| {
+            event(
+                tx,
+                "goal_state",
+                Level::Warn,
+                &[("goal", &goal_id), ("repo", repo)],
+                json!({"state": "done", "landing": "failed", "reason": format!("{why:?}")}),
+                now,
+            )?;
+            record(tx, &start, &[(target, start.branch.clone(), None)], now)
+        })?);
+    }
+    Ok(events)
+}
+
+/// The finished goals in Auto that nobody tried to land yet. A draft PR is always the person's.
+fn waiting_in_auto(
+    conn: &Connection,
+    repo: &str,
+) -> Result<Vec<(String, LandingTarget)>, StoreError> {
+    let mut goals = conn.prepare(
+        "SELECT id, landing_target = 'main' FROM goals \
+         WHERE repo_id = ?1 AND state = 'done' AND phase = 'briefing' \
+           AND approval_mode = 'auto' AND landing_target IN ('branch', 'main') \
+           AND NOT EXISTS (SELECT 1 FROM landings l WHERE l.goal_id = goals.id) \
+         ORDER BY id",
+    )?;
+    let rows = goals.query_map([repo], |r| {
+        let to_main: bool = r.get(1)?;
+        let target = if to_main {
+            LandingTarget::Main
+        } else {
+            LandingTarget::Branch
+        };
+        Ok((r.get(0)?, target))
     })?;
-    events.push(banner(&start.goal_id, message));
-    Ok((end, events))
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The one banner about where the goal is in the person's repository.
@@ -229,6 +317,7 @@ fn said<const N: usize>(key: MessageKey, args: [(&str, Scalar); N]) -> MessageRe
 mod tests {
     use super::super::landing::lures::git;
     use super::super::landing::tests::Repos;
+    use super::super::resident::tests::apply_policy;
     use super::*;
 
     /// G3 is finished and has its briefing.
@@ -287,6 +376,88 @@ mod tests {
         let next = repos.add_canonical_commit("app.txt", "v3\n", "card 2");
         assert_eq!(to_branch(&mut conn, &repos).0, "orch/G3-2");
         assert_eq!(tip("orch/G3-2"), next);
+    }
+
+    fn in_mode(conn: &Connection, mode: &str, target: &str) {
+        conn.execute(
+            "UPDATE goals SET approval_mode = ?1, landing_target = ?2",
+            [mode, target],
+        )
+        .unwrap();
+    }
+
+    fn landings(conn: &Connection) -> Vec<(String, String, String)> {
+        let rows = v4::list_landings(conn, "G3").unwrap();
+        rows.into_iter()
+            .map(|r| (r.target, r.branch, r.state))
+            .collect()
+    }
+
+    fn row(target: &str, branch: &str, state: &str) -> (String, String, String) {
+        (target.to_owned(), branch.to_owned(), state.to_owned())
+    }
+
+    #[test]
+    fn a_goal_in_auto_lands_by_itself_and_only_once() {
+        let repos = Repos::new("main");
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+        let (_dir, mut conn) = finished(&repos);
+        in_mode(&conn, "review_important", "branch");
+        let alone = |conn: &mut Connection| land_alone(conn, "R1", &repos.guard, 4.0).unwrap();
+        assert!(alone(&mut conn).is_empty(), "a person lands it");
+        in_mode(&conn, "auto", "draft_pr");
+        assert!(alone(&mut conn).is_empty(), "a person makes the PR");
+
+        in_mode(&conn, "auto", "branch");
+        assert_eq!(alone(&mut conn).len(), 2);
+        assert_eq!(git(&repos.source, &["rev-parse", "orch/G3"]), sha);
+        assert_eq!(landings(&conn), [row("branch", "orch/G3", "landed")]);
+        let phase = v4::get_goal_v4_meta(&conn, "G3").unwrap().unwrap().phase;
+        assert_eq!(phase, "landed");
+        assert!(alone(&mut conn).is_empty());
+    }
+
+    #[test]
+    fn a_landing_of_auto_that_is_refused_waits_for_the_person() {
+        // The person's own branch, and a folder that is gone.
+        for gone in [false, true] {
+            let repos = Repos::new("main");
+            repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+            let (_dir, mut conn) = finished(&repos);
+            in_mode(&conn, "auto", "branch");
+            if gone {
+                std::fs::remove_dir_all(&repos.source).unwrap();
+            } else {
+                git(&repos.source, &["branch", "orch/G3"]);
+            }
+            let events = land_alone(&mut conn, "R1", &repos.guard, 4.0).unwrap();
+            assert!(!events.is_empty());
+            assert_eq!(landings(&conn), [row("branch", "orch/G3", "failed")]);
+            assert!(
+                land_alone(&mut conn, "R1", &repos.guard, 5.0)
+                    .unwrap()
+                    .is_empty()
+            );
+            let phase = v4::get_goal_v4_meta(&conn, "G3").unwrap().unwrap().phase;
+            assert_eq!(phase, "briefing");
+        }
+    }
+
+    #[test]
+    fn auto_lands_on_main_only_past_another_judge() {
+        let repos = Repos::new("main");
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+        let (_dir, mut conn) = finished(&repos);
+        in_mode(&conn, "auto", "main");
+        assert!(
+            land_alone(&mut conn, "R1", &repos.guard, 4.0)
+                .unwrap()
+                .is_empty()
+        );
+        apply_policy(&mut conn, "[hosts.mac]\nkind = 'mac'\n").unwrap();
+        land_alone(&mut conn, "R1", &repos.guard, 5.0).unwrap();
+        assert_eq!(landings(&conn), [row("main", "main", "landed")]);
+        assert_eq!(git(&repos.source, &["rev-parse", "main"]), sha);
     }
 
     #[test]

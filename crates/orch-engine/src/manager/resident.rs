@@ -1171,6 +1171,14 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         changed |= engine.settle_goals(!paused, None)?;
+        if !paused && orch_store::user_version(engine.conn)? >= 4 {
+            let events =
+                super::finish::land_alone(engine.conn, &self.repo, &self.source_guard, now)?;
+            changed |= !events.is_empty();
+            if let Some(humans) = &self.humans {
+                humans.desk.board().emit_events(events, now);
+            }
+        }
         // core.py runs the setup phase every tick. The engine is new each
         // tick, so its setup state lives here between ticks.
         engine.setup = std::mem::take(&mut self.setup);
@@ -3332,6 +3340,44 @@ pub(super) mod tests {
             measure,
             clock,
         )?)
+    }
+
+    #[test]
+    fn a_finished_goal_in_auto_lands_in_a_step_that_is_not_paused() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let outside = tempfile::tempdir()?;
+        let src = outside.path().canonicalize()?;
+        let git = crate::manager::landing::lures::git;
+        git(&src, &["init", "-q", "-b", "main"]);
+        git(&src, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        db.execute("UPDATE repos SET source_path = ?1", [src.to_str()])?;
+        db.execute(
+            "UPDATE goals SET state = 'done', phase = 'briefing', approval_mode = 'auto', \
+             landing_target = 'branch'",
+            [],
+        )?;
+        orch_store::write(&mut db, |tx| {
+            crate::control::pause(tx, 100.0).unwrap();
+            Ok(())
+        })?;
+        let clock = StepClock(std::cell::Cell::new(120.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let mut judge = Nothing::default();
+        resident.step(&mut judge)?;
+        let landed = |c: &Connection| -> Test<i64> {
+            Ok(c.query_row("SELECT COUNT(*) FROM landings", [], |r| r.get(0))?)
+        };
+        assert_eq!(landed(&resident.conn)?, 0);
+        orch_store::write(&mut resident.conn, |tx| {
+            crate::control::resume(tx, "all", None, 121.0).unwrap();
+            Ok(())
+        })?;
+        resident.step(&mut judge)?;
+        assert_eq!(landed(&resident.conn)?, 1);
+        git(&src, &["rev-parse", "--verify", "orch/G1"]);
+        Ok(())
     }
 
     #[test]
