@@ -50,6 +50,9 @@ use orch_contract::{
 use orch_store::Connection;
 use serde_json::{Map, Value};
 
+mod accepted;
+
+use self::accepted::{Job, Task};
 use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
@@ -68,8 +71,8 @@ use crate::manager::landing::{
 };
 use crate::manager::undo::{
     RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
-    execute_undo_goal_with_check, execute_undo_last_merge_with_check, load_configured_undo_checks,
-    plan_undo_goal, plan_undo_last_merge,
+    load_configured_undo_checks, plan_undo_goal, plan_undo_last_merge, prepare_undo_goal,
+    prepare_undo_last_merge,
 };
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
@@ -259,6 +262,8 @@ pub struct Board {
     cli_probe: Option<CliProbe>,
     /// Optional deterministic check hook invoked during `undo_last_merge` / `undo_goal`.
     undo_check: Option<UndoCheck>,
+    /// The accepted undo or finished workspace whose checks run aside, one at a time.
+    checks: Mutex<Option<Task>>,
     /// The database's counters when the briefings, the doctor report and the skills were
     /// last loaded: while they stay, those are what the database holds. Only the manager
     /// thread takes it.
@@ -698,6 +703,7 @@ impl Default for Board {
             detect: Mutex::default(),
             cli_probe: None,
             undo_check: None,
+            checks: Mutex::default(),
             loaded: Mutex::default(),
             folder_guard: FolderGuard {
                 forbidden_roots: Vec::new(),
@@ -966,6 +972,10 @@ impl Board {
     /// gets it, its asker or a copy of the request, sees what it did: an applied plan has left
     /// its row. A request kept already gets its answer without running again.
     ///
+    /// An undo and `hold_workspace_done` run the repository's own checks, which take minutes.
+    /// They are refused at once as anything else, or answered `accepted` when their checks
+    /// start; [`Self::settle_action`] applies them once those have ended.
+    ///
     /// # Errors
     /// A database failure, or a control folder that cannot be read, answered `internal` and
     /// not kept, so a retry runs. A `confirm` has spent its challenge by then: its retry is
@@ -1142,7 +1152,12 @@ impl Board {
                 },
             );
             match admitted {
-                Admit::Answer(answer) => return Ok(*answer),
+                Admit::Answer(answer) => {
+                    if answer.status == ActionStatus::NeedsConfirm {
+                        self.asked_again(&req.params, now);
+                    }
+                    return Ok(*answer);
+                }
                 Admit::Run(run) => Some(run),
             }
         } else {
@@ -1156,6 +1171,9 @@ impl Board {
             Some(Err(())) => return Err(WireError::new(ErrorCode::Internal)),
             None => (refused(req), Vec::new()),
         };
+        if self.checking() && crate::control::has_full_stop(conn).unwrap_or(true) {
+            self.end_checks();
+        }
         // A feed that cannot be read now is brought up to date after the step.
         let _ = self.publish(conn, facts, now);
         if !live_events.is_empty() {
@@ -1248,11 +1266,11 @@ impl Board {
         if let ActionParams::LandingApply { goal_id, target } = &req.params {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
         }
-        if let Some(done) = self.undo_action(conn, req, now) {
+        if let Some(done) = self.undo_action(conn, req) {
             return done;
         }
         if let Some(done) = self.hold_action(conn, req, now) {
-            return done.map(|r| (r, Vec::new()));
+            return done;
         }
         if let ActionParams::OfferingEnable { offering_id } = &req.params {
             return offering_enable_action(conn, req, offering_id, now).map(|r| (r, Vec::new()));
@@ -1799,7 +1817,7 @@ impl Board {
                 MessageKey::ErrorConflict,
             )));
         }
-        Ok(None)
+        self.checks_refusal(conn, req, Some(&goal.repo_id))
     }
 
     fn landing_confirm_label(
@@ -2169,40 +2187,31 @@ impl Board {
         if let Some(rejection) = undo_preflight_rejection(conn, req)? {
             return Ok(Some(rejection));
         }
-        if self.undo_check.is_none() {
-            let Some(repo_id) = Self::resolve_undo_repo_id(conn, req)? else {
-                return Ok(Some(refused(req)));
-            };
-            if load_configured_undo_checks(conn, &repo_id)
-                .map_err(drop)?
-                .is_none()
-            {
-                return Ok(Some(refused(req)));
-            }
+        let Some(repo_id) = Self::resolve_undo_repo_id(conn, req)? else {
+            return Ok(Some(refused(req)));
+        };
+        if self.undo_checks(conn, &repo_id)?.is_none() {
+            return Ok(Some(refused(req)));
         }
-        Ok(None)
+        self.checks_refusal(conn, req, Some(&repo_id))
     }
 
     fn undo_action(
         &self,
-        conn: &mut Connection,
+        conn: &Connection,
         req: &ActionRequest,
-        now: f64,
     ) -> Option<Result<(ActionResponse, Vec<UxEventBody>), ()>> {
         match &req.params {
-            ActionParams::UndoLastMerge { .. } => Some(self.undo_last_merge_action(conn, req, now)),
-            ActionParams::UndoGoal { goal_id } => {
-                Some(self.undo_goal_action(conn, req, goal_id, now))
-            }
+            ActionParams::UndoLastMerge { .. } => Some(self.undo_last_merge_action(conn, req)),
+            ActionParams::UndoGoal { goal_id } => Some(self.undo_goal_action(conn, req, goal_id)),
             _ => None,
         }
     }
 
     fn undo_last_merge_action(
         &self,
-        conn: &mut Connection,
+        conn: &Connection,
         req: &ActionRequest,
-        now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         let (goal_id, expected_merge_id) = match resolve_undo_last_merge_target(conn, req)? {
             Ok(target) => target,
@@ -2214,76 +2223,32 @@ impl Board {
         let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
             return Ok((not_found_response(req), Vec::new()));
         };
-        let configured = if self.undo_check.is_none() {
-            match load_configured_undo_checks(conn, &goal.repo_id).map_err(drop)? {
-                Some(cfg) => Some(cfg),
-                None => return Ok((refused(req), Vec::new())),
-            }
-        } else {
-            None
+        if let Some(refusal) = self.checks_refusal(conn, req, Some(&goal.repo_id))? {
+            return Ok((refusal, Vec::new()));
+        }
+        let Some(checks) = self.undo_checks(conn, &goal.repo_id)? else {
+            return Ok((refused(req), Vec::new()));
         };
-        match execute_undo_last_merge_with_check(
+        let canonical = PathBuf::from(&repo.canonical_path);
+        let source = PathBuf::from(&repo.source_path);
+        let guard = &self.folder_guard;
+        match prepare_undo_last_merge(
             conn,
-            Path::new(&repo.canonical_path),
-            Some(Path::new(&repo.source_path)),
-            &self.folder_guard,
+            &canonical,
+            Some(&source),
+            guard,
             &goal_id,
             &expected_merge_id,
-            now,
-            |wt, scope| match (&self.undo_check, &configured) {
-                (Some(hook), _) => hook(wt, scope),
-                (None, Some(cfg)) => cfg.run(wt, scope),
-                (None, None) => Ok(false),
-            },
         ) {
-            Ok(UndoLastOutcome::Undone {
-                revert_merge_id,
-                card_id,
-                ..
-            }) => {
-                let events = vec![UxEventBody::Undo {
-                    goal_id: goal_id.clone(),
-                    merge_id: revert_merge_id.clone(),
-                    state: "done".to_owned(),
-                }];
-                Ok((
-                    ActionResponse {
-                        request_id: req.request_id.clone(),
-                        status: ActionStatus::Done,
-                        receipt: None,
-                        error: None,
-                        challenge: None,
-                        effects: vec![
-                            TargetRef {
-                                kind: Kind::Goal,
-                                id: goal_id,
-                            },
-                            TargetRef {
-                                kind: Kind::Card,
-                                id: card_id,
-                            },
-                            TargetRef {
-                                kind: Kind::Merge,
-                                id: revert_merge_id,
-                            },
-                        ],
-                        result: None,
-                    },
-                    events,
-                ))
+            Ok(Ok(ready)) => {
+                let job = Job::UndoLast {
+                    ready,
+                    canonical,
+                    source,
+                };
+                self.accept_undo(req, job, checks)
             }
-            Ok(UndoLastOutcome::Stale) => {
-                Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
-            }
-            Ok(UndoLastOutcome::ChecksFailed) => Ok((
-                conflict_response(req),
-                vec![UxEventBody::Undo {
-                    goal_id,
-                    merge_id: expected_merge_id,
-                    state: "failed".to_owned(),
-                }],
-            )),
-            Ok(UndoLastOutcome::Conflict { merge_id, .. }) => Ok((
+            Ok(Err(UndoLastOutcome::Conflict { merge_id, .. })) => Ok((
                 conflict_response(req),
                 vec![UxEventBody::Undo {
                     goal_id,
@@ -2291,21 +2256,19 @@ impl Board {
                     state: "conflict".to_owned(),
                 }],
             )),
-            Ok(
-                UndoLastOutcome::LandingBlocked { .. } | UndoLastOutcome::LandingSyncFailed { .. },
-            ) => Ok((conflict_response(req), Vec::new())),
-            Err(UndoError::Invalid(_)) => Ok((bad_request_response(req), Vec::new())),
-            Err(UndoError::GitFailed(_)) => Ok((conflict_response(req), Vec::new())),
-            Err(UndoError::Store(_) | UndoError::Io(_)) => Err(()),
+            Ok(Err(UndoLastOutcome::LandingBlocked { .. })) => {
+                Ok((conflict_response(req), Vec::new()))
+            }
+            Ok(Err(_)) => Ok((crate::control::stale(req.request_id.clone()), Vec::new())),
+            Err(error) => undo_error(req, &error),
         }
     }
 
     fn undo_goal_action(
         &self,
-        conn: &mut Connection,
+        conn: &Connection,
         req: &ActionRequest,
         goal_id: &str,
-        now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         if let Some(rejection) = self.undo_preflight_rejection(conn, req)? {
             return Ok((rejection, Vec::new()));
@@ -2316,83 +2279,25 @@ impl Board {
         let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
             return Ok((not_found_response(req), Vec::new()));
         };
-        let configured = if self.undo_check.is_none() {
-            match load_configured_undo_checks(conn, &goal.repo_id).map_err(drop)? {
-                Some(cfg) => Some(cfg),
-                None => return Ok((refused(req), Vec::new())),
-            }
-        } else {
-            None
+        let Some(checks) = self.undo_checks(conn, &goal.repo_id)? else {
+            return Ok((refused(req), Vec::new()));
         };
-        match execute_undo_goal_with_check(
-            conn,
-            Path::new(&repo.canonical_path),
-            Some(Path::new(&repo.source_path)),
-            &self.folder_guard,
-            goal_id,
-            now,
-            |wt, scope| match (&self.undo_check, &configured) {
-                (Some(hook), _) => hook(wt, scope),
-                (None, Some(cfg)) => cfg.run(wt, scope),
-                (None, None) => Ok(false),
-            },
-        ) {
-            Ok(UndoGoalOutcome::Undone {
-                revert_merge_ids,
-                held_card_ids,
-                ..
-            }) => {
-                let mut effects =
-                    Vec::with_capacity(1 + held_card_ids.len() + revert_merge_ids.len());
-                effects.push(TargetRef {
-                    kind: Kind::Goal,
-                    id: goal_id.to_owned(),
-                });
-                for cid in held_card_ids {
-                    effects.push(TargetRef {
-                        kind: Kind::Card,
-                        id: cid,
-                    });
-                }
-                let mut events = Vec::new();
-                if let Some(last_revert) = revert_merge_ids.last() {
-                    events.push(UxEventBody::Undo {
-                        goal_id: goal_id.to_owned(),
-                        merge_id: last_revert.clone(),
-                        state: "done".to_owned(),
-                    });
-                }
-                for mid in revert_merge_ids {
-                    effects.push(TargetRef {
-                        kind: Kind::Merge,
-                        id: mid,
-                    });
-                }
-                Ok((
-                    ActionResponse {
-                        request_id: req.request_id.clone(),
-                        status: ActionStatus::Done,
-                        receipt: None,
-                        error: None,
-                        challenge: None,
-                        effects,
-                        result: None,
-                    },
-                    events,
-                ))
+        let canonical = PathBuf::from(&repo.canonical_path);
+        let source = PathBuf::from(&repo.source_path);
+        match prepare_undo_goal(conn, &canonical, Some(&source), &self.folder_guard, goal_id) {
+            Ok(Ok(ready)) => {
+                let job = Job::UndoGoal {
+                    ready,
+                    canonical,
+                    source,
+                };
+                self.accept_undo(req, job, checks)
             }
-            Ok(UndoGoalOutcome::Stale) => {
+            Ok(Err(UndoGoalOutcome::Stale)) => {
                 Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
             }
-            Ok(
-                UndoGoalOutcome::ChecksFailed
-                | UndoGoalOutcome::Conflict { .. }
-                | UndoGoalOutcome::LandingBlocked { .. }
-                | UndoGoalOutcome::LandingSyncFailed { .. },
-            ) => Ok((conflict_response(req), Vec::new())),
-            Err(UndoError::Invalid(_)) => Ok((bad_request_response(req), Vec::new())),
-            Err(UndoError::GitFailed(_)) => Ok((conflict_response(req), Vec::new())),
-            Err(UndoError::Store(_) | UndoError::Io(_)) => Err(()),
+            Ok(Err(_)) => Ok((conflict_response(req), Vec::new())),
+            Err(error) => undo_error(req, &error),
         }
     }
 
@@ -2517,7 +2422,7 @@ impl Board {
             }
             _ => {}
         }
-        Ok(None)
+        self.checks_refusal(conn, req, None)
     }
 
     fn hold_action(
@@ -2525,11 +2430,17 @@ impl Board {
         conn: &mut Connection,
         req: &ActionRequest,
         now: f64,
-    ) -> Option<Result<ActionResponse, ()>> {
+    ) -> Option<Result<(ActionResponse, Vec<UxEventBody>), ()>> {
         if !is_hold_action(&req.params) {
             return None;
         }
-        Some(self.execute_hold_action(conn, req, now))
+        if let ActionParams::HoldWorkspaceDone { card_id } = &req.params {
+            return Some(self.workspace_done_action(conn, req, card_id, now));
+        }
+        Some(
+            self.execute_hold_action(conn, req, now)
+                .map(|r| (r, Vec::new())),
+        )
     }
 
     fn execute_hold_action(
@@ -2557,50 +2468,24 @@ impl Board {
             ActionParams::HoldOpenWorkspace { card_id } => {
                 self.open_human_workspace(conn, card_id, now)?
             }
-            ActionParams::HoldWorkspaceDone { card_id } => {
-                self.finish_human_workspace(conn, card_id, now)?
-            }
             _ => return Ok(refused(req)),
         };
-        match outcome {
-            Ok(HoldActionOutcome::Applied { card_id, .. }) => Ok(ActionResponse {
-                request_id: req.request_id.clone(),
-                status: ActionStatus::Done,
-                receipt: None,
-                error: None,
-                challenge: None,
-                effects: vec![TargetRef {
-                    kind: Kind::Card,
-                    id: card_id,
-                }],
-                result: None,
-            }),
-            Ok(HoldActionOutcome::WorkspaceOpened {
-                card_id,
-                workspace_path,
-            }) => Ok(ActionResponse {
-                request_id: req.request_id.clone(),
-                status: ActionStatus::Done,
-                receipt: None,
-                error: None,
-                challenge: None,
-                effects: vec![TargetRef {
-                    kind: Kind::Card,
-                    id: card_id,
-                }],
-                result: Some(ActionResult::WorkspacePath {
-                    path: workspace_path,
-                }),
-            }),
-            // No contract message key says "nothing changed" yet; until one exists both
-            // refusals reach the screen as a plain conflict.
-            Ok(HoldActionOutcome::CheckFailed { .. } | HoldActionOutcome::NoChanges { .. }) => {
-                Ok(conflict_response(req))
-            }
-            Ok(HoldActionOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
-            Ok(HoldActionOutcome::NotFound) => Ok(not_found_response(req)),
-            Err(HoldActionError::Invalid(_)) => Ok(bad_request_response(req)),
-            Err(HoldActionError::Store(_) | HoldActionError::Emit(_)) => Err(()),
+        hold_answer(req, outcome)
+    }
+
+    fn workspace_done_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        card_id: &str,
+        now: f64,
+    ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+        if let Some(rejection) = self.hold_preflight_rejection(conn, req)? {
+            return Ok((rejection, Vec::new()));
+        }
+        match self.finish_human_workspace(conn, req, card_id, now)? {
+            Finish::Now(outcome) => Ok((hold_answer(req, outcome)?, Vec::new())),
+            Finish::Accepted(answer) => Ok(*answer),
         }
     }
 
@@ -2715,28 +2600,28 @@ impl Board {
     fn finish_human_workspace(
         &self,
         conn: &mut Connection,
+        req: &ActionRequest,
         card_id: &str,
         now: f64,
-    ) -> Result<Result<HoldActionOutcome, HoldActionError>, ()> {
+    ) -> Result<Finish, ()> {
         let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
-            return Ok(Ok(HoldActionOutcome::NotFound));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::NotFound)));
         };
         if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
-            return Ok(Ok(HoldActionOutcome::Stale));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         }
-        let Some(Value::Object(ws)) =
-            orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?
-        else {
-            return Ok(Ok(HoldActionOutcome::Stale));
+        let opened = orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?;
+        let Some(Value::Object(ws)) = &opened else {
+            return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         };
         if ws.get("completed_at").is_some_and(|v| !v.is_null()) {
-            return Ok(Ok(HoldActionOutcome::Stale));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         }
         let Some(ws_path) = ws.get("path").and_then(Value::as_str) else {
-            return Ok(Ok(HoldActionOutcome::Stale));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         };
         let Some(start_tree) = ws.get("start_tree").and_then(Value::as_str) else {
-            return Ok(Ok(HoldActionOutcome::Stale));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         };
         let abs_root = self.resolve_abs_state_root(conn)?;
         let ws_dir = PathBuf::from(ws_path);
@@ -2750,7 +2635,7 @@ impl Board {
             return Err(());
         }
         let Some(repo) = orch_store::work::get_repo(conn, &card.repo_id).map_err(drop)? else {
-            return Ok(Ok(HoldActionOutcome::NotFound));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::NotFound)));
         };
         let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
         let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
@@ -2801,28 +2686,28 @@ impl Board {
         if !inspection.complete {
             failures.push("incomplete_inspection".to_owned());
         }
+        // Nothing to check, nothing to wait for: an unchanged tree is refused as it is.
         if failures.is_empty()
-            && let Some(configured) =
-                load_configured_undo_checks(conn, &card.repo_id).map_err(drop)?
+            && result_tree != start_tree
+            && let Some(checks) = load_configured_undo_checks(conn, &card.repo_id).map_err(drop)?
         {
-            let scratch = tempfile::tempdir().map_err(drop)?;
-            canonical
-                .write_files(&result_tree, scratch.path())
-                .map_err(drop)?;
-            if !configured
-                .run(scratch.path(), RevertCheckScope::TreeChanged)
-                .map_err(drop)?
-            {
-                failures.push("verification_failed".to_owned());
-            }
+            let job = Job::Workspace {
+                card_id: card_id.to_owned(),
+                tree: result_tree,
+                opened: opened.unwrap_or_default(),
+            };
+            let of = (card.goal_id, card.repo_id);
+            return self
+                .accept_workspace(req, job, of, canonical, checks)
+                .map(|answer| Finish::Accepted(Box::new(answer)));
         }
-        Ok(complete_workspace_fix_with_tree(
+        Ok(Finish::Now(complete_workspace_fix_with_tree(
             conn,
             card_id,
             &result_tree,
             &failures,
             now,
-        ))
+        )))
     }
 
     fn confirm_skills_action(
@@ -3048,6 +2933,11 @@ impl Board {
             lease.state = Some(LeaseState::Lost);
         }
         lease.state.unwrap_or(LeaseState::NotUsed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown(&self) -> Option<orch_contract::Snapshot> {
+        lock(&self.feed).as_ref().map(|f| f.snapshot().clone())
     }
 
     /// The lease in the feed the screens read.
@@ -3459,6 +3349,73 @@ fn parse_plan_args(args: &Map<String, Value>) -> Result<&str, WireError> {
     parse_canonical_id(goal_id, Some(Kind::Goal))
         .map_err(|_| WireError::new(ErrorCode::BadRequest))?;
     Ok(goal_id.as_str())
+}
+
+/// What became of a manual fix the person said is done.
+enum Finish {
+    /// Decided without running the repository's checks.
+    Now(Result<HoldActionOutcome, HoldActionError>),
+    /// Its checks run aside.
+    Accepted(Box<(ActionResponse, Vec<UxEventBody>)>),
+}
+
+/// The answer to a hold action that is decided at once.
+fn hold_answer(
+    req: &ActionRequest,
+    outcome: Result<HoldActionOutcome, HoldActionError>,
+) -> Result<ActionResponse, ()> {
+    match outcome {
+        Ok(HoldActionOutcome::Applied { card_id, .. }) => Ok(ActionResponse {
+            request_id: req.request_id.clone(),
+            status: ActionStatus::Done,
+            receipt: None,
+            error: None,
+            challenge: None,
+            effects: vec![TargetRef {
+                kind: Kind::Card,
+                id: card_id,
+            }],
+            result: None,
+        }),
+        Ok(HoldActionOutcome::WorkspaceOpened {
+            card_id,
+            workspace_path,
+        }) => Ok(ActionResponse {
+            request_id: req.request_id.clone(),
+            status: ActionStatus::Done,
+            receipt: None,
+            error: None,
+            challenge: None,
+            effects: vec![TargetRef {
+                kind: Kind::Card,
+                id: card_id,
+            }],
+            result: Some(ActionResult::WorkspacePath {
+                path: workspace_path,
+            }),
+        }),
+        // No contract message key says "nothing changed" yet; until one exists both
+        // refusals reach the screen as a plain conflict.
+        Ok(HoldActionOutcome::CheckFailed { .. } | HoldActionOutcome::NoChanges { .. }) => {
+            Ok(conflict_response(req))
+        }
+        Ok(HoldActionOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
+        Ok(HoldActionOutcome::NotFound) => Ok(not_found_response(req)),
+        Err(HoldActionError::Invalid(_)) => Ok(bad_request_response(req)),
+        Err(HoldActionError::Store(_) | HoldActionError::Emit(_)) => Err(()),
+    }
+}
+
+/// The answer to an undo whose reverted tree could not be made.
+fn undo_error(
+    req: &ActionRequest,
+    error: &UndoError,
+) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+    match error {
+        UndoError::Invalid(_) => Ok((bad_request_response(req), Vec::new())),
+        UndoError::GitFailed(_) => Ok((conflict_response(req), Vec::new())),
+        UndoError::Store(_) | UndoError::Io(_) => Err(()),
+    }
 }
 
 fn bad_request_response(req: &ActionRequest) -> ActionResponse {

@@ -90,6 +90,8 @@ if [ "$1" = "-m" ] && [ "$2" = "notes" ]; then
   [ -f src/notes/add.py ] || exit 1
   echo added; exit 0
 fi
+[ ! -f '@ROOT@/ran/fails-tests' ] || exit 1
+while [ -f '@ROOT@/ran/hold-tests' ]; do echo > '@ROOT@/ran/held-tests'; sleep 0.1; done
 if [ "$1 $2 $3" = "-m pytest --version" ]; then echo 'pytest 8.0.0'; exit 0; fi
 out='' ids=''
 for a in "$@"; do
@@ -770,10 +772,40 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     );
     let landed = home.git(&["rev-list", "--count", "main..orch/G1"]);
 
-    // Undo all merges of the goal: number 2 in the list, after the last merge alone.
+    // Undo all merges of the goal: number 2 in the list, after the last merge alone. With tests
+    // that fail it is taken and then refused, and the briefing says why.
+    let tip = home.git(&["rev-parse", "orch/G1"]);
+    home.mark("fails-tests");
     orch.goes("4", "ui.operate.finish.pick.undo");
     orch.goes("2", "ui.operate.keys.dialog");
-    orch.goes("\r", "ui.operate.run.hold.human_undo");
+    orch.press("\r");
+    let waits = [
+        "ui.operate.keys.dialog",
+        "ui.operate.sending",
+        "ui.operate.settling",
+    ];
+    orch.until("the end of the wait", |p| !waits.iter().any(|k| has(p, k)));
+    orch.goes("\u{1b}", "prepare.detail.check_failed");
+    assert_eq!(home.git(&["rev-parse", "orch/G1"]), tip);
+    home.unmark("fails-tests");
+
+    // Tests that take longer than the 5 s after which a screen gives an answer up: it waits.
+    home.mark("hold-tests");
+    orch.goes("4", "ui.operate.finish.pick.undo");
+    orch.goes("2", "ui.operate.keys.dialog");
+    orch.press("\r");
+    let held = home.0.join("ran/held-tests");
+    orch.until("the tests of the undo", |_| held.exists());
+    let since = Instant::now();
+    orch.shows("ui.operate.settling");
+    while since.elapsed() < Duration::from_secs(6) {
+        let page = orch.page();
+        assert!(has(&page, "ui.operate.settling"), "{page}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(home.git(&["rev-parse", "orch/G1"]), tip);
+    home.unmark("hold-tests");
+    orch.shows("ui.operate.run.hold.human_undo");
     let left = home.git(&["ls-tree", "-r", "--name-only", "orch/G1"]);
     assert!(
         !left.contains("add.py") && !left.contains("whole"),

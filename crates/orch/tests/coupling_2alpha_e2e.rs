@@ -597,6 +597,7 @@ impl LiveHarness {
                     tick_now += 0.5;
                     ticket.answer(|req| desk.board().answer(&mut conn, &facts, req, 0, tick_now));
                 }
+                desk.board().settle_action(&mut conn, &facts, tick_now);
             }
             desk.close();
         });
@@ -1125,7 +1126,8 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         main_after_merge
     );
 
-    // UndoGoal through plain `Board` (runs real `repo_profiles.verification` check `smoke_readme`).
+    // UndoGoal through plain `Board` (runs real `repo_profiles.verification` check `smoke_readme`
+    // after it is accepted).
     let undo_resp = link
         .act(&ActionRequest {
             request_id: "e2e-undo-goal".to_owned(),
@@ -1152,7 +1154,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         link.confirm(&ch_undo.challenge_id, "e2e-undo-ok".into(), NOW + 35.0)
             .unwrap()
             .status,
-        ActionStatus::Done
+        ActionStatus::Accepted
     );
     poll_until(&mut link, |s| {
         s.goals
@@ -1224,7 +1226,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         link.confirm(&ch_ws.challenge_id, "e2e-ws-done-ok".into(), NOW + 38.0)
             .unwrap()
             .status,
-        ActionStatus::Done
+        ActionStatus::Accepted
     );
     poll_until(&mut link, |s| {
         s.cards

@@ -30,7 +30,11 @@ pub fn card_block_key(card: &str) -> String {
     format!("card:{card}:dispatch_block")
 }
 
-/// The `kv` key under which the manager keeps that the repository's merge queue is stopped.
+/// What the manager notes under [`merge_block_key`] while an undo a person asked for runs its
+/// checks: it is made for the main there is now.
+pub(super) const UNDO_CHECKS: &str = "undo_checks";
+
+/// The `kv` key under which the manager keeps why the repository's merge queue waits.
 #[must_use]
 pub fn merge_block_key(repo: &str) -> String {
     format!("repo:{repo}:merge_block")
@@ -70,6 +74,8 @@ pub enum Stall {
     MergeQueueFull,
     /// As many workers run as the person set (§7.4): it waits for one of them to end.
     WorkerLimit,
+    /// Merging waits for the checks of an undo a person asked for.
+    UndoChecks,
     /// It asked for a package and waits for the environment.
     WaitingEnv,
     /// What the manager noted: `environment_check_failed`, `baseline_unusable`,
@@ -115,6 +121,7 @@ impl Stall {
             Self::NoRoute => "environment:no_route".into(),
             Self::MergeQueueFull => "order:merge_queue_full".into(),
             Self::WorkerLimit => "order:worker_limit".into(),
+            Self::UndoChecks => "order:undo_checks".into(),
             Self::WaitingEnv => "environment:waiting_env".into(),
             Self::Dispatch(why) => format!("environment:{why}"),
             Self::Unreadable => "card:unreadable".into(),
@@ -293,6 +300,7 @@ impl World<'_> {
                     .collect();
                 // Nothing merges while main cannot be updated, whatever else it waits for.
                 match self.noted(&merge_block_key(&card.repo_id))? {
+                    Some(Stall::Dispatch(why)) if why == UNDO_CHECKS => Some(Stall::UndoChecks),
                     Some(why) => Some(why),
                     None => mergeq::merge_blockers(card, &goal)
                         .into_iter()

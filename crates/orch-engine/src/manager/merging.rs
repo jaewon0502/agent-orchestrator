@@ -597,7 +597,12 @@ impl Engine<'_> {
         }
         let now = self.now();
         self.stops = read::active_stops(self.conn)?;
-        if self.stopped("card", &c.id) || self.interrupted() || crate::control::paused(self.conn)? {
+        // An undo a person asked for during the recheck is made for the main there is now.
+        if self.stopped("card", &c.id)
+            || self.interrupted()
+            || crate::control::paused(self.conn)?
+            || self.pump.as_ref().is_some_and(|pump| pump.needs_main())
+        {
             write(self.conn, |tx| state(tx, c, "queued", now))?;
             return Ok(false);
         }

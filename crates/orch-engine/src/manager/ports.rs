@@ -220,6 +220,10 @@ pub trait Pump {
     fn begin(&mut self, conn: &mut orch_store::Connection);
     /// Answer what arrives within `wait`, on `conn`. No transaction is open.
     fn serve(&mut self, conn: &mut orch_store::Connection, wait: std::time::Duration);
+    /// Whether what a person asked for meanwhile needs main to stay as it is for now.
+    fn needs_main(&self) -> bool {
+        false
+    }
 }
 
 /// How long the manager thread waits on its inbox between looks at the helper thread.

@@ -890,6 +890,7 @@ fn prove(room: &mut Room, script: &Script) {
             guard: &guard,
             clock: &room.clock,
             watched: false,
+            undoing: false,
             facts: None,
         };
         let mut changed = planning.collect(&mut room.db, &cx).unwrap();
@@ -1822,6 +1823,42 @@ fn a_repository_the_checks_cannot_read_is_refused_before_anything_is_made() -> T
     ] {
         let room = Room::prepared_over(languages, file)?;
         assert_ne!(room.phase(), GoalPhase::PrepFailed, "{languages:?} {file}");
+    }
+    Ok(())
+}
+
+// ------------------------------------------------- what waits for the checks of an undo
+
+#[test]
+fn the_first_commit_of_a_goal_waits_for_the_checks_of_an_undo() -> Test {
+    let script = Script::default();
+    let mut room = designed(&script, &design("Notes"))?;
+    room.confirm();
+    let git = Arc::new(crate::manager::runtime::registered(
+        &room.paths,
+        &room.db,
+        "R1",
+    )?);
+    let guard = FolderGuard::default();
+    let mut planning = Planning::default();
+    planning.connect(Box::new(script.clone()));
+    for undoing in [true, false] {
+        for _ in 0..3 {
+            let cx = Context {
+                git: &git,
+                paths: &room.paths,
+                repo: "R1",
+                python: &room.python,
+                guard: &guard,
+                clock: &room.clock,
+                watched: false,
+                undoing,
+                facts: None,
+            };
+            planning.advance(&mut room.db, &cx)?;
+        }
+        assert_eq!(main_tree(&git).is_none(), undoing);
+        assert_eq!(room.phase() == GoalPhase::Preparing, undoing);
     }
     Ok(())
 }

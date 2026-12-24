@@ -167,6 +167,9 @@ fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bo
 /// does not spawn git on every step.
 const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
 
+/// How soon a waiting manager sees that the checks of an accepted action have ended.
+const CHECKS_POLL: Duration = Duration::from_millis(50);
+
 /// Seconds a foreground manager without a screen or anything to do stays (§26.7).
 const UNWATCHED_END: f64 = 60.0;
 
@@ -305,6 +308,8 @@ struct Humans {
 
 impl Drop for Humans {
     fn drop(&mut self) {
+        // Their processes end while the socket closes.
+        self.desk.board().end_checks();
         // Whoever still waits for the manager is answered without it before the server
         // shuts the connections, which would lose the answer: a person who asked for a
         // full stop would then leave its file a second time.
@@ -313,6 +318,7 @@ impl Drop for Humans {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        self.desk.board().drop_checks();
     }
 }
 
@@ -355,6 +361,13 @@ impl Pump for Answering<'_> {
             let now = self.clock.now();
             reply(self.desk, self.facts, conn, ticket, self.running, now);
         }
+        self.desk
+            .board()
+            .settle_action(conn, self.facts, self.clock.now());
+    }
+
+    fn needs_main(&self) -> bool {
+        self.desk.board().undoing()
     }
 }
 
@@ -659,7 +672,8 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     /// Wait up to `wait` before the next step, answering every action that arrives
-    /// meanwhile. Without a human socket this only sleeps.
+    /// meanwhile. Over as soon as the checks of an accepted action have ended and it is
+    /// settled: the next step goes on from there. Without a human socket this only sleeps.
     pub fn wait(&mut self, wait: Duration) {
         if self.humans.is_none() {
             std::thread::sleep(wait);
@@ -669,12 +683,23 @@ impl<'a, P: Pool> Resident<'a, P> {
         let running = self.running.len() as i64;
         loop {
             let _ = self.sync_lease();
-            let left = deadline.saturating_duration_since(Instant::now());
-            let ticket = {
+            let (left, ticket) = loop {
+                if self.settle_action() {
+                    return;
+                }
                 let Some(humans) = self.humans.as_ref() else {
                     return;
                 };
-                humans.desk.next(left)
+                let left = deadline.saturating_duration_since(Instant::now());
+                let look = if humans.desk.board().checking() {
+                    left.min(CHECKS_POLL)
+                } else {
+                    left
+                };
+                let ticket = humans.desk.next(look);
+                if ticket.is_some() || look == left {
+                    break (left, ticket);
+                }
             };
             let Some(ticket) = ticket else {
                 let _ = self.sync_lease();
@@ -696,6 +721,22 @@ impl<'a, P: Pool> Resident<'a, P> {
                 return;
             }
         }
+    }
+
+    /// Apply the accepted action whose checks have ended, or tell the person why not.
+    fn settle_action(&mut self) -> bool {
+        let now = self.clock.now();
+        self.humans.as_ref().is_some_and(|humans| {
+            humans
+                .desk
+                .board()
+                .settle_action(&mut self.conn, &humans.facts, now)
+        })
+    }
+
+    /// The board of the human socket, if there is one.
+    fn board(&self) -> Option<&Board> {
+        self.humans.as_ref().map(|humans| humans.desk.board())
     }
 
     /// Answer the actions already waiting, before a step reads the database.
@@ -747,6 +788,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             guard: &self.source_guard,
             clock: self.clock,
             watched: facts.is_some_and(|f| f.lease == orch_contract::LeaseState::Held),
+            undoing: self.board().is_some_and(Board::undoing),
             facts,
         };
         let mut changed = self.planning.collect(&mut self.conn, &cx)?;
@@ -845,6 +887,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         } else {
             prev
         };
+        // Whoever asked for them does not see what comes of them.
+        humans.desk.board().end_checks();
         let now = self.clock.now();
         match pause_on_foreground_lease_loss(
             &mut self.conn,
@@ -911,6 +955,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             && self.running.is_empty()
             && !self.planning.busy()
             && !self.proofs.busy()
+            && !self.board().is_some_and(Board::checking)
             && (crate::control::paused(&self.conn)? || !has_active_goal(&self.conn)?);
         if !quiet {
             self.unwatched_since = None;
@@ -1004,14 +1049,25 @@ impl<'a, P: Pool> Resident<'a, P> {
             // rather than counted as an infrastructure failure.
             self.mark_full_stop();
         }
+        if self.stopping()
+            && let Some(board) = self.board()
+        {
+            board.end_checks();
+        }
+        let settled = self.settle_action();
         self.stop_scoped()?;
         self.hear(now);
         let (mut changed, collect_stopped) = self.collect()?;
+        changed |= settled;
         // A drift disable lasts as long as the CLI version it was seen with (§5). Before the
         // stopping path, so that a drift just collected is noted with that version.
         changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
         // A failed ref update stops the queue, which this process alone remembers.
-        let stopped_queue = self.delays.probe_after.map(|_| "merge_queue_stopped");
+        let undoing = self.board().is_some_and(Board::undoing);
+        let stopped_queue = match self.delays.probe_after {
+            Some(_) => Some("merge_queue_stopped"),
+            None => undoing.then_some(stall::UNDO_CHECKS),
+        };
         self.note_block(stall::merge_block_key(&self.repo), stopped_queue)?;
         self.record_groups()?;
         self.share_groups();
@@ -1028,7 +1084,9 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.proofs.cancel();
             self.plan(false)?;
             self.prove(false)?;
-            let idle = !self.planning.busy() && !self.proofs.busy();
+            let idle = !self.planning.busy()
+                && !self.proofs.busy()
+                && !self.board().is_some_and(Board::checking);
             return Ok(if self.running.is_empty() && idle {
                 if stopped {
                     remove_stop_request(&self.paths.stop_request());
@@ -1439,8 +1497,8 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     /// The turn [`Self::resume`] gives this card now. None for a card that is not in review,
-    /// waits out a delay, a backoff or the check of its merge queue, is stopped, or is
-    /// paused before its judge or merge.
+    /// waits out a delay, a backoff, the check of its merge queue or those of an undo before
+    /// its merge, is stopped, or is paused before its judge or merge.
     fn due(&self, card: &Card, paused: bool) -> Result<Option<Turn>> {
         let turn = match card.state {
             CardState::Checking | CardState::RedCheck => Turn::Checking,
@@ -1450,10 +1508,11 @@ impl<'a, P: Pool> Resident<'a, P> {
         };
         let waits = self.delays.later.contains_key(&card.id)
             || (turn == Turn::Queued
-                && self
-                    .delays
-                    .probe_after
-                    .is_some_and(|at| self.clock.now() < at));
+                && (self.board().is_some_and(Board::undoing)
+                    || self
+                        .delays
+                        .probe_after
+                        .is_some_and(|at| self.clock.now() < at)));
         Ok((!waits && self.eligible(card)?).then_some(turn))
     }
 
@@ -1924,6 +1983,8 @@ pub(super) mod tests {
     use crate::manager::runtime::ENVIRONMENT_CHECKS;
     use crate::manager::{apply, local};
     use crate::mergeq::MAIN_REF;
+
+    mod slow_checks;
 
     pub(in crate::manager) type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -3029,6 +3090,39 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// A done and briefed goal G3 whose one card, C00003, merged `goal_feature.txt` into main.
+    /// Returns canonical and that merge's commit.
+    fn merged_goal(paths: &StatePaths, db: &mut Connection) -> Test<(Canonical, String)> {
+        let git = runtime::registered(paths, db, "R1")?;
+        let base_sha = git.rev_parse("refs/heads/main")?;
+        commit_main(&git, "goal_feature.txt", "goal work\n")?;
+        let goal_sha = git.rev_parse("refs/heads/main")?;
+        orch_store::write(db, |tx| {
+            tx.execute(
+                "INSERT INTO goals (id, repo_id, prompt, state, phase, allowed_effects, \
+                 created_at, updated_at) \
+                 VALUES ('G3', 'R1', 'Undo target', 'done', 'briefing', '[]', 90.0, 96.0)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 created_at, updated_at) \
+                 VALUES ('C00003', 'G3', 'R1', 'L1', 'C00003', 'chore', \
+                 json_object('slug', 'C00003', 'kind', 'chore', 'title', 'Done card', \
+                 'instructions', 'Edit goal_feature.txt'), 'merged', 90.0, 95.0)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO merges (id, card_id, repo_id, candidate_sha, expected_old_sha, \
+                 status, enqueued_at, updated_at, merged_at) \
+                 VALUES ('M3', 'C00003', 'R1', ?1, ?2, 'merged', 92.0, 95.0, 95.0)",
+                (&goal_sha, &base_sha),
+            )?;
+            Ok(())
+        })?;
+        Ok((git, goal_sha))
+    }
+
     /// The goal undo of a goal G3 landed as branch `orch/G3` in the clone `src` of canonical,
     /// interrupted before the landing sync: canonical's revert committed, `undo_goal_pending:G3`
     /// recorded, and the clone's `orch/G3` still at the goal commit (returned with canonical), as
@@ -3040,10 +3134,7 @@ pub(super) mod tests {
         src: &Path,
         guard: &FolderGuard,
     ) -> Test<(Canonical, String, PathBuf)> {
-        let git = runtime::registered(paths, db, "R1")?;
-        let base_sha = git.rev_parse("refs/heads/main")?;
-        commit_main(&git, "goal_feature.txt", "goal work\n")?;
-        let goal_sha = git.rev_parse("refs/heads/main")?;
+        let (git, goal_sha) = merged_goal(paths, db)?;
 
         let clone_out = std::process::Command::new("git")
             .args(["clone", "--quiet"])
@@ -3074,26 +3165,7 @@ pub(super) mod tests {
                 "UPDATE cards SET state = 'held', updated_at = 95.0 WHERE id = 'C00002'",
                 [],
             )?;
-            tx.execute(
-                "INSERT INTO goals (id, repo_id, prompt, state, phase, allowed_effects, \
-                 created_at, updated_at) \
-                 VALUES ('G3', 'R1', 'Undo target', 'done', 'landed', '[]', 90.0, 96.0)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
-                 created_at, updated_at) \
-                 VALUES ('C00003', 'G3', 'R1', 'L1', 'C00003', 'chore', \
-                 json_object('slug', 'C00003', 'kind', 'chore', 'title', 'Done card', \
-                 'instructions', 'Edit goal_feature.txt'), 'merged', 90.0, 95.0)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO merges (id, card_id, repo_id, candidate_sha, expected_old_sha, \
-                 status, enqueued_at, updated_at, merged_at) \
-                 VALUES ('M3', 'C00003', 'R1', ?1, ?2, 'merged', 92.0, 95.0, 95.0)",
-                (&goal_sha, &base_sha),
-            )?;
+            tx.execute("UPDATE goals SET phase = 'landed' WHERE id = 'G3'", [])?;
             tx.execute(
                 "INSERT INTO landings (goal_id, repo_id, target, branch, sha, state, \
                  created_at, updated_at) \

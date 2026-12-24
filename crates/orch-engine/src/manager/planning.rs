@@ -189,6 +189,8 @@ pub(super) struct Context<'a> {
     pub clock: &'a dyn Clock,
     /// Whether a screen holds the lease: without one only Auto goes on by itself (§24.3).
     pub watched: bool,
+    /// Whether an undo runs its checks, for the main there is now: nothing else moves main.
+    pub undoing: bool,
     pub facts: Option<&'a EngineFacts>,
 }
 
@@ -1012,8 +1014,8 @@ fn confirm_in_time(
 /// Screen 2 (§25.3): the seed commit and the baseline check.
 fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Result<bool> {
     let s = &goal.session;
-    // The next commit on main is made from the main this one leaves.
-    if !work::get_committing(conn, Some(cx.repo))?.is_empty() {
+    // The next commit on main is made from the main this one, or an undo, leaves.
+    if cx.undoing || !work::get_committing(conn, Some(cx.repo))?.is_empty() {
         return Ok(false);
     }
     let Some(bp) = goal.blueprint.as_ref().filter(|b| b.confirmed.is_some()) else {
