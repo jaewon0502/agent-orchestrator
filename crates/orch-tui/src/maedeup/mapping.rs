@@ -337,6 +337,29 @@ impl Stall<'_> {
         }
         text
     }
+
+    /// Whether the card stays where it is until something outside the work changes, and no row
+    /// about the engine, a place or a decision says so already.
+    fn blocks(&self, s: &Snapshot, engine_blocked: bool) -> bool {
+        let asked = |kind| s.todo.decide_now.iter().any(|item| item.kind == kind);
+        match self.why {
+            T::StallLease => !engine_blocked,
+            T::StallAdmission => s.places.iter().all(|p| p.blocked_reason.is_none()),
+            T::StallRepoChanged => s.todo.decide_now.iter().all(|i| i.repo_changes.is_none()),
+            T::StallOneModel => !asked(TodoKind::NoCrossVerifier),
+            T::StallBaseline => !asked(TodoKind::BaselineBlocked),
+            T::StallEnvironment
+            | T::StallCard
+            | T::StallNoRoute
+            | T::StallQueueStopped
+            | T::StallCheck
+            | T::StallWorker
+            | T::StallNoBuild
+            | T::StallUnreadable
+            | T::CardEnv => true,
+            _ => false,
+        }
+    }
 }
 
 /// Why a card does not move. A card with the field `stall` is told by it alone (DESIGN.md
@@ -635,14 +658,15 @@ fn group_blockers(
             blockers.push(reason);
         }
     }
+    let mut stuck: Vec<(T, Vec<String>)> = Vec::new();
     for card in &snapshot.cards {
         let Some(mut row) = job(l, card) else {
             continue;
         };
         // Last, so that a narrow row loses the reason before the state.
-        if let Some(why) = stall(snapshot, card) {
-            let why = why.text(snapshot.modes.locale);
-            row.detail.push_str(&format!(" · {why}"));
+        let why = stall(snapshot, card);
+        if let Some(why) = &why {
+            row.detail.push_str(&format!(" · {}", why.text(l)));
         }
         if let Some(&index) = by_card.get(card.card_id.as_str()) {
             if row.agent != "—" {
@@ -658,9 +682,17 @@ fn group_blockers(
                 worker_card(&row.agent, &row.id),
                 row.detail
             ));
+        } else if let Some(why) = why.filter(|why| why.blocks(snapshot, engine_blocked)) {
+            match stuck.iter_mut().find(|(cause, _)| *cause == why.why) {
+                Some((_, cards)) => cards.push(row.id.clone()),
+                None => stuck.push((why.why, vec![row.id.clone()])),
+            }
         }
         board.jobs.push(row);
     }
+    // One cause can keep every card, so it is one row.
+    let stuck = stuck.into_iter();
+    blockers.extend(stuck.map(|(why, cards)| format!("{} · {}", why.text(l), cards.join(", "))));
     board.jobs.sort_by_key(|j| !j.issue);
 }
 
@@ -1473,6 +1505,47 @@ mod tests {
         assert_eq!(board.blockers.len(), 1);
         assert!(board.blockers[0].contains("결정 1번"));
         assert!(board.blockers[0].contains("결정 2번"));
+    }
+
+    #[test]
+    fn one_cause_that_keeps_several_cards_is_one_blocker() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snap = mock.state().clone();
+        snap.todo.decide_now.clear();
+        snap.cards.truncate(3);
+        let mut line = mock
+            .state()
+            .cards
+            .iter()
+            .find_map(|c| c.activity.clone())
+            .unwrap();
+        line.stage = None;
+        let mut blockers = |codes: [&str; 3], snap: &mut Snapshot| {
+            for (card, code) in snap.cards.iter_mut().zip(codes) {
+                (card.state, card.hold) = (CardState::Ready, None);
+                line.object = Some(orch_contract::DisplayText::new(code, TextOrigin::Engine));
+                card.activity = Some(line.clone());
+            }
+            project(snap).blockers
+        };
+        let ids: Vec<_> = snap.cards.iter().map(|c| c.card_id.clone()).collect();
+        let (route, admission) = ("environment:no_route", "environment:admission");
+        let no_route = T::StallNoRoute.text(Locale::Ko);
+        assert_eq!(
+            blockers([route, "order:worker_limit", route], &mut snap),
+            [format!("{no_route} · {}, {}", ids[0], ids[2])]
+        );
+        // These go on by themselves, or when the person lets them.
+        let turns = ["order:next_step", "order:worker_limit", "person:paused"];
+        assert!(blockers(turns, &mut snap).is_empty());
+        // The row of the place says it already.
+        assert_eq!(blockers([admission; 3], &mut snap).len(), 1);
+        snap.places[0].blocked_reason = Some(MessageRef {
+            key: MessageKey::PlaceBlockedMemory,
+            args: Default::default(),
+            text_args: Default::default(),
+        });
+        assert_eq!(blockers([admission; 3], &mut snap), ["local · 메모리 부족"]);
     }
 
     #[test]
