@@ -70,6 +70,7 @@ pub use proof_failure::ProofDecision;
 pub use session::{ExitChoice, Left, left};
 use validate::{Confirmation, Pending};
 pub use watch::{ForegroundFrame, ForegroundWatch};
+pub(crate) use workflow::design_failed;
 
 pub use screenshot::{ProofOpen, VerifiedProofPath};
 

@@ -465,3 +465,61 @@ fn a_goal_without_a_free_account_says_why_on_its_own_page() {
         assert!(shown.contains(route), "{shown}");
     }
 }
+
+/// The engine could not make the design. It says so with the goal, or as the engine of today does:
+/// with the row that asks the person, beside a plain design that nobody can approve.
+#[test]
+fn a_failed_design_is_made_again_without_a_word_and_never_approved() {
+    let said = scenario("s1_design_failed");
+    let mut row = said.clone();
+    let made = row["responses"][1]["events"][0]["session"]["blueprint"].clone();
+    assert_eq!(made["version"], 1);
+    for step in row["script"].as_array_mut().unwrap() {
+        if step["event"]["kind"] == "phase0_update" {
+            step["event"]["session"]["blueprint"] = made.clone();
+            step["event"]["session"]["failure"] = Value::Null;
+        } else if step["event"]["kind"] == "todo_upsert" {
+            step["event"]["item"]["kind"] = "plan_failed".into();
+        }
+    }
+    let after = &mut row["responses"][1]["events"][0]["session"]["blueprint"];
+    after["version"] = 2.into();
+    after["hash"] = "sha256:g1-v2".into();
+    for (name, data, version) in [
+        ("the goal says it", said, " v1"),
+        ("the row says it", row, " v2"),
+    ] {
+        let mut r = Rig::start(&data, 60.0, OPERATE);
+        let shown = r.draw();
+        assert!(shown.contains(ko(T::DesignFailed)), "{name}: {shown}");
+        assert!(!shown.contains(ko(T::MakingBlueprint)), "{name}: {shown}");
+        r.enter();
+        r.settle();
+        assert!(r.none_sent(), "{name}");
+        assert_eq!(r.screen.notice(), Some(T::DesignFailed), "{name}");
+        r.key('e');
+        r.enter();
+        r.until("the request", |r| r.sent().len() == 1);
+        let sent = r.sent().remove(0);
+        assert_eq!(
+            sent.params,
+            ActionParams::BlueprintRevise {
+                text: String::new()
+            }
+        );
+        assert!(sent.item_id.is_some(), "{name}");
+        r.until_shown(version);
+        assert!(!r.draw().contains(ko(T::DesignFailed)), "{name}");
+    }
+}
+
+/// A design that did not fail is changed only with a request.
+#[test]
+fn an_empty_request_about_a_good_design_is_not_sent() {
+    let mut r = designs(|_, _| {});
+    r.key('e');
+    r.enter();
+    r.settle();
+    assert_eq!(r.screen.notice(), Some(T::Empty));
+    assert!(r.none_sent());
+}

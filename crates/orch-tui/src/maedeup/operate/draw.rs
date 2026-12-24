@@ -489,10 +489,18 @@ impl Operate {
             Phase::Questioning | Phase::Intake => {
                 lines.push(self.waiting(l, s, T::MakingQuestions));
             }
-            Phase::Blueprint => match &s.blueprint {
-                Some(bp) => self.draw_design(l, bp, &mut lines),
-                None => lines.push(self.waiting(l, s, T::MakingBlueprint)),
-            },
+            Phase::Blueprint => {
+                let failed = self.design_failed(s);
+                if failed {
+                    lines.push(Line::from(span(T::DesignFailed.text(l), RED)));
+                    lines.push(Line::from(span(T::DesignAgain.text(l), TEXT)));
+                }
+                match &s.blueprint {
+                    Some(bp) => self.draw_design(l, bp, &mut lines),
+                    None if failed => {}
+                    None => lines.push(self.waiting(l, s, T::MakingBlueprint)),
+                }
+            }
             _ => {
                 match s.phase {
                     _ if s.failure.is_some() => {}
@@ -542,6 +550,7 @@ impl Operate {
             Phase::Questioning if !s.questions.is_empty() => T::KeysQuestions,
             Phase::Intake if draft(s) => T::KeysDraft,
             Phase::Intake | Phase::Questioning => T::KeysWait,
+            Phase::Blueprint if self.design_failed(s) => T::KeysDesignFailed,
             Phase::Blueprint if s.blueprint.as_ref().is_some_and(|b| b.confirmed.is_none()) => {
                 T::KeysBlueprint
             }

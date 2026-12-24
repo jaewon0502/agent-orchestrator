@@ -4,7 +4,7 @@ use orch_client::EngineClient;
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ApprovalMode,
     Blueprint, BlueprintRef, Expect, GoalPhase as Phase, LimitPreset, Phase0Session, Scalar,
-    Snapshot, TargetRef,
+    Snapshot, TargetRef, TodoKind,
     ids::{Kind, parse_id},
 };
 
@@ -94,9 +94,27 @@ fn setting(s: &Snapshot, bp: &Blueprint, field: &str, value: &Scalar) -> bool {
     }
 }
 
+/// The engine could not make the design (§25.2). The session says so itself, or the row that asks
+/// the person does, and a design on the page is then one that nobody can approve.
+pub(crate) fn design_failed(s: &Snapshot, p: &Phase0Session) -> bool {
+    p.phase == Phase::Blueprint
+        && (p.failure.is_some()
+            || s.todo.decide_now.iter().any(|row| {
+                let target = row.target.as_ref();
+                row.kind == TodoKind::PlanFailed
+                    && target.is_some_and(|t| t.kind == Kind::Goal && t.id == p.goal_id)
+            }))
+}
+
 fn check_blueprint(s: &Snapshot, p: &Phase0Session, r: &ActionRequest) -> bool {
+    let failed = design_failed(s, p);
     let Some(bp) = &p.blueprint else {
-        return matches!(r.params, P::BlueprintCancel {}) && r.expect.blueprint.is_none();
+        let open = match r.params {
+            P::BlueprintCancel {} => true,
+            P::BlueprintRevise { .. } => failed,
+            _ => false,
+        };
+        return open && r.expect.blueprint.is_none();
     };
     if bp.goal_id != p.goal_id
         || bp.confirmed.is_some()
@@ -108,8 +126,11 @@ fn check_blueprint(s: &Snapshot, p: &Phase0Session, r: &ActionRequest) -> bool {
         return false;
     }
     match &r.params {
-        P::BlueprintConfirm {} => r.expect.blueprint.is_some() && bp.violations.is_empty(),
-        P::BlueprintRevise { text } => !text.trim().is_empty(),
+        P::BlueprintConfirm {} => {
+            !failed && r.expect.blueprint.is_some() && bp.violations.is_empty()
+        }
+        // A design that failed is made again without a word too.
+        P::BlueprintRevise { text } => failed || !text.trim().is_empty(),
         P::BlueprintReplace {
             base_version, toml, ..
         } => *base_version == bp.version && !toml.trim().is_empty(),

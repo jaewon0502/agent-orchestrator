@@ -43,7 +43,7 @@ use crate::{
         paste,
         terminal::{self, CopyRoute},
     },
-    link::{Diagnosis, ExitChoice, ForegroundFrame, ForegroundWatch, LinkError},
+    link::{Diagnosis, ExitChoice, ForegroundFrame, ForegroundWatch, LinkError, design_failed},
 };
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionStatus,
@@ -393,6 +393,7 @@ fn waits(s: &Phase0Session) -> Option<T> {
     match s.phase {
         Phase::Questioning if !s.questions.is_empty() => Some(T::WaitQuestions),
         Phase::Intake if intake::draft(s) => Some(T::WaitGoal),
+        Phase::Blueprint if s.failure.is_some() => Some(T::WaitFailure),
         Phase::Blueprint if s.blueprint.as_ref().is_some_and(|b| b.confirmed.is_none()) => {
             Some(T::WaitBlueprint)
         }
@@ -1918,6 +1919,10 @@ impl Operate {
         }
     }
 
+    fn design_failed(&self, s: &Phase0Session) -> bool {
+        self.snapshot().is_some_and(|all| design_failed(all, s))
+    }
+
     fn write(&mut self, purpose: Purpose, now: Instant) {
         if let Some(goal) = self.goal.clone()
             && self.ready(now)
@@ -2031,6 +2036,7 @@ impl Operate {
             (Phase::Intake | Phase::Questioning, Char('c')) if !self.answering() => {
                 self.ask(T::AskDiscard, P::Phase0Cancel {}, now);
             }
+            (Phase::Blueprint, Enter) if self.design_failed(s) => self.tell(T::DesignFailed),
             (Phase::Blueprint, Enter) => {
                 let Some(bp) = s.blueprint.as_ref().filter(|b| b.confirmed.is_none()) else {
                     return;
@@ -2047,7 +2053,7 @@ impl Operate {
                     self.send(P::BlueprintConfirm {}, Some(displayed), false, now);
                 }
             }
-            (Phase::Blueprint, Char('e')) if s.blueprint.is_some() => {
+            (Phase::Blueprint, Char('e')) if s.blueprint.is_some() || self.design_failed(s) => {
                 self.write(Purpose::Blueprint, now);
             }
             // The engine asks for the confirmation of this one (§27.5).
@@ -2352,6 +2358,7 @@ impl Operate {
         if !self.ready(now) {
             return;
         }
+        let again = self.session().is_some_and(|s| self.design_failed(s));
         // Checking the frame can have closed the input line.
         let (masked, text, purpose) = match self.draft.get_mut() {
             Some(draft) => (
@@ -2364,7 +2371,9 @@ impl Operate {
         match masked {
             Ok(true) => return self.tell(T::Masked),
             Err(()) => return self.tell(T::TooLong),
-            Ok(false) if text.is_empty() => return self.tell(T::Empty),
+            Ok(false) if text.is_empty() && !(purpose == Purpose::Blueprint && again) => {
+                return self.tell(T::Empty);
+            }
             Ok(false) => {}
         }
         let params = match purpose {
