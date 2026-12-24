@@ -2,6 +2,7 @@
 //! Only use observations for the applied hosts and current main. The resident
 //! checker owns preflight and baseline scheduling. Missing evidence means wait.
 
+use orch_contract::BasePolarity;
 use orch_store::{Connection, canon::dumps, read};
 use serde_json::{Value, json};
 
@@ -127,10 +128,18 @@ impl Place {
             "place": self.parts(),
             "rules": CHECK_RULES_VERSION,
         });
-        if let Some(undone) = job.red_base_tree.filter(|_| !job.card.spec.end_to_end) {
+        // A chore's result is also read before its merge, which knows no undone tree.
+        let test = job.card.spec.kind == CardKind::Test;
+        if let Some(undone) = job
+            .red_base_tree
+            .filter(|_| test && !job.card.spec.end_to_end)
+        {
             inputs["without_builds"] = json!(undone);
         }
-        if self.is_local() && job.card.spec.kind == CardKind::Test {
+        if job.on_base == BasePolarity::MustPass {
+            inputs["on_base"] = json!(job.on_base);
+        }
+        if self.is_local() && test {
             let mut previews: Vec<_> = builds
                 .iter()
                 .map(|b| {

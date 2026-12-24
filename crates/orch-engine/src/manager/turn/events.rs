@@ -22,7 +22,7 @@ use crate::manager::ports::ModelWindow;
 use crate::manager::worker_status::{BLOCKED_REASONS, parse_worker_status};
 use crate::router::same_model;
 
-// Match the worker report and the subset of verdicts accepted by blind::run.
+// Match the worker report and the verdicts blind::run accepts.
 pub(super) fn schema(role: Role) -> String {
     let string = json!({"type":"string"});
     if role == Role::R1 {
@@ -42,7 +42,7 @@ pub(super) fn schema(role: Role) -> String {
         json!({
             "type":"object","additionalProperties":false,"required":["verdict","findings","repro_tests"],
             "properties":{
-                "verdict":{"type":"string","enum":["PASS","FAIL"]},
+                "verdict":{"type":"string","enum":["PASS","PASS_CONDITIONAL","FAIL"]},
                 "findings":{"type":"array","maxItems":100,"items":{
                     "type":"object","additionalProperties":false,"required":["text","severity"],
                     "properties":{"text":text(4000),"path":text(1000),

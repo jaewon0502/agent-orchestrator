@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, Banner, Expect,
     LandingTarget, LeaseState, MessageKey, MessageRef, RunMode, Snapshot, TodoItem, UxEventBody,
+    VerdictValue,
 };
 
 use super::*;
@@ -1025,10 +1026,7 @@ impl crate::manager::ports::Worker for Easy {
 
 impl crate::manager::ports::Judge for Easy {
     fn judge(&mut self, _: Review<'_>) -> Verdict {
-        Verdict {
-            pass: true,
-            served_model: None,
-        }
+        Verdict::new(VerdictValue::Pass, None)
     }
 }
 

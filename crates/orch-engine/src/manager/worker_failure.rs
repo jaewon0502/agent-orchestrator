@@ -155,8 +155,6 @@ impl WorkerFailure {
             Self::PolicyBlock => (Outcome::PolicyBlock, "provider refused the content"),
             Self::Snapshot => (Outcome::Transient, SNAPSHOT_FAILED),
             Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),
-            Self::Unverified => (Outcome::VerifierError, "judge pass left cut files unread"),
-            Self::PassWithHigh => (Outcome::VerifierError, "judge pass listed a high finding"),
             Self::VerifierError => (
                 Outcome::VerifierError,
                 "verifier failed to produce a verdict",

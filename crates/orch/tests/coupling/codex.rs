@@ -165,6 +165,7 @@ fn codex_worker_snapshots_only_completed_turns() {
             full_test: None,
             handoff: None,
             test_after_build: false,
+            on_base: orch_contract::BasePolarity::MustFail,
             attempt_id,
             offering: &offering,
             effort: offering.effort.as_deref(),
@@ -267,6 +268,7 @@ fn codex_worker_snapshots_only_completed_turns() {
 #[test]
 fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     use orch::verifier::Verifier;
+    use orch_contract::VerdictValue;
     use orch_engine::manager::ports::{LiveJudge, Review, Verdict};
     use std::os::unix::fs::symlink;
 
@@ -315,6 +317,8 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         tree: &tree,
         diff: &diff,
         rubric: "Block a change that breaks the card.",
+        acceptance_paths: &[],
+        fix: None,
     };
     assert_eq!(
         judge.try_judge(job(), "passed"),
@@ -333,29 +337,22 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     });
     assert_eq!(
         judge.try_judge(job(), "passed"),
-        Ok(Verdict {
-            pass: true,
-            served_model: None
-        })
+        Ok(Verdict::new(VerdictValue::Pass, None))
     );
     assert_eq!(judge.details(), Default::default());
     assert_eq!(judge.spend(), reported);
     assert_eq!(
         judge.try_judge(job(), "passed FAIL_CASE"),
-        Ok(Verdict {
-            pass: false,
-            served_model: None
-        })
+        Ok(Verdict::new(VerdictValue::Fail, None))
     );
     let (findings, repro) = judge.details();
     assert_eq!(findings[0]["path"], "notes.txt");
     assert_eq!(repro, ["assert False"]);
     // A PASS that lists a high finding is judged again (judge.py DN-08).
-    assert_eq!(
-        judge.try_judge(job(), "passed INVALID"),
-        Err(WorkerFailure::PassWithHigh)
-    );
-    assert_eq!(judge.details(), Default::default());
+    let refused = judge.try_judge(job(), "passed INVALID").unwrap();
+    assert_eq!(refused.value, VerdictValue::Error);
+    assert_eq!(refused.problems[0].code, "judge_pass_with_high");
+    assert_eq!(judge.details().0[0]["severity"], "high");
     // The CLI answered: the refused decision still spent its tokens for the ledger (§12).
     assert_eq!(judge.spend(), reported);
     // A CLI that started and failed without an answer gets one 0-token row, as judging.py
@@ -377,10 +374,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     // columns are NOT NULL and cannot say "not reported".
     assert_eq!(
         judge.try_judge(job(), "passed NO_USAGE"),
-        Ok(Verdict {
-            pass: true,
-            served_model: None
-        })
+        Ok(Verdict::new(VerdictValue::Pass, None))
     );
     assert_eq!(judge.spend(), Some(Usage::default()));
     // Team B's #142 cases for a refused run. A rollout without turn_context is refused only
@@ -444,13 +438,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     let mut counted = Verifier::new(&exe, &seats).with_groups(groups.clone());
     let (verdict, seen) =
         crate::watching_groups(&groups, || counted.try_judge(job(), "passed SLOW"));
-    assert_eq!(
-        verdict,
-        Ok(Verdict {
-            pass: true,
-            served_model: None
-        })
-    );
+    assert_eq!(verdict, Ok(Verdict::new(VerdictValue::Pass, None)));
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(seen.iter().all(|&g| g > 1), "{seen:?}");
     assert!(groups.current().is_empty());

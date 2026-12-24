@@ -40,7 +40,7 @@ use orch_engine::policy::init;
 use orch_engine::policy::routes as rt;
 use orch_engine::policy::schema::{self as sc, At, Number, Policy, Problem, ProblemKind, Type};
 use orch_engine::policy::snapshot::{self as sn, Files};
-use orch_engine::router::Offering;
+use orch_engine::router::{Offering, same_model};
 use serde_json::{Value, json};
 
 /// Why the engine departs from the reference.
@@ -96,6 +96,18 @@ const WHY: &[(&str, &str)] = &[
         "DESIGN.md §7.4 (owner decision 2026-12-24): policy.toml takes [memory] max_workers, \
          \"auto\" or 1 to 64, the one place a person sets how many workers run at once; the v4 \
          reference refuses it as a concurrency key, as both still refuse any other such key",
+    ),
+    (
+        "GA-9",
+        "DESIGN.md §23.1, §34 question 2: a setup whose offerings are all of one model is \
+         taken, and the person accepts the single judge goal by goal; the reference refuses \
+         it for want of a verifier of another model",
+    ),
+    (
+        "GA-10",
+        "DESIGN.md §27.8 rule 13: the rubric orch init writes names the v5 items a finding \
+         starts with (comment_flood, symptom_patch, implementation_test, feature_map_stale); \
+         the v4 reference's has none",
     ),
 ];
 
@@ -406,13 +418,15 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
 ];
 
 /// The templates whose text departs from the reference's, with the id of why: the
-/// reference's `routes.toml` keeps Codex off and its example on an API route, and its
-/// `policy.toml` keeps no reserve.
+/// reference's `routes.toml` keeps Codex off and its example on an API route, its
+/// `policy.toml` keeps no reserve, and its rubric has no named items.
 const TEMPLATE_DEPARTURES: &[(&str, &str)] = &[
     ("GA-6", sc::ROUTES),
     ("GA-6", sc::ALIASES),
     ("GA-7", sc::POLICY),
+    ("GA-10", RUBRIC),
 ];
+const RUBRIC: &str = "rubrics/default.md";
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
     let departures: Vec<Value> = DEPARTURES
@@ -1148,6 +1162,14 @@ fn without_syntax_message(line: &str) -> String {
     )
 }
 
+/// Whether every offering is of one model and one vendor (GA-9).
+fn one_model(config: &ct::ControlConfig) -> bool {
+    config
+        .offerings()
+        .windows(2)
+        .all(|o| o[0].model_vendor == o[1].model_vendor && same_model(&o[0].model, &o[1].model))
+}
+
 #[test]
 fn bundles_match_the_reference() {
     let all = cases("bundles");
@@ -1185,11 +1207,11 @@ fn bundles_match_the_reference() {
                 assert_eq!(config_json(&config), c["config"], "{case}");
                 // Sorted files, so the pairs and roles come in the reference's order too.
                 let problems = ct::apply_problems(&config);
-                assert_eq!(
-                    problems.iter().map(ko).collect::<Vec<_>>(),
-                    strings(&c["apply"]),
-                    "{case}"
-                );
+                let mut want = strings(&c["apply"]);
+                if one_model(&config) {
+                    want.retain(|line| !line.contains("와 모델이 다른 verify offering이 없습니다"));
+                }
+                assert_eq!(problems.iter().map(ko).collect::<Vec<_>>(), want, "{case}");
                 seen.extend(problems.iter().map(|p| p.kind.code()));
                 built += 1;
                 refused_on_apply += usize::from(!problems.is_empty());
@@ -1661,7 +1683,14 @@ fn folders(root: &Path, restore: &mut Restore) -> Vec<Folder> {
     add("a rubric name the schema refuses", named, false, None);
     let same = root.join("same-model");
     good_folder(&same);
-    put(&same.join(sc::ROUTES), folder_routes("opus"), 0o644);
+    // Another model is in use, so this is not the setup of GA-9.
+    let commander = "[roles.command]\nofferings = [{ harness = \"agy\", \
+         route = \"google_plan\", model = \"gpro\" }]\n";
+    put(
+        &same.join(sc::ROUTES),
+        folder_routes("opus") + commander,
+        0o644,
+    );
     add("no verifier of another model", same, false, None);
 
     let fresh = root.join("templates");
@@ -1994,7 +2023,8 @@ fn templates_are_the_references_and_written_alike() {
         BTreeMap::from([
             (sc::ROUTES, "GA-6"),
             (sc::ALIASES, "GA-6"),
-            (sc::POLICY, "GA-7")
+            (sc::POLICY, "GA-7"),
+            (RUBRIC, "GA-10")
         ])
     );
     for (id, _) in TEMPLATE_DEPARTURES {

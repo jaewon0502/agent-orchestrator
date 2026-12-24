@@ -189,6 +189,34 @@ pub fn set_goal_phase(
     Ok(n > 0)
 }
 
+/// The goals that a person lets one model write and judge (DESIGN.md §23.1): when and who.
+/// Empty before schema 5.
+pub fn single_judges(conn: &Connection) -> Result<HashMap<String, (f64, String)>, StoreError> {
+    if crate::user_version(conn)? < 5 {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, single_judge_at, single_judge_by FROM goals WHERE single_judge_at IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Record that a person lets one model write and judge the goal. The first word stands.
+pub fn accept_single_judge(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    by: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE goals SET single_judge_at = ?2, single_judge_by = ?3, updated_at = ?2 \
+         WHERE id = ?1 AND single_judge_at IS NULL",
+        params![goal_id, now, by],
+    )?;
+    Ok(())
+}
+
 /// Let a finished goal go on (DESIGN.md §25.0): `active` and `running` again, without the unread
 /// completion briefings of what it had made. The next one comes when it is done again. Any
 /// other goal stays as it is.

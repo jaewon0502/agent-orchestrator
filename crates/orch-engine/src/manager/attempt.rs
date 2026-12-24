@@ -19,6 +19,7 @@ use super::engine::{
     Engine, Error, LOCK, Result, event, key, last_success, state, test_ids, tree_paths,
 };
 use super::holds::{hold, strike};
+use super::judging::single::{self, Judged};
 use super::ports::{Check, CheckResult, Facts, Work, WorkResult, WorkerFailure};
 use super::snapshot::restart_seed;
 use super::stopped::KILLED;
@@ -26,10 +27,11 @@ use super::{integrity, rules};
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
 use crate::mergeq::MAIN_REF;
-use crate::model::{Card, CardKind, CardState, HoldKind, Size, kind_str};
+use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::router::{self, Offering};
+use crate::sizing::SizeAssessment;
 use crate::{acceptance, intake, sizing};
 
 pub(super) const INFRA_LIMIT: u32 = 5;
@@ -236,20 +238,17 @@ impl Engine<'_> {
         }
         // The route a person picked for the card stands over the two preferences below.
         let pin = claim::pinned(self.conn, card)?;
-        let mut routes: Vec<_> =
-            self.offerings
-                .iter()
-                .filter(|o| {
-                    pin.as_ref().is_none_or(|id| *id == o.id)
-                        && self.available(o)
-                        && !retry.blocked_vendors.contains(&o.model_vendor)
-                        && (card.spec.kind != CardKind::Build
-                            || self.verifiers.iter().any(|v| {
-                                self.available(v) && !router::same_model(&o.model, &v.model)
-                            }))
-                })
-                .cloned()
-                .collect();
+        let mut routes = Vec::new();
+        for o in self.offerings {
+            if pin.as_ref().is_none_or(|id| *id == o.id)
+                && self.available(o)
+                && !retry.blocked_vendors.contains(&o.model_vendor)
+                && (card.spec.kind != CardKind::Build
+                    || self.judge_of(&card.goal_id, o)?.possible())
+            {
+                routes.push(o.clone());
+            }
+        }
         if card.spec.kind == CardKind::Build
             && let Some(a) = &card.spec.acceptance
             && let Some(author) = last_success(self.conn, &a.card)?
@@ -263,6 +262,18 @@ impl Engine<'_> {
         }
         let ladder = router::effort_ladder(&routes, card.spec.size_planned);
         Ok(router::ladder_step(&ladder, lin.strikes as usize).cloned())
+    }
+
+    /// Who could judge what this route builds for the goal (§8.4).
+    fn judge_of(&self, goal: &str, o: &Offering) -> Result<Judged> {
+        Ok(single::judged(
+            self.conn,
+            goal,
+            &[(&o.model_vendor, &o.model)],
+            self.verifiers,
+            &self.stops,
+            &self.unavailable,
+        )?)
     }
 
     #[cfg(test)]
@@ -350,6 +361,7 @@ impl Engine<'_> {
         }
         let test_after_build = c.spec.kind == CardKind::Test
             && self.red_base(c, cards, &base).ok().flatten().is_some();
+        let on_base = super::planning::on_base(self.conn, c)?;
         if self.interrupted() || !bind(o) || self.interrupted() {
             return Ok(Scheduled::Idle);
         }
@@ -401,6 +413,7 @@ impl Engine<'_> {
             full_test,
             handoff,
             test_after_build,
+            on_base,
             attempt_id: id,
             started_at: now,
             offering: o.clone(),
@@ -615,6 +628,11 @@ impl Engine<'_> {
             } else if !changed {
                 failed = Some(super::scope::no_change(facts));
             }
+            if let Some(tree) = tree.as_deref().filter(|_| failed.is_none())
+                && self.fix_changed_nothing(c, start, tree)?
+            {
+                failed = Some("the fix left the judged change as it was".into());
+            }
         }
         let now = self.now();
         let mark = EndMark {
@@ -729,12 +747,22 @@ impl Engine<'_> {
             |(_, own)| own.paths.as_slice(),
         );
         let size = actual_size(self.git, &a.start_tree, tree, size_globs).ok();
+        // A raise goes on the verdict record and on the card's row (§8.3).
+        let raise = size.as_ref().and_then(|size| {
+            sizing::raise_note(c.spec.size_planned, size, c.spec.untrusted_inputs)
+        });
+        let raised = key(c, "size_raised");
+        let was_raised = read::kv_get(self.conn, &raised)?.is_some_and(|v| !v.is_null());
         if local.is_some_and(|checks| super::runtime::pending_stop(checks.paths)) {
             return Ok(());
         }
         write(self.conn, |tx| {
             work::set_attempt_content_id(tx, &a.id, cid.as_deref())?;
-            work::set_attempt_size(tx, &a.id, size.map(Size::as_str))
+            work::set_attempt_size(tx, &a.id, size.as_ref().map(|s| s.size.as_str()))?;
+            if raise.is_some() || was_raised {
+                kv_set(tx, &raised, &json!(raise.as_ref().map(|r| r.view())), now)?;
+            }
+            Ok(())
         })?;
         if blocked.is_none()
             && cid.is_some()
@@ -769,7 +797,7 @@ impl Engine<'_> {
         } else {
             test_ids(c).to_vec()
         };
-        let red_base = if c.spec.kind == CardKind::Test {
+        let red_base = if matches!(c.spec.kind, CardKind::Test | CardKind::Chore) {
             self.red_base(c, cards, &a.base_sha)?
         } else {
             None
@@ -780,6 +808,7 @@ impl Engine<'_> {
             attempt_id: &a.id,
             base_tree: &self.git.tree_of(&a.base_sha)?,
             red_base_tree: red_base.as_deref(),
+            on_base: super::planning::on_base(self.conn, c)?,
             pin: pins.as_ref().map(|(_, own)| own),
             from_tree: &a.start_tree,
             tree,
@@ -920,6 +949,7 @@ impl Engine<'_> {
             attempt_id: &a.id,
             base_tree: &self.git.tree_of(&a.base_sha)?,
             red_base_tree: red_base.as_deref(),
+            on_base: super::planning::on_base(self.conn, c)?,
             pin: pins.as_ref().map(|(_, own)| own),
             from_tree: &a.start_tree,
             tree: a
@@ -1135,7 +1165,7 @@ pub(super) fn actual_size(
     from: &str,
     tree: &str,
     globs: &[String],
-) -> Result<Size> {
+) -> Result<SizeAssessment> {
     let stats: Vec<_> = git
         .numstat(from, tree, globs)?
         .into_iter()
@@ -1165,5 +1195,11 @@ pub(super) fn actual_size(
         }
         paths.push(path);
     }
-    Ok(sizing::actual_size(&stats, &paths, globs, &texts, &sizing::DEFAULT_THRESHOLDS).size)
+    Ok(sizing::actual_size(
+        &stats,
+        &paths,
+        globs,
+        &texts,
+        &sizing::DEFAULT_THRESHOLDS,
+    ))
 }

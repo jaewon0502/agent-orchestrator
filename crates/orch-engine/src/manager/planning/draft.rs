@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use crate::cards::{IntakeError, norm_glob, parse_cards};
 use crate::clean::clean_text;
 use crate::diff::valid_relative_path;
+use crate::hold_actions::MAX_HINT_CHARS;
 use crate::intake::{IntakeResult, Note};
 use crate::junit::PYTEST;
 use crate::model::CardSpec;
@@ -149,6 +150,29 @@ pub(super) fn questions(answer: &str, limit: usize) -> Result<Vec<Question>, Mal
             })
         })
         .collect()
+}
+
+// ----------------------------------------------------------------------- the cause of a hold
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CauseDraft {
+    summary: String,
+    suggested_hint: String,
+}
+
+pub(super) fn cause_schema() -> String {
+    object(json!({"summary": text(), "suggested_hint": text()})).to_string()
+}
+
+/// What the model takes for the cause, and the hint it suggests. A hint that is too long to
+/// send is no answer.
+pub(super) fn cause(answer: &str) -> Result<(DisplayText, DisplayText), Malformed> {
+    let draft: CauseDraft = read(answer)?;
+    if draft.suggested_hint.chars().count() > MAX_HINT_CHARS {
+        return Err(Malformed("the hint is too long"));
+    }
+    Ok((shown(&draft.summary)?, shown(&draft.suggested_hint)?))
 }
 
 // ------------------------------------------------------------------------------- blueprint

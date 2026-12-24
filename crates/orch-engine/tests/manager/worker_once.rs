@@ -267,6 +267,9 @@ fn roomy_mac() -> MacPoint {
 enum Action {
     Write,
     Change(&'static str, &'static str, bool),
+    /// The one fix of a conditional pass: the file is there with the first content, the prompt
+    /// has the findings, and the worker leaves the second content.
+    Fix(&'static str, &'static str, &'static str),
     /// Block, after checking that the prompt holds every one of these.
     Told(&'static [&'static str]),
     Block,
@@ -310,6 +313,19 @@ impl Adapter for Fake<'_> {
             Action::Write => {
                 fs::write(req.workdir.join("notes.txt"), "draft\n").unwrap();
                 "done".to_owned()
+            }
+            Action::Fix(name, judged, content) => {
+                let file = req.workdir.join(name);
+                assert_eq!(fs::read_to_string(&file).unwrap(), judged);
+                for text in ["Fix only", "\"fix_list\": ["] {
+                    assert!(req.prompt.contains(text), "{text}: {}", req.prompt);
+                }
+                fs::write(file, content).unwrap();
+                json!({
+                    "status": "done",
+                    "claims": {"done":"fixed", "remaining":"", "caution":"", "ruled_out":[]},
+                })
+                .to_string()
             }
             Action::Change(name, content, blocked) => {
                 fs::write(req.workdir.join(name), content).unwrap();
@@ -1325,23 +1341,15 @@ fn harness_drift_disables_same_harness_offerings_across_roles_while_login_stays_
     assert_eq!(login_events, vec![WRITER.to_owned()]);
 }
 
-/// What the settings screen sends for `offering_enable`, with its confirmation answered.
-fn enable_offering(conn: &mut Connection, offering: &str) -> orch_contract::ActionResponse {
-    let offering_id = offering.into();
-    switch(
-        conn,
-        orch_contract::ActionParams::OfferingEnable { offering_id },
-    )
-}
-
-fn switch(
+/// What a screen sends for an action, with its confirmation answered.
+fn act(
     conn: &mut Connection,
     params: orch_contract::ActionParams,
 ) -> orch_contract::ActionResponse {
-    use orch_contract::{ActionKind, ActionParams, ActionRequest, ActionStatus, Expect};
-    let request = |id: &str, action: ActionKind, params: ActionParams| ActionRequest {
+    use orch_contract::{ActionParams, ActionRequest, ActionStatus, Expect};
+    let request = |id: &str, params: ActionParams| ActionRequest {
         request_id: id.into(),
-        action,
+        action: params.action(),
         item_id: None,
         target: None,
         params,
@@ -1355,18 +1363,23 @@ fn switch(
     let board = orch_engine::human::handler::Board::new();
     let now = epoch_now();
     let facts = orch_engine::uxview::EngineFacts::new("run-1", now);
-    let first = request("r-switch", params.action(), params);
-    let answer = board.answer(conn, &facts, &first, 0, now).unwrap();
+    let answer = board
+        .answer(conn, &facts, &request("r-act", params), 0, now)
+        .unwrap();
     if answer.status != ActionStatus::NeedsConfirm {
         return answer;
     }
     let challenge_id = answer.challenge.clone().unwrap().challenge_id;
-    let confirm = request(
-        "r-confirm",
-        ActionKind::Confirm,
-        ActionParams::Confirm { challenge_id },
-    );
+    let confirm = request("r-confirm", ActionParams::Confirm { challenge_id });
     board.answer(conn, &facts, &confirm, 0, now).unwrap()
+}
+
+fn enable_offering(conn: &mut Connection, offering: &str) -> orch_contract::ActionResponse {
+    let offering_id = offering.into();
+    act(
+        conn,
+        orch_contract::ActionParams::OfferingEnable { offering_id },
+    )
 }
 
 fn disabled_reason(conn: &Connection, offering: &str) -> Option<String> {
@@ -1393,7 +1406,7 @@ fn an_offering_the_person_turns_off_stays_off_until_the_person_turns_it_on() {
         .unwrap();
     let off = |conn: &mut Connection, id: &str| {
         let offering_id = id.into();
-        switch(conn, ActionParams::OfferingDisable { offering_id })
+        act(conn, ActionParams::OfferingDisable { offering_id })
     };
     let answer = off(&mut f.conn, WRITER);
     assert_eq!(answer.status, ActionStatus::Done, "{:?}", answer.error);

@@ -20,7 +20,7 @@ use crate::model::{Card, CardKind};
 use crate::pystr::py_prefix;
 use crate::redact::{redact, redact_obj};
 
-/// Caps on verifier text carried to the next attempt (as the reference's fix list).
+/// Caps on verifier text carried to the next attempt.
 const FINDINGS_MAX: usize = 20;
 const FINDING_MAX_CHARS: usize = 1000;
 const REPRO_MAX: usize = 5;
@@ -183,6 +183,29 @@ fn history(prev: Option<&Value>, attempt: usize) -> Vec<Value> {
     out
 }
 
+/// The numbered `fix_list` of a conditional pass (§8.5). Its worker gets it in the handoff,
+/// and the judge of the fix gets the same numbers. The path and the text are a judge's.
+pub(super) fn fix_list(findings: &[Value]) -> Vec<Value> {
+    findings
+        .iter()
+        .take(FINDINGS_MAX)
+        .enumerate()
+        .map(|(i, f)| {
+            json!({
+                "id":i + 1, "path":f["path"], "severity":f["severity"],
+                "text":finding_text(f["text"].as_str().unwrap_or_default()),
+            })
+        })
+        .collect()
+}
+
+fn finding_text(text: &str) -> String {
+    clean_text(&redact(text))
+        .chars()
+        .take(FINDING_MAX_CHARS)
+        .collect()
+}
+
 impl Handoff {
     /// Record why a check failed. The same failure as in the stored handoff names the
     /// first attempt that had it, so the next worker does not repeat that change.
@@ -310,21 +333,24 @@ impl Handoff {
     /// The verifier's decision on the attempt, in the §10 shape: finding texts and repro
     /// tests. They are reviewer text and reach the worker only inside the untrusted block.
     pub fn verdict(&mut self, verdict: &str, findings: &[Value], repro_tests: &[String]) {
-        let cut = |s: &str| {
-            clean_text(&redact(s))
-                .chars()
-                .take(FINDING_MAX_CHARS)
-                .collect()
-        };
         let texts: Vec<String> = findings
             .iter()
             .filter_map(|f| f["text"].as_str())
             .take(FINDINGS_MAX)
-            .map(cut)
+            .map(finding_text)
             .collect();
-        let repro: Vec<String> = repro_tests.iter().take(REPRO_MAX).map(|t| cut(t)).collect();
+        let repro: Vec<String> = repro_tests
+            .iter()
+            .take(REPRO_MAX)
+            .map(|t| finding_text(t))
+            .collect();
         self.data["last_verdict"] =
             json!({"verdict":verdict, "findings":texts, "repro_tests":repro});
+    }
+
+    /// The next attempt is the one fix of a conditional pass, for these findings alone.
+    pub fn must_fix(&mut self, findings: &[Value]) {
+        self.data["fix_list"] = json!(fix_list(findings));
     }
 
     /// The usage of the attempt when its row does not hold it yet (before it is finished).
@@ -533,6 +559,15 @@ impl Engine<'_> {
         }
         if !mark.claims.is_null() {
             h.claims(&mark.claims);
+        }
+        // An attempt that a limit or an outage ended did not use up the one fix of a
+        // conditional pass: the next one starts from the same tree and needs the same list.
+        if !mark.counts_as_failure && mark.result_tree.is_none() && self.fix_waits(card)? {
+            for name in ["fix_list", "last_verdict"] {
+                if let Some(kept) = prev.get(name).filter(|kept| !kept.is_null()) {
+                    h.data[name] = kept.clone();
+                }
+            }
         }
         if recovered {
             if mark.result_tree.is_none() {

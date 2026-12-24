@@ -4,11 +4,12 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use orch_contract::BasePolarity;
 use orch_store::{Connection, StoreError, read, routes, work, write};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::engine::{Result, offering_available};
+use super::engine::Result;
 use super::ports::Work;
 use super::scope::Scope;
 use super::{applied, rules, stall};
@@ -89,6 +90,7 @@ pub(super) struct Inputs {
     pub full_test: Option<DoneCriterion>,
     pub handoff: Option<Value>,
     pub test_after_build: bool,
+    pub on_base: BasePolarity,
     pub attempt_id: String,
     pub started_at: f64,
     pub offering: Offering,
@@ -108,6 +110,7 @@ impl Inputs {
             full_test: self.full_test.as_ref(),
             handoff: self.handoff.as_ref(),
             test_after_build: self.test_after_build,
+            on_base: self.on_base,
             attempt_id: &self.attempt_id,
             offering: &self.offering,
             effort: self.effort.as_deref(),
@@ -143,13 +146,9 @@ pub(super) fn release(conn: &mut Connection, cards: &[Card], now: f64) -> Result
             if !pinned {
                 applied::keep_shares(conn, &mut workers, &config.quota, off, at)?;
             }
-            Ok(stall::routed(
-                card,
-                &workers,
-                &config.verifiers,
-                &retry,
-                |o| offering_available(o, &stops, off),
-            ))
+            let judged =
+                stall::routed(conn, card, &workers, &config.verifiers, &retry, &stops, off)?;
+            Ok(judged.possible())
         };
         if !routed(&before, reset - 1.0)? && routed(&after, now)? {
             waited.push((&card.id, retry));
@@ -187,9 +186,8 @@ pub(super) fn choose_workers(
     let retry = work::get_card_retry(conn, &card.id)?.unwrap_or_default();
     let mut free = config.workers.clone();
     free.retain(|o| !off.on_credits(&o.limit_owner, &o.model));
-    if stall::routed(card, &free, &config.verifiers, &retry, |o| {
-        offering_available(o, &stops, &off)
-    }) {
+    let judged = stall::routed(conn, card, &free, &config.verifiers, &retry, &stops, &off)?;
+    if judged.possible() {
         config.workers = free;
     }
     Ok(())

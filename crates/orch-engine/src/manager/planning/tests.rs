@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, Expect, FolderInfo, LandingTarget, MessageKey, Milestone, PrepareStep, Scalar,
-    StepStatus, TargetRef, TodoKind, UxEventBody,
+    AnswerChoice, CauseAsk, CauseAskState, Expect, FolderInfo, LandingTarget, MessageKey,
+    Milestone, PrepareStep, Scalar, StepStatus, TargetRef, TodoKind, UxEventBody, VerdictValue,
 };
 use orch_store::write::kv_set;
 
@@ -194,6 +194,13 @@ impl Room {
 
     fn goal(&self) -> Goal {
         load(&self.db, &self.goal).unwrap().unwrap()
+    }
+
+    /// Card C00009 and the handoff its next worker gets.
+    fn card(&self) -> (read::CardRow, Option<serde_json::Value>) {
+        let card = read::get_card(&self.db, "C00009").unwrap().unwrap();
+        let handoff = read::kv_get(&self.db, "card:C00009:handoff").unwrap();
+        (card, handoff)
     }
 
     fn phase(&self) -> GoalPhase {
@@ -1095,6 +1102,208 @@ fn a_pause_starts_no_call_and_launches_nothing() -> Test {
     run_until_settled(&room, &script);
     assert_eq!(room.phase(), GoalPhase::Intake);
     assert!(script.asked().is_empty());
+    Ok(())
+}
+
+/// A card of the goal that failed often enough to be held, with what its last attempt left. The
+/// queue is paused, so that the only call is the one a person asks for.
+fn held_card(room: &mut Room) -> Test {
+    let goal = room.goal.clone();
+    orch_store::write(&mut room.db, |tx| {
+        tx.execute(
+            "INSERT INTO lineages (id, repo_id, owns_paths, test_ids, strikes, held, created_at, updated_at) \
+             VALUES ('L9', 'R1', '[]', '[]', 3, 1, 1, 1)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                                hold_reason, created_at, updated_at) \
+             VALUES ('C00009', ?1, 'R1', 'L9', 'notes', 'chore', \
+                     '{\"slug\":\"notes\",\"kind\":\"chore\",\"title\":\"Notes\",\
+                      \"instructions\":\"Refuse an empty note\"}', \
+                     'held', 'three failures', 1, 1)",
+            [&goal],
+        )?;
+        let handoff = json!({"attempt": 3, "checks": [{"detail": "test_empty_note failed"}]});
+        kv_set(tx, "card:C00009:handoff", &handoff, 1.0)?;
+        crate::control::pause(tx, 5.0).map_err(|_| orch_store::StoreError::Invalid("pause"))
+    })?;
+    Ok(())
+}
+
+/// `hold_ask_ai` as the screen sends it.
+fn ask_about(room: &mut Room) -> ActionResponse {
+    let now = room.clock.now();
+    let params = ActionParams::HoldAskAi {
+        card_id: "C00009".to_owned(),
+    };
+    answer(&Board::new(), &mut room.db, None, params, now)
+}
+
+/// What the held card's row on the board and its diagnosis say about the question.
+fn asked_about(room: &Room) -> (Option<CauseAskState>, Option<CauseAsk>) {
+    let facts = EngineFacts::new("run", 1.0);
+    let now = room.clock.now();
+    let snapshot = crate::uxview::snapshot(&room.db, &facts, now, &mut Default::default()).unwrap();
+    let row = snapshot.cards.iter().find(|c| c.card_id == "C00009");
+    let report =
+        crate::uxview::diagnosis::load_diagnosis(&room.db, "C00009", None, Vec::new()).unwrap();
+    (
+        row.and_then(|c| c.cause_ask),
+        report.and_then(|r| r.cause_ask),
+    )
+}
+
+const CAUSE: &str = r#"{"summary":"The card never says what an empty note is.","suggested_hint":"Refuse a note of spaces too."}"#;
+
+#[test]
+fn a_question_about_a_held_card_is_asked_once_and_its_answer_changes_nothing() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    held_card(&mut room)?;
+    let script = Script::new(&[CAUSE]);
+    // Nobody pressed the key yet.
+    run_until_settled(&room, &script);
+    assert!(script.asked().is_empty());
+    assert_eq!(asked_about(&room), (None, None));
+
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+    assert_eq!(asked_about(&room).0, Some(CauseAskState::Asked));
+    room.clock.0.set(11.0);
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+    let before = room.card();
+    run_until_settled(&room, &script);
+
+    let asked = script.asked();
+    assert_eq!(asked.len(), 1, "one question, one call");
+    for said in [
+        "Refuse an empty note",
+        "three failures",
+        "test_empty_note failed",
+    ] {
+        assert!(asked[0].contains(said), "{said}");
+    }
+    assert_eq!(*script.trees.lock().unwrap(), [None], "an empty folder");
+    let (row, ask) = asked_about(&room);
+    let ask = ask.ok_or("no answer")?;
+    assert_eq!(row, Some(CauseAskState::Answered));
+    assert_eq!((ask.state, ask.asked_at), (CauseAskState::Answered, 10.0));
+    let explain = ask.explain.ok_or("no explanation")?;
+    assert_eq!(
+        explain.summary.text(),
+        "The card never says what an empty note is."
+    );
+    assert_eq!(
+        explain.suggested_hint.text(),
+        "Refuse a note of spaces too."
+    );
+    assert!(explain.summary.tainted() && explain.suggested_hint.tainted());
+    assert!(explain.model.requested.is_some());
+    // The card and what its next worker reads are as they were.
+    assert_eq!(room.card(), before);
+    let calls: i64 = room.db.query_row(
+        "SELECT count(*) FROM ledger WHERE attempt_id IS NULL AND role_tag = 'plan'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(calls, 1);
+
+    // The hold is over, and with it what was said about it.
+    room.db.execute(
+        "UPDATE cards SET state = 'cancelled' WHERE id = 'C00009'",
+        [],
+    )?;
+    run_until_settled(&room, &script);
+    room.db
+        .execute("UPDATE cards SET state = 'held' WHERE id = 'C00009'", [])?;
+    assert_eq!(asked_about(&room), (None, None));
+    Ok(())
+}
+
+/// §6.4: the change of a held card may be the very one its checks refused for a secret.
+#[test]
+fn a_question_about_a_held_card_shows_no_secret() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    held_card(&mut room)?;
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    room.db.execute(
+        "UPDATE cards SET spec = json_set(spec, '$.instructions', ?1) WHERE id = 'C00009'",
+        [format!("Log in with {key}")],
+    )?;
+    let card = read::get_card(&room.db, "C00009")?.ok_or("no card")?;
+    let diff = format!(
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -0,0 +1 @@\n+KEY = \"{key}\"\n"
+    );
+    let asked = prompt::cause(&card, None, Some(diff.as_bytes()));
+    assert!(!asked.contains(&key));
+    assert_eq!(asked.matches("[REDACTED:").count(), 2, "{asked}");
+    Ok(())
+}
+
+#[test]
+fn a_question_without_a_usable_answer_says_so_and_can_be_asked_again() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    held_card(&mut room)?;
+    let long = json!({"summary": "s", "suggested_hint": "h".repeat(2_001)}).to_string();
+    let script = Script::new(&["Try again", &long, CAUSE]);
+    let failed = |room: &Room| {
+        let (row, ask) = asked_about(room);
+        assert_eq!(row, Some(CauseAskState::Failed));
+        ask.and_then(|a| a.failed).map(|m| m.key)
+    };
+    for _ in 0..2 {
+        assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+        run_until_settled(&room, &script);
+        assert_eq!(failed(&room), Some(MessageKey::CauseAskNoAnswer));
+    }
+    room.db.execute("UPDATE offerings SET disabled = 1", [])?;
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+    run_until_settled(&room, &script);
+    assert_eq!(failed(&room), Some(MessageKey::CauseAskNoRoute));
+    assert_eq!(script.asked().len(), 2);
+
+    room.db.execute("UPDATE offerings SET disabled = 0", [])?;
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+    run_until_settled(&room, &script);
+    assert_eq!(asked_about(&room).0, Some(CauseAskState::Answered));
+    Ok(())
+}
+
+#[test]
+fn a_question_a_stop_interrupts_is_asked_by_the_next_manager() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    held_card(&mut room)?;
+    let script = Script {
+        waits: true,
+        ..Script::default()
+    };
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+    {
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        resident.step(&mut Nothing::default())?;
+        assert!(resident.planning_busy());
+        resident.request_stop();
+        while resident.step(&mut Nothing::default())? != Tick::Stopped {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(asked_about(&room).0, Some(CauseAskState::Asked));
+    script.say(CAUSE);
+    run_until_settled(&room, &script);
+    assert_eq!(script.asked().len(), 2);
+    assert_eq!(asked_about(&room).0, Some(CauseAskState::Answered));
+
+    // A full stop runs no model, and a card that is not held has no cause to ask for.
+    orch_store::write(&mut room.db, |tx| {
+        crate::control::stop(tx, "all", None, 0, 12.0)
+            .map_err(|_| orch_store::StoreError::Invalid("stop"))
+    })?;
+    room.clock.0.set(13.0);
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Rejected);
+    room.db
+        .execute("UPDATE cards SET state = 'ready' WHERE id = 'C00009'", [])?;
+    room.clock.0.set(14.0);
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Stale);
     Ok(())
 }
 
@@ -3398,10 +3607,7 @@ impl crate::manager::ports::Worker for ToldWorker<'_> {
 impl crate::manager::ports::Judge for ToldJudge<'_> {
     fn judge(&mut self, job: Review<'_>) -> Verdict {
         self.0.borrow_mut().judge.push(job.goal_prompt.to_owned());
-        Verdict {
-            pass: true,
-            served_model: None,
-        }
+        Verdict::new(VerdictValue::Pass, None)
     }
 }
 
@@ -3657,10 +3863,7 @@ impl crate::manager::ports::LiveJudge for Summaries {
         check_summary: &str,
     ) -> std::result::Result<Verdict, crate::manager::ports::WorkerFailure> {
         self.0.push(check_summary.to_owned());
-        Ok(Verdict {
-            pass: true,
-            served_model: None,
-        })
+        Ok(Verdict::new(VerdictValue::Pass, None))
     }
 }
 
@@ -3761,6 +3964,27 @@ fn the_judge_is_told_only_the_rules_the_checks_proved() -> Test {
 }
 
 #[test]
+fn the_judge_is_told_how_much_of_the_added_code_is_comments() -> Test {
+    // The two lines of the test file are code too, and prose is not.
+    let summary = proved_summary(|git| {
+        with_files(
+            git,
+            "pass",
+            &[
+                ("a.py", "# set x\nx = 1\n\n# set y\ny = 2\n"),
+                ("notes.md", "# a title\n"),
+            ],
+        )
+    })?;
+    assert!(
+        summary
+            .ends_with("\n- comment_density: 2 of the 6 code lines this change adds are comments"),
+        "{summary}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_binary_file_no_check_read_is_counted_beside_the_secret_rule() -> Test {
     let summary = proved_summary(|git| with_files(git, "pass", &[("seed.db", "\0key")]))?;
     assert!(
@@ -3803,6 +4027,59 @@ fn a_design_tells_the_person_that_it_is_a_python_program() -> Test {
         &design("A Go version of the Python notes"),
     )?;
     assert_eq!(titles(&other), ["Use", "Python"]);
+    Ok(())
+}
+
+/// §27.8 rule 11: only a cleanup's first milestone, which locks today's behaviour, wants tests
+/// that pass on the base, and only its test and chore cards write any.
+#[test]
+fn the_tests_of_a_lock_milestone_must_pass_on_the_base_and_no_others() -> Test {
+    use orch_contract::BasePolarity::{MustFail, MustPass};
+    let mut room = designed(&Script::default(), &design("Notes"))?;
+    let bp = room.goal().blueprint.unwrap();
+    assert_ne!(bp.playbook, orch_contract::PlaybookKind::Gardening);
+    let shown = BlueprintRef {
+        goal_id: bp.goal_id,
+        version: bp.version,
+        hash: bp.hash,
+    };
+    let changed = crate::phase0::blueprint::set_playbook(
+        &mut room.db,
+        &room.goal,
+        &shown,
+        orch_contract::PlaybookKind::Gardening,
+        bp.playbook_reason,
+        room.clock.now(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(matches!(
+        changed,
+        crate::phase0::blueprint::UpdateBlueprintOutcome::Updated(_)
+    ));
+    // The planner has to know both ways: M3's end-to-end card is checked without the builds.
+    let goal = room.goal();
+    let bp = goal.blueprint.unwrap();
+    let asked = prompt::cards(&goal.session, &room.paths.root, &bp, &Default::default());
+    for said in [
+        "must pass on the code as it is",
+        "must still fail on that code",
+    ] {
+        assert!(asked.contains(said), "{said}");
+    }
+    let polarity = |room: &Room, kind: CardKind, milestone: &str| {
+        let mut spec = CardSpec::new("a", kind, "A", "Do it");
+        spec.milestone = Some(milestone.to_owned());
+        let state = crate::model::CardState::Ready;
+        let card = crate::model::Card::new("C00001", &room.goal, "R1", "L1", spec, state);
+        on_base(&room.db, &card).unwrap()
+    };
+    // A design nobody confirmed decides nothing.
+    assert_eq!(polarity(&room, CardKind::Test, "M1"), MustFail);
+    room.confirm();
+    assert_eq!(polarity(&room, CardKind::Test, "M1"), MustPass);
+    assert_eq!(polarity(&room, CardKind::Chore, "M1"), MustPass);
+    assert_eq!(polarity(&room, CardKind::Build, "M1"), MustFail);
+    assert_eq!(polarity(&room, CardKind::Test, "M2"), MustFail);
     Ok(())
 }
 

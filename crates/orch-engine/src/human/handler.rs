@@ -71,6 +71,7 @@ use crate::manager::install::{follow_branch, move_into};
 use crate::manager::landing::{
     LandingError, first_commit_count, preview_commit_count as preview_landing_commit_count,
 };
+use crate::manager::stall::Stall;
 use crate::manager::undo::{
     LandingBlockReason, RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan,
     UndoLastOutcome, UndoLastPlan, load_configured_undo_checks, plan_undo_goal,
@@ -1122,6 +1123,14 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if let ActionParams::GoalAcceptSingleJudge { goal_id } = &req.params
+            && let Some(response) = self
+                .single_judge_rejection(conn, req, goal_id, now)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         if is_hold_action(&req.params)
             && let Some(response) = self
                 .hold_preflight_rejection(conn, req)
@@ -1256,7 +1265,7 @@ impl Board {
 
     /// Whether this manager runs `params`: control actions (`stop`, `pause`, `resume`,
     /// `recovery_resume`, `exit_choice`), Phase 0 Screen 0–3 actions, `landing_apply`,
-    /// `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
+    /// `goal_accept_single_judge`, `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
     /// `cli_recheck`, `offering_enable`, `offering_disable`, and `control_apply` or
     /// `settings_*` with a control folder.
     ///
@@ -1307,6 +1316,7 @@ impl Board {
             | ActionParams::HoldSkipCard { .. }
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
+            | ActionParams::HoldAskAi { .. }
             | ActionParams::GoalFollowup { .. }
             | ActionParams::GoalSetApprovalMode { .. }
             | ActionParams::ProofOpen { .. }
@@ -1316,6 +1326,7 @@ impl Board {
             | ActionParams::SkillSetExcluded { .. }
             | ActionParams::FeedbackSubmit { .. }
             | ActionParams::CliRecheck { .. }
+            | ActionParams::GoalAcceptSingleJudge { .. }
             | ActionParams::OfferingEnable { .. }
             | ActionParams::OfferingDisable { .. } => true,
             ActionParams::ControlApply { .. }
@@ -1366,6 +1377,11 @@ impl Board {
         | ActionParams::OfferingDisable { offering_id } = &req.params
         {
             return offering_action(conn, req, offering_id, now).map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::GoalAcceptSingleJudge { goal_id } = &req.params {
+            return self
+                .single_judge_action(conn, req, goal_id, now)
+                .map(|r| (r, Vec::new()));
         }
         if let ActionParams::GoalFollowup { goal_id } = &req.params {
             return self
@@ -1946,6 +1962,16 @@ impl Board {
                 MessageKey::ErrorBadRequest,
             )));
         }
+        // A goal that one model was let write and judge goes to a branch, with a person there,
+        // also when another model is back since (§23.1, §27.5).
+        let alone = orch_store::v4::single_judges(conn).map_err(drop)?;
+        if alone.contains_key(goal_id) && (target != LandingTarget::Branch || unattended(conn)) {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::Refused.as_str(),
+                MessageKey::ErrorSingleJudge,
+            )));
+        }
         let phase: Option<String> = conn
             .query_row("SELECT phase FROM goals WHERE id = ?1", [goal_id], |r| {
                 r.get(0)
@@ -1975,6 +2001,71 @@ impl Board {
             .chain(&todo.decide_now)
             .find(|item| item.item_id == item_id)
             .map(|item| item.version)
+    }
+
+    /// The answer of a `goal_accept_single_judge` that does nothing. The question has to be
+    /// there: a card of the goal waits because no other model can judge it.
+    fn single_judge_rejection(
+        &self,
+        conn: &Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<Option<ActionResponse>, ()> {
+        let expected_item = format!("{}:{goal_id}", TodoKind::NoCrossVerifier.as_str());
+        if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+            || req.item_id.as_ref().is_some_and(|id| *id != expected_item)
+            || req
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kind != Kind::Goal || t.id != goal_id)
+        {
+            return Ok(Some(bad_request_response(req)));
+        }
+        if unattended(conn) {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::Refused.as_str(),
+                MessageKey::ErrorSingleJudge,
+            )));
+        }
+        let accepted = orch_store::v4::single_judges(conn).map_err(drop)?;
+        if accepted.contains_key(goal_id) {
+            return Ok(Some(done_response(req)));
+        }
+        if req.expect.item_version.is_some()
+            && req.expect.item_version != self.shown_version(&expected_item)
+        {
+            return Ok(Some(crate::control::stale(req.request_id.clone())));
+        }
+        let stalls = crate::manager::stall::stalls(conn, now).map_err(drop)?;
+        let cards = orch_store::read::list_card_heads(conn).map_err(drop)?;
+        let asked = cards.iter().any(|c| {
+            c.goal_id == goal_id
+                && stalls
+                    .get(&c.id)
+                    .is_some_and(|s| s.why == Stall::NoCrossVerifier)
+        });
+        Ok((!asked).then(|| conflict_response(req)))
+    }
+
+    fn single_judge_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if let Some(rejection) = self.single_judge_rejection(conn, req, goal_id, now)? {
+            return Ok(rejection);
+        }
+        orch_store::write(conn, |tx| {
+            orch_store::v4::accept_single_judge(tx, goal_id, "human", now)
+        })
+        .map_err(drop)?;
+        Ok(done_with_goal_effect(req, goal_id.to_owned()))
     }
 
     fn landing_confirm_label(
@@ -2405,6 +2496,17 @@ impl Board {
     ) -> Result<ActionResponse, ()> {
         if let Some(rejection) = self.hold_preflight_rejection(conn, req)? {
             return Ok(rejection);
+        }
+        if let ActionParams::HoldAskAi { card_id } = &req.params {
+            // The model is asked in a step of the manager, which a full stop has ended.
+            if crate::control::has_full_stop(conn).map_err(drop)? {
+                return Ok(refused(req));
+            }
+            crate::cause_ask::ask(conn, card_id, now).map_err(drop)?;
+            return Ok(ActionResponse {
+                status: ActionStatus::Accepted,
+                ..crate::control::done(req.request_id.clone())
+            });
         }
         let outcome = match &req.params {
             ActionParams::HoldRetryHint { card_id, hint } => {
@@ -3324,6 +3426,7 @@ fn is_hold_action(params: &ActionParams) -> bool {
             | ActionParams::HoldSkipCard { .. }
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
+            | ActionParams::HoldAskAi { .. }
     )
 }
 
@@ -3335,7 +3438,8 @@ fn hold_card_id(params: &ActionParams) -> Option<&str> {
         | ActionParams::HoldAcceptReplan { card_id }
         | ActionParams::HoldSkipCard { card_id }
         | ActionParams::HoldOpenWorkspace { card_id }
-        | ActionParams::HoldWorkspaceDone { card_id, .. } => Some(card_id.as_str()),
+        | ActionParams::HoldWorkspaceDone { card_id, .. }
+        | ActionParams::HoldAskAi { card_id } => Some(card_id.as_str()),
         _ => None,
     }
 }
@@ -3790,6 +3894,10 @@ fn confirm_label(
         ActionParams::HoldSkipCard { .. } => message(MessageKey::ActionHoldSkipCardLabel),
         ActionParams::OfferingEnable { .. } => message(MessageKey::ActionOfferingEnableLabel),
         ActionParams::OfferingDisable { .. } => message(MessageKey::ActionOfferingDisableLabel),
+        ActionParams::GoalAcceptSingleJudge { goal_id } => with(
+            MessageKey::ConfirmSingleJudge,
+            vec![("goal_id", Scalar::Str(goal_id.clone()))],
+        ),
         other => match hold_card_id(other) {
             Some(card_id) => with(
                 MessageKey::ConfirmUnhold,
@@ -3798,6 +3906,12 @@ fn confirm_label(
             None => return Ok(None),
         },
     }))
+}
+
+/// Whether the applied policy runs with nobody there.
+fn unattended(conn: &Connection) -> bool {
+    crate::manager::apply::applied_policy(conn)
+        .is_some_and(|policy| policy.run.mode == RunMode::Unattended)
 }
 
 /// The answer of an `offering_enable` or `offering_disable` that does nothing: a malformed

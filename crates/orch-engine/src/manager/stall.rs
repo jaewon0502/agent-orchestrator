@@ -12,6 +12,7 @@ use orch_store::routes::Unavailable;
 use orch_store::{Connection, StoreError, work};
 
 use super::codec::{card_from_row, enum_text};
+use super::judging::single::{self, Judged};
 use super::{applied, backpressure, claim, engine, rules};
 use crate::mergeq;
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
@@ -100,6 +101,9 @@ pub enum Stall {
     /// Every route it could use is off, resting after infra failures, out of quota or down to
     /// the share that is kept.
     NoRoute,
+    /// No model but the one that builds is left to judge, and the person has not accepted
+    /// that for the goal (§8.4, §23.1).
+    NoCrossVerifier,
     /// Too many changes wait to be merged.
     MergeQueueFull,
     /// As many workers run as the person set (§7.4): it waits for one of them to end.
@@ -109,9 +113,9 @@ pub enum Stall {
     /// It asked for a package and waits for the environment.
     WaitingEnv,
     /// What the manager noted: `environment_check_failed`, `baseline_unusable`,
-    /// `worker_unavailable` or `admission` (memory or disk) keep it from starting or
-    /// judging, `merge_queue_stopped` keeps it from merging until main can be updated, and
-    /// `repository_changed` keeps it from everything until a person resumes.
+    /// `worker_unavailable` or `admission` (memory or disk) keep it from starting, its checks
+    /// or its judge, `merge_queue_stopped` keeps it from merging until main can be updated,
+    /// and `repository_changed` keeps it from everything until a person resumes.
     Dispatch(String),
     /// Its stored definition cannot be read.
     Unreadable,
@@ -150,6 +154,7 @@ impl Stall {
             Self::LineageHeld => "order:lineage_held".into(),
             Self::Behind(id) => format!("order:behind {id}"),
             Self::NoRoute => "environment:no_route".into(),
+            Self::NoCrossVerifier => "environment:no_cross_verifier".into(),
             Self::MergeQueueFull => "order:merge_queue_full".into(),
             Self::WorkerLimit => "order:worker_limit".into(),
             Self::UndoChecks => "order:undo_checks".into(),
@@ -361,7 +366,7 @@ impl World<'_> {
                 }
             }
             CardState::Pinned => awaits_build(card, cards),
-            CardState::Judging => self.judging(card, cards, &retry)?,
+            CardState::Judging => self.judging(card, &retry)?,
             CardState::Queued | CardState::Merging => {
                 let goal: Vec<Card> = cards
                     .iter()
@@ -372,12 +377,13 @@ impl World<'_> {
                 match self.noted(&merge_block_key(&card.repo_id))? {
                     Some(Stall::Dispatch(why)) if why == UNDO_CHECKS => Some(Stall::UndoChecks),
                     Some(why) => Some(why),
-                    None => mergeq::merge_blockers(card, &goal)
-                        .into_iter()
-                        .next()
-                        .map(Stall::Dependency),
+                    None => match mergeq::merge_blockers(card, &goal).into_iter().next() {
+                        Some(id) => Some(Stall::Dependency(id)),
+                        None => self.noted(&card_block_key(&card.id))?,
+                    },
                 }
             }
+            CardState::Checking | CardState::RedCheck => self.noted(&card_block_key(&card.id))?,
             CardState::WaitingEnv => Some(Stall::WaitingEnv),
             _ => None,
         };
@@ -386,12 +392,7 @@ impl World<'_> {
 
     /// The judge's own choice of verifier (judging.rs, `review`), asked without judging: one
     /// that is on, not set aside and not the model that built the card.
-    fn judging(
-        &self,
-        card: &Card,
-        cards: &[Card],
-        retry: &work::CardRetry,
-    ) -> Result<Option<Stall>, StoreError> {
+    fn judging(&self, card: &Card, retry: &work::CardRetry) -> Result<Option<Stall>, StoreError> {
         let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) else {
             return Ok(None);
         };
@@ -422,9 +423,14 @@ impl World<'_> {
         if !model.is_empty() {
             builds.push((vendor, model));
         }
+        let judged = self.judged(card, &builds, &config.verifiers)?;
+        if judged == Judged::Ask {
+            return Ok(Some(Stall::NoCrossVerifier));
+        }
         let independent = |verifiers: &[&router::Offering]| {
-            router::select_verify(verifiers.iter().copied(), &builds)
-                .is_some_and(|(_, rank)| rank != router::Diversity::SameModelFresh)
+            router::select_verify(verifiers.iter().copied(), &builds).is_some_and(|(_, rank)| {
+                judged == Judged::Same || rank != router::Diversity::SameModelFresh
+            })
         };
         let on: Vec<_> = config
             .verifiers
@@ -440,14 +446,7 @@ impl World<'_> {
         };
         let usable: Vec<_> = on.iter().copied().filter(|v| aside(v).is_none()).collect();
         if independent(&usable) {
-            // A refusal for want of memory or disk is stale once a worker has started since:
-            // the judge then waits for that worker.
-            let working = cards
-                .iter()
-                .any(|c| c.repo_id == card.repo_id && c.state == CardState::Running);
-            return Ok(self
-                .noted(&card_block_key(&card.id))?
-                .filter(|why| !(working && *why == Stall::Dispatch("admission".into()))));
+            return self.noted(&card_block_key(&card.id));
         }
         Ok(Some(
             match on.iter().filter_map(|v| aside(v)).reduce(f64::min) {
@@ -478,8 +477,19 @@ impl World<'_> {
                     )?;
                 }
             }
-            let usable = |o: &router::Offering| self.available(o);
-            if !routed(card, &config.workers, &config.verifiers, retry, usable) {
+            let judged = routed(
+                self.conn,
+                card,
+                &config.workers,
+                &config.verifiers,
+                retry,
+                &self.stops,
+                &self.unavailable,
+            )?;
+            if judged == Judged::Ask {
+                return Ok(Some(Stall::NoCrossVerifier));
+            }
+            if !judged.possible() {
                 return Ok(Some(Stall::NoRoute));
             }
             let policy = config
@@ -507,6 +517,22 @@ impl World<'_> {
         }
     }
 
+    fn judged(
+        &self,
+        card: &Card,
+        builds: &[(&str, &str)],
+        verifiers: &[router::Offering],
+    ) -> Result<Judged, StoreError> {
+        single::judged(
+            self.conn,
+            &card.goal_id,
+            builds,
+            verifiers,
+            &self.stops,
+            &self.unavailable,
+        )
+    }
+
     fn skipped_dependency(&self, card: &str) -> Result<Option<String>, StoreError> {
         Ok(read::card_hold(self.conn, card)?
             .and_then(|h| h.facts)
@@ -530,23 +556,39 @@ impl World<'_> {
     }
 }
 
-/// Whether an `available` one of `workers` would take the card: one whose vendor has not
-/// refused it and, for a build, whose work another model can judge (§8.4).
+/// Who judges what one of `workers` that is on, and whose vendor has not refused the card,
+/// would make of it (§8.4). A card that is no build needs no judge for its start, and
+/// [`Judged::Later`] also says that no worker is there.
 pub(super) fn routed(
+    conn: &Connection,
     card: &Card,
     workers: &[router::Offering],
     verifiers: &[router::Offering],
     retry: &work::CardRetry,
-    available: impl Fn(&router::Offering) -> bool,
-) -> bool {
-    workers.iter().any(|o| {
-        available(o)
-            && !retry.blocked_vendors.contains(&o.model_vendor)
-            && (card.spec.kind != CardKind::Build
-                || verifiers
-                    .iter()
-                    .any(|v| available(v) && !router::same_model(&o.model, &v.model)))
-    })
+    stops: &[read::StopRow],
+    off: &Unavailable,
+) -> Result<Judged, StoreError> {
+    let mut found = Judged::Later;
+    for o in workers {
+        if !engine::offering_available(o, stops, off)
+            || retry.blocked_vendors.contains(&o.model_vendor)
+        {
+            continue;
+        }
+        let judged = if card.spec.kind == CardKind::Build {
+            let builds = [(o.model_vendor.as_str(), o.model.as_str())];
+            single::judged(conn, &card.goal_id, &builds, verifiers, stops, off)?
+        } else {
+            Judged::Other
+        };
+        if judged.possible() {
+            return Ok(judged);
+        }
+        if judged == Judged::Ask {
+            found = judged;
+        }
+    }
+    Ok(found)
 }
 
 /// The card that keeps a ready card from its turn: one in work or review that shares its

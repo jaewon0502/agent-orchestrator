@@ -313,6 +313,32 @@ impl<'a> Places<'a> {
     }
 
     pub fn admit(&mut self, now: f64, reservations: &[Reservation], new_peak: i64) -> bool {
+        let settled = self.gate.may_decide(now);
+        self.decide(now, reservations, new_peak, settled)
+    }
+
+    /// Whether a review, a check or a judge, may take `peak` beside the workers that hold
+    /// `reservations`, and whether the disk is short. All it may take is set aside from its
+    /// start, so it neither waits for the last worker to settle nor makes the next one wait.
+    pub(super) fn admit_review(
+        &mut self,
+        conn: &mut orch_store::Connection,
+        now: f64,
+        card: &str,
+        reservations: &[Reservation],
+        peak: i64,
+    ) -> Result<(bool, bool)> {
+        let allowed = self.decide(now, reservations, peak, true);
+        self.report(conn, now, card, allowed)
+    }
+
+    fn decide(
+        &mut self,
+        now: f64,
+        reservations: &[Reservation],
+        new_peak: i64,
+        settled: bool,
+    ) -> bool {
         self.blocked.clear();
         if !self.mac_enabled {
             self.blocked.push("Mac workers are disabled");
@@ -322,7 +348,7 @@ impl<'a> Places<'a> {
                 if self.blocked.is_empty() {
                     self.blocked.push("memory pressure");
                 }
-            } else if self.gate.may_decide(now) {
+            } else if settled {
                 // The gap after a shed (§17.5) keeps the sizes even under the person's number:
                 // without it the place fills again at the bare reserve and sheds again.
                 let held = admission::readmit_held_back(state, reservations, new_peak);
@@ -368,6 +394,42 @@ impl<'a> Places<'a> {
             self.blocked.push("no measurement available");
         }
         false
+    }
+
+    /// Tell why `card` was refused, unless it is known already.
+    fn report(
+        &mut self,
+        conn: &mut orch_store::Connection,
+        now: f64,
+        card: &str,
+        allowed: bool,
+    ) -> Result<(bool, bool)> {
+        if allowed {
+            self.reported.remove(card);
+            return Ok((true, false));
+        }
+        // Each waiting card has reasons of its own, as each asks for its own peak. Cards
+        // that wait for the same are told of once. A person is shown the newest report, so
+        // one that is true of no waiting card any more is followed by this one.
+        let known = self.reported.values().any(|told| *told == self.blocked);
+        let current = self.latest == self.blocked
+            || (self.reported.iter()).any(|(id, told)| id != card && *told == self.latest);
+        if !known || !current {
+            let reasons = self.blocked.iter().take(5).collect::<Vec<_>>();
+            write(conn, |tx| {
+                event(
+                    tx,
+                    "admission_blocked",
+                    Level::Info,
+                    &[("host", "mac")],
+                    json!({"reasons":reasons}),
+                    now,
+                )
+            })?;
+            self.latest.clone_from(&self.blocked);
+        }
+        self.reported.insert(card.into(), self.blocked.clone());
+        Ok((false, self.blocked.contains(&LOW_DISK)))
     }
 }
 
@@ -437,12 +499,13 @@ impl<'a> Engine<'a> {
     /// other one runs.
     pub(super) fn may_start_worker(&mut self, card: &str, peak: i64, alone: i64) -> Result<bool> {
         let now = self.now();
-        let limits: &mut dyn Admission = match (&mut self.places, &mut self.admission) {
-            (Some(p), _) => p,
-            (_, Some(p)) => *p,
+        let (allowed, low_disk) = match (&mut self.places, &mut self.admission, &mut self.pump) {
+            (Some(p), ..) => p.check(self.conn, now, card, peak, alone)?,
+            (_, Some(p), _) => p.check(self.conn, now, card, peak, alone)?,
+            // The resident's judge.
+            (_, _, Some(pump)) => pump.admit(self.conn, now, card, peak)?,
             _ => return Ok(true),
         };
-        let (allowed, low_disk) = limits.check(self.conn, now, card, peak, alone)?;
         if low_disk {
             self.sweep_kept_worktrees(true)?;
         }
@@ -475,32 +538,7 @@ impl Admission for Places<'_> {
         let peak = if reservations.is_empty() { alone } else { peak };
         let allowed = self.admit(now, &reservations, peak);
         self.reservations = reservations;
-        if allowed {
-            self.reported.remove(card);
-            return Ok((true, false));
-        }
-        // Each waiting card has reasons of its own, as each asks for its own peak. Cards
-        // that wait for the same are told of once. A person is shown the newest report, so
-        // one that is true of no waiting card any more is followed by this one.
-        let known = self.reported.values().any(|told| *told == self.blocked);
-        let current = self.latest == self.blocked
-            || (self.reported.iter()).any(|(id, told)| id != card && *told == self.latest);
-        if !known || !current {
-            let reasons = self.blocked.iter().take(5).collect::<Vec<_>>();
-            write(conn, |tx| {
-                event(
-                    tx,
-                    "admission_blocked",
-                    Level::Info,
-                    &[("host", "mac")],
-                    json!({"reasons":reasons}),
-                    now,
-                )
-            })?;
-            self.latest.clone_from(&self.blocked);
-        }
-        self.reported.insert(card.into(), self.blocked.clone());
-        Ok((false, self.blocked.contains(&LOW_DISK)))
+        self.report(conn, now, card, allowed)
     }
 }
 

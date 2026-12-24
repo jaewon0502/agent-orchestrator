@@ -4,6 +4,9 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use orch_contract::{BasePolarity, VerdictValue};
+use orch_harness::event::Problem;
+
 use super::scope::Scope;
 use crate::{gitops::Canonical, model::Card, router::Offering};
 
@@ -17,6 +20,8 @@ pub struct Work<'a> {
     pub handoff: Option<&'a serde_json::Value>,
     /// A test card that starts after a build of its goal merged.
     pub test_after_build: bool,
+    /// How the tests the card writes go on the base tree (§27.8 rule 11).
+    pub on_base: BasePolarity,
     pub attempt_id: &'a str,
     pub offering: &'a Offering,
     pub effort: Option<&'a str>,
@@ -131,12 +136,6 @@ pub enum WorkerFailure {
     PolicyBlock,
     Snapshot,
     SensitiveOutput,
-    /// A judge's pass that cannot be shown to cover the whole change: the
-    /// prompt left out a file the judge did not read in the snapshot, or one
-    /// it could not name (DN-26).
-    Unverified,
-    /// A judge's PASS that lists a high finding contradicts itself (DN-08).
-    PassWithHigh,
     /// Deterministic verifier failure (post-tool timeout, tool cap, runaway,
     /// R0 refusal, or missing structured verdict): exclude the verifier route
     /// for 15 minutes (`JUDGE_EXCLUDE_S`) instead of retrying every 60 seconds.
@@ -254,6 +253,8 @@ pub struct Check<'a> {
     pub pin: Option<&'a crate::acceptance::Pin>,
     /// Red checks after an earlier build use main with this goal's builds undone.
     pub red_base_tree: Option<&'a str>,
+    /// How the tests the card writes go on the base tree (§27.8 rule 11).
+    pub on_base: BasePolarity,
     pub from_tree: &'a str,
     pub tree: &'a str,
     /// False for an attempt (including a test card's red check), true before a merge.
@@ -287,12 +288,42 @@ pub struct Review<'a> {
     pub diff: &'a [u8],
     /// The applied default rubric (control `rubrics/default.md`).
     pub rubric: &'a str,
+    /// The pinned acceptance tests of the card, which none of its workers may change.
+    pub acceptance_paths: &'a [String],
+    /// Set when the one fix of a conditional pass is judged on what it changed.
+    pub fix: Option<&'a FixDelta>,
+}
+
+/// What the judge of a fix is shown instead of the whole change (§8.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FixDelta {
+    /// The numbered `fix_list` the fix's worker had. A judge wrote its texts.
+    pub list: Vec<serde_json::Value>,
+    /// From the judged candidate to the fixed one, the pinned tests left out.
+    pub diff: Vec<u8>,
+    /// The files that `diff` changes.
+    pub changed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
-    pub pass: bool,
+    /// `Error` when a rule refused the judge's answer, for a reason in `problems`.
+    pub value: VerdictValue,
+    /// What the rules found in the answer (§8.6), by `problem_codes::JUDGE_*`.
+    pub problems: Vec<Problem>,
     pub served_model: Option<String>,
+}
+
+impl Verdict {
+    /// An answer that no rule has anything against.
+    #[must_use]
+    pub fn new(value: VerdictValue, served_model: Option<String>) -> Self {
+        Self {
+            value,
+            problems: Vec::new(),
+            served_model,
+        }
+    }
 }
 
 pub trait Judge {
@@ -343,10 +374,10 @@ pub struct Ports<'a> {
     pub clock: &'a dyn Clock,
 }
 
-/// Answers people while the manager thread waits for a check or a verifier (PORTING.md R3,
-/// decision 29 of the S5b plan): the slow part runs on a helper thread, the manager thread
-/// keeps the only database writer and serves the human inbox until it returns.
-pub trait Pump {
+/// Goes on with the manager's work while a check or a verifier runs (PORTING.md R3, decision
+/// 29 of the S5b plan): the slow part runs on a helper thread, the manager thread keeps the
+/// only database writer, serves the human inbox and looks after the workers until it returns.
+pub(super) trait Pump {
     /// Before the slow part starts: show the screens the state it runs in.
     fn begin(&mut self, conn: &mut orch_store::Connection);
     /// Answer what arrives within `wait`, on `conn`. No transaction is open.
@@ -354,6 +385,17 @@ pub trait Pump {
     /// Whether what a person asked for meanwhile needs main to stay as it is for now.
     fn needs_main(&self) -> bool {
         false
+    }
+    /// Whether the memory rules let a judge of `card` that may take `peak` start now, and
+    /// whether the disk is short.
+    fn admit(
+        &mut self,
+        _conn: &mut orch_store::Connection,
+        _now: f64,
+        _card: &str,
+        _peak: i64,
+    ) -> super::engine::Result<(bool, bool)> {
+        Ok((true, false))
     }
 }
 

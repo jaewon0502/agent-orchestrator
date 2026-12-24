@@ -241,7 +241,9 @@ fn first_of_each(problems: Vec<Problem>) -> Vec<Problem> {
 ///   calls it `google` is a label error the code takes.
 /// - DN-24: a build, test or chore offering with no verify offering of another model
 ///   (aliases resolved): no verdict on its output could merge (decision 3), which the
-///   manager would otherwise learn only after a paid attempt and its R2 checks.
+///   manager would otherwise learn only after a paid attempt and its R2 checks. A setup with
+///   no second model at all is taken: the person accepts that goal by goal (§23.1), and no
+///   build starts before.
 #[must_use]
 pub fn apply_problems(config: &ControlConfig) -> Vec<Problem> {
     let mut problems = Vec::new();
@@ -269,6 +271,13 @@ pub fn apply_problems(config: &ControlConfig) -> Vec<Problem> {
                 );
             }
         }
+    }
+    let offerings = config.offerings();
+    let one_model = offerings.iter().all(|o| {
+        o.model_vendor == offerings[0].model_vendor && same_model(&o.model, &offerings[0].model)
+    });
+    if one_model {
+        return problems;
     }
     let verifiers = config.role("verify");
     for role in JUDGED_ROLES {
@@ -558,11 +567,20 @@ mod tests {
              [harness.agy.spare]\nmodel = \"\"\nvendor = \"anthropic\"\n\
              [harness.claude.sonnet]\nmodel = \"claude-opus-5-5-20260101\"\nvendor = \"anthropic\"\n"
         );
-        let mut files = good(&routes(
-            "{ harness = \"claude\", route = \"claude_plan\", model = \"sonnet\" }",
-            "",
-        ));
+        let verify = "{ harness = \"claude\", route = \"claude_plan\", model = \"sonnet\" }";
+        let mut files = good(&routes(verify, ""));
         files.insert(ALIASES.into(), aliases);
+        let config = parse_control(&files).expect("the schema takes it");
+        // One model everywhere is the person's to accept, goal by goal; its false label is not.
+        assert!(
+            apply_problems(&config)
+                .iter()
+                .all(|p| matches!(p.kind, ProblemKind::SameModelOtherVendor { .. }))
+        );
+        // Here another model is in use, and it only does not judge.
+        let commander = "[roles.command]\nofferings = [{ harness = \"agy\", \
+             route = \"google_plan\", model = \"gpro\" }]\n";
+        files.insert(ROUTES.into(), routes(verify, commander));
         let config = parse_control(&files).expect("the schema takes it");
         let problems = apply_problems(&config);
         let same = |at: &str, other: &str, models: [&str; 2], vendors: [&str; 2]| Problem {

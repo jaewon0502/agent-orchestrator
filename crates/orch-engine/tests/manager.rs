@@ -10,7 +10,7 @@ mod worker_once;
 
 use std::collections::VecDeque;
 
-use orch_contract::{CardRow, CardState, GoalPhase};
+use orch_contract::{CardRow, CardState, GoalPhase, VerdictValue};
 use orch_engine::gitops::{Canonical, Git, GitOptions, Run};
 use orch_engine::manager::codec::{spec_sha256, spec_to_value};
 use orch_engine::manager::ports::{
@@ -18,7 +18,7 @@ use orch_engine::manager::ports::{
     WorkResult, Worker, WorkerFailure,
 };
 use orch_engine::manager::{Engine, Error};
-use orch_engine::model::{Acceptance, CardKind, CardSpec, kind_str};
+use orch_engine::model::{Acceptance, CardKind, CardSpec, Size, kind_str};
 use orch_engine::router::Offering;
 use orch_engine::uxview;
 use orch_store::{Connection, read, work};
@@ -321,6 +321,16 @@ fn run_to_hold(engine: &mut Engine<'_>) -> read::CardHoldRow {
     panic!("expected the manager to hold the card");
 }
 
+/// Level and payload of the last event of a kind.
+fn event(f: &Fixture, kind: &str) -> (String, serde_json::Value) {
+    let sql = "SELECT level, payload FROM events WHERE kind = ? ORDER BY n DESC LIMIT 1";
+    let row: (String, String) = f
+        .conn
+        .query_row(sql, [kind], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    (row.0, serde_json::from_str(&row.1).unwrap())
+}
+
 fn blocked(tree: Option<String>) -> WorkResult {
     WorkResult::Blocked {
         tree,
@@ -584,10 +594,9 @@ fn worker_check_and_verdict_strikes_escalate_then_hold_the_lineage() {
     ]
     .into();
     f.checker.results = [CheckResult::Fail("red".into()), CheckResult::Pass].into();
-    f.judge.results.push_back(Verdict {
-        pass: false,
-        served_model: Some("cyan-1".into()),
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Fail, Some("cyan-1".into())));
     let cross_vendor = f.offerings[2].id.clone();
     let mut engine = f.engine();
     assert_eq!(run_to_hold(&mut engine).kind.as_deref(), Some("strikes"));
@@ -637,10 +646,9 @@ fn a_cross_vendor_route_serving_the_build_model_cannot_authorize_a_merge() {
     let mut f = Fixture::new(false);
     f.worker.results.push_back(f.success());
     f.checker.results.push_back(CheckResult::Pass);
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: Some("amber-2026".into()),
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, Some("amber-2026".into())));
     let cross_vendor = f.offerings[2].id.clone();
     let mut engine = f.engine();
     for _ in 0..5 {
@@ -702,10 +710,7 @@ fn a_new_policy_or_rebuilt_check_image_releases_a_card_problem() {
 }
 
 fn pass() -> Verdict {
-    Verdict {
-        pass: true,
-        served_model: Some("cyan-1".into()),
-    }
+    Verdict::new(VerdictValue::Pass, Some("cyan-1".into()))
 }
 
 #[test]
@@ -2373,16 +2378,54 @@ fn judgment_remembers_the_requested_builder_after_its_alias_changes() {
     );
 
     verifiers[0].model = "blue".into();
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, None));
     assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
     let verdict = work::latest_verdict_for_card(&f.conn, CARD)
         .unwrap()
         .unwrap();
     assert_eq!(verdict.diversity, "same_vendor_diff_model");
     assert_eq!(f.state(CARD), "merged");
+    // The merge is a notice: no other company's model judged it (§11.3).
+    let (level, payload) = event(&f, "merged");
+    assert_eq!(
+        (level.as_str(), &payload["diversity"]),
+        ("warn", &verdict.diversity.into())
+    );
+}
+
+#[test]
+fn a_change_larger_than_planned_is_marked_on_the_card_and_the_verdict() {
+    let mut spec = chore(CARD);
+    spec.size_planned = Size::Trivial;
+    let mut f = Fixture::with_cards(&[(CARD, spec)]);
+    let text = "a line of text\n".repeat(400);
+    f.worker.results.push_back(WorkResult::Succeeded {
+        tree: one_file(&f.git, "notes.txt", text.as_bytes()),
+        served_model: None,
+    });
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, Some("cyan-1".into())));
+    assert!(f.engine().tick().unwrap());
+    let facts = orch_engine::uxview::EngineFacts::new("run-1", Fixed.now());
+    let snapshot =
+        orch_engine::uxview::snapshot(&f.conn, &facts, Fixed.now(), &mut Default::default());
+    let row = snapshot.unwrap().cards.remove(0);
+    let raise = row.size_raised.unwrap();
+    assert_eq!(raise.from, orch_contract::CardSize::Trivial);
+    assert!(raise.to > orch_contract::CardSize::Small);
+    assert_eq!(raise.reasons.len(), 1);
+    assert_eq!(raise.reasons[0].key, orch_contract::MessageKey::SizeLines);
+    while f.state(CARD) != "merged" {
+        assert!(f.engine().tick().unwrap());
+    }
+    let (_, verdict) = event(&f, "verdict");
+    assert_eq!(verdict["size"], serde_json::to_value(raise).unwrap());
+    let (level, merged) = event(&f, "merged");
+    assert_eq!((level.as_str(), merged.get("diversity")), ("info", None));
 }
 
 #[test]
@@ -2394,10 +2437,9 @@ fn judgment_uses_both_builder_names_even_if_the_worker_route_disappeared() {
         offering("two", "amber"),
         offering("one", "blue"),
     ];
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, None));
     assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
     let verdict = work::latest_verdict_for_card(&f.conn, CARD)
         .unwrap()
@@ -2412,10 +2454,9 @@ fn judgment_retries_a_same_model_pass_only_after_the_verifier_alias_changes() {
     for change_vendor in [false, true] {
         let mut f = restart_for_judgment(None);
         let mut verifiers = [offering("two", "cyan")];
-        f.judge.results.push_back(Verdict {
-            pass: true,
-            served_model: Some("amber".into()),
-        });
+        f.judge
+            .results
+            .push_back(Verdict::new(VerdictValue::Pass, Some("amber".into())));
         assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
         assert_eq!(f.state(CARD), "judging");
         f.conn = orch_store::open(f._dir.path().join("manager.db")).unwrap();
@@ -2427,15 +2468,54 @@ fn judgment_retries_a_same_model_pass_only_after_the_verifier_alias_changes() {
         } else {
             verifiers[0].model = "blue".into();
         }
-        f.judge.results.push_back(Verdict {
-            pass: true,
-            served_model: None,
-        });
+        f.judge
+            .results
+            .push_back(Verdict::new(VerdictValue::Pass, None));
         assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
         let verdict = work::get_verdict(&f.conn, "V2").unwrap().unwrap();
         assert_eq!(verdict.verifier_offering, verifiers[0].id);
         assert_eq!(f.state(CARD), "merged");
     }
+}
+
+#[test]
+fn an_accepted_goal_is_judged_by_the_model_that_built_it_when_no_other_is_left() {
+    let mut f = restart_for_judgment(None);
+    let verifiers = [offering("one", "amber-2026"), offering("two", "cyan")];
+    let accept = |f: &mut Fixture| {
+        orch_store::write(&mut f.conn, |tx| {
+            orch_store::v4::accept_single_judge(tx, "G1", "human", Fixed.now())
+        })
+        .unwrap();
+    };
+    // Its limit is spent: the other model comes back by itself, so it is waited for.
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::routes::exhaust(tx, "two", "", 9_999.0, Fixed.now())
+    })
+    .unwrap();
+    accept(&mut f);
+    assert!(!f.engine().with_verifiers(&verifiers).tick().unwrap());
+    assert_eq!(f.state(CARD), "judging");
+
+    // A person switched it off: no judge is left but the builder's own model.
+    f.conn
+        .execute(
+            "INSERT INTO offerings(id,harness,route,model_alias,model,effort,model_vendor, \
+             limit_owner,disabled,updated_at) \
+             VALUES (?,'fake','local','cyan','cyan','high','two','two',1,1)",
+            [&verifiers[1].id],
+        )
+        .unwrap();
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, Some("amber-2026".into())));
+    assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.verifier_offering, verifiers[0].id);
+    assert_eq!(verdict.diversity, "same_model_fresh");
+    assert_eq!(f.state(CARD), "merged");
 }
 
 #[test]
@@ -2445,10 +2525,9 @@ fn judgment_of_a_legacy_attempt_uses_its_live_builder_route() {
         .execute("DELETE FROM kv WHERE key = 'attempt:A1:builder'", [])
         .unwrap();
     let verifiers = [offering("two", "amber"), offering("one", "blue")];
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, None));
     assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
     let verdict = work::latest_verdict_for_card(&f.conn, CARD)
         .unwrap()
@@ -2767,10 +2846,9 @@ fn a_refused_fix_still_tells_the_next_worker_what_the_person_changed() {
     let fixed = one_file(&f.git, "notes.txt", b"by hand\n");
     let fix = hand_in(&mut f, &fixed, clock.now());
     f.checker.results = [CheckResult::Pass].into();
-    f.judge.results.push_back(Verdict {
-        pass: false,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Fail, None));
     f.worker.results = [WorkResult::Failed("x".into())].into();
     for _ in 0..3 {
         if f.worker.steps.len() == 3 {

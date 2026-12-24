@@ -82,7 +82,7 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
   - 설정 읽기·쓰기와 X8 약화 판정, 검증 몫의 `role_tag`·`verify_share`.
 
   팀 B 몫은 따로 연다. Codex 도구 이름과 화면 동사의 대응, Codex 계획 호출의 `json_schema`는 b2이고, 확인 정책의 화면 후속과 스냅숏 수락은 b3이다. 해당 엔진 PR의 'Requests to other lanes'에 적는다. 결함 목록에서 2-alpha PR이 옮기거나 고치는 모듈의 항목은 그 PR에서 함께 고친다. 합격선은 MVP 핵심 흐름 시나리오(화면 0~5, 착지·되돌리기·복구·설정·doctor·CLI 증거)를 실제 엔진에 붙인 결합 시험이 `main`에서 통과하는 것이다. 2-alpha 엔진 PR이 모두 `main`에 들어가고, 이 결합 시험이 통과하고, 열린 팀 A 엔진 브랜치가 없으면 #94를 병합한다.
-- **2-beta (#94 뒤 팀 B, b4).** 나머지 U49~U57 품질 백엔드다. 나머지 플레이북과 수동 선택, `seed/guardrails`와 래칫, HTTP·metric·artifact 검사, 웹 증거, `gate_weakening`, `deslop`, `oneway`, `featuremap`, `lessons`와 규칙 발동 기록, 전제 재점검, arena, `hillclimb`가 여기에 든다. 남은 운영 백엔드도 함께 간다. 전체 away·morning 브리핑, 데몬 승격과 알림, 비밀값 쓰기와 `cred_connect`, 패키지 요청·envcache 전체·피드백, `parser_model`과 라우터 선택, 스킬 매처, quota AIMD·예약·예측, `autocomplete`, CLI 따라가기가 그것이다. 합격선은 공식 Mock 시나리오 73개(2026-12-16 `main` 기준) 전부가 실제 엔진 결합 시험으로 통과하는 것이다. U49~U57 가운데 v1.1로 빼는 항목이 생기면 이 합격선을 함께 고친다. 결함 목록의 남은 항목도 b4가 처리한다.
+- **2-beta (#94 뒤 팀 B, b4).** 나머지 U49~U57 품질 백엔드다. 나머지 플레이북과 수동 선택, `seed/guardrails`와 래칫, HTTP·metric·artifact 검사, 웹 증거, `gate_weakening`, `deslop`, `oneway`, `featuremap`, `lessons`와 규칙 발동 기록, 전제 재점검, arena, `hillclimb`가 여기에 든다. 남은 운영 백엔드도 함께 간다. 전체 away·morning 브리핑, 데몬 승격과 알림, 비밀값 쓰기와 `cred_connect`, 패키지 요청·envcache 전체·피드백, `parser_model`과 라우터 선택, 스킬 매처, quota AIMD·예약·예측, `autocomplete`, CLI 따라가기가 그것이다. 합격선은 공식 Mock 시나리오 73개(2026-12-16 `main` 기준) 전부가 실제 엔진 결합 시험으로 통과하는 것이다. U49~U57 가운데 v1.1로 빼는 항목이 생기면 이 합격선을 함께 고친다. 결함 목록의 남은 항목도 b4가 처리한다. `deslop`에서는 판정자에게 주는 주석 비율(`judging.rs`)과 루브릭의 이름 붙은 항목이 이미 들어왔고, 가짜 테스트 거부(X34)도 `execution.rs`의 `tests_on_base`가 한다.
 
 결합 시험(`crates/orch/tests/coupling*.rs`, DESIGN §29 경계 시험 3)은 `crates/orch-mock/scenarios/`를 실제 엔진과 가짜 CLI에 재생한다. 2-alpha 동안 결합 시험과 공식 Mock 시나리오는 팀 A가 맡는다. 화면 렌더링 단언과 스냅숏은 팀 B의 b3 시험에 둔다. 새 시나리오나 단언이 필요하면 팀 B가 'Requests to other lanes'에 적고 팀 A가 넣는다. [CONTRIBUTING.md](../../CONTRIBUTING.md)의 결합 지점 2(가짜 CLI로 목표 하나가 화면 0부터 화면 5까지)는 2-alpha 결합 시험이 보여 주고, 공식 시나리오 전부의 재생은 2-beta 합격선이다.
 
@@ -202,5 +202,5 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 
 ## 8. 판정 지시문·루브릭·판독기
 
-- **조건부 통과(`PASS_CONDITIONAL`, DESIGN §8.5)는 아직 없다.** 지시문이 루브릭보다 우선한다: 루브릭이 `PASS_CONDITIONAL`을 설명해도 `FAIL`을 내고 고칠 곳을 지적으로 적으라고 말한다. 판독기는 그래도 지적이 있는 `PASS_CONDITIONAL`이 오면 `FAIL`처럼 처리한다(막는 쪽). 기본 루브릭 틀은 참조와 같아야 하므로(`policy_parity`) 그대로 둔다. 조건부 수정 한 번(§5)을 옮길 때 지시문과 판독기를 함께 바꾼다.
+- **조건부 통과(`PASS_CONDITIONAL`, DESIGN §8.5)**는 참조와 같이 한 번만 고친다: `judging/fix.rs`가 판정받은 트리를 다음 시도의 `resume_seed`로 넘기고, 번호 붙은 `fix_list`를 인계에 넣고, 고친 뒤에는 그 트리와의 차이만 판정자에게 보여 준다. 판정자의 답이 규칙에 어긋나면(`judge_pass_with_high`, `judge_fix_outside_owns`, `judge_diff_unread`) 지적을 둔 채 `ERROR`로 남기고 다른 판정자에게 맡기며, 같은 후보에서 두 번째면 보류한다. 참조와 다른 점: 잘린 파일을 읽지 않아 다시 판정할 때는 앞뒤 줄을 뺀 diff(`-U0`)를 보여 준다.
 - **"관리 프로그램이 증명함" 줄(§8.2, DN-25)**은 판정 직전 `judging.rs`가 영어 `Proved by the manager:` 줄로 붙인다(R5: 엔진 소스에 한글 문자열 없음). 지시문이 루브릭의 그 줄이 이것이라고 알려 준다. 판정 대상의 `from_tree`·`tree`로 남은 통과 기록이 있을 때만 붙이고, 수락 기준과 전체 테스트는 로컬 해석기가 실행했을 때만 적는다. 참조의 "수락 테스트 고정 해시 일치"는 그 사실을 따로 확인할 기록이 없어 적지 않는다.

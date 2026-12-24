@@ -4,6 +4,7 @@
 use std::io::Read;
 use std::sync::LazyLock;
 
+use orch_contract::BasePolarity;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -254,6 +255,26 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
                 .into(),
         );
     }
+    match (spec.kind, job.on_base) {
+        (CardKind::Test | CardKind::Chore, BasePolarity::MustPass) => lines.push(
+            "\nThe tests of this card record how the code behaves today. The manager runs every \
+             test you add or change on the code as it is now, and refuses the card if one of \
+             them does not pass there."
+                .into(),
+        ),
+        (CardKind::Chore, _) => lines.push(
+            "\nIf you add or change a test, make it check something that this card changes. The \
+             manager runs those tests without the rest of your change and refuses the card if \
+             one of them passes there."
+                .into(),
+        ),
+        (CardKind::Test, _) if !job.test_after_build => lines.push(
+            "\nThe manager runs every test you add or change before the work it asks for exists, \
+             and refuses the card if one of them passes there."
+                .into(),
+        ),
+        _ => {}
+    }
     let seeded = job.seed_tree.is_some();
     if seeded && !seed_reset.is_empty() {
         append_seed_reset(&mut lines, seed_reset, &marker);
@@ -435,6 +456,7 @@ mod tests {
                 full_test: None,
                 handoff: Some(&handoff),
                 test_after_build: false,
+                on_base: BasePolarity::MustFail,
                 attempt_id: "A00001",
                 offering: &offering,
                 effort: None,

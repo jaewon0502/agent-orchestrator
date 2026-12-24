@@ -128,6 +128,8 @@ pub(super) struct Inputs<'a> {
     pub previews: Vec<(String, Preview)>,
     /// What keeps work from its routes ([`trouble::rows`]).
     pub trouble: Vec<TodoItem>,
+    /// The goals with a card that no other model can judge, and since when one waits.
+    pub single_judge: BTreeMap<&'a str, f64>,
 }
 
 /// The M1 previews of the running goals among `goals` (§25.5).
@@ -441,9 +443,14 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         add(proof_failed_row(bundle));
     }
     for item in &inputs.trouble {
-        if item.urgency == Urgency::DecideNow {
+        // The goals whose cards wait for a judge have rows of their own for it.
+        let asked = item.kind == TodoKind::NoCrossVerifier && !inputs.single_judge.is_empty();
+        if item.urgency == Urgency::DecideNow && !asked {
             add(item.clone());
         }
+    }
+    for (goal_id, since) in &inputs.single_judge {
+        add(single_judge_row(goal_id, *since));
     }
     let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.
@@ -755,6 +762,28 @@ fn skills_confirm_row(summary: PendingSkillsSummary) -> TodoItem {
         route_off: None,
         violations: None,
     }
+}
+
+/// No other model is left to judge this goal's cards (§8.4): the person may let the one that
+/// builds judge them too (§23.1).
+fn single_judge_row(goal_id: &str, since: f64) -> TodoItem {
+    let accept = ActionSpec {
+        key: "a".to_owned(),
+        ..action(
+            ActionKind::GoalAcceptSingleJudge,
+            MessageKey::ActionGoalAcceptSingleJudgeLabel,
+            ConfirmNeed::Enter,
+        )
+    };
+    row(
+        item_id(TodoKind::NoCrossVerifier, goal_id),
+        TodoKind::NoCrossVerifier,
+        Level::Warn,
+        TargetRef::new(Kind::Goal, goal_id).ok(),
+        message(MessageKey::TodoNoCrossVerifierTitle, &[], Vec::new()),
+        since,
+        vec![accept],
+    )
 }
 
 fn landing_pending_row(landing: &PendingLanding<'_>) -> TodoItem {

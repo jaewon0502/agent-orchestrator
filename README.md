@@ -30,7 +30,7 @@
 | 축 | 설계 원칙 | 구현 근거 |
 |---|---|---|
 | **코드로 강제** | 코드로 검사할 수 있는 규칙은 프롬프트·LLM 판단·기억에 맡기지 않음 | [`AGENTS.md`](AGENTS.md), [`DESIGN.md`](DESIGN.md) §0 |
-| **다른 모델의 블라인드 판정** | 구현한 모델과 다른 모델(되도록 다른 회사)이 누가 만들었는지 모른 채 읽기만 하고 판정. 같은 모델밖에 없으면 병합하지 않고 기다림 | [`judging.rs`](crates/orch-engine/src/manager/judging.rs), [`router.rs`](crates/orch-engine/src/router.rs) |
+| **다른 모델의 블라인드 판정** | 구현한 모델과 다른 모델(되도록 다른 회사)이 누가 만들었는지 모른 채 읽기만 하고 판정. 같은 모델밖에 없으면 병합하지 않고 기다리고, 사람이 그 목표만 모델 하나로 진행하기로 받아들이면 브랜치까지만 착지 | [`judging.rs`](crates/orch-engine/src/manager/judging.rs), [`router.rs`](crates/orch-engine/src/router.rs) |
 | **실측으로 정하는 동시 실행** | 잰 메모리·CPU·디스크 여유로 새 작업자를 띄울지 정함. 최대 개수를 숫자로 정할 수도 있음 | [`sample.rs`](crates/orch-engine/src/manager/sample.rs), [`admission.rs`](crates/orch-engine/src/admission.rs) |
 | **고정한 CLI 사본** | 시험한 버전이거나 필요한 플래그가 모두 있는 CLI를 상태 폴더에 복사해 두고 그 사본으로 작업자를 띄움 | [`pinned.rs`](crates/orch-engine/src/manager/pinned.rs) |
 | **화면과 엔진의 분리** | 둘은 계약 크레이트로만 만나고, 화면이 엔진을 부르면 의존 방향 검사가 실패함 | [`orch-contract`](crates/orch-contract), [`xtask`](xtask) |
