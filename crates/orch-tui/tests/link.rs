@@ -348,6 +348,9 @@ impl EngineClient for Faults {
     }
 
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+        if self.fault == "late lookup" {
+            return Err(ClientError::Offline("timed out".into()));
+        }
         if name == "peek" {
             return Ok(json!({"card": args["card"]}));
         }
@@ -363,6 +366,17 @@ fn with_fault(fault: &'static str) -> EngineLink<Faults> {
     });
     link.connect().unwrap();
     link
+}
+
+#[test]
+fn a_late_lookup_keeps_the_subscription_and_an_open_confirmation() {
+    let mut link = with_fault("late lookup");
+    let request = resume(link.snapshot().unwrap());
+    link.act(&request).unwrap();
+    assert_eq!(link.query("settings", &json!({})), Err(LinkError::Late));
+    assert!(link.snapshot().is_some() && link.challenge().is_some());
+    assert!(link.poll().is_ok());
+    assert_eq!(link.client_mut().snapshots, 1);
 }
 
 #[test]

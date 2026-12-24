@@ -236,3 +236,59 @@ fn the_word_on_a_stop_gives_way_to_what_the_person_does_next() {
     assert_ne!(r.screen.notice(), Some(T::StopUnsent));
     assert_eq!((stops(&r), writes(&r)), (0, 1));
 }
+
+fn folder_lookups(r: &Rig) -> usize {
+    let lookups = r.wire.lookups.lock().unwrap();
+    lookups.iter().filter(|name| *name == "folder").count()
+}
+
+/// In a large repository the engine can take longer over the folder than the client waits.
+#[test]
+fn a_late_lookup_is_shown_as_failed_and_asked_again_only_by_the_person() {
+    let mut data = scenario("s0_plain_folder");
+    data["queries"]["folder"]["kind"] = serde_json::json!("git");
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    *r.wire.slow.lock().unwrap() = Some("folder");
+    r.key('/');
+    r.key('x');
+    r.until_shown(ko(T::LoadFailed));
+    for _ in 0..3 {
+        go_on(&mut r);
+        r.settle();
+    }
+    assert!(r.screen.connected());
+    assert_eq!((folder_lookups(&r), r.wire.hellos.load(SeqCst)), (1, 1));
+    assert!(r.none_sent());
+
+    r.enter();
+    r.until("the second try", |r| folder_lookups(r) == 2);
+    r.until_shown(ko(T::LoadFailed));
+    r.settle();
+    assert_eq!(folder_lookups(&r), 2);
+    assert!(r.none_sent());
+
+    *r.wire.slow.lock().unwrap() = None;
+    r.enter();
+    r.until_shown(ko(T::FolderGit));
+    r.settle();
+    r.enter();
+    r.until("the goal", |r| writes(r) == 1);
+}
+
+/// The link looks at the folder once more before it starts a goal there.
+#[test]
+fn a_goal_that_a_late_lookup_kept_back_is_called_unsent() {
+    let mut data = scenario("s0_plain_folder");
+    data["queries"]["folder"]["kind"] = serde_json::json!("git");
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    r.key('/');
+    r.key('x');
+    r.until_shown(ko(T::FolderGit));
+    r.settle();
+    *r.wire.slow.lock().unwrap() = Some("folder");
+    r.enter();
+    r.until("the answer", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(T::Late));
+    assert!(r.none_sent() && r.screen.connected());
+    assert!(r.screen.cursor().is_some());
+}

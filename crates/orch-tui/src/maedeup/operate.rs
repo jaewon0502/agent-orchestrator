@@ -1252,6 +1252,7 @@ impl Operate {
                 match error {
                     LinkError::ReadOnly => self.report(T::NoRights, about),
                     LinkError::InvalidAction => self.report(T::NotNow, about),
+                    LinkError::Late => self.report(T::Late, about),
                     LinkError::StaleSkills => self.report(T::Stale, about),
                     LinkError::NoConfirmation => self.report(T::Changed, about),
                     LinkError::Expired => self.report(T::Expired, about),

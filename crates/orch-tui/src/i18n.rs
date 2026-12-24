@@ -891,6 +891,7 @@ screen_text! {
     Stale = "result.stale",
     Unknown = "result.unknown",
     NoAnswer = "result.no_answer",
+    Late = "result.late",
     NewState = "result.new_state",
     Received = "result.received",
     FeedbackReceived = "result.feedback_received",
