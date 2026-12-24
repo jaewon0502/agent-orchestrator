@@ -19,6 +19,7 @@ use crate::events::Level;
 use crate::human::handler::{count_dirty_files, judge_diversity};
 use crate::phase0::folder::FolderGuard;
 use crate::policy::control::ControlConfig;
+use crate::uxview::briefing::refresh_landing;
 
 /// What the next landing of a goal starts from.
 pub(crate) struct Start {
@@ -113,14 +114,7 @@ pub(crate) fn land(
     let (end, tried, message) = match landing::land(&start.request(target, guard)) {
         Ok(LandingOutcome::Landed { ref_name, sha, .. }) => {
             let message = if target == LandingTarget::Main {
-                MessageRef {
-                    key: MessageKey::BriefLandingDoneMain,
-                    args: BTreeMap::new(),
-                    text_args: BTreeMap::from([(
-                        "branch".to_owned(),
-                        DisplayText::new(&ref_name, TextOrigin::Engine),
-                    )]),
-                }
+                on_main(&ref_name)
             } else {
                 said(
                     MessageKey::BriefLandingDoneBranch,
@@ -178,7 +172,7 @@ pub(crate) fn land(
         }
         Ok(events)
     })?;
-    events.push(banner(&start.goal_id, message));
+    events.push(banner(&start.goal_id, message, None));
     Ok((end, events))
 }
 
@@ -191,7 +185,7 @@ fn record(
     tried: &[Tried],
     now: f64,
 ) -> Result<Vec<UxEventBody>, StoreError> {
-    tried
+    let events = tried
         .iter()
         .map(|(target, branch, sha)| {
             v4::insert_landing(
@@ -220,7 +214,42 @@ fn record(
                 },
             })
         })
-        .collect()
+        .collect::<Result<_, StoreError>>()?;
+    refresh_landing(tx, &start.goal_id)?;
+    Ok(events)
+}
+
+/// What the screens hear after an undone goal took its landing on `branch` back.
+pub(crate) fn taken_back(
+    conn: &Connection,
+    goal_id: &str,
+    branch: String,
+    now: f64,
+) -> Result<Vec<UxEventBody>, StoreError> {
+    let rows = v4::list_landings(conn, goal_id)?;
+    let on_branch = rows
+        .last()
+        .is_some_and(|row| row.target == LandingTarget::Branch.as_str());
+    let (target, banner) = if on_branch {
+        let message = said(
+            MessageKey::BriefLandingRevertedBranch,
+            [("ref", Scalar::Str(branch))],
+        );
+        (LandingTarget::Branch, banner(goal_id, message, None))
+    } else {
+        // No message says this of `main`, so the one about its landing only goes.
+        (
+            LandingTarget::Main,
+            banner(goal_id, on_main(&branch), Some(now)),
+        )
+    };
+    let landing = UxEventBody::Landing {
+        goal_id: goal_id.to_owned(),
+        landing_seq: i64::try_from(rows.len()).unwrap_or(i64::MAX),
+        target,
+        state: LandingStateKind::Reverted,
+    };
+    Ok(vec![landing, banner])
 }
 
 /// Whether the settings leave a goal more than its own model to judge it. With one model it
@@ -294,14 +323,25 @@ fn waiting_in_auto(
 }
 
 /// The one banner about where the goal is in the person's repository.
-fn banner(goal_id: &str, message: MessageRef) -> UxEventBody {
+fn banner(goal_id: &str, message: MessageRef, expires_at: Option<f64>) -> UxEventBody {
     UxEventBody::Banner {
         banner: Banner {
             banner_id: format!("landing:{goal_id}"),
             kind: "landing".to_owned(),
             message,
-            expires_at: None,
+            expires_at,
         },
+    }
+}
+
+fn on_main(branch: &str) -> MessageRef {
+    MessageRef {
+        key: MessageKey::BriefLandingDoneMain,
+        args: BTreeMap::new(),
+        text_args: BTreeMap::from([(
+            "branch".to_owned(),
+            DisplayText::new(branch, TextOrigin::Engine),
+        )]),
     }
 }
 
@@ -319,6 +359,8 @@ mod tests {
     use super::super::landing::tests::Repos;
     use super::super::resident::tests::apply_policy;
     use super::*;
+    use crate::uxview::briefing::{decode_raw_briefing, generate_goal_done_briefing};
+    use orch_contract::ActionKind;
 
     /// G3 is finished and has its briefing.
     fn finished(repos: &Repos) -> (tempfile::TempDir, Connection) {
@@ -458,6 +500,85 @@ mod tests {
         land_alone(&mut conn, "R1", &repos.guard, 5.0).unwrap();
         assert_eq!(landings(&conn), [row("main", "main", "landed")]);
         assert_eq!(git(&repos.source, &["rev-parse", "main"]), sha);
+    }
+
+    /// The landing state of the finish briefing, the command to copy and whether it can land.
+    fn briefed(conn: &Connection) -> (LandingStateKind, Option<String>, bool) {
+        let id = v4::latest_goal_briefing_id(conn, "G3").unwrap().unwrap();
+        let raw = v4::get_raw_briefing(conn, &id).unwrap().unwrap();
+        let briefing = decode_raw_briefing(&raw).unwrap();
+        let actions = &briefing.actions;
+        let copy = actions.iter().find_map(|a| a.copy.as_ref());
+        (
+            briefing.landing.unwrap().state,
+            copy.map(|c| c.display.clone()),
+            actions
+                .iter()
+                .any(|a| a.action == Some(ActionKind::LandingApply)),
+        )
+    }
+
+    #[test]
+    fn the_finish_briefing_follows_the_landing() {
+        let repos = Repos::new("main");
+        repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+        let (_dir, mut conn) = finished(&repos);
+        generate_goal_done_briefing(&mut conn, "G3", 0.7, 2.0).unwrap();
+        assert_eq!(briefed(&conn), (LandingStateKind::NotLanded, None, true));
+        to_branch(&mut conn, &repos);
+        let switch = Some("git switch orch/G3".to_owned());
+        assert_eq!(briefed(&conn), (LandingStateKind::Landed, switch, false));
+
+        // On `main` there is nothing to switch to.
+        let (_dir, mut conn) = finished(&repos);
+        generate_goal_done_briefing(&mut conn, "G3", 0.7, 2.0).unwrap();
+        let start = Start::of(&conn, "G3", &repos.guard).unwrap().unwrap();
+        land(&mut conn, &start, LandingTarget::Main, &repos.guard, 3.0).unwrap();
+        assert_eq!(briefed(&conn), (LandingStateKind::Landed, None, false));
+    }
+
+    #[test]
+    fn taking_a_landing_back_names_the_branch_and_drops_the_notice_of_main() {
+        let repos = Repos::new("main");
+        let (_dir, mut conn) = finished(&repos);
+        for (target, branch, key, expires_at) in [
+            (
+                "branch",
+                "orch/G3",
+                MessageKey::BriefLandingRevertedBranch,
+                None,
+            ),
+            ("main", "main", MessageKey::BriefLandingDoneMain, Some(9.0)),
+        ] {
+            orch_store::write(&mut conn, |tx| {
+                v4::insert_landing(
+                    tx,
+                    &v4::NewLanding {
+                        goal_id: "G3",
+                        repo_id: "R1",
+                        target,
+                        branch,
+                        remote: None,
+                        sha: None,
+                        state: "reverted",
+                        undo_of_merge_id: None,
+                        now: 8.0,
+                    },
+                )
+                .map(drop)
+            })
+            .unwrap();
+            let events = taken_back(&conn, "G3", branch.to_owned(), 9.0).unwrap();
+            let [
+                UxEventBody::Landing { state, .. },
+                UxEventBody::Banner { banner },
+            ] = events.as_slice()
+            else {
+                panic!("{events:?}");
+            };
+            assert_eq!(*state, LandingStateKind::Reverted);
+            assert_eq!((banner.message.key, banner.expires_at), (key, expires_at));
+        }
     }
 
     #[test]

@@ -2060,16 +2060,67 @@ impl Board {
         let Some(checks) = self.undo_checks(conn, &goal.repo_id)? else {
             return Ok((refused(req), Vec::new()));
         };
-        let canonical = PathBuf::from(&repo.canonical_path);
-        let source = PathBuf::from(&repo.source_path);
-        match prepare_undo_goal(conn, &canonical, Some(&source), &self.folder_guard, goal_id) {
-            Ok(Ok(ready)) => {
-                let job = Job::UndoGoal {
-                    ready,
-                    canonical,
-                    source,
-                };
-                self.accept_undo(req, job, checks)
+        match execute_undo_goal_with_check(
+            conn,
+            Path::new(&repo.canonical_path),
+            Some(Path::new(&repo.source_path)),
+            &self.folder_guard,
+            goal_id,
+            now,
+            |wt, scope| match (&self.undo_check, &configured) {
+                (Some(hook), _) => hook(wt, scope),
+                (None, Some(cfg)) => cfg.run(wt, scope),
+                (None, None) => Ok(false),
+            },
+        ) {
+            Ok(UndoGoalOutcome::Undone {
+                revert_merge_ids,
+                held_card_ids,
+                reverted_branch,
+                ..
+            }) => {
+                let mut effects =
+                    Vec::with_capacity(1 + held_card_ids.len() + revert_merge_ids.len());
+                effects.push(TargetRef {
+                    kind: Kind::Goal,
+                    id: goal_id.to_owned(),
+                });
+                for cid in held_card_ids {
+                    effects.push(TargetRef {
+                        kind: Kind::Card,
+                        id: cid,
+                    });
+                }
+                let mut events = Vec::new();
+                if let Some(last_revert) = revert_merge_ids.last() {
+                    events.push(UxEventBody::Undo {
+                        goal_id: goal_id.to_owned(),
+                        merge_id: last_revert.clone(),
+                        state: "done".to_owned(),
+                    });
+                }
+                if let Some(branch) = reverted_branch {
+                    let back = finish::taken_back(conn, goal_id, branch, now);
+                    events.extend(back.map_err(drop)?);
+                }
+                for mid in revert_merge_ids {
+                    effects.push(TargetRef {
+                        kind: Kind::Merge,
+                        id: mid,
+                    });
+                }
+                Ok((
+                    ActionResponse {
+                        request_id: req.request_id.clone(),
+                        status: ActionStatus::Done,
+                        receipt: None,
+                        error: None,
+                        challenge: None,
+                        effects,
+                        result: None,
+                    },
+                    events,
+                ))
             }
             Ok(Err(UndoGoalOutcome::Stale)) => {
                 Ok((crate::control::stale(req.request_id.clone()), Vec::new()))

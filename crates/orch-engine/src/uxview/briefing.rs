@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, HashSet};
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{
     ActionKind, ActionSpec, Banner, BriefItem, BriefItemKind, BriefStats, Briefing, BriefingScope,
-    ChoiceOption, LandingState, LandingStateKind, LandingTarget, LessonCandidate, MessageKey,
-    MessageRef, Milestone, ParamSpec, PlainMessageRef, ProofBundle, Scalar, TargetRef, TextOrigin,
-    TodoKind, VerifyShare,
+    ChoiceOption, CommandSpec, LandingState, LandingStateKind, LandingTarget, LessonCandidate,
+    MessageKey, MessageRef, Milestone, ParamSpec, PlainMessageRef, ProofBundle, Scalar, TargetRef,
+    TextOrigin, TodoKind, VerifyShare,
 };
 use orch_store::{Connection, StoreError, read, v4};
 
@@ -398,7 +398,7 @@ pub fn generate_goal_done_briefing(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let duration_s = (period_to - period_from).max(0.0).round() as u64;
 
-    let actions = goal_done_actions(undo_merge_id.is_some(), !standing.is_empty());
+    let actions = goal_done_actions(undo_merge_id.is_some(), &landing);
     let (models, limits) = facts::work(conn, Some(goal_id), period_from, period_to)?;
     let outputs = facts::outputs(conn, goal_id)?;
     let trusted_base = facts::trusted_base(conn, goal_id)?;
@@ -462,6 +462,30 @@ pub fn generate_goal_done_briefing(
         Ok(b)
     })?;
     Ok(Some(briefing))
+}
+
+/// Write the finish briefing of `goal_id` again after its landing changed: where the result is
+/// now, and what can still be done with it.
+pub(crate) fn refresh_landing(
+    tx: &orch_store::Transaction<'_>,
+    goal_id: &str,
+) -> Result<(), StoreError> {
+    let Some(id) = v4::latest_goal_briefing_id(tx, goal_id)? else {
+        return Ok(());
+    };
+    let raw = v4::get_raw_briefing(tx, &id)?;
+    let Some(mut briefing) = raw.as_ref().and_then(decode_raw_briefing) else {
+        return Ok(());
+    };
+    let landing = derive_landing_state(tx, goal_id)?;
+    briefing.undo_merge_id = v4::list_landed_merges_for_undo(tx, goal_id)?
+        .first()
+        .cloned();
+    briefing.actions = goal_done_actions(briefing.undo_merge_id.is_some(), &landing);
+    briefing.landing = Some(landing);
+    let payload = serde_json::to_value(&briefing)
+        .map_err(|_| StoreError::Invalid("failed to serialize goal_done briefing"))?;
+    v4::set_briefing_payload(tx, &id, &payload)
 }
 
 /// Generate and persist a minimal 2-alpha `away` recovery [`Briefing`] covering merges, holds,
@@ -731,9 +755,38 @@ fn plain_label(key: MessageKey) -> PlainMessageRef {
     }
 }
 
-fn goal_done_actions(can_undo_last: bool, can_undo_goal: bool) -> Vec<ActionSpec> {
-    let mut actions = vec![
-        ActionSpec {
+/// The command that moves the person's folder to the branch the result is on.
+fn switch_to(branch: &str) -> ActionSpec {
+    ActionSpec {
+        action: None,
+        query: None,
+        copy: Some(CommandSpec {
+            argv: ["git", "switch", branch].map(str::to_owned).to_vec(),
+            cwd: ".".to_owned(),
+            env: Vec::new(),
+            timeout_s: 60,
+            display: format!("git switch {branch}"),
+        }),
+        key: "c".to_owned(),
+        label: plain_label(MessageKey::CopyGitSwitch),
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    }
+}
+
+fn goal_done_actions(can_undo: bool, landing: &LandingState) -> Vec<ActionSpec> {
+    let landed = landing.state == LandingStateKind::Landed;
+    let mut actions = Vec::new();
+    if landed
+        && landing.target == LandingTarget::Branch
+        && let Some(branch) = &landing.r#ref
+    {
+        actions.push(switch_to(branch));
+    }
+    if !landed {
+        actions.push(ActionSpec {
             action: Some(ActionKind::LandingApply),
             query: None,
             copy: None,
@@ -758,20 +811,20 @@ fn goal_done_actions(can_undo_last: bool, can_undo_goal: bool) -> Vec<ActionSpec
                     },
                 ],
             }],
-        },
-        ActionSpec {
-            action: Some(ActionKind::GoalFollowup),
-            query: None,
-            copy: None,
-            key: "3".to_owned(),
-            label: plain_label(MessageKey::ActionGoalFollowupLabel),
-            human_only: false,
-            needs_confirm: false,
-            destructive: false,
-            params: Vec::new(),
-        },
-    ];
-    if can_undo_last {
+        });
+    }
+    actions.push(ActionSpec {
+        action: Some(ActionKind::GoalFollowup),
+        query: None,
+        copy: None,
+        key: "3".to_owned(),
+        label: plain_label(MessageKey::ActionGoalFollowupLabel),
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    });
+    if can_undo {
         actions.push(ActionSpec {
             action: Some(ActionKind::UndoLastMerge),
             query: None,

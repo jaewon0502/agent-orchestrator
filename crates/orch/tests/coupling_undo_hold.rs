@@ -736,6 +736,12 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
             && s.cards
                 .iter()
                 .any(|c| c.card_id == "C00001" && c.state == CardState::Held)
+            && s.banners.iter().any(|b| {
+                b.banner_id == "landing:G1"
+                    && b.message.key == MessageKey::BriefLandingRevertedBranch
+                    && b.message.args.get("ref")
+                        == Some(&orch_contract::Scalar::Str("orch/G1".into()))
+            })
     });
     // Canonical main AND source orch/G1 branch now both match the reverted tree (no a.txt).
     let can_head = run_git(&can, &["rev-parse", "refs/heads/main"]);

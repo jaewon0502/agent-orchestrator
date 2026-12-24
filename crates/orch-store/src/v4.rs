@@ -1666,6 +1666,19 @@ pub fn insert_briefing(tx: &Transaction<'_>, row: &BriefingRow) -> Result<(), St
     Ok(())
 }
 
+/// Write a briefing again with what is true now. Whether it was read stays.
+pub fn set_briefing_payload(
+    tx: &Transaction<'_>,
+    id: &str,
+    payload: &Value,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE briefings SET payload_json = ?2 WHERE id = ?1",
+        params![id, to_json_text(payload)?],
+    )?;
+    Ok(())
+}
+
 /// Read one briefing by id.
 pub fn get_briefing(conn: &Connection, id: &str) -> Result<Option<BriefingRow>, StoreError> {
     query_one(

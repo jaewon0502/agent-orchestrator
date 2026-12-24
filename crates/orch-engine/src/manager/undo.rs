@@ -48,6 +48,7 @@ use crate::criteria::{self, DoneCriterion};
 use crate::gitops::TRANSPORT_ENV;
 use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
 use crate::phase0::folder::{self, FolderGuard};
+use crate::uxview::briefing::refresh_landing;
 
 const PENDING_GOAL_UNDO_KV_PREFIX: &str = "undo_goal_pending:";
 
@@ -1196,23 +1197,41 @@ pub fn recover_pending_reverts(
             }
             match landing_state {
                 LandingRecovery::Synced => {
-                    let already_recorded = tx
-                        .prepare(
-                            "SELECT 1 FROM landings \
-                             WHERE goal_id = ?1 AND state = ?2 \
-                               AND undo_of_merge_id = ?3 AND sha = ?4 \
-                             LIMIT 1",
-                        )?
-                        .query((
-                            &intent.goal_id,
-                            intent.landing_state(),
-                            &intent.first_undone_merge_id,
-                            &intent.final_main_sha,
-                        ))?
-                        .next()?
-                        .is_some();
-                    if !already_recorded {
-                        intent.record_landing(tx, now)?;
+                    if let (Some(target), Some(branch)) = (
+                        intent.landing_target.as_deref(),
+                        intent.landing_branch.as_deref(),
+                    ) {
+                        let already_recorded = tx
+                            .prepare(
+                                "SELECT 1 FROM landings \
+                                 WHERE goal_id = ?1 AND state = 'reverted' \
+                                   AND undo_of_merge_id = ?2 AND sha = ?3 \
+                                 LIMIT 1",
+                            )?
+                            .query((
+                                &intent.goal_id,
+                                &intent.first_undone_merge_id,
+                                &intent.final_main_sha,
+                            ))?
+                            .next()?
+                            .is_some();
+                        if !already_recorded {
+                            v4::insert_landing(
+                                tx,
+                                &NewLanding {
+                                    goal_id: &intent.goal_id,
+                                    repo_id: &intent.repo_id,
+                                    target,
+                                    branch,
+                                    remote: None,
+                                    sha: Some(&intent.final_main_sha),
+                                    state: "reverted",
+                                    undo_of_merge_id: Some(&intent.first_undone_merge_id),
+                                    now,
+                                },
+                            )?;
+                            refresh_landing(tx, &intent.goal_id)?;
+                        }
                     }
                     recovered.synced_landing_goals.push(intent.goal_id.clone());
                     tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
@@ -1819,7 +1838,28 @@ pub(crate) fn apply_undo_goal(
                 held_cards.push(target.card_id.clone());
             }
         }
-        v4::reopen_goal(tx, goal_id, now)?;
+        tx.execute(
+            "UPDATE goals SET state = 'active', updated_at = ?1 WHERE id = ?2 AND state = 'done'",
+            (now, goal_id),
+        )?;
+        v4::set_goal_phase(tx, goal_id, "running", now)?;
+        if let Some((target, branch)) = recorded_landing {
+            v4::insert_landing(
+                tx,
+                &NewLanding {
+                    goal_id,
+                    repo_id: &repo_id,
+                    target,
+                    branch,
+                    remote: None,
+                    sha: Some(&prepared.final_main),
+                    state: "reverted",
+                    undo_of_merge_id: Some(&first_undone_merge),
+                    now,
+                },
+            )?;
+            refresh_landing(tx, goal_id)?;
+        }
         if landing_sync.is_ok() {
             pending_intent.record_landing(tx, now)?;
             tx.execute("DELETE FROM kv WHERE key = ?1", [&pending_intent_key])?;
