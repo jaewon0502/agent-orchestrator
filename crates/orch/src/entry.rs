@@ -9,7 +9,7 @@ use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -259,6 +259,12 @@ impl Place {
     /// Whether the control folder has routes: the person's own, which only they confirm.
     fn has_routes(&self) -> bool {
         self.control.join("routes.toml").symlink_metadata().is_ok()
+    }
+
+    /// Whether a full stop holds the work and ended the manager with it.
+    fn stopped(&self) -> bool {
+        matches!(install::fully_stopped(&self.paths), Ok(true))
+            && matches!(answering(&self.paths.root), Ok(false))
     }
 
     /// Whether Screen 0 takes this folder (§25.1).
@@ -564,6 +570,15 @@ impl Place {
         }
     }
 
+    /// Forget that the person left `harness` out: a new login to it asks again.
+    fn take_back(&self, harness: &str) {
+        let file = self.paths.root.join(LEFT_OUT);
+        if let Ok(names) = std::fs::read_to_string(&file) {
+            let others = names.lines().filter(|name| *name != harness);
+            let _ = std::fs::write(file, others.map(|n| format!("{n}\n")).collect::<String>());
+        }
+    }
+
     /// Wait for the lock that a start holds until its manager answers.
     fn starting(&self) -> Result<std::fs::File, Reply> {
         let busy = || refuse(Msg::OpenRoot, &[]);
@@ -602,15 +617,6 @@ impl Place {
             .stderr(log);
         // SAFETY: setsid is async-signal-safe and touches no memory of this process.
         unsafe {
-    /// Forget that the person left `harness` out: a new login to it asks again.
-    fn take_back(&self, harness: &str) {
-        let file = self.paths.root.join(LEFT_OUT);
-        if let Ok(names) = std::fs::read_to_string(&file) {
-            let others = names.lines().filter(|name| *name != harness);
-            let _ = std::fs::write(file, others.map(|n| format!("{n}\n")).collect::<String>());
-        }
-    }
-
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
@@ -905,39 +911,39 @@ fn leave(watch: &ForegroundWatch, paths: &StatePaths) {
 }
 
 /// `orch`: the screen, or the status without a terminal (§22.4).
-pub(crate) fn open(place: Place) -> ExitCode {
+pub(crate) fn open(place: &Place) -> Reply {
     if !at_terminal() {
-        return light::status(false).emit();
+        return light::status(false);
     }
     match answering(&place.paths.root) {
         Ok(true) => {
             if let Some(folder) = place.elsewhere() {
-                return refuse(Msg::OpenElsewhere, &[("folder", &folder)]).emit();
+                return refuse(Msg::OpenElsewhere, &[("folder", &folder)]);
             }
             // It may run without a route: the person can have logged in since. Files that wait
             // to be applied are the home's to show.
-            if !place.control.join("routes.toml").exists()
+            if !place.has_routes()
                 && !under_agent()
                 && let Some(Err(reply)) = place.first_run()
             {
-                return reply.emit();
+                return reply;
             }
         }
         Ok(false) => {
             if under_agent() {
-                return refuse(Msg::OpenAgentCli, &[]).emit();
+                return refuse(Msg::OpenAgentCli, &[]);
             }
             let started = place.first_run().unwrap_or_else(|| place.start(&mut ask));
             if let Err(reply) = started {
-                return reply.emit();
+                return reply;
             }
             // Another terminal can have started one for its folder meanwhile.
             if let Some(folder) = place.elsewhere() {
-                return refuse(Msg::OpenElsewhere, &[("folder", &folder)]).emit();
+                return refuse(Msg::OpenElsewhere, &[("folder", &folder)]);
             }
         }
         Err(error) => {
-            return refuse(Msg::OpenUnanswered, &[("why", &say(L, why(&error), &[]))]).emit();
+            return refuse(Msg::OpenUnanswered, &[("why", &say(L, why(&error), &[]))]);
         }
     }
     let mut first = hold(&place.paths.root);
@@ -962,9 +968,25 @@ pub(crate) fn open(place: Place) -> ExitCode {
         None => {}
     }
     match opened {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => refuse(Msg::OpenScreen, &[]).emit(),
+        Ok(()) => Reply::out(0, String::new()),
+        Err(_) => refuse(Msg::OpenScreen, &[]),
     }
+}
+
+/// `orch resume` (§11.2). A full stop ended the manager, so lifting it is a start: as `orch`, it
+/// asks the person and opens the screen, without which the work would pause again (§22.3).
+pub(crate) fn resume(place: &Place) -> Reply {
+    if !place.stopped() {
+        let all = ActionParams::Resume {
+            scope: "all".into(),
+            target: None,
+        };
+        return light::act(all, None, agreed);
+    }
+    if !at_terminal() {
+        return refuse(Msg::SayNoTerminal, &[]);
+    }
+    open(place)
 }
 
 /// `orch "<sentence>"` (§22.4), as typed in the screen's input. One bare ASCII word is a
@@ -1023,12 +1045,22 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
             }
         },
     };
+    let root = &place.paths.root;
+    // It holds even where no manager answers (§11.2).
+    if matches!(params, ActionParams::Stop { target: None, .. }) {
+        agreed(&light::stop_question(root))?;
+        return Ok(light::stop());
+    }
+    // This one asks by itself.
+    if matches!(params, ActionParams::Resume { target: None, .. }) && place.stopped() {
+        return Ok(resume(place));
+    }
+    // Nothing is asked that could not be done.
+    if matches!(answering(root), Ok(false)) {
+        return Err(refuse(Msg::SayNoManager, &[]));
+    }
     agreed(&light::question(&params))?;
-    Ok(match params {
-        // It holds even where no manager answers (§11.2).
-        ActionParams::Stop { target: None, .. } => light::stop(),
-        params => light::act(params, row.as_ref(), |_| Ok(())),
-    })
+    Ok(light::act(params, row.as_ref(), |_| Ok(())))
 }
 
 /// A report line in the words of the screens.
@@ -1051,6 +1083,7 @@ fn worded(message: &MessageRef) -> String {
 /// without one, only which folders are logged in. Exit code 0 when that folder, or one that the
 /// turns use, is.
 pub(crate) fn log_in(place: &Place, harness: &str, number: Option<u8>) -> Reply {
+    let mut used = true;
     if let Some(number) = number {
         if !at_terminal() {
             return refuse(Msg::SayNoTerminal, &[]);
@@ -1140,7 +1173,6 @@ pub(crate) fn doctor(place: &Place) -> Reply {
         out.push(say(
             L,
             Msg::DoctorFinding,
-    let mut used = true;
             &[("level", level), ("text", &text)],
         ));
         if let Some(fix) = &finding.fix {

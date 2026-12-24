@@ -106,6 +106,17 @@ impl Typed<'_> {
         self.until(text, |t| t.text().contains(text));
     }
 
+    /// `kind` is the one thing the manager behind this screen has for the person to decide.
+    fn waits_for(&mut self, kind: &str) {
+        self.until(kind, |t| {
+            let out = t.home.command(ORCH).args(["status", "--json"]).output();
+            let doc: serde_json::Value =
+                serde_json::from_slice(&out.unwrap().stdout).unwrap_or_default();
+            let rows = doc["todo"].as_array();
+            rows.is_some_and(|rows| rows.len() == 1 && rows[0]["kind"] == kind)
+        });
+    }
+
     /// The screen is there: it switched to the alternate screen and drew its first page, which
     /// names the key of a full stop. One that first asks where the cursor is gets a terminal's
     /// answer.
@@ -126,6 +137,12 @@ impl Typed<'_> {
     fn types(&mut self, keys: &str) {
         let to = self.keys.as_mut().unwrap();
         to.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Enter on the first-run page, once it was there long enough to be read.
+    fn starts(&mut self) {
+        thread::sleep(Duration::from_millis(900));
+        self.types("\r");
     }
 
     fn ends(mut self) -> (i32, String) {
@@ -374,7 +391,7 @@ fn nothing_is_made_until_the_machine_is_ready_and_the_person_agrees() {
     // The folder's Python runs only once the person agreed.
     let mut orch = home.types(&[]);
     orch.shows("2.1.337");
-    orch.types("\r");
+    orch.starts();
     orch.shows(&ko("open_no_python"));
     assert_eq!(orch.ends().0, 1);
 
@@ -426,7 +443,7 @@ fn a_login_starts_from_the_page_and_a_home_without_one_says_so() {
 
     let mut orch = home.types(&[]);
     orch.draws("ui.operate.first.no_roles");
-    orch.types("\r");
+    orch.starts();
     orch.opens();
     orch.draws("todo.credential_missing.title");
     orch.types("q");
@@ -436,10 +453,10 @@ fn a_login_starts_from_the_page_and_a_home_without_one_says_so() {
     fs::write(home.0.join("in"), "").unwrap();
     let mut orch = home.types(&[]);
     orch.draws("ui.operate.first.same_vendor");
-    orch.types("\r");
+    orch.starts();
     orch.opens();
-    // Nothing is applied until the person confirms it there.
-    orch.draws("todo.credential_missing.title");
+    // Nothing is applied until the person confirms it there, which is the one thing to do.
+    orch.waits_for("control_apply");
     orch.types("q");
     assert_eq!(orch.ends().0, 0);
     assert!(home.0.join("config/control/routes.toml").exists());
@@ -475,7 +492,7 @@ fn a_managed_login_is_made_by_its_own_cli_and_can_be_asked_about() {
     );
     let mut orch = home.types(&[]);
     orch.draws("ui.operate.first.same_vendor");
-    orch.types("\r");
+    orch.starts();
     orch.opens();
     orch.types("q");
     assert_eq!(orch.ends().0, 0);
@@ -533,6 +550,137 @@ fn a_managed_login_is_made_by_its_own_cli_and_can_be_asked_about() {
         lines.any(|l| l.contains(&named))
     };
     assert!(used("codex") && !used("agy"), "{routes}");
+
+    // The exit code is about the folder the person just used, not about another one.
+    let mut orch = home.types(&["login", "codex", "--home", "2"]);
+    orch.shows("TYPE-HERE");
+    orch.types("someone else\r");
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("missing"), "{text}");
+    let out = home
+        .command(ORCH)
+        .args(["login", "codex", "--status"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let row = |number: &str, login: &str| about("login_home", number) + login;
+    assert!(
+        text.contains(&row("1", "ok")) && text.contains(&row("2", "missing")),
+        "{text}"
+    );
+
+    // Logging in to a CLI that was left out before asks about it again.
+    let mut orch = home.types(&["login", "agy"]);
+    orch.shows("TYPE-HERE");
+    orch.types("me\r");
+    orch.shows(&about("open_found_more", "agy"));
+    orch.types("\r");
+    assert_eq!(orch.ends().0, 0);
+}
+
+/// A CLI's own login on the first-run page makes the folders of orch, so leaving after it does
+/// not say that nothing was made.
+#[test]
+fn leaving_after_a_managed_login_says_what_stays() {
+    let home = Home::new();
+    script(
+        &home.0.join("bin/codex"),
+        "#!/bin/sh\ncase \"$*\" in\n--version) echo 'codex-cli 0.175.0';;\n'login status') test -e \"$CODEX_HOME/in\" && echo 'Logged in using ChatGPT';;\nlogin) echo TYPE-HERE; read answer; : >\"$CODEX_HOME/in\";;\n*) exit 2;;\nesac\n",
+    );
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.login_needed");
+    orch.types("l");
+    orch.shows("TYPE-HERE");
+    orch.types("me\r");
+    orch.draws("ui.operate.first.logged_in");
+    orch.types("\u{1b}");
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1);
+    let stays = about("open_left_login", home.state().to_str().unwrap());
+    assert!(text.contains(&stays), "{text}");
+    assert!(!text.contains(&ko("open_cancelled")), "{text}");
+}
+
+/// Control files nobody confirmed yet are shown before they apply, whatever the first-run page
+/// would have written (§23.3).
+#[test]
+fn control_files_that_were_there_first_wait_for_the_person() {
+    use orch_engine::manager::install::{self, Found, Models};
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    let control = home.0.join("config/control");
+    let models = Models {
+        main: "codex-test".into(),
+        second: Some("codex-judge".into()),
+    };
+    let found = Found {
+        codex: Some(models),
+        ..Found::default()
+    };
+    install::prepare(&StatePaths::new(home.state()), &home.0.join("config")).unwrap();
+    assert!(install::write_control(&control, &found).unwrap());
+    let routes = fs::read_to_string(control.join("routes.toml")).unwrap();
+
+    let mut orch = home.types(&[]);
+    // The question names what is made, though the page did not list it.
+    orch.shows(&ko("open_add"));
+    orch.shows(home.state().to_str().unwrap());
+    orch.types("\r");
+    // The person left the files as they are.
+    orch.shows(&about("open_found_more", "claude"));
+    orch.types("\r");
+    orch.opens();
+    orch.waits_for("control_apply");
+    orch.types("q");
+    assert_eq!(orch.ends().0, 0);
+    let paths = StatePaths::new(home.state());
+    assert!(install::offerings(&paths).unwrap().is_empty());
+    let after = fs::read_to_string(control.join("routes.toml")).unwrap();
+    assert_eq!(after, routes);
+}
+
+/// A full stop ends the manager, so lifting it starts one (§11.2), with a login or without.
+#[test]
+fn a_full_stop_is_lifted_by_resume_and_without_a_login() {
+    let home = Home::new();
+    home.python();
+    home.repository();
+    script(
+        &home.0.join("bin/claude"),
+        "#!/bin/sh\ncase \"$1\" in\n--version) echo '2.1.337 (Claude Code)';;\n*) exit 1;;\nesac\n",
+    );
+    let stop = || {
+        let (code, text) = home.types(&["stop"]).ends();
+        assert_eq!(code, 0, "{text}");
+        home.no_manager();
+    };
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.no_roles");
+    orch.starts();
+    orch.opens();
+    orch.types("q");
+    assert_eq!(orch.ends().0, 0);
+    let resume = "\u{c7ac}\u{ac1c}\u{d574} \u{c918}";
+    for args in [&[][..], &["resume"], &[resume]] {
+        stop();
+        let mut orch = home.types(args);
+        orch.shows(&ko("open_stopped"));
+        orch.types("\r");
+        orch.opens();
+        orch.draws("todo.credential_missing.title");
+        orch.types("q");
+        assert_eq!(orch.ends().0, 0, "{args:?}");
+    }
+    // Nobody is there to say so.
+    stop();
+    let out = home.command(ORCH).arg("resume").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(said, ko("say_no_terminal") + "\n");
 }
 
 #[test]
@@ -543,7 +691,7 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     home.repository();
     let mut orch = home.types(&[]);
     orch.shows("2.1.337");
-    orch.types("\r");
+    orch.starts();
     orch.opens();
     orch.types("q");
     let (code, text) = orch.ends();
@@ -554,15 +702,16 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     assert_eq!(code, 0, "{text}");
     // A sentence is shown for what it was read as, and nothing happens without Enter (§18.1).
     for (sentence, question) in [
-        ("make a page", "act_ask_goal"),
-        ("\u{ba48}\u{cdb0}", "act_ask_stop_all"),
+        ("make a page", ko("act_ask_goal")),
+        // It says how many attempts end: none runs yet.
+        ("\u{ba48}\u{cdb0}", about("act_ask_stop_all", "0")),
         (
             "\u{c77c}\u{c2dc} \u{c815}\u{c9c0}\u{d574} \u{c918}",
-            "act_ask_pause",
+            ko("act_ask_pause"),
         ),
     ] {
         let mut orch = home.types(&[sentence]);
-        orch.shows(&ko(question));
+        orch.shows(&question);
         orch.types("q\r");
         orch.shows(&ko("open_cancelled"));
         assert_eq!(orch.ends().0, 1);
@@ -609,6 +758,9 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     }
     let (code, text) = home.types(&["stop", "--card", "C99999"]).ends();
     assert_eq!(code, 1, "{text}");
+    let (code, text) = home.types(&["resume", "--vendor", "codex"]).ends();
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(&about("act_not_stopped", "openai")), "{text}");
 
     // With a goal under way, leaving asks; `b` lets it go on without a screen.
     for (key, said) in [("b\r", "leave_background"), ("\r", "leave_paused")] {

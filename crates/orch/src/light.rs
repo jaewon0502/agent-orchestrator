@@ -1,6 +1,6 @@
 //! The light paths of DESIGN §22.4: `orch status [--json]`, `orch stop`, `orch pause` and
-//! `orch resume`. They call `orch-client` only. They start no screen, engine or model and
-//! leave the terminal mode alone (§29 boundary test 2). They never print text
+//! `orch resume` while a manager answers. They call `orch-client` only. They start no screen,
+//! engine or model and leave the terminal mode alone (§29 boundary test 2). They never print text
 //! the manager or the store supplied: ids and enum names pass a strict check.
 //! What they say, and what `entry` says, comes from `messages/{ko,en}.toml`, so this file holds no
 //! sentence of either language.
@@ -9,6 +9,7 @@ use orch_client::{ClientError, StatusReport, StopOutcome};
 use orch_contract::{ActionParams, ActionResponse, ActionStatus, Locale, StatusJson, TodoItem};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
@@ -59,8 +60,10 @@ messages! {
     ActPaused = "act_paused",
     ActResumedAll = "act_resumed_all",
     ActResumed = "act_resumed",
+    ActNotStopped = "act_not_stopped",
     ActReleased = "act_released",
     ActNoHold = "act_no_hold",
+    ActUnknownVendor = "act_unknown_vendor",
     ActAccepted = "act_accepted",
     ActRefused = "act_refused",
     ActUnclear = "act_unclear",
@@ -104,13 +107,13 @@ messages! {
     LoginBack = "login_back",
     LoginAgentCli = "login_agent_cli",
     LoginUnusedHome = "login_unused_home",
+    LoginHome = "login_home",
     OpenStopped = "open_stopped",
     OpenCancelled = "open_cancelled",
+    OpenLeftLogin = "open_left_login",
     OpenNotPinned = "open_not_pinned",
-    LoginHome = "login_home",
     OpenRoot = "open_root",
     OpenControl = "open_control",
-    OpenLeftLogin = "open_left_login",
     OpenFailed = "open_failed",
     OpenStarting = "open_starting",
     OpenNotStarted = "open_not_started",
@@ -301,6 +304,14 @@ pub(crate) fn question(params: &ActionParams) -> String {
     say(DEFAULT_LOCALE, words(params).0, &names(params))
 }
 
+/// As [`question`] for a full stop: it says how many attempts end (§18.1).
+pub(crate) fn stop_question(root: &Path) -> String {
+    let status = orch_client::status(root).ok().and_then(|r| r.status);
+    let running = status.map_or_else(|| "?".to_owned(), |s| s.counters.running.to_string());
+    let running = [("running", running.as_str())];
+    say(DEFAULT_LOCALE, Msg::ActAskStopAll, &running)
+}
+
 /// Run one action the person named (§11.2, §18.1). Where the engine asks for a person's own word
 /// (§27.5), `agree` gets it for the question it is given, or says what to answer instead.
 pub(crate) fn act(
@@ -311,6 +322,14 @@ pub(crate) fn act(
     let l = DEFAULT_LOCALE;
     let asked = question(&params);
     let done = line(l, words(&params).1, &names(&params));
+    let scoped = matches!(
+        params,
+        ActionParams::Resume {
+            target: Some(_),
+            ..
+        }
+    );
+    let not_stopped = line(l, Msg::ActNotStopped, &names(&params));
     let send = |params, row| {
         orch_client::state_root().and_then(|root| orch_client::act(&root, params, row))
     };
@@ -326,6 +345,13 @@ pub(crate) fn act(
         sent = send(ActionParams::Confirm { challenge_id }, None);
     }
     match sent {
+        Ok(reply)
+            if scoped
+                && reply.status == ActionStatus::Rejected
+                && reply.error.as_ref().is_some_and(|e| e.code == "not_found") =>
+        {
+            Reply::err(1, not_stopped)
+        }
         Ok(reply) => answered(
             &reply,
             done,
@@ -342,6 +368,12 @@ pub(crate) fn act(
             )
         }
     }
+}
+
+pub(crate) fn unknown_vendor(name: &str) -> Reply {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    let args = [("name", name.as_str())];
+    Reply::err(2, line(DEFAULT_LOCALE, Msg::ActUnknownVendor, &args))
 }
 
 /// §27.5: an action that was done or accepted carries no error, no challenge

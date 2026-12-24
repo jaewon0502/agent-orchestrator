@@ -442,6 +442,58 @@ fn a_part_of_the_work_is_stopped_and_resumed_by_its_option() {
     }
 }
 
+/// A company goes by its name, its CLI's or its models', as in a sentence (§18.1). Another word
+/// is refused with the names that are taken, and reaches no manager.
+#[test]
+fn a_company_is_named_as_people_name_it() {
+    for (name, vendor) in [
+        ("codex", "openai"),
+        ("claude", "anthropic"),
+        ("Gemini", "google"),
+        ("agy", "google"),
+    ] {
+        let root = Root::new();
+        let server = manager(&root, "operate", stopped);
+        let out = root.command(&["stop", "--vendor", name]).output().unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(request["args"]["params"]["target"], vendor);
+        assert_eq!(out.status.code(), Some(0), "{name}");
+    }
+    let root = Root::new();
+    let out = root
+        .command(&["stop", "--vendor", "nobody"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        ko("act_unknown_vendor", &[("name", "nobody")]) + "\n"
+    );
+}
+
+/// A resume that lifted nothing does not read as one that did.
+#[test]
+fn a_resume_of_what_was_not_stopped_says_so() {
+    fn nothing(request: &Value) -> Value {
+        json!({"request_id": request["args"]["request_id"], "status": "rejected",
+            "error": {"code": "not_found", "message": {"key": "error.not_found"}}})
+    }
+    for (command, said) in [
+        ("resume", ko("act_not_stopped", &[("target", "C99999")])),
+        ("stop", ko("act_refused", &[("code", "not_found")])),
+    ] {
+        let root = Root::new();
+        let server = manager(&root, "operate", nothing);
+        let out = root
+            .command(&[command, "--card", "C99999"])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), said + "\n");
+    }
+}
+
 /// Lifting a full stop needs a person's own word (§27.5), which nobody can give here.
 #[test]
 fn a_full_stop_is_not_lifted_without_a_terminal() {

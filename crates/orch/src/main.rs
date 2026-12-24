@@ -8,6 +8,7 @@ use orch::planner::ManagedPlanner;
 use orch::probe::Probe;
 use orch::verifier::ManagedJudge;
 use orch::workers::{Bindings, ManagedPool};
+use orch_client::intent::vendor;
 use orch_contract::ids::{Kind, parse_id};
 use orch_contract::{ActionParams, Locale};
 use orch_engine::human::handler::Board;
@@ -116,7 +117,12 @@ fn control(command: &str, args: &[OsString]) -> ExitCode {
         [] => ("all", None),
         ["--card", id] if parse_id(id, Some(Kind::Card)).is_ok() => ("card", Some(id)),
         ["--offering", id] if !id.is_empty() => ("offering", Some(id)),
-        ["--vendor", name] if !name.is_empty() => ("vendor", Some(name)),
+        ["--vendor", name] if !name.is_empty() => {
+            let Some(vendor) = vendor(&name.to_ascii_lowercase()) else {
+                return light::unknown_vendor(name).emit();
+            };
+            ("vendor", Some(vendor))
+        }
         _ => return mistaken(),
     };
     let (scope, target) = (scope.to_owned(), target.map(str::to_owned));
@@ -126,7 +132,10 @@ fn control(command: &str, args: &[OsString]) -> ExitCode {
         _ if target.is_none() => ActionParams::Pause { scope, target },
         _ => return mistaken(),
     };
-    light::act(params, None, entry::agreed).emit()
+    match params {
+        ActionParams::Resume { target: None, .. } => placed(|place| entry::resume(&place).emit()),
+        params => light::act(params, None, entry::agreed).emit(),
+    }
 }
 
 fn dispatch(
@@ -373,7 +382,7 @@ fn maedeup(args: &[OsString]) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [] => placed(entry::open),
+        [] => placed(|place| entry::open(&place).emit()),
         [command, args @ ..] if command == "maedeup" => maedeup(args),
         [opt] if opt == "--help" || opt == "-h" => {
             println!(
