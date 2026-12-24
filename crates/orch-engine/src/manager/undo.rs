@@ -1122,6 +1122,12 @@ pub fn recover_pending_reverts(
         let on_main = is_hex_sha(&intent.final_main_sha)
             && landing::is_ancestor(canonical_repo, &intent.final_main_sha, &main_sha);
         if on_main {
+            // The goal was landed anew on top of the reverts: that is its last landing.
+            let landed_since = active_landing_for_goal(conn, &intent.goal_id)?
+                .and_then(|landed| landed.sha)
+                .is_some_and(|sha| {
+                    landing::is_ancestor(canonical_repo, &intent.final_main_sha, &sha)
+                });
             let landing_state = match (
                 intent.landing_target.as_deref(),
                 intent.landing_branch.as_deref(),
@@ -1165,7 +1171,7 @@ pub fn recover_pending_reverts(
                 (None, None, None, None) => LandingRecovery::NoLanding,
                 _ => LandingRecovery::Blocked(LandingBlockReason::SourceRepoMissing),
             };
-            goal_undos_to_finalize.push((key, intent, landing_state));
+            goal_undos_to_finalize.push((key, intent, landing_state, landed_since));
         } else {
             goal_undo_keys_to_clear.push(key);
         }
@@ -1190,7 +1196,7 @@ pub fn recover_pending_reverts(
             )?;
             recovered.abandoned_merge_ids.push(merge_id.clone());
         }
-        for (key, intent, landing_state) in &goal_undos_to_finalize {
+        for (key, intent, landing_state, landed_since) in &goal_undos_to_finalize {
             if !intent.goal_restored {
                 v4::reopen_goal(tx, &intent.goal_id, now)?;
             }
@@ -1211,7 +1217,7 @@ pub fn recover_pending_reverts(
                         ))?
                         .next()?
                         .is_some();
-                    if !already_recorded {
+                    if !already_recorded && !landed_since {
                         intent.record_landing(tx, now)?;
                     }
                     recovered.synced_landing_goals.push(intent.goal_id.clone());
@@ -2662,13 +2668,18 @@ pub(super) mod tests {
         }
 
         fn land_to_branch(&mut self) -> String {
+            self.land_to_branch_after(None, NOW - 5.0)
+        }
+
+        /// Land on `orch/G3`, which a landing left on `last`.
+        fn land_to_branch_after(&mut self, last: Option<&str>, now: f64) -> String {
             let landed = land(&LandingRequest {
                 goal_id: "G3",
                 canonical_repo: &self.canonical,
                 source_repo: &self.source,
                 default_branch: "main",
                 target: LandingTarget::Branch,
-                last_landed_branch_sha: None,
+                last_landed_branch_sha: last,
                 guard: &FolderGuard::default(),
             })
             .unwrap();
@@ -2688,10 +2699,10 @@ pub(super) mod tests {
                         sha: Some(&sha),
                         state: "landed",
                         undo_of_merge_id: None,
-                        now: NOW - 5.0,
+                        now,
                     },
                 )?;
-                v4::set_goal_phase(tx, "G3", "landed", NOW - 5.0)
+                v4::set_goal_phase(tx, "G3", "landed", now)
             })
             .unwrap();
             sha
@@ -3149,6 +3160,47 @@ pub(super) mod tests {
         let out = undo_last(&mut moved, NOW + 5.0).unwrap();
         undone_on_canonical_only(&moved, &out);
         assert_eq!(landed_branch(&moved), theirs);
+    }
+
+    #[test]
+    fn a_late_undo_of_a_landed_branch_is_not_taken_for_newer_than_a_landing_after_it() {
+        for whole_goal in [true, false] {
+            let mut f = RepoFixture::new();
+            let old = f.land_to_branch();
+            let lock = f.source.join(".git/refs/heads/orch/G3.lock");
+            if whole_goal {
+                execute_undo_goal_with_check(
+                    &mut f.conn,
+                    &f.canonical,
+                    Some(&f.source),
+                    &FolderGuard::default(),
+                    "G3",
+                    NOW + 5.0,
+                    |_, _| {
+                        fs::write(&lock, "").unwrap();
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            } else {
+                undo_last_with_the_branch_locked(&mut f);
+            }
+            assert!(pending_undo(&f).is_some());
+            fs::remove_file(&lock).unwrap();
+
+            // The goal is built again and landed before recovery comes round.
+            let new = merge_on_canonical(&f, "again.txt");
+            assert_eq!(f.land_to_branch_after(Some(&old), NOW + 6.0), new);
+
+            recover_now(&mut f, NOW + 7.0);
+            assert!(pending_undo(&f).is_none());
+            assert_eq!(landed_branch(&f), new);
+            let last = v4::list_landings(&f.conn, "G3").unwrap().pop().unwrap();
+            assert_eq!(
+                (last.state.as_str(), last.sha.as_deref()),
+                ("landed", Some(new.as_str()))
+            );
+        }
     }
 
     /// Undo M2, with `meanwhile` done in the person's folder while the checks run.
