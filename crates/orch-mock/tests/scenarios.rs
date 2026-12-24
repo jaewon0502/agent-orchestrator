@@ -6168,8 +6168,12 @@ mod home_orchestration_peek {
             }
             if let Some(a) = &card.activity {
                 // §26.2: paths and commands are worker text drawn as plain text; model text never
-                // reaches the feed; engine stages carry no worker text.
-                assert!(live && a.at <= st.at, "{at}: {id} feed line");
+                // reaches the feed; engine stages carry no worker text. A card the engine queues or
+                // merges has a step but no attempt.
+                assert!(
+                    (live || a.stage.is_some() && a.object.is_none()) && a.at <= st.at,
+                    "{at}: {id} feed line"
+                );
                 if let Some(obj) = &a.object {
                     assert!(
                         obj.tainted && obj.origin == TextOrigin::Worker,

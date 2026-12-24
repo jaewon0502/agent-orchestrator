@@ -239,7 +239,18 @@
         "playbook": "feature",
         "milestone": "M1",
         "state": "judging",
-        "activity": null,
+        "activity": {
+          "verb": "judging",
+          "object": null,
+          "stage": {
+            "key": "stage.judging",
+            "args": {},
+            "text_args": {}
+          },
+          "at": 1765400000.0,
+          "idle_s": 0,
+          "tool_calls": 0
+        },
         "attempt_id": "A1",
         "attempt_mode": "normal",
         "arena_peer": null,

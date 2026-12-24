@@ -447,7 +447,18 @@
         "playbook": "prototype",
         "milestone": "M1",
         "state": "queued",
-        "activity": null,
+        "activity": {
+          "verb": "merging",
+          "object": null,
+          "stage": {
+            "key": "stage.queued",
+            "args": {},
+            "text_args": {}
+          },
+          "at": 1765399990.0,
+          "idle_s": 0,
+          "tool_calls": 0
+        },
         "attempt_id": null,
         "attempt_mode": null,
         "arena_peer": null,
@@ -784,7 +795,18 @@
             "playbook": "prototype",
             "milestone": "M1",
             "state": "merging",
-            "activity": null,
+            "activity": {
+              "verb": "merging",
+              "object": null,
+              "stage": {
+                "key": "stage.merging",
+                "args": {},
+                "text_args": {}
+              },
+              "at": 1765400050.0,
+              "idle_s": 0,
+              "tool_calls": 0
+            },
             "attempt_id": null,
             "attempt_mode": null,
             "arena_peer": null,
