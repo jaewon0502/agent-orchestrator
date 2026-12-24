@@ -733,7 +733,7 @@ pub(crate) fn kept_without_collisions(
 
 /// A new descriptor of directory `path` under `root` (empty: the root itself), each
 /// component opened with `O_NOFOLLOW`; `None` when it cannot be opened.
-fn open_dir(root: RawFd, path: &[u8]) -> Option<OwnedFd> {
+pub(super) fn open_dir(root: RawFd, path: &[u8]) -> Option<OwnedFd> {
     let mut fd = sys::dup(root).ok()?;
     if path.is_empty() {
         return Some(fd);

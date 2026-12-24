@@ -15,6 +15,7 @@ use super::super::check::{
     CommitIdentity, FIXED_DATE, WIP_PREFIX, check_attempt_id, check_ref, check_rev,
 };
 use super::super::runner::{Run, SLOW_TIMEOUT, absolute};
+use super::super::spelling;
 use super::super::stream::{GitPipe, Stream};
 use super::super::worktree::{
     CollectError, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_MAX_NEW_BYTES,
@@ -495,28 +496,28 @@ impl Canonical {
             .filter(|(_, e)| e.mode == GITLINK_MODE)
             .map(|(p, e)| (p.clone(), e.clone()))
             .collect();
-        let mut candidates: BTreeSet<OsString> = tracked
+        let known: BTreeSet<OsString> = tracked
             .iter()
             .filter(|(_, e)| e.mode != GITLINK_MODE)
             .map(|(p, _)| p.clone())
             .chain(hidden.keys().cloned())
             .collect();
-        if candidates.len() > opts.max_files {
+        if known.len() > opts.max_files {
             return Err(CollectError::refused(format!(
                 "too many files to collect: {} > {}",
-                candidates.len(),
+                known.len(),
                 opts.max_files
             ))
             .into());
         }
-        if let Some(fifo) = blocking_ignore_file(root_fd.as_raw_fd(), &candidates) {
+        if let Some(fifo) = blocking_ignore_file(root_fd.as_raw_fd(), &known) {
             return Err(CollectError::refused(format!(
                 "{fifo} is not a regular file (git would block reading it)"
             ))
             .into());
         }
-        let more = self.untracked(&root, base.as_deref(), opts.max_files - candidates.len())?;
-        candidates.extend(more);
+        let more = self.untracked(&root, base.as_deref(), opts.max_files - known.len())?;
+        let candidates = spelling::respell(root_fd.as_raw_fd(), known, &hidden, more);
         let mut pass = Pass {
             root: &root,
             root_fd: root_fd.as_raw_fd(),

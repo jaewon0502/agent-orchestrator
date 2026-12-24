@@ -2078,6 +2078,49 @@ mod tests {
         assert!(repo.ls_tree(&tree).is_err());
     }
 
+    /// On the disk of a Mac, git alone keeps the old name of the first file and lists the second
+    /// one again under its composed name.
+    #[test]
+    fn collection_goes_by_the_names_on_the_disk() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let repo = bare_canonical(root.path());
+        let source = root.path().join("work");
+        fs::create_dir_all(&source).expect("work tree");
+        let decomposed = "\u{1112}\u{1161}\u{11ab}.md";
+        fs::write(source.join("user.py"), "u = 1\n").expect("file");
+        fs::write(source.join(decomposed), "x\n").expect("file");
+        let names = |base: &str| {
+            let opts = CollectOpts {
+                base_tree: Some(base),
+                ..CollectOpts::default()
+            };
+            let tree = repo.collect_tree(&source, &opts).expect("tree");
+            let listing = repo.ls_tree(&tree).expect("listing");
+            listing.into_keys().collect::<Vec<_>>()
+        };
+        // A start tree with the names as they were written.
+        let blob = repo
+            .run(&["hash-object", "-w", "--stdin"], input(b"x\n"))
+            .expect("blob");
+        let blob = ascii_line(&blob.stdout);
+        let entries = format!("100644 blob {blob}\tuser.py\x00100644 blob {blob}\t{decomposed}\0");
+        let base = repo
+            .run(&["mktree", "-z"], input(entries.as_bytes()))
+            .expect("tree");
+        let base = ascii_line(&base.stdout);
+        assert_eq!(names(&base), ["user.py", decomposed]);
+
+        fs::rename(source.join("user.py"), source.join("User.py")).expect("rename");
+        assert_eq!(names(&base), ["User.py", decomposed]);
+    }
+
+    fn input(bytes: &[u8]) -> Run<'_> {
+        Run {
+            input: Some(bytes),
+            ..Run::default()
+        }
+    }
+
     fn bare_canonical(root: &Path) -> Canonical {
         use super::super::runner::GitOptions;
         let git = Git::new(&root.join("gitconfig"), GitOptions::default()).expect("git");

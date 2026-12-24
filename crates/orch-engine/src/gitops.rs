@@ -23,6 +23,7 @@ mod lock;
 #[cfg(test)]
 pub(crate) mod lure;
 mod runner;
+mod spelling;
 mod stream;
 mod worktree;
 
