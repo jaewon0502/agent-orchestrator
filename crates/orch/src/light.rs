@@ -1,5 +1,5 @@
-//! The light paths of DESIGN §22.4: `orch status [--json]` and `orch stop`.
-//! Both call `orch-client` only. They start no screen, engine or model and
+//! The light paths of DESIGN §22.4: `orch status [--json]`, `orch stop`, `orch pause` and
+//! `orch resume`. They call `orch-client` only. They start no screen, engine or model and
 //! leave the terminal mode alone (§29 boundary test 2). They never print text
 //! the manager or the store supplied: ids and enum names pass a strict check.
 //! What they say, and what `entry` says, comes from `messages/{ko,en}.toml`, so this file holds no
@@ -12,7 +12,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub(crate) const USAGE: &str = "orch\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop";
+pub(crate) const USAGE: &str = "orch\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop [--card <id> | --offering <id> | --vendor <name>]\norch pause\norch resume [--card <id> | --offering <id> | --vendor <name>]";
 
 /// The settings' default (§32.2), for what is said before any status is read.
 pub(crate) const DEFAULT_LOCALE: Locale = Locale::Ko;

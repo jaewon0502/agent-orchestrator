@@ -8,7 +8,8 @@ use orch::planner::ManagedPlanner;
 use orch::probe::Probe;
 use orch::verifier::ManagedJudge;
 use orch::workers::{Bindings, ManagedPool};
-use orch_contract::Locale;
+use orch_contract::ids::{Kind, parse_id};
+use orch_contract::{ActionParams, Locale};
 use orch_engine::human::handler::Board;
 use orch_engine::human::server::ServerOptions;
 use orch_engine::manager::awake::Caffeinate;
@@ -106,6 +107,26 @@ fn login(args: &[OsString]) -> ExitCode {
         return mistaken();
     }
     placed(|place| entry::log_in(&place, harness, home).emit())
+}
+
+/// `orch pause`, and `orch stop` or `orch resume` with what it is about (DESIGN.md §11.2).
+fn control(command: &str, args: &[OsString]) -> ExitCode {
+    let words: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
+    let (scope, target) = match words[..] {
+        [] => ("all", None),
+        ["--card", id] if parse_id(id, Some(Kind::Card)).is_ok() => ("card", Some(id)),
+        ["--offering", id] if !id.is_empty() => ("offering", Some(id)),
+        ["--vendor", name] if !name.is_empty() => ("vendor", Some(name)),
+        _ => return mistaken(),
+    };
+    let (scope, target) = (scope.to_owned(), target.map(str::to_owned));
+    let params = match command {
+        "stop" => ActionParams::Stop { scope, target },
+        "resume" => ActionParams::Resume { scope, target },
+        _ if target.is_none() => ActionParams::Pause { scope, target },
+        _ => return mistaken(),
+    };
+    light::act(params, None, entry::agreed).emit()
 }
 
 fn dispatch(
@@ -364,6 +385,9 @@ fn main() -> ExitCode {
         // DESIGN §22.4: these call orch-client only, before any engine or
         // screen code, and never touch the terminal mode.
         [cmd] if cmd == "stop" => light::stop().emit(),
+        [cmd, args @ ..] if cmd == "stop" => control("stop", args),
+        [cmd, args @ ..] if cmd == "pause" => control("pause", args),
+        [cmd, args @ ..] if cmd == "resume" => control("resume", args),
         [cmd] if cmd == "status" => light::status(false).emit(),
         [cmd, opt] if cmd == "status" && opt == "--json" => light::status(true).emit(),
         [cmd] if cmd == "doctor" => placed(|place| entry::doctor(&place).emit()),
@@ -435,7 +459,7 @@ fn main() -> ExitCode {
         }
         // The other forms of the commands above are mistakes, not sentences.
         [cmd, ..]
-            if ["__manager", "status", "stop", "doctor"]
+            if ["__manager", "status", "doctor"]
                 .iter()
                 .any(|known| cmd == known) =>
         {

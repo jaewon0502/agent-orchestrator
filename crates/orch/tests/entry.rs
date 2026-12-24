@@ -590,6 +590,26 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
         assert_eq!(orch.ends().0, 0);
     }
 
+    // One part of the work, and the queue (§11.2), from another terminal.
+    for (args, said) in [
+        (
+            &["stop", "--vendor", "openai"][..],
+            about("act_stopped", "openai"),
+        ),
+        (
+            &["resume", "--vendor", "openai"],
+            about("act_resumed", "openai"),
+        ),
+        (&["pause"], ko("act_paused")),
+        (&["resume"], ko("act_resumed_all")),
+    ] {
+        let (code, text) = home.types(args).ends();
+        assert_eq!(code, 0, "{args:?} {text}");
+        assert!(text.contains(&said), "{args:?} {text}");
+    }
+    let (code, text) = home.types(&["stop", "--card", "C99999"]).ends();
+    assert_eq!(code, 1, "{text}");
+
     // With a goal under way, leaving asks; `b` lets it go on without a screen.
     for (key, said) in [("b\r", "leave_background"), ("\r", "leave_paused")] {
         let mut orch = home.types(&[]);

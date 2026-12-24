@@ -381,6 +381,87 @@ fn stop_on_a_terminal_sends_one_stop_and_leaves_no_request_file() {
     assert!(!root.0.join("stop-request").exists());
 }
 
+/// §11.2: one card, model or vendor, and the queue. Unlike a full stop none of these leaves a
+/// request behind when no manager answers.
+#[test]
+fn a_part_of_the_work_is_stopped_and_resumed_by_its_option() {
+    let offering = "agy.google_plan.default.high";
+    let scoped = |kind: &str, scope: &str, target: &str| json!({"kind": kind, "scope": scope, "target": target});
+    let all = |kind: &str| json!({"kind": kind, "scope": "all", "target": null});
+    for (args, params, said) in [
+        (
+            &["stop", "--card", "C00012"][..],
+            scoped("stop", "card", "C00012"),
+            "act_stopped",
+        ),
+        (
+            &["stop", "--offering", offering],
+            scoped("stop", "offering", offering),
+            "act_stopped",
+        ),
+        (
+            &["stop", "--vendor", "openai"],
+            scoped("stop", "vendor", "openai"),
+            "act_stopped",
+        ),
+        (
+            &["resume", "--vendor", "openai"],
+            scoped("resume", "vendor", "openai"),
+            "act_resumed",
+        ),
+        (&["pause"], all("pause"), "act_paused"),
+        (&["resume"], all("resume"), "act_resumed_all"),
+    ] {
+        let root = Root::new();
+        let gone = root.command(args).output().unwrap();
+        assert_eq!(gone.status.code(), Some(3), "{args:?}");
+        assert!(root.entries().is_empty(), "{args:?}");
+
+        let server = manager(&root, "operate", stopped);
+        let out = root.command(args).output().unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(request["op"], "ux_act");
+        assert_eq!(request["args"]["params"], params);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let target = args.last().unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            ko(said, &[("target", target)]) + "\n"
+        );
+    }
+    for args in [
+        &["stop", "now"][..],
+        &["stop", "--card", "L1"],
+        &["stop", "--vendor"],
+        &["pause", "--vendor", "openai"],
+        &["resume", "--card", "C00012", "C00013"],
+    ] {
+        let root = Root::new();
+        let out = root.command(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+}
+
+/// Lifting a full stop needs a person's own word (§27.5), which nobody can give here.
+#[test]
+fn a_full_stop_is_not_lifted_without_a_terminal() {
+    fn asks(request: &Value) -> Value {
+        json!({"request_id": request["args"]["request_id"], "status": "needs_confirm",
+            "challenge": {"challenge_id": "c1", "op": "resume",
+                "op_label": {"key": "todo.resume_all.title"}, "human_only": true,
+                "expires_at": 9.0}})
+    }
+    let root = Root::new();
+    let server = manager(&root, "operate", asks);
+    let out = root.command(&["resume"]).output().unwrap();
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        ko("say_no_terminal", &[]) + "\n"
+    );
+}
+
 #[test]
 fn a_stop_answer_that_contradicts_itself_is_exit_one_and_sent_once() {
     for answer in [done_with_a_result, accepted_with_a_challenge] {
