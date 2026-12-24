@@ -16,14 +16,18 @@ use orch_engine::manager::ports::{Clock as _, LiveJudge};
 use orch_engine::manager::resident::{Resident, Step};
 use orch_engine::manager::runtime::{self, Turn};
 use orch_engine::manager::turn::deadline;
-use orch_engine::manager::{Error, sample};
+use orch_engine::manager::{Error, sample, watch};
 use orch_engine::phase0::folder::{FolderGuard, inspect};
+use orch_engine::platform::daemon::{self, Services};
+use orch_engine::platform::promote::Platform;
+use orch_engine::platform::{System, process};
 use orch_engine::state::StatePaths;
 use orch_tui::maedeup::terminal;
 
 mod entry;
 mod light;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn state_paths() -> Result<StatePaths, Error> {
@@ -120,13 +124,24 @@ fn dispatch(
 }
 
 fn resident(repo: &str, python: &Path) -> Result<(), Error> {
+    let paths = state_paths()?;
+    if env::var_os(daemon::JOB_ENV).is_some() {
+        // DESIGN.md §19.4: the background job takes over only in unattended mode and from no
+        // running manager. Until then a signal ends it as any program.
+        while !install::job_may_run(&paths) {
+            std::thread::sleep(JOB_WAIT);
+        }
+    }
     runtime::install_stop_handlers()?;
     keep_deadlines()?;
-    let paths = state_paths()?;
     let control = control_dir()?;
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
+    let platform = home
+        .clone()
+        .map(|home| platform(&paths, home, repo, python))
+        .transpose()?;
     let probe = Probe {
         paths: paths.clone(),
         search: env::var_os("PATH").unwrap_or_default(),
@@ -164,13 +179,71 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
         let info = inspect(&folder.to_string_lossy(), &guard);
         board = board.with_detect(probe.detect(machine, info, true, Locale::Ko, false, at));
     }
-    let board = board.with_cli_probe(move |harness| probe.cli(harness));
+    let mut board = board.with_cli_probe(move |harness| probe.cli(harness));
+    if let Some(platform) = &platform {
+        board = board.with_platform(Arc::clone(platform));
+    }
     manager.serve_humans_with_board(ServerOptions::new(check), board)?;
     let mut ticks = Ticks {
         manager: &mut manager,
         judge: &mut judge,
     };
-    drive(&mut ticks)
+    let ended = drive(&mut ticks);
+    // Not before the lock is let go: this may end the process.
+    drop(manager);
+    if let Some(platform) = platform {
+        platform.leave();
+    }
+    ended
+}
+
+/// How often the waiting background job looks whether it may run.
+const JOB_WAIT: Duration = Duration::from_secs(5);
+
+/// What registers this manager with the operating system (DESIGN.md §23.2).
+fn platform(
+    paths: &StatePaths,
+    home: PathBuf,
+    repo: &str,
+    python: &Path,
+) -> Result<Arc<Platform>, Error> {
+    let text = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or(Error::Invalid("a path is not valid text"))
+    };
+    let orch = env::current_exe().map_err(|_| Error::Invalid("orch executable unavailable"))?;
+    let orch = text(&orch)?;
+    let command = |args: &[&str]| -> Vec<String> {
+        std::iter::once(orch.as_str())
+            .chain(["__manager"])
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    Ok(Arc::new(Platform {
+        paths: paths.clone(),
+        home,
+        services: Services::here(),
+        commands: Arc::new(System),
+        manager: command(&["--resident-local", repo, &text(python)?]),
+        watchdog: command(&["--watch"]),
+        env: env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect(),
+    }))
+}
+
+/// One look of the watchdog (DESIGN.md §18.1): it ends a manager whose heartbeat stopped, and
+/// the system starts it again.
+fn watch() -> Result<(), Error> {
+    let paths = state_paths()?;
+    let (decision, stop) = watch::watch_once(&paths, &mut process::Live::default(), watch::GRACE_S)
+        .map_err(|_| Error::Invalid("watchdog cannot look at the manager"))?;
+    if decision.kill {
+        println!("{} {stop:?}", decision.reason);
+    }
+    Ok(())
 }
 
 /// Every turn this process starts keeps a deadline of its own, also when this process ends
@@ -357,6 +430,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        [cmd, action] if cmd == "__manager" && action == "--watch" => match watch() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", diagnostic(&error));
+                ExitCode::FAILURE
+            }
+        },
         [cmd, action, repo, card, expected, extra @ ..]
             if cmd == "__manager"
                 && matches!(
