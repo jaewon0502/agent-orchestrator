@@ -1047,9 +1047,9 @@ fn effective_len(snap: &Snapshot) -> Result<usize, SnapshotError> {
 }
 
 /// Make `snap` fit in `limit` bytes. When emptied texts are not enough ([`fit_wire_limit`]),
-/// finished goals are left out: the newest of them stay, as far as a fixed share of `limit`
-/// goes, and so do those a card or a to-do row is about. The share does not depend on the rest
-/// of the snapshot, so that the same goals stay while cards come and go.
+/// finished goals are left out: the newest of them stay, as far as a fixed share of the wire
+/// limit goes, and so do those a card or a to-do row is about. The share does not depend on
+/// `limit` or on the rest of the snapshot, so that the same goals stay while cards come and go.
 fn fit(snap: &mut Snapshot, limit: usize) -> Result<(), SnapshotError> {
     let whole = fit_wire_limit(snap, limit);
     if !matches!(whole, Err(SnapshotError::TooLarge { .. })) {
@@ -1087,7 +1087,8 @@ fn fit(snap: &mut Snapshot, limit: usize) -> Result<(), SnapshotError> {
         })
         .collect();
     let mut fitted = whole;
-    for share in [limit / 2, limit / 4, limit / 8, 0] {
+    let most = MAX_SNAPSHOT_BYTES / 2;
+    for share in [most, most / 2, most / 4, 0] {
         snap.goals
             .retain(|g| old.get(&g.goal_id).is_none_or(|upto| *upto <= share));
         fitted = fit_wire_limit(snap, limit);

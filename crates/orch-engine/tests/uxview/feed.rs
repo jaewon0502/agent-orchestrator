@@ -542,6 +542,38 @@ fn a_feed_trimmed_to_the_limit_has_room_for_live_lines_and_banners() {
 }
 
 #[test]
+fn the_same_finished_goals_stay_while_attempts_start_and_end() {
+    let db = db();
+    for i in 1..=650 {
+        db.goal(&format!("G{i:05}"), "done", "Finished goal");
+    }
+    db.goal("G00651", "active", "Goal");
+    let cards = ["C00001", "C00002", "C00003", "C00004"];
+    for card in cards {
+        db.card(card, "G00651", "ready", None, 50.0);
+    }
+    let mut feed = start(&db);
+    let goals = |feed: &Feed| -> Vec<String> {
+        let goals = feed.snapshot().goals.iter();
+        goals.map(|g| g.goal_id.clone()).collect()
+    };
+    let kept = goals(&feed);
+    assert!(kept.len() < 651, "{}", kept.len());
+
+    for (card, now) in cards.into_iter().zip([1.0, 2.0, 3.0, 4.0]) {
+        state(&db, card, "running");
+        db.attempt(&card.replace('C', "A"), card, NOW, None);
+        assert!(!step(&db, &mut feed, NOW + now).is_empty());
+        assert_eq!(goals(&feed), kept, "{card} started");
+    }
+    for card in cards {
+        state(&db, card, "ready");
+    }
+    step(&db, &mut feed, NOW + 5.0);
+    assert_eq!(goals(&feed), kept, "all ended");
+}
+
+#[test]
 fn a_retry_that_came_due_is_sent_without_a_write() {
     let db = db();
     db.goal("G00001", "active", "Goal");
