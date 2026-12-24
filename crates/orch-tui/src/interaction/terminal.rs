@@ -489,8 +489,8 @@ mod tests {
         panic::set_hook(original);
         assert!(result.is_err());
         let restored = [&setup(true)[..], &RESTORE].concat();
-        assert_eq!(*reported.lock().unwrap(), [restored.clone()]);
         assert_eq!(*trace.lock().unwrap(), restored);
+        assert_eq!(*reported.lock().unwrap(), [restored]);
     }
 
     #[test]
