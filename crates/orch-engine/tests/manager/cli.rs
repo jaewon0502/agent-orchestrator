@@ -514,6 +514,46 @@ fn repeat_a_call(watch: &Watch, ended: &mpsc::Receiver<()>) -> usize {
     calls
 }
 
+/// A turn that writes a file outside its card's paths, repeats itself until the collector
+/// has taken that file, and writes twelve more once `held` lets it go on.
+pub(crate) struct Straying {
+    ended: Option<(Arc<Watch>, mpsc::Receiver<()>)>,
+    held: mpsc::Receiver<()>,
+}
+
+impl Straying {
+    pub(crate) fn new(held: mpsc::Receiver<()>) -> Self {
+        Self { ended: None, held }
+    }
+}
+
+impl Adapter for Straying {
+    fn workspace(&self, _: &Offering) -> Result<Workspace, WorkerFailure> {
+        Ok(Workspace {
+            rule_names: &[],
+            root_rule_names: &[],
+            refuse_links_into: vec![],
+        })
+    }
+    fn watch(&mut self, watch: &Arc<Watch>) {
+        let (send, ended) = mpsc::channel();
+        watch.on_hit(move || send.send(()).unwrap());
+        self.ended = Some((Arc::clone(watch), ended));
+    }
+    fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
+        let (watch, ended) = self.ended.take().unwrap();
+        let other = req.workdir.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("a.txt"), "stray").unwrap();
+        repeat_a_call(&watch, &ended);
+        let _ = self.held.recv();
+        for n in 10..22 {
+            fs::write(other.join(format!("b{n}.txt")), "stray").unwrap();
+        }
+        Err(Failure::Infra(WorkerFailure::Transient))
+    }
+}
+
 /// A turn that writes a draft and then makes the same call until a rule ends it.
 struct Looping {
     ended: Option<(Arc<Watch>, mpsc::Receiver<()>)>,

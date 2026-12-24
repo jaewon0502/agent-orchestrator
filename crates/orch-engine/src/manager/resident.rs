@@ -19,7 +19,7 @@ use super::engine::{CardCache, Engine, Error, Result};
 use super::live::{Live, Output};
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
-use super::ports::{Clock, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
+use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, holds, peaks, rules, stall};
@@ -1091,6 +1091,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         };
         self.note_block(stall::merge_block_key(&self.repo), stopped_queue)?;
         self.record_groups()?;
+        self.record_scopes()?;
         self.share_groups();
         for id in self.pool.initialized() {
             if self.running.contains_key(&id) {
@@ -1262,6 +1263,32 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .iter()
                 .try_for_each(|(id, pgid)| work::set_attempt_pgid(tx, id, *pgid))
         })?;
+        Ok(())
+    }
+
+    /// The path rules a running worker's snapshots broke (§7.3): a person hears of them at
+    /// once, and they outlive this manager.
+    fn record_scopes(&mut self) -> Result<()> {
+        for running in self.running.values() {
+            let Some(scope) = running.claim.take_scope() else {
+                continue;
+            };
+            let job = running.claim.work();
+            let facts = Facts {
+                scope: Some(scope),
+                ..Facts::default()
+            };
+            step_engine(
+                &mut self.conn,
+                &self.repo,
+                &self.git,
+                &self.worktrees,
+                None,
+                &self.cards,
+                self.clock,
+            )
+            .record_facts(job.card, job.attempt_id, &job.offering.id, &facts)?;
+        }
         Ok(())
     }
 
@@ -1453,6 +1480,8 @@ impl<'a, P: Pool> Resident<'a, P> {
     fn finish(&mut self, running: &Running, result: WorkResult) -> Result<()> {
         let (result, mut facts) = result.split();
         facts.pressure = running.pressure;
+        // A failure that keeps no work brings no facts either.
+        facts.scope = facts.scope.or_else(|| running.claim.take_scope());
         step_engine(
             &mut self.conn,
             &self.repo,

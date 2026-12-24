@@ -2,6 +2,7 @@
 //! own no long-running subprocesses. Only this repository's rows and refs
 //! belong to this engine.
 
+use std::path::Path;
 use std::time::Duration;
 
 use orch_store::read::{self, AttemptRow};
@@ -12,6 +13,8 @@ use serde_json::json;
 use super::codec::card_from_row;
 use super::end_mark::{EndMark, Source, charge};
 use super::engine::{Engine, Result, event, key, state};
+use super::ports::Facts;
+use super::scope;
 use super::snapshot::restart_seed;
 use super::turn::deadline;
 use crate::acceptance;
@@ -43,8 +46,7 @@ impl Engine<'_> {
                 continue;
             };
             let worktree = self.worktrees.map(|trees| trees.join(&a.id));
-            let ended = worktree.as_deref().and_then(deadline::ended_by);
-            self.recover_attempt(&card_from_row(&row)?, &a, ended, now)?;
+            self.recover_attempt(&card_from_row(&row)?, &a, worktree.as_deref(), now)?;
             if let Some(worktree) = &worktree {
                 deadline::forget(worktree);
             }
@@ -91,15 +93,17 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// `ended` is how the attempt's worker ended while no manager was there to see it.
+    /// `worktree` is where the attempt's worker ran, if a crash left it.
     fn recover_attempt(
         &mut self,
         c: &Card,
         a: &AttemptRow,
-        ended: Option<&str>,
+        worktree: Option<&Path>,
         now: f64,
     ) -> Result<()> {
-        let reason = ended.map_or_else(|| RESTART.to_owned(), |how| format!("{RESTART}; {how}"));
+        let reason = worktree
+            .and_then(deadline::ended_by)
+            .map_or_else(|| RESTART.to_owned(), |how| format!("{RESTART}; {how}"));
         let running = c.state == CardState::Running;
         let stopped = self.stopped("card", &c.id);
         if running
@@ -113,6 +117,17 @@ impl Engine<'_> {
                 mark.apply(tx, c, &cards, &a.id, source, handoff, now)
             })?;
             return Ok(());
+        }
+        // Its snapshots' broken rules are stored already. What no snapshot took is still there.
+        if running
+            && let Some(left) =
+                worktree.filter(|dir| dir.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        {
+            let facts = Facts {
+                uncollected: scope::uncollected(self.git, c, &a.start_tree, left),
+                ..Facts::default()
+            };
+            self.record_facts(c, &a.id, &a.offering_id, &facts)?;
         }
         // The WIP ref may have been written before classification. Check the
         // snapshot outside SQLite and save it only for the same start tree.

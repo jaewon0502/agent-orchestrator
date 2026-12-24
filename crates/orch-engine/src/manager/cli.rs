@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -420,6 +420,12 @@ impl Files<'_> {
         {
             self.stored.clone_from(&tree);
             self.rules.read(&self.job, &tree);
+            if let Some(told) = self.job.scope
+                && !self.rules.scope.seen.is_empty()
+            {
+                *told.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(self.rules.scope.clone());
+            }
         }
         Some(tree)
     }
@@ -441,6 +447,7 @@ impl Files<'_> {
     fn tell(&mut self, facts: &mut Facts) {
         let scope = std::mem::take(&mut self.rules.scope);
         facts.scope = (!scope.seen.is_empty()).then_some(scope);
-        facts.uncollected = scope::uncollected(&self.job, self.workdir);
+        let job = &self.job;
+        facts.uncollected = scope::uncollected(job.git, job.card, job.start_tree, self.workdir);
     }
 }

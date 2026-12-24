@@ -1,8 +1,8 @@
 //! READY -> RUNNING -> CHECKING (or RED_CHECK) -> JUDGING.
 //! Hold blocked changes only after their checks and retain the snapshot for resume.
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
+use std::sync::{Arc, Mutex};
 
 use orch_contract::Outcome;
 use orch_store::read::{self, AttemptRow};
@@ -70,7 +70,7 @@ impl Engine<'_> {
         }
         let (result, facts) = result.split();
         if let Err(e) = self
-            .record_facts(job.card, job.attempt_id, job.offering, &facts)
+            .record_facts(job.card, job.attempt_id, &job.offering.id, &facts)
             .and_then(|()| self.finish(job, result, &facts))
         {
             // A failed store write may leave a live row even without a process restart.
@@ -96,6 +96,7 @@ impl Engine<'_> {
                 git: Arc::clone(git),
                 inputs,
                 stop: AtomicU8::new(0),
+                scope: Mutex::default(),
             }),
             Scheduled::Idle | Scheduled::Held => None,
         })
@@ -446,7 +447,7 @@ impl Engine<'_> {
             return Err(stale());
         }
         let (result, facts) = result.split();
-        self.record_facts(card, &a.id, job.offering, &facts)?;
+        self.record_facts(card, &a.id, &job.offering.id, &facts)?;
         // A worker the manager ended may report the kill as a failure; it is never the
         // card's fault (§11.2, §17.5), as the reference treats an external stop.
         // Preserve critical/route failures (leaks, auth, drift, quota) that a stop

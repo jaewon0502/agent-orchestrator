@@ -75,14 +75,14 @@ pub fn wrap(turn: Command, left: Duration) -> io::Result<Command> {
     Ok(own)
 }
 
-/// How the turn in `worktree` was ended by its own deadline process, as that one reported
-/// it. None when it did not end it, or did not live to say so.
+/// How the turn in `worktree` ended with no manager to see it, as its deadline process
+/// reported. None when that one did not live to say so.
 pub(in crate::manager) fn ended_by(worktree: &Path) -> Option<&'static str> {
     let report = fs::read(reports(worktree)?.join(REPORT)).ok()?;
     let report: Value = serde_json::from_slice(&report).ok()?;
     match report["reason"].as_str()? {
         DEADLINE => Some("the worker was ended at its own deadline"),
-        PARENT_GONE => Some("the worker was ended because its manager was gone"),
+        PARENT_GONE => Some("the worker ended after its manager was gone"),
         _ => None,
     }
 }

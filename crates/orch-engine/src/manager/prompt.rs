@@ -442,6 +442,7 @@ mod tests {
                 start_tree: "2222222222222222222222222222222222222222",
                 seed_tree: None,
                 stop: None,
+                scope: None,
             },
             &[],
         );

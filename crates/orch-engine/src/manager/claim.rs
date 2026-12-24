@@ -1,12 +1,13 @@
 //! Immutable inputs shared by the manager and a worker thread. No database
 //! connection, live scheduler or adapter crosses this boundary.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 
 use super::ports::Work;
+use super::scope::Scope;
 use crate::gitops::Canonical;
 use crate::model::{Card, DoneCriterion};
 use crate::router::Offering;
@@ -17,6 +18,7 @@ pub struct Claim {
     pub(super) git: Arc<Canonical>,
     pub(super) inputs: Box<Inputs>,
     pub(super) stop: AtomicU8,
+    pub(super) scope: Mutex<Option<Scope>>,
 }
 
 /// Why the manager ended a running attempt (the reference's `stop_kind`).
@@ -36,6 +38,7 @@ impl Claim {
     pub fn work(&self) -> Work<'_> {
         Work {
             stop: Some(&self.stop),
+            scope: Some(&self.scope),
             ..self.inputs.work(&self.git)
         }
     }
@@ -44,6 +47,14 @@ impl Claim {
     #[must_use]
     pub fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::Acquire) != 0
+    }
+
+    /// What the last snapshot broke, once.
+    pub(super) fn take_scope(&self) -> Option<Scope> {
+        self.scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     pub(super) fn stop_kind(&self) -> Option<StopKind> {
@@ -100,6 +111,7 @@ impl Inputs {
             start_tree: &self.start_tree,
             seed_tree: self.seed_tree.as_deref(),
             stop: None,
+            scope: None,
         }
     }
 }

@@ -1,8 +1,10 @@
 //! Synchronous boundaries of the manager. Implementations do not own the database.
 //! The worker and checker exchange git tree ids with the manager, never working directories.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use super::scope::Scope;
 use crate::{gitops::Canonical, model::Card, router::Offering};
 
 #[derive(Clone, Copy)]
@@ -26,6 +28,9 @@ pub struct Work<'a> {
     /// Set by the manager when it ends this attempt: a person's full stop or memory
     /// shedding. Zero while the attempt may run.
     pub stop: Option<&'a AtomicU8>,
+    /// Where the snapshots of a running worker leave the path rules they break, for the
+    /// manager to record at once. Without it they come with the result alone.
+    pub scope: Option<&'a Mutex<Option<Scope>>>,
 }
 
 impl Work<'_> {
@@ -112,7 +117,7 @@ pub struct Facts {
     pub timed_out: bool,
     pub pressure: Pressure,
     /// The path rules its snapshots broke, if any (§7.3).
-    pub scope: Option<super::scope::Scope>,
+    pub scope: Option<Scope>,
     /// Files under the card's paths that the last one left out, if any.
     pub uncollected: Option<crate::gitops::Uncollected>,
 }

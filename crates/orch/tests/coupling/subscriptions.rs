@@ -266,6 +266,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             start_tree: &start,
             seed_tree: None,
             stop: None,
+            scope: None,
         }))
     };
     let wip = |attempt: &str| git.ref_value(&format!("{WIP_PREFIX}{attempt}")).unwrap();

@@ -14,7 +14,7 @@ use orch_engine::manager::live::Output;
 use orch_engine::manager::ports::Facts;
 use orch_engine::manager::resident::{Completion, Pool, Resident, Step};
 
-use super::cli::ledger;
+use super::cli::{Straying, ledger};
 use super::*;
 
 #[derive(Default)]
@@ -2333,7 +2333,7 @@ fn a_restart_tells_how_a_lost_turn_ended_and_clears_its_report() {
         ),
         (
             "parent_gone",
-            "manager restarted; the worker was ended because its manager was gone",
+            "manager restarted; the worker ended after its manager was gone",
         ),
         // Its deadline process was killed too, so nobody knows more.
         ("running", "manager restarted"),
@@ -2370,6 +2370,83 @@ fn a_restart_tells_how_a_lost_turn_ended_and_clears_its_report() {
             .unwrap();
         assert_eq!(finished.payload["reason"], told);
         assert!(!report.exists(), "{reason}");
+    }
+}
+
+#[test]
+fn broken_path_rules_are_told_while_the_worker_runs_and_survive_a_crash() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for crash in [false, true] {
+        let f = Registered::new();
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut measure = available;
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        resident.step(&mut judge).unwrap();
+        let claim = Arc::clone(&pool.starts.borrow()[0]);
+        let attempt = claim.work().attempt_id.to_owned();
+        let worktrees = f.paths.root.join("worktrees");
+        let (release, held) = std::sync::mpsc::channel();
+        let mut worker = CliWorker {
+            adapter: Straying::new(held),
+            worktrees: worktrees.clone(),
+        };
+        let told = || -> Vec<_> {
+            read::list_events(&f.conn, None, None, 200)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == "scope_violation")
+                .map(|e| e.payload)
+                .collect()
+        };
+        let first = json!({"rule":"outside_owns", "path":"other/a.txt"});
+        let result = std::thread::scope(|scope| {
+            // Dropped by a failed assertion too, so that the worker always ends.
+            let release = release;
+            let turn = scope.spawn(|| worker.run(claim.work()));
+            let start = std::time::Instant::now();
+            while told().is_empty() && start.elapsed().as_secs() < 30 {
+                resident.step(&mut judge).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(told(), std::slice::from_ref(&first));
+            let running = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+            assert!(running.ended_at.is_none());
+            release.send(()).unwrap();
+            turn.join().unwrap()
+        });
+        pool.busy.set(true);
+        if crash {
+            drop(resident);
+            // What the worker of a dead manager leaves, with a file git does not take.
+            let left = worktrees.join(&attempt);
+            fs::DirBuilder::new().mode(0o700).create(&left).unwrap();
+            fs::write(left.join(".gitignore"), "notes.txt\n").unwrap();
+            fs::write(left.join("notes.txt"), "work\n").unwrap();
+            drop(Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap());
+        } else {
+            pool.finish(0, result);
+            resident.step(&mut judge).unwrap();
+        }
+        let handoff = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+            .unwrap()
+            .unwrap();
+        let broken = handoff["scope_violations"].as_array().unwrap();
+        assert_eq!(broken[0], json!(["outside_owns", "other/a.txt"]));
+        let told = told();
+        assert_eq!(told[0], first);
+        if crash {
+            assert_eq!((broken.len(), told.len()), (1, 1));
+            assert_eq!(handoff["uncollected_files"]["paths"], json!(["notes.txt"]));
+        } else {
+            // The end tells only what is new, ten events of it, and how many it left out.
+            assert_eq!((broken.len(), told.len()), (13, 11));
+            assert_eq!(told[1]["path"], "other/b10.txt");
+            assert_eq!(told[10]["more"], 2);
+        }
     }
 }
 

@@ -263,6 +263,7 @@ mod tests {
             start_tree: &start,
             seed_tree: Some(&seed),
             stop: None,
+            scope: None,
         };
         let (tree, paths) = prepare(&job);
         assert_eq!(

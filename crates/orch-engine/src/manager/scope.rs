@@ -1,6 +1,7 @@
 //! What the snapshots of a running worker say about the card's paths (DESIGN.md §7.3): the
 //! path rules they break (§8.1 item 1, DN-03) and the files they cannot take (DN-22). The
-//! worker's thread reads both; the manager stores and reports them with the result.
+//! worker's thread reads both. The manager records the first while the worker runs and the
+//! second with its result, or from what is left of its worktree after a restart.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -16,16 +17,15 @@ use super::ports::{Facts, Work};
 use super::pytest_collect::{self, PytestCollect};
 use super::worker_status::clean_text;
 use crate::events::Level;
-use crate::gitops::{Uncollected, glob_text};
+use crate::gitops::{Canonical, Uncollected, glob_text};
 use crate::model::Card;
 use crate::protected;
 use crate::pystr::py_prefix;
-use crate::router::Offering;
 
 /// Rule hits kept of one snapshot, and remembered over all of a run.
 const KEPT: usize = 200;
 const SEEN: usize = 2000;
-/// Events of one run. The last one says how many more there were.
+/// Events each time the rules are recorded. The last one says how many more there were.
 const EVENTS: usize = 10;
 /// Rule hits in the handoff.
 const TOLD: usize = 50;
@@ -105,8 +105,13 @@ impl Rules {
 
 /// The files under the card's paths that no snapshot of `workdir` takes: what git ignores
 /// and nested repositories. None without any, or when git cannot tell.
-pub(super) fn uncollected(job: &Work<'_>, workdir: &Path) -> Option<Uncollected> {
-    let owns = &job.card.spec.owns_paths;
+pub(super) fn uncollected(
+    git: &Canonical,
+    card: &Card,
+    start_tree: &str,
+    workdir: &Path,
+) -> Option<Uncollected> {
+    let owns = &card.spec.owns_paths;
     let own = |path: &OsStr| {
         let path = glob_text(path);
         if path.ends_with('/') {
@@ -117,8 +122,7 @@ pub(super) fn uncollected(job: &Work<'_>, workdir: &Path) -> Option<Uncollected>
             protected::matches_any(&path, owns, false)
         }
     };
-    job.git
-        .uncollected_default(workdir, job.start_tree, Some(&own))
+    git.uncollected_default(workdir, start_tree, Some(&own))
         .ok()
         .filter(|found| found.count() > 0)
 }
@@ -158,13 +162,13 @@ impl Engine<'_> {
                 .is_ok_and(|ignored| owns.iter().all(|g| ignored.contains(g)))
     }
 
-    /// Store and report the facts of a run before its end is applied, so that every handoff
-    /// about this attempt finds them.
+    /// Store and report what is known of a run, always before its end is applied, so that
+    /// every handoff about this attempt finds it. A rule and a path are reported once.
     pub(super) fn record_facts(
         &mut self,
         c: &Card,
         id: &str,
-        used: &Offering,
+        offering: &str,
         facts: &Facts,
     ) -> Result<()> {
         if facts.scope.is_none() && facts.uncollected.is_none() {
@@ -173,7 +177,7 @@ impl Engine<'_> {
         let now = self.now();
         write(self.conn, |tx| {
             if let Some(scope) = &facts.scope {
-                broken(tx, c, id, used, scope, now)?;
+                broken(tx, c, id, offering, scope, now)?;
             }
             if let Some(left) = &facts.uncollected {
                 let paths: Vec<_> = left.paths.iter().map(|p| shown(&glob_text(p))).collect();
@@ -223,7 +227,7 @@ fn broken(
     tx: &Transaction<'_>,
     c: &Card,
     id: &str,
-    used: &Offering,
+    offering: &str,
     scope: &Scope,
     now: f64,
 ) -> std::result::Result<(), StoreError> {
@@ -233,17 +237,29 @@ fn broken(
             .map(|(rule, path)| (*rule, shown(path)))
             .collect()
     };
+    let before = work::attempt_scope_facts(tx, id)?.unwrap_or_default();
+    let told: BTreeSet<_> = before["seen"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| Some((pair[0].as_str()?, pair[1].as_str()?)))
+        .collect();
+    let seen = pairs(&scope.seen);
     work::set_attempt_scope_facts(
         tx,
         id,
         &json!({
             "tree":scope.tree, "violations":pairs(&scope.violations),
-            "violations_total":scope.total, "seen":pairs(&scope.seen), "at":now,
+            "violations_total":scope.total, "seen":seen, "at":now,
         }),
     )?;
-    let more = scope.seen.len().saturating_sub(EVENTS);
-    for (i, (rule, path)) in scope.seen.iter().take(EVENTS).enumerate() {
-        let mut payload = json!({"rule":rule, "path":shown(path)});
+    let new: Vec<_> = seen
+        .iter()
+        .filter(|(rule, path)| !told.contains(&(*rule, path.as_str())))
+        .collect();
+    let more = new.len().saturating_sub(EVENTS);
+    for (i, (rule, path)) in new.into_iter().take(EVENTS).enumerate() {
+        let mut payload = json!({"rule":rule, "path":path});
         if more > 0 && i == EVENTS - 1 {
             payload["more"] = json!(more);
         }
@@ -255,7 +271,7 @@ fn broken(
                 ("card", &c.id),
                 ("attempt", id),
                 ("lineage", &c.lineage_id),
-                ("offering", &used.id),
+                ("offering", offering),
             ],
             payload,
             now,

@@ -172,6 +172,7 @@ fn codex_worker_snapshots_only_completed_turns() {
             start_tree: &start,
             seed_tree: None,
             stop: None,
+            scope: None,
         }))
     };
 
