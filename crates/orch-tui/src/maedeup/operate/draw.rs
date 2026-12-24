@@ -306,11 +306,15 @@ fn phase0_stage(phase: Phase) -> T {
     }
 }
 
-fn head(l: Locale, goal: &str, stage: &str, mode: ApprovalMode) -> String {
-    let mode = match mode {
+fn mode_name(l: Locale, mode: ApprovalMode) -> &'static str {
+    match mode {
         ApprovalMode::Auto => T::ModeAuto.text(l),
         _ => T::ModeReview.text(l),
-    };
+    }
+}
+
+fn head(l: Locale, goal: &str, stage: &str, mode: ApprovalMode) -> String {
+    let mode = mode_name(l, mode);
     format!("{} {} · {stage} · {mode}", T::Goal.text(l), plain(goal))
 }
 
@@ -373,6 +377,14 @@ impl Operate {
         let mut say = |text: String, color| lines.push(Line::from(span(text, color)));
         match self.folder() {
             Some(f) => {
+                // A small window has room for two lines, and the facts of the folder can fill them.
+                match f.dirty_files {
+                    Some(n) if n > 0 => say(format!("{} ({n})", T::FolderDirty.text(l)), GOLD),
+                    None if f.kind == FolderKind::Git => {
+                        say(T::FolderUncounted.text(l).into(), GOLD);
+                    }
+                    _ => {}
+                }
                 let (kind, color) = match f.kind {
                     FolderKind::Empty => (T::FolderEmpty, TEXT),
                     FolderKind::Git => (T::FolderGit, TEXT),
@@ -383,13 +395,6 @@ impl Operate {
                 facts.extend(f.default_branch.as_deref().map(plain));
                 facts.extend(f.languages.iter().map(|s| plain(s)));
                 say(facts.join(" · "), color);
-                match f.dirty_files {
-                    Some(n) if n > 0 => say(format!("{} ({n})", T::FolderDirty.text(l)), GOLD),
-                    None if f.kind == FolderKind::Git => {
-                        say(T::FolderUncounted.text(l).into(), GOLD);
-                    }
-                    _ => {}
-                }
             }
             None if self.looking() => say(T::Loading.text(l).into(), MUTED),
             None => say(T::LoadFailed.text(l).into(), RED),
@@ -439,7 +444,7 @@ impl Operate {
             }
         }
         Sheet {
-            head: T::NewGoal.text(l).into(),
+            head: format!("{} · {}", T::NewGoal.text(l), mode_name(l, compose.mode)),
             about: String::new(),
             note: None,
             keys: T::KeysPick,
