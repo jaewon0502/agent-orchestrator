@@ -775,6 +775,9 @@ fn card_row(
         place: attempt.map(|a| a.host_id.clone()),
         elapsed_s: attempt.map(|a| elapsed(now, a.started_at)),
         hold,
+        hold_reason: None,
+        retry_at: None,
+        stall: None,
     }
 }
 

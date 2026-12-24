@@ -3051,7 +3051,7 @@ ML 목표의 구동 증거 블록 예:
 - **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `StatusJson` 스키마를 만드는 `schemars`이고 선택 기능 `schema`로만 들어오며 `xtask`만 켠다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`(§27.14, §30 X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`(§32.1).
 - **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`, 구조체 중복 필드를 거절하는 serde derive, 맵 안 중복 키를 거절하는 맵 역직렬화([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 6절)와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
 - **쓸 때도 같은 규칙:** 디코드가 거절하는 규칙(`TargetRef.id`가 그 종류의 정규 id, `ActionSpec`은 `action`·`query`·`copy` 가운데 정확히 하나, `ActionRequest.params`는 그 `action`의 구조체)은 인코드도 같은 오류로 거절한다. 필드가 공개라 만든 뒤 고친 값도, 받는 쪽이 아니라 보내는 쪽에서 실패한다. `DisplayText`만은 거절하지 않고 고쳐 쓴다(§27.2 규칙 (1)).
-- **판 고정 뒤 더한 칸:** 옛 판 피어는 모르는 키를 거절하고 그 키의 `null`도 거절한다. 그래서 판 고정 뒤 더한 `Option` 칸은 `None`이면 키를 쓰지 않고, 엔진은 값이 있어도 `ux_hello`의 `contract_match`가 참인 피어에게만 그 칸을 보낸다. 읽을 때는 키가 없거나 `null`이면 `None`이다. 그 밖의 `None`은 위대로 `null`로 쓴다. 이런 칸은 계약 시험의 목록(`ADDED_LATER`)에 있고, 지금은 `TodoItem.proof`와 `TodoItem.control_apply`(§27.4) 둘이다.
+- **판 고정 뒤 더한 칸:** 옛 판 피어는 모르는 키를 거절하고 그 키의 `null`도 거절한다. 그래서 판 고정 뒤 더한 `Option` 칸은 `None`이면 키를 쓰지 않고, 엔진은 값이 있어도 `ux_hello`의 `contract_match`가 참인 피어에게만 그 칸을 보낸다. 읽을 때는 키가 없거나 `null`이면 `None`이다. 그 밖의 `None`은 위대로 `null`로 쓴다. 이런 칸은 계약 시험의 목록(`ADDED_LATER`)에 있고, 지금은 `TodoItem.proof`와 `TodoItem.control_apply`(§27.4), `CardRow.hold_reason`·`retry_at`·`stall`(§27.3), `StatusJson.stalled`(§27.4), `AttemptBrief.failed_tests_left_out`(§27.10)이다. `StatusJson`은 상대의 판을 알 수 없는 출력이라 `stalled`는 이유가 있는 카드가 있을 때만 쓴다. 판 고정 뒤 더한 설정 줄(`memory.max_workers`)도 옛 판 화면은 그 키를 몰라 설정 답 전체를 거절하므로, 엔진은 `contract_match`가 참인 피어에게만 그 줄을 넣는다.
 - **태그 유니언:** 변형마다 `kind` 필드를 둔다(`VerificationSpec.checks`, `UxEvent.body`, `ActionRequest.params`, `OutputBlock`).
 - **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, §27.4)만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`, `orch-contract`의 선택 기능 `schema`를 `xtask`가 켜서) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절 5번).
 - **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모에서 계산)이고, 메모 폴더는 `crates/orch-contract/changes/`다.
@@ -3230,6 +3230,23 @@ class CardRow:
     place: str | None
     elapsed_s: int | None
     hold: HoldBrief | None
+    # 아래 셋은 None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
+    hold_reason: DisplayText | None = None   # 저장된 보류 이유. 비밀값을 가리고 300자까지. 작업자·시험 글이 섞일 수 있어 origin=WORKER
+    retry_at: float | None = None       # 이 시각까지는 다시 시도하지 않는다(저장된 값 그대로)
+    stall: StallReason | None = None    # 끝나지 않은 카드가 움직이지 않는 이유. 작업자가 돌고 있거나 바로 다음 차례면 None
+
+class StallClass(StrEnum): ENVIRONMENT; IMPLEMENTATION; CARD; ORDER; PERSON   # 누구의 일인가: 기계·계정·도구, 실패한 작업, 카드 내용, 다른 일 기다림, 사람이 고른 것
+class StallCode(StrEnum):            # 괄호 안은 그 이유의 StallClass
+    HELD_STRIKES                                                                        # (implementation)
+    HELD_INFRA; LEASE_LOST; RETRY_AT; NO_ROUTE; WAITING_ENV; ENVIRONMENT_CHECK_FAILED   # (environment)
+    BASELINE_UNUSABLE; WORKER_UNAVAILABLE; ADMISSION; MERGE_QUEUE_STOPPED               # (environment) ADMISSION: 메모리·디스크 보호(§7.4)
+    HELD_OVERLAP; GOAL_NOT_ACTIVE; DEPENDENCY; AWAITS_BUILD; LINEAGE_HELD; BEHIND; MERGE_QUEUE_FULL   # (order)
+    HELD_HUMAN_UNDO; HELD_ONE_WAY; STOPPED; PAUSED; WORKER_LIMIT                        # (person) WORKER_LIMIT: 사람이 정한 작업자 수만큼 이미 돌고 있음(memory.max_workers, §27.10)
+    HELD_CARD_PROBLEM; HELD_BLOCKED; DEPENDENCY_SKIPPED; NO_BUILD; UNREADABLE           # (card)
+class StallReason:
+    class_: StallClass                  # JSON 키는 class
+    reason: StallCode
+    blocked_by: str | None              # 기다리는 카드 id. DEPENDENCY, AWAITS_BUILD, BEHIND, DEPENDENCY_SKIPPED일 때만
 
 class PlaceRow: place: str; kind: str; free_gib: float | None; pressure: str | None; blocked_reason: MessageRef | None
 
@@ -3364,6 +3381,8 @@ class TodoBoard: decide_now: tuple[TodoItem, ...]; fyi: tuple[TodoItem, ...]
 class GoalStatus: goal_id: str; phase: GoalPhase; playbook: PlaybookKind; cards_total: int; cards_merged: int; held: int
 class TodoBrief: item_id: str; kind: TodoKind; urgency: Urgency; target: TargetRef | None
 
+class StalledCard: goal_id: str; card_id: str; stall: StallReason; retry_at: float | None   # CardRow.stall·retry_at과 같은 값(§27.3)
+
 class StatusJson:                    # `orch status --json`. 자유 글(DisplayText)이 하나도 없다
     contract_version: str
     at: float
@@ -3373,9 +3392,12 @@ class StatusJson:                    # `orch status --json`. 자유 글(DisplayT
     limits: tuple[LimitRow, ...]
     goals: tuple[GoalStatus, ...]
     todo: tuple[TodoBrief, ...]
+    stalled: tuple[StalledCard, ...] | None = None   # stall이 있는 카드, 스냅숏 순서. 그런 카드가 없거나 엔진이 답하지 않으면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
 ```
 
 `StatusJson`에 자유 글이 없으므로 스크립트가 이 출력을 다른 에이전트에 넘겨도 프롬프트 인젝션 통로가 되지 않는다.
+
+**움직이지 않는 이유(`StallReason`, §27.3):** 홈과 `orch status`는 같은 `CardRow.stall`을 읽는다. 이유 목록은 엔진과 함께 늘어나므로 읽는 쪽은 모르는 이유나 부류를 거절하지 않고 그대로 갖고 있는다(Rust의 `Other`). 화면은 모르는 이유면 부류의 일반 문구를 쓰고, 부류까지 모르면 이유 줄을 비운다. 이유와 부류는 소문자·숫자·밑줄로 된 64자 이하 낱말만 받아 문장이 들어올 수 없고, 이 낱말을 화면에 그대로 찍지 않는다. 보류한 카드의 이유 문장은 `CardRow.hold_reason`이며 `StatusJson`에는 싣지 않는다.
 
 **품질 전략 항목(`U50`, `U51`, `U53`, `U54`, `U57`):** 사람이 보는 표는 §26.4다. "그 안에서"의 키는 `Enter`로 연 화면 안에서만 걸린다(§26.11).
 
@@ -3463,6 +3485,7 @@ class ActionResponse:
 | `blueprint_cancel` | - | 새 `blueprint` | 아니요(확인 모달) | - |
 | `prepare_retry`, `prepare_fix_auto`, `prepare_back_to_blueprint`, `prepare_cancel` | - | 새 `prepare` | 아니요 | - |
 | `launch_now`, `launch_hold`, `launch_seed_only` | - | 새 `launch` | 아니요 | - |
+| `blueprint_hold` | `goal_id` | 새 `blueprint` | 아니요 | - (화면 1 `Auto`의 확정 카운트다운을 멈춘다. 멈춤은 `countdown`의 `deadline_at: null`로 보이고, 그 뒤에는 사람이 `blueprint_confirm`을 보내야 확정된다. 이미 멈췄으면 그대로 두고, 이미 확정됐으면 `stale`) |
 | `launch_revise` / `launch_replace_cards` | `text` / `cards_json` | 새 `launch` (카드는 v4 `card_add` 접수 경로) | 아니요 | `violations` |
 | `feedback_submit` | `goal_id`, `text` | 새 `feedback` | 아니요 | `Receipt(F…)` |
 | `package_decide` | `request_id`(D…), `decision`(approve, reject) | 새 `package` | 아니요 | - |
@@ -4027,6 +4050,7 @@ class SettingKey(StrEnum): APPROVAL_DEFAULT = "approval.default"
     LANDING_DEFAULT = "landing.default"; ALERTS_DESKTOP = "alerts.desktop"; UI_LOCALE = "ui.locale"   # CLI 켜고 끄기는 키 없이 offering_enable·offering_disable(§23.3 1번, §27.5)
     PREMISE_REVIEW_AFTER = "quality.premise_review_after"; VERIFY_SHARE_TARGET = "quality.verify_share_target"   # U54, U56
     ARENA = "quality.arena"; SEED_GUARDRAILS = "seed.guardrails"                                                  # U53, U49
+    MEMORY_MAX_WORKERS = "memory.max_workers"   # 동시에 돌릴 작업자 수. "auto"(기본. 잰 메모리·CPU·디스크가 허락하는 만큼) 또는 1 이상의 정수(상한). 수를 정해도 메모리 보호(§7.4)는 그대로라, 올리는 것도 기준을 낮추는 변경이 아니다
 class SettingOption: value: Scalar; label: MessageRef; security: str ("weaken" | "strengthen" | "neutral")
                      entry: str | None = None    # 맵 설정에서 이 선택지가 속한 키(parser.pins면 역할). 그 밖은 None
 class SettingRow: key: SettingKey; scope: str | None; value: Scalar; options: tuple[SettingOption, ...]; disabled_reason: MessageRef | None
@@ -4146,6 +4170,7 @@ class AttemptBrief: attempt_id: str; route: str; model: ModelInfo; outcome: type
                     failed_tests: tuple[DisplayText, ...]; verdict: VerdictValue | None; verdict_model: ModelInfo | None   # failed_tests origin=WORKER(시험 이름)
                     diversity: JudgeDiversity | None; started_at: float; duration_s: int
                     mode: AttemptMode   # §27.14. 전제 재점검·arena 시도 표시(U53, U54)
+                    failed_tests_left_out: int | None = None   # failed_tests는 20개까지, 이름 하나는 200자까지. 다 싣지 못했으면 남은 수. None이면 키를 쓰지 않는다(§27.1)
 class DiffFile: path: str; status: str; added: int; removed: int; hunks: DisplayText; truncated: bool   # hunks origin=WORKER
 class DiffView: base_short: str; head_short: str; files: tuple[DiffFile, ...]; truncated: bool
 class RouteOption: offering_id: str; vendor: str; label: MessageRef
@@ -4226,7 +4251,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 
 ### 27.12 문구 키와 엔진 클라이언트 경계
 
-- `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부. 묶음은 `todo.*`(할 일 제목, 보류 종류별 `todo.unhold.<종류>.title`, 패키지 변경 종류별 `todo.package_request.<change>.title`·`todo.package_auto_installed.<change>.title`. 추가는 `<change>` 없이 `.title`), `action.*`(동작 이름), `view.*`·`copy.*`(질의를 여는 동작과 복사 동작 이름), `value.*`(설정 값과 선택지 이름, 목록·맵 설정의 `value.vendor.<회사>`·`value.offering`·`value.pin_auto`), `confirm.*`(사실을 보여야 하는 확인 모달 제목, 기준을 낮추는 설정 변경 `confirm.setting.*`), `error.*`, `prepare.*`(Seed 단계 이름, 실패 사유 `prepare.detail.*`), `setting.*`(설정 줄 이름), `disabled.*`(설정 줄이 꺼진 이유), `playbook.*`(플레이북 이름, 고른 이유 `playbook.signal.*`), `violation.*`(설계안·계획 검사 위반), `stage.*`(카드 단계 이름과 결과 한 줄), `proof.*`(증거 종류 이름, `proof.title.*` 제목, `proof.how.*` 돌린 방법, 진행·결과 줄), `premise.*`, `arena.*`, `one_way.*`, `lesson.*`(교훈 요약, 설정에서 나온 교훈 `lesson.setup.*`), `diagnosis.*`(3탭 진단 요약 줄, 같은 관문, 추천 이유, 경로 선택지), `route.*`(건너뛴 실행 경로 이유), `receipt.*`(피드백 영수증), `brief.*`(배너, 브리핑 항목, 착지 결과, '이 결과가 기대는 것'), `onboard.*`(감지, 점검 줄과 막는 문제 `onboard.check.<코드>`, 해결 안내 `onboard.fix.<코드>`(`Blocker`와 `doctor`가 같은 키를 쓴다), 제안 경고, 승격 단계, 터미널 넘기기 안내), `eta.*`, `skill.*`, `autocomplete.*`, `place.*`, `notify.*`(알림 제목)다. 새 키는 열거형 멤버 추가라 additive 변경이고, 키를 빼거나 키의 인자 이름(`args()`·`text_args()`)을 바꾸는 것은 breaking 변경이다.
+- `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부. 묶음은 `todo.*`(할 일 제목, 보류 종류별 `todo.unhold.<종류>.title`, 패키지 변경 종류별 `todo.package_request.<change>.title`·`todo.package_auto_installed.<change>.title`. 추가는 `<change>` 없이 `.title`), `action.*`(동작 이름), `view.*`·`copy.*`(질의를 여는 동작과 복사 동작 이름), `value.*`(설정 값과 선택지 이름, 목록·맵 설정의 `value.vendor.<회사>`·`value.offering`·`value.pin_auto`, 작업자 수의 `value.max_workers.auto`·`value.max_workers.up_to`), `confirm.*`(사실을 보여야 하는 확인 모달 제목, 기준을 낮추는 설정 변경 `confirm.setting.*`), `error.*`, `prepare.*`(Seed 단계 이름, 실패 사유 `prepare.detail.*`), `setting.*`(설정 줄 이름), `disabled.*`(설정 줄이 꺼진 이유), `playbook.*`(플레이북 이름, 고른 이유 `playbook.signal.*`), `violation.*`(설계안·계획 검사 위반), `stage.*`(카드 단계 이름과 결과 한 줄), `proof.*`(증거 종류 이름, `proof.title.*` 제목, `proof.how.*` 돌린 방법, 진행·결과 줄), `premise.*`, `arena.*`, `one_way.*`, `lesson.*`(교훈 요약, 설정에서 나온 교훈 `lesson.setup.*`), `diagnosis.*`(3탭 진단 요약 줄, 같은 관문, 추천 이유, 경로 선택지), `route.*`(건너뛴 실행 경로 이유), `receipt.*`(피드백 영수증), `brief.*`(배너, 브리핑 항목, 착지 결과, '이 결과가 기대는 것'), `onboard.*`(감지, 점검 줄과 막는 문제 `onboard.check.<코드>`, 해결 안내 `onboard.fix.<코드>`(`Blocker`와 `doctor`가 같은 키를 쓴다), 제안 경고, 승격 단계, 터미널 넘기기 안내), `eta.*`, `skill.*`, `autocomplete.*`, `place.*`, `notify.*`(알림 제목)다. 새 키는 열거형 멤버 추가라 additive 변경이고, 키를 빼거나 키의 인자 이름(`args()`·`text_args()`)을 바꾸는 것은 breaking 변경이다.
 - **키마다 인자가 정해져 있다.** `MessageKey::args()`·`text_args()`가 키마다 보낼 인자 이름을 돌려주고, 엔진은 그 이름을 빠짐없이 그대로 보낸다. 로케일 문구는 그 가운데 일부만 써도 된다. 단순 치환은 값을 그대로 찍으므로 값에 따라 문장이 달라지면(승인·거절, 최소 횟수 채움 여부, 막힌 이유, 검사 단계, 가드레일 종류, 판정 값, 패키지 변경 종류, 제출 파일 형식이 맞았는지) 그 값을 인자로 넘기지 않고 키를 나눈다. 열거형 값을 사실로 함께 보낼 수는 있지만 문구에 찍지 않는다.
 - **`args`에는 엔진 값만 싣는다:** id, 설정 이름, 수, 수 문자열(§27.2). 경로, 명령, 경로 주소(route), 선택자, 시험 이름, 데이터 필드 이름, 스텁 이름, 작업 줄기 이름, 패키지 이름과 판 조건, 사람의 기본 브랜치 이름, 사람 입력에서 찾은 낱말처럼 사람·모델·작업자가 쓴 글은 `text_args`(`DisplayText`, 실제 출처)로 보낸다. 패키지 할 일의 `package`는 작업자가 준 이름과 판 조건을 생태계 표기로 이은 글 하나다(`pandas>=2`, `leaflet@^1.9`, 판 조건이 없으면 `libomp`. origin=worker). 사람의 기본 브랜치(아무 이름, §25.6)는 `branch`(origin=human)이고, `args`의 브랜치 이름(`ref`·`fallback`·`suggest`)은 엔진이 만든 `orch/<목표>` 브랜치뿐이다. `ActivityLine.stage`와 `Notification.title`의 키에는 `text_args`가 없다. 결과 줄이 가리키는 파일은 `ActivityLine.object`에 싣는다. `PlainMessageRef`를 쓰는 `ActionSpec.label`·`ChoiceOption.label`의 키에도 `text_args`가 없다.
 - **목록:** 엔진이 발급한 id 목록은 엔진이 ", "로 이어 str 인자 하나로 보낸다(`receipt.applied`의 `card_ids`). 동작이 쓰는 목록은 같은 이벤트나 뷰의 타입 필드(`affected_cards`)뿐이다. 모델·작업자 글의 목록은 `DisplayText` 하나로 잇는다. 그 밖에는 수를 보낸다.
@@ -4249,12 +4274,12 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 사람 전용 확인 모달(`Enter`) | `NEEDS_CONFIRM` 응답, `ConfirmChallenge`(`human_only=true`), `confirm` | `confirm_modal_human_only` |
 | 손으로 고친 제어 파일 반영 | `TodoItem(control_apply)`와 그 `control_apply`(`ControlApplyRef`), `control_apply{plan_hash}`, `NEEDS_CONFIRM`(`human_only`), `rejected`(`conflict`) | `control_apply_review`(확인 뒤 파일이 바뀌어 `conflict` → 새 내용·새 해시로 다시 확인 → 반영), `control_apply_old_engine`(이전 계약 판: 칸 없는 행, 보내지 않음) |
 | 화면 0 입력·역질문 | `Phase0Session`, `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder` |
-| 화면 1 | `Blueprint`, `Violation`, `blueprint_*`, `countdown` | `s1_web`, `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_stale_confirm`, `s1_violations` |
+| 화면 1 | `Blueprint`, `Violation`, `blueprint_*`, `countdown` | `s1_web`, `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_auto_hold`(`blueprint_hold`로 카운트다운을 멈추고 사람이 확정), `s1_stale_confirm`, `s1_violations` |
 | 화면 1 플레이북 자동 매칭(`U53`) | `PlaybookKind`, `Blueprint.playbook`·`playbook_reason`·`playbook_auto`, `blueprint_set_playbook`, 플레이북별 `VerificationSpec` 기본값 | `s1_playbook_auto`(스택 추적을 붙인 입력에서 `bugfix`를 고름) |
 | 화면 2 | `PrepareProgress`, `FailureMenu`, `prepare_progress` | `s2_progress_ok`, `s2_local_fail`, `s2_metric_docker_down` |
 | 화면 3 | `PlanPreview`, `launch_*`, `countdown` | `s3_launch_countdown`, `s3_plan_failed` |
 | 화면 3 2안 비교 arena(`U53`) | `ArenaSpec`, `PlanCard.arena`, `AttemptMode.ARENA`, `CardRow.arena_peer`, `arena_started`·`arena_decided`, `ArenaOutcome`, `arena_pick` | `s3_arena` |
-| 홈(화면 4) | `Snapshot`, `CardRow`, `ActivityLine`, `TodoBoard`, `LimitRow`(정확·하한·모름), 배지 | `home_running`, `home_single_judge`, `home_metric_isolation_weak`, `home_quota_levels`, `home_stopped`, `engine_offline` |
+| 홈(화면 4) | `Snapshot`, `CardRow`, `ActivityLine`, `TodoBoard`, `LimitRow`(정확·하한·모름), 배지 | `home_running`, `home_single_judge`, `home_metric_isolation_weak`, `home_quota_levels`, `home_stopped`, `home_card_facts`(보류 이유, 다시 시도할 시각, 움직이지 않는 이유, 실패한 시험 이름과 남은 수), `engine_offline` |
 | M1 미리 보기, 복사 | `PreviewInfo`(`proof`·`arena` 포함), `m1_preview_ready`, `CommandSpec` | `m1_preview_web` |
 | 피드백 영수증 | `feedback_submit`, `receipt` | `feedback_applied`, `feedback_archived` |
 | 패키지 요청 | `TodoItem(package_request)`, `PackageRequest`(`change` 포함), `package_decide` | `package_request_review`(추가와 올림. 올림 제목은 `todo.package_request.upgrade.title`), `package_auto_logged` |

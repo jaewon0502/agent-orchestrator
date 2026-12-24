@@ -370,4 +370,8 @@ pub struct StatusJson {
     pub limits: Vec<LimitRow>,
     pub goals: Vec<GoalStatus>,
     pub todo: Vec<TodoBrief>,
+    /// The cards with a `CardRow.stall`, in the order of the snapshot. Left out when there is
+    /// none, and when no engine answers: the reason is of the moment, not of the database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<Vec<StalledCard>>,
 }

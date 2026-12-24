@@ -747,6 +747,7 @@ pub fn load_diagnosis(
             outcome,
             check_stage,
             failed_tests: Vec::new(),
+            failed_tests_left_out: None,
             verdict: verdict_info.as_ref().and_then(|v| v.verdict),
             verdict_model: verdict_info.as_ref().and_then(|v| v.verdict_model.clone()),
             diversity: verdict_info.as_ref().and_then(|v| v.diversity),

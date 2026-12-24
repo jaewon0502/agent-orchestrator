@@ -311,6 +311,7 @@ impl crate::ActionParams {
             | P::BlueprintReplace { .. }
             | P::BlueprintSet { .. }
             | P::BlueprintSetPlaybook { .. }
+            | P::BlueprintHold { .. }
             | P::PrepareRetry { .. }
             | P::PrepareFixAuto { .. }
             | P::PrepareBackToBlueprint { .. }
@@ -383,7 +384,8 @@ impl crate::SettingKey {
             | K::CreditsApiDailyCapUsd
             | K::CreditsApiUseWhen
             | K::SkillsAutoScan
-            | K::ParserEnabled => SettingShape::Scalar,
+            | K::ParserEnabled
+            | K::MemoryMaxWorkers => SettingShape::Scalar,
         }
     }
 }

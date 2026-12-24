@@ -5,7 +5,7 @@ use crate::{ClientError, local, socket};
 use orch_contract::{
     ApprovalMode, CONTRACT_VERSION, CardState, Counters, EngineHealth, EngineState, GoalPhase,
     GoalStatus, JudgeDiversity, LeaseState, Locale, Modes, PlaybookKind, RunMode, Snapshot,
-    StatusJson, StopState, TargetRef, TodoBrief, TodoKind, Urgency,
+    StalledCard, StatusJson, StopState, TargetRef, TodoBrief, TodoKind, Urgency,
     ids::{self, Kind},
 };
 use orch_store::{Connection, read};
@@ -78,9 +78,18 @@ pub(super) fn live(state: Snapshot) -> StatusJson {
     // The snapshot bounds completed cards only. All held cards are present,
     // including holds outside a milestone. Totals come from the goal itself.
     let mut held = HashMap::new();
+    let mut stalled = Vec::new();
     for card in state.cards {
         if card.state == CardState::Held {
-            *held.entry(card.goal_id).or_insert(0) += 1;
+            *held.entry(card.goal_id.clone()).or_insert(0) += 1;
+        }
+        if let Some(stall) = card.stall {
+            stalled.push(StalledCard {
+                goal_id: card.goal_id,
+                card_id: card.card_id,
+                stall,
+                retry_at: card.retry_at,
+            });
         }
     }
     let goals = state
@@ -116,6 +125,7 @@ pub(super) fn live(state: Snapshot) -> StatusJson {
         limits: state.limits,
         goals,
         todo,
+        stalled: (!stalled.is_empty()).then_some(stalled),
     }
 }
 
@@ -266,5 +276,7 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
         goals,
         limits: vec![],
         todo,
+        // Why a card does not move depends on what runs now, which only a running engine knows.
+        stalled: None,
     })
 }

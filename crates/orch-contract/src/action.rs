@@ -283,10 +283,12 @@ pub enum ActionKind {
     SettingsSetList,
     #[serde(rename = "settings_pin")]
     SettingsPin,
+    #[serde(rename = "blueprint_hold")]
+    BlueprintHold,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 67] = [
+    pub const ALL: [ActionKind; 68] = [
         ActionKind::Phase0Start,
         ActionKind::Phase0Answer,
         ActionKind::Phase0QuestionsDone,
@@ -354,6 +356,7 @@ impl ActionKind {
         ActionKind::SkillSetExcluded,
         ActionKind::SettingsSetList,
         ActionKind::SettingsPin,
+        ActionKind::BlueprintHold,
     ];
 
     /// The JSON value.
@@ -426,6 +429,7 @@ impl ActionKind {
             ActionKind::SkillSetExcluded => "skill_set_excluded",
             ActionKind::SettingsSetList => "settings_set_list",
             ActionKind::SettingsPin => "settings_pin",
+            ActionKind::BlueprintHold => "blueprint_hold",
         }
     }
 }
@@ -629,6 +633,9 @@ pub enum ActionParams {
         #[serde(deserialize_with = "crate::json::nullable")]
         offering_id: Option<String>,
     },
+    /// Stops the `Auto` countdown of the blueprint of `goal_id`; the person confirms it then.
+    #[serde(rename = "blueprint_hold")]
+    BlueprintHold { goal_id: String },
 }
 
 impl ActionParams {
@@ -702,6 +709,7 @@ impl ActionParams {
             ActionParams::SkillSetExcluded { .. } => ActionKind::SkillSetExcluded,
             ActionParams::SettingsSetList { .. } => ActionKind::SettingsSetList,
             ActionParams::SettingsPin { .. } => ActionKind::SettingsPin,
+            ActionParams::BlueprintHold { .. } => ActionKind::BlueprintHold,
         }
     }
 }

@@ -1,7 +1,7 @@
 {
   "about": "Settings [o] with a Codex subscription connected beside Claude and agy: the Codex route serves the build and verify roles, so the save order offers its vendor, openai, once by its own name (value.vendor.openai) after anthropic and google, neutral like every order, and the role pins offer the Codex route in the two roles that use it; the other rows are those of settings_default (DESIGN.md §23.3, §27.10).",
   "snapshot": {
-    "contract_version": "2.0",
+    "contract_version": "current",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -1045,6 +1045,122 @@
                 "key": "value.percent",
                 "args": {
                   "value": 80
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "memory.max_workers",
+          "scope": null,
+          "value": "auto",
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "value.max_workers.auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 1,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 1
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 2,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 2
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 3,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 3
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 4,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 4
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 5,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 5
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 6,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 6
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 7,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 7
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 8,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 8
                 },
                 "text_args": {}
               },

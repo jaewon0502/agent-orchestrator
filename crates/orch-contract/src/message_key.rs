@@ -116,6 +116,8 @@ pub enum MessageKey {
     ActionBlueprintSetLabel,
     #[serde(rename = "action.blueprint_set_playbook.label")]
     ActionBlueprintSetPlaybookLabel,
+    #[serde(rename = "action.blueprint_hold.label")]
+    ActionBlueprintHoldLabel,
     #[serde(rename = "action.blueprint_cancel.label")]
     ActionBlueprintCancelLabel,
     #[serde(rename = "action.prepare_retry.label")]
@@ -306,6 +308,8 @@ pub enum MessageKey {
     SettingParserEnabled,
     #[serde(rename = "setting.parser.pins")]
     SettingParserPins,
+    #[serde(rename = "setting.memory.max_workers")]
+    SettingMemoryMaxWorkers,
     #[serde(rename = "playbook.feature")]
     PlaybookFeature,
     #[serde(rename = "playbook.prototype")]
@@ -846,6 +850,10 @@ pub enum MessageKey {
     ValueOffering,
     #[serde(rename = "value.pin_auto")]
     ValuePinAuto,
+    #[serde(rename = "value.max_workers.auto")]
+    ValueMaxWorkersAuto,
+    #[serde(rename = "value.max_workers.up_to")]
+    ValueMaxWorkersUpTo,
     #[serde(rename = "value.package.approve")]
     ValuePackageApprove,
     #[serde(rename = "value.package.reject")]
@@ -1051,7 +1059,7 @@ pub enum MessageKey {
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 516] = [
+    pub const ALL: [MessageKey; 520] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1102,6 +1110,7 @@ impl MessageKey {
         MessageKey::ActionBlueprintReplaceLabel,
         MessageKey::ActionBlueprintSetLabel,
         MessageKey::ActionBlueprintSetPlaybookLabel,
+        MessageKey::ActionBlueprintHoldLabel,
         MessageKey::ActionBlueprintCancelLabel,
         MessageKey::ActionPrepareRetryLabel,
         MessageKey::ActionPrepareFixAutoLabel,
@@ -1197,6 +1206,7 @@ impl MessageKey {
         MessageKey::SettingSkillsAutoScan,
         MessageKey::SettingParserEnabled,
         MessageKey::SettingParserPins,
+        MessageKey::SettingMemoryMaxWorkers,
         MessageKey::PlaybookFeature,
         MessageKey::PlaybookPrototype,
         MessageKey::PlaybookBugfix,
@@ -1467,6 +1477,8 @@ impl MessageKey {
         MessageKey::ValueVendorOpenai,
         MessageKey::ValueOffering,
         MessageKey::ValuePinAuto,
+        MessageKey::ValueMaxWorkersAuto,
+        MessageKey::ValueMaxWorkersUpTo,
         MessageKey::ValuePackageApprove,
         MessageKey::ValuePackageReject,
         MessageKey::ValueHillclimbMore,
@@ -1627,6 +1639,7 @@ impl MessageKey {
             MessageKey::ActionBlueprintReplaceLabel => "action.blueprint_replace.label",
             MessageKey::ActionBlueprintSetLabel => "action.blueprint_set.label",
             MessageKey::ActionBlueprintSetPlaybookLabel => "action.blueprint_set_playbook.label",
+            MessageKey::ActionBlueprintHoldLabel => "action.blueprint_hold.label",
             MessageKey::ActionBlueprintCancelLabel => "action.blueprint_cancel.label",
             MessageKey::ActionPrepareRetryLabel => "action.prepare_retry.label",
             MessageKey::ActionPrepareFixAutoLabel => "action.prepare_fix_auto.label",
@@ -1724,6 +1737,7 @@ impl MessageKey {
             MessageKey::SettingSkillsAutoScan => "setting.skills.auto_scan",
             MessageKey::SettingParserEnabled => "setting.parser.enabled",
             MessageKey::SettingParserPins => "setting.parser.pins",
+            MessageKey::SettingMemoryMaxWorkers => "setting.memory.max_workers",
             MessageKey::PlaybookFeature => "playbook.feature",
             MessageKey::PlaybookPrototype => "playbook.prototype",
             MessageKey::PlaybookBugfix => "playbook.bugfix",
@@ -2030,6 +2044,8 @@ impl MessageKey {
             MessageKey::ValueVendorOpenai => "value.vendor.openai",
             MessageKey::ValueOffering => "value.offering",
             MessageKey::ValuePinAuto => "value.pin_auto",
+            MessageKey::ValueMaxWorkersAuto => "value.max_workers.auto",
+            MessageKey::ValueMaxWorkersUpTo => "value.max_workers.up_to",
             MessageKey::ValuePackageApprove => "value.package.approve",
             MessageKey::ValuePackageReject => "value.package.reject",
             MessageKey::ValueHillclimbMore => "value.hillclimb.more",
@@ -2209,6 +2225,7 @@ impl MessageKey {
             MessageKey::ActionBlueprintReplaceLabel => &[],
             MessageKey::ActionBlueprintSetLabel => &[],
             MessageKey::ActionBlueprintSetPlaybookLabel => &[],
+            MessageKey::ActionBlueprintHoldLabel => &[],
             MessageKey::ActionBlueprintCancelLabel => &[],
             MessageKey::ActionPrepareRetryLabel => &[],
             MessageKey::ActionPrepareFixAutoLabel => &[],
@@ -2304,6 +2321,7 @@ impl MessageKey {
             MessageKey::SettingSkillsAutoScan => &[],
             MessageKey::SettingParserEnabled => &[],
             MessageKey::SettingParserPins => &[],
+            MessageKey::SettingMemoryMaxWorkers => &[],
             MessageKey::PlaybookFeature => &[],
             MessageKey::PlaybookPrototype => &[],
             MessageKey::PlaybookBugfix => &[],
@@ -2605,6 +2623,8 @@ impl MessageKey {
             MessageKey::ValueVendorOpenai => &[],
             MessageKey::ValueOffering => &["offering_id"],
             MessageKey::ValuePinAuto => &[],
+            MessageKey::ValueMaxWorkersAuto => &[],
+            MessageKey::ValueMaxWorkersUpTo => &["value"],
             MessageKey::ValuePackageApprove => &[],
             MessageKey::ValuePackageReject => &[],
             MessageKey::ValueHillclimbMore => &[],
@@ -2764,6 +2784,7 @@ impl MessageKey {
             MessageKey::ActionBlueprintReplaceLabel => &[],
             MessageKey::ActionBlueprintSetLabel => &[],
             MessageKey::ActionBlueprintSetPlaybookLabel => &[],
+            MessageKey::ActionBlueprintHoldLabel => &[],
             MessageKey::ActionBlueprintCancelLabel => &[],
             MessageKey::ActionPrepareRetryLabel => &[],
             MessageKey::ActionPrepareFixAutoLabel => &[],
@@ -2859,6 +2880,7 @@ impl MessageKey {
             MessageKey::SettingSkillsAutoScan => &[],
             MessageKey::SettingParserEnabled => &[],
             MessageKey::SettingParserPins => &[],
+            MessageKey::SettingMemoryMaxWorkers => &[],
             MessageKey::PlaybookFeature => &[],
             MessageKey::PlaybookPrototype => &[],
             MessageKey::PlaybookBugfix => &[],
@@ -3129,6 +3151,8 @@ impl MessageKey {
             MessageKey::ValueVendorOpenai => &[],
             MessageKey::ValueOffering => &[],
             MessageKey::ValuePinAuto => &[],
+            MessageKey::ValueMaxWorkersAuto => &[],
+            MessageKey::ValueMaxWorkersUpTo => &[],
             MessageKey::ValuePackageApprove => &[],
             MessageKey::ValuePackageReject => &[],
             MessageKey::ValueHillclimbMore => &[],

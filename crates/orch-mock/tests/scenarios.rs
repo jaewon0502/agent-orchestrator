@@ -51,6 +51,7 @@ const ACTED: &[&str] = &[
     "s0_empty_folder",
     "s0_plain_folder",
     "s0_three_questions",
+    "s1_auto_hold",
     "s1_cli",
     "s1_ml",
     "s1_playbook_auto",
@@ -479,6 +480,194 @@ fn mismatched_contract_version_scenarios_omit_proof_key_in_snapshot_and_events()
         saw_old_control_apply,
         "expected control_apply_old_engine to exercise a control_apply row without its plan"
     );
+}
+
+#[test]
+fn card_facts_and_the_worker_limit_appear_only_at_the_current_contract_version() {
+    // §27.1 '판 고정 뒤 더한 칸' for the keys of note 20261224-card-facts.md, read from the files so
+    // that every snapshot, event and answer is seen: a scenario of an older engine has none of
+    // them, nor a settings row an older screen cannot read.
+    use serde_json::Value;
+    fn keys(v: &Value, out: &mut Vec<&'static str>) {
+        const ADDED: [&str; 5] = [
+            "hold_reason",
+            "retry_at",
+            "stall",
+            "failed_tests_left_out",
+            "stalled",
+        ];
+        match v {
+            Value::Object(m) => {
+                out.extend(ADDED.into_iter().filter(|k| m.contains_key(*k)));
+                if m.get("key").and_then(Value::as_str) == Some("memory.max_workers") {
+                    out.push("memory.max_workers");
+                }
+                m.values().for_each(|x| keys(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| keys(x, out)),
+            _ => {}
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut found = Vec::new();
+        keys(&v, &mut found);
+        let version = MockEngine::load(&name)
+            .unwrap()
+            .state()
+            .contract_version
+            .clone();
+        assert!(
+            found.is_empty() || version == CONTRACT_VERSION,
+            "{name} ({version}): {found:?}"
+        );
+        seen.extend(found);
+    }
+    let want = [
+        "failed_tests_left_out",
+        "hold_reason",
+        "memory.max_workers",
+        "retry_at",
+        "stall",
+    ];
+    assert!(
+        seen.iter().copied().eq(want),
+        "every key is shown by a scenario: {seen:?}"
+    );
+}
+
+/// Every card row of every scenario: the start, each event and each scripted answer's events.
+fn every_card_row() -> Vec<(String, CardRow)> {
+    use serde_json::Value;
+    fn walk(name: &str, v: &Value, out: &mut Vec<(String, CardRow)>) {
+        match v {
+            Value::Object(m) => {
+                if m.contains_key("lineage_name") && m.contains_key("playbook") {
+                    let row = serde_json::from_value(v.clone())
+                        .unwrap_or_else(|e| panic!("{name}: {e}: {v}"));
+                    out.push((name.to_owned(), row));
+                }
+                m.values().for_each(|x| walk(name, x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(name, x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        walk(&name, &v, &mut out);
+    }
+    out
+}
+
+#[test]
+fn a_card_that_does_not_move_says_why_with_the_engines_own_facts() {
+    // §27.3 `StallReason`: the class is the one of the reason, the reason names a card exactly
+    // when it is about one, and the stored facts stand beside the reason that needs them.
+    let rows = every_card_row();
+    let (mut stalled, mut reasons) = (0, 0);
+    for (name, c) in &rows {
+        let at = format!("{name} {}", c.card_id);
+        if let Some(text) = &c.hold_reason {
+            reasons += 1;
+            assert!(c.hold.is_some(), "{at}: a hold reason without a hold");
+            assert!(
+                text.origin == TextOrigin::Worker && text.tainted,
+                "{at}: the reason may quote a worker or a test"
+            );
+            assert!(
+                (1..=CardRow::HOLD_REASON_MAX_CHARS).contains(&text.text.chars().count()),
+                "{at}: {}",
+                text.text
+            );
+        }
+        let Some(stall) = &c.stall else { continue };
+        stalled += 1;
+        assert_eq!(
+            Some(&stall.class),
+            stall.reason.class().as_ref(),
+            "{at}: {stall:?}"
+        );
+        assert_eq!(
+            stall.blocked_by.is_some(),
+            stall.reason.names_a_card(),
+            "{at}: {stall:?}"
+        );
+        if let Some(other) = &stall.blocked_by {
+            assert!(
+                other != &c.card_id && rows.iter().any(|(n, o)| n == name && &o.card_id == other),
+                "{at}: waits for {other}, no card of the scenario"
+            );
+        }
+        if stall.reason == StallCode::RetryAt {
+            assert!(c.retry_at.is_some(), "{at}: tried again at no time");
+        }
+        assert!(
+            !matches!(
+                c.state,
+                CardState::Merged | CardState::Cancelled | CardState::Running
+            ),
+            "{at}: a {:?} card has no reason to wait",
+            c.state
+        );
+    }
+    assert!(stalled >= 4 && reasons >= 1, "{stalled} {reasons}");
+}
+
+#[test]
+fn home_card_facts_shows_the_facts_and_drops_the_reason_when_the_card_moves() {
+    let mut mock = MockEngine::load("home_card_facts").unwrap();
+    let why = |m: &MockEngine| -> Vec<(String, Option<String>)> {
+        m.state()
+            .cards
+            .iter()
+            .filter(|c| c.stall.is_some())
+            .map(|c| {
+                let s = c.stall.clone().unwrap();
+                let line = format!("{}:{}", s.class.as_str(), s.reason.as_str());
+                (format!("{} {line}", c.card_id), s.blocked_by)
+            })
+            .collect()
+    };
+    let line = |s: &str, by: Option<&str>| (s.to_owned(), by.map(str::to_owned));
+    assert_eq!(
+        why(&mock),
+        [
+            line("C00014 implementation:held_strikes", None),
+            line("C00015 order:dependency", Some("C00014")),
+            line("C00016 environment:retry_at", None),
+            line("C00017 person:worker_limit", None),
+        ]
+    );
+    let retry = |m: &MockEngine| m.state().cards.iter().find_map(|c| c.retry_at);
+    assert_eq!(retry(&mock).map(|t| t - mock.now()), Some(90.0));
+    let d: FailureDiagnosis = serde_json::from_value(
+        mock.query("diagnosis", &serde_json::json!({"card_id": "C00014"}))
+            .unwrap(),
+    )
+    .unwrap();
+    let last = d.attempts.last().unwrap();
+    assert_eq!(
+        (last.failed_tests.len(), last.failed_tests_left_out),
+        (AttemptBrief::FAILED_TESTS_MAX, Some(3))
+    );
+    mock.play_to_end().unwrap();
+    let started = mock
+        .state()
+        .cards
+        .iter()
+        .find(|c| c.card_id == "C00017")
+        .unwrap();
+    assert_eq!(
+        (started.state, &started.stall),
+        (CardState::Running, &None),
+        "the place it waited for is free"
+    );
+    assert_eq!(why(&mock).len(), 3);
 }
 
 #[test]
@@ -1324,6 +1513,42 @@ fn s1_auto_countdown_confirms_by_itself_after_twenty_seconds() {
     assert_eq!(st.phase0[0].countdown_deadline, None);
     assert_eq!(blueprint_of(&mock).confirmed.unwrap().by, "countdown");
     assert!(mock.requests().is_empty(), "nobody pressed a key");
+}
+
+#[test]
+fn s1_auto_hold_stops_the_countdown_and_leaves_the_confirm_to_the_person() {
+    // §27.5 `blueprint_hold`: the stop shows as a countdown without a deadline (§27.6), and time
+    // alone confirms nothing after it.
+    let mut mock = MockEngine::load("s1_auto_hold").unwrap();
+    mock.advance(6.0).unwrap();
+    let left = |m: &MockEngine| m.state().phase0[0].countdown_deadline.map(|d| d - m.now());
+    assert_eq!(left(&mock), Some(20.0));
+    mock.advance(5.0).unwrap();
+    // The answer is for the goal the request names.
+    let hold = |goal: &str| ActionParams::BlueprintHold {
+        goal_id: goal.into(),
+    };
+    assert_ne!(
+        act_ok(&mut mock, "other", ActionKind::BlueprintHold, hold("G2")),
+        ActionStatus::Accepted
+    );
+    assert_eq!(left(&mock), Some(15.0), "still counting");
+    assert_eq!(
+        act_ok(&mut mock, "hold", ActionKind::BlueprintHold, hold("G1")),
+        ActionStatus::Accepted
+    );
+    assert_eq!(left(&mock), None);
+    mock.advance(60.0).unwrap();
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Blueprint);
+    let bp = blueprint_of(&mock);
+    assert!(bp.confirmed.is_none(), "nobody confirmed it");
+    assert_eq!(
+        mock.act(&confirm_request("c", &bp)).unwrap().status,
+        ActionStatus::Accepted
+    );
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
+    assert_eq!(blueprint_of(&mock).confirmed.unwrap().by, "human");
+    all_used(&mock);
 }
 
 #[test]
@@ -4707,6 +4932,7 @@ mod onboarding_settings_recovery {
                 "quality.premise_review_after",
                 "quality.arena",
                 "quality.verify_share_target",
+                "memory.max_workers",
             ]
         );
         let mut have: Vec<SettingKey> = v.rows.iter().map(|r| r.key).collect();
@@ -4765,6 +4991,31 @@ mod onboarding_settings_recovery {
             .map(value),
             [false, false, true, true, true].map(Scalar::Bool)
         );
+        // §27.10 `memory.max_workers`: `auto` first and in force, then numbers from 1 up, each
+        // labelled with itself. None weakens a protection, whatever the number.
+        let limit = v
+            .rows
+            .iter()
+            .find(|r| r.key == K::MemoryMaxWorkers)
+            .unwrap();
+        assert_eq!(limit.value, s("auto"));
+        let offered: Vec<Scalar> = limit.options.iter().map(|o| o.value.clone()).collect();
+        let mut want = vec![s("auto")];
+        want.extend((1..=8).map(Scalar::Int));
+        assert_eq!(offered, want);
+        for o in &limit.options {
+            let label = serde_json::to_value(&o.label).unwrap();
+            let expected = match &o.value {
+                Scalar::Int(n) => {
+                    serde_json::json!({"key": "value.max_workers.up_to", "args": {"value": n},
+                        "text_args": {}})
+                }
+                _ => serde_json::json!({"key": "value.max_workers.auto", "args": {},
+                    "text_args": {}}),
+            };
+            assert_eq!(label, expected);
+            assert_eq!(o.security, "neutral", "{:?}", o.value);
+        }
         for r in &v.rows {
             assert!(r.disabled_reason.is_none(), "{:?}", r.key);
             match r.key.shape() {
@@ -9140,15 +9391,33 @@ mod message_refs {
     fn failed_tests_are_worker_text_in_every_scenario() {
         // §27.10 `AttemptBrief.failed_tests`: a test node id names a file and a test of the
         // worker's code, like the diagnosis lines' `failed_test` text arg.
+        // The list is bounded in number and length, and a count of the rest stands only beside
+        // a full list.
         let mut problems = Vec::new();
         let mut seen = 0;
         let files = files();
         for (file, path, v) in every_value(&files) {
+            if let Some(names) = v.get("failed_tests").and_then(Value::as_array) {
+                let full = names.len() == AttemptBrief::FAILED_TESTS_MAX;
+                let left_out = v.get("failed_tests_left_out").map(|n| n.as_i64());
+                if names.len() > AttemptBrief::FAILED_TESTS_MAX
+                    || left_out.is_some_and(|n| !full || n.is_none_or(|n| n < 1))
+                {
+                    problems.push(format!(
+                        "{}: {} names and {left_out:?} left out",
+                        at(file, &path),
+                        names.len()
+                    ));
+                }
+            }
             if !tail_fits(&path, &["failed_tests", "#"]) {
                 continue;
             }
             seen += 1;
             match serde_json::from_value::<DisplayText>(v.clone()) {
+                Ok(t) if t.text.chars().count() > AttemptBrief::FAILED_TEST_MAX_CHARS => {
+                    problems.push(format!("{}: a name too long", at(file, &path)));
+                }
                 Ok(t) if t.origin == TextOrigin::Worker && t.tainted => {}
                 Ok(t) => problems.push(format!(
                     "{}: {:?} tainted={}, want worker text",

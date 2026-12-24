@@ -171,6 +171,26 @@ pub fn card_row() -> CardRow {
         place: Some("s".to_owned()),
         elapsed_s: Some(1),
         hold: Some(hold_brief()),
+        hold_reason: Some(DisplayText::new("t", TextOrigin::Worker)),
+        retry_at: Some(1.5),
+        stall: Some(stall_reason()),
+    }
+}
+
+pub fn stall_reason() -> StallReason {
+    StallReason {
+        class: StallClass::Order,
+        reason: StallCode::Dependency,
+        blocked_by: Some("s".to_owned()),
+    }
+}
+
+pub fn stalled_card() -> StalledCard {
+    StalledCard {
+        goal_id: "s".to_owned(),
+        card_id: "s".to_owned(),
+        stall: stall_reason(),
+        retry_at: Some(1.5),
     }
 }
 
@@ -427,6 +447,7 @@ pub fn status_json() -> StatusJson {
         limits: vec![limit_row()],
         goals: vec![goal_status()],
         todo: vec![todo_brief()],
+        stalled: Some(vec![stalled_card()]),
     }
 }
 
@@ -1547,6 +1568,7 @@ pub fn attempt_brief() -> AttemptBrief {
         outcome: Outcome::Succeeded,
         check_stage: Some("s".to_owned()),
         failed_tests: vec![DisplayText::new("t", TextOrigin::Worker)],
+        failed_tests_left_out: Some(1),
         verdict: Some(VerdictValue::Pass),
         verdict_model: Some(model_info()),
         diversity: Some(JudgeDiversity::ALL[0]),
@@ -2079,6 +2101,9 @@ pub fn action_params_all() -> Vec<ActionParams> {
             role: "s".to_owned(),
             offering_id: Some("s".to_owned()),
         },
+        ActionParams::BlueprintHold {
+            goal_id: "s".to_owned(),
+        },
     ]
 }
 
@@ -2222,6 +2247,16 @@ pub fn check_every_number_field() {
     super::checks::refuses_to_encode("HoldBrief.since", &{
         let mut v = hold_brief();
         v.since = f64::NAN;
+        v
+    });
+    super::checks::refuses_to_encode("CardRow.retry_at", &{
+        let mut v = card_row();
+        v.retry_at = Some(f64::INFINITY);
+        v
+    });
+    super::checks::refuses_to_encode("StalledCard.retry_at", &{
+        let mut v = stalled_card();
+        v.retry_at = Some(f64::INFINITY);
         v
     });
     super::checks::refuses_to_encode("PlaceRow.free_gib", &{
@@ -2442,7 +2477,12 @@ pub fn check_every_type() {
     super::checks::check_enum::<ActivityVerb>(&ActivityVerb::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<ActivityLine>(&activity_line(), &[]);
     super::checks::check_struct::<HoldBrief>(&hold_brief(), &[]);
-    super::checks::check_struct::<CardRow>(&card_row(), &["arena_peer", "one_way"]);
+    super::checks::check_struct::<CardRow>(
+        &card_row(),
+        &["arena_peer", "one_way", "hold_reason", "retry_at", "stall"],
+    );
+    super::checks::check_struct::<StallReason>(&stall_reason(), &[]);
+    super::checks::check_struct::<StalledCard>(&stalled_card(), &[]);
     super::checks::check_struct::<PlaceRow>(&place_row(), &[]);
     super::checks::check_enum::<ModelConfidence>(&ModelConfidence::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<ModelInfo>(&model_info(), &[]);
@@ -2479,7 +2519,7 @@ pub fn check_every_type() {
     super::checks::check_struct::<TodoBoard>(&todo_board(), &[]);
     super::checks::check_struct::<GoalStatus>(&goal_status(), &[]);
     super::checks::check_struct::<TodoBrief>(&todo_brief(), &[]);
-    super::checks::check_struct::<StatusJson>(&status_json(), &[]);
+    super::checks::check_struct::<StatusJson>(&status_json(), &["stalled"]);
     super::checks::check_struct::<ActionRequest>(&action_request(), &[]);
     super::checks::check_struct::<BlueprintRef>(&blueprint_ref(), &[]);
     super::checks::check_struct::<Expect>(
@@ -2640,7 +2680,7 @@ pub fn check_every_type() {
         &[],
     );
     super::checks::check_struct::<Briefing>(&briefing(), &[]);
-    super::checks::check_struct::<AttemptBrief>(&attempt_brief(), &[]);
+    super::checks::check_struct::<AttemptBrief>(&attempt_brief(), &["failed_tests_left_out"]);
     super::checks::check_struct::<DiffFile>(&diff_file(), &[]);
     super::checks::check_struct::<DiffView>(&diff_view(), &[]);
     super::checks::check_struct::<RouteOption>(&route_option(), &[]);
@@ -2755,6 +2795,7 @@ pub fn check_every_type() {
             &["target"],
             &["target"],
             &["target"],
+            &[],
             &[],
             &[],
             &[],
