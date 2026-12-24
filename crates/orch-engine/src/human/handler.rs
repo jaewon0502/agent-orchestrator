@@ -2623,14 +2623,6 @@ impl Board {
                 workspace_path: ws_str.to_owned(),
             }));
         }
-        // What the person wrote in a folder of an older attempt stays beside the new one.
-        if folder.is_some() {
-            let aside = (1u32..)
-                .map(|n| human_root.join(format!("{card_id}.{n}")))
-                .find(|path| fs::symlink_metadata(path).is_err())
-                .ok_or(())?;
-            fs::rename(&ws_dir, aside).map_err(drop)?;
-        }
         // An editor may run a file such as `.vscode/tasks.json` as soon as the folder opens.
         let cleaned = match submitted {
             Some(tree) => {
@@ -2648,17 +2640,30 @@ impl Board {
             None => start_tree.clone(),
         };
         source.source_tree = source.source_tree.or(Some(&cleaned));
+        // Made beside the person's folder, which stays where it is unless this one is whole. A
+        // manager that ended in between leaves half a folder, which is nobody's work.
+        let new = human_root.join(format!("{card_id}.new"));
+        let _ = fs::remove_dir_all(&new);
         let made = canonical
-            .materialize(&cleaned, &ws_dir, &format!("human-{card_id}"), None)
+            .materialize(&cleaned, &new, &format!("human-{card_id}"), None)
             .map_err(drop)
             .and_then(|_| {
-                fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).map_err(drop)
+                fs::set_permissions(&new, fs::Permissions::from_mode(0o700)).map_err(drop)
             });
         if made.is_err() {
-            // Half a folder is nobody's work.
-            let _ = fs::remove_dir_all(&ws_dir);
+            let _ = fs::remove_dir_all(&new);
             return Err(());
         }
+        // What the person wrote in a folder of an older attempt stays beside the new one.
+        if folder.is_some() {
+            let aside = (1u32..)
+                .map(|n| format!("{card_id}.{n}"))
+                .find(|name| fs::symlink_metadata(human_root.join(name)).is_err())
+                .ok_or(())?;
+            fs::rename(&ws_dir, human_root.join(&aside)).map_err(drop)?;
+            accepted::log_folder_kept(conn, &card, &aside, now);
+        }
+        fs::rename(&new, &ws_dir).map_err(drop)?;
         Ok(record_workspace_opened_with_tree(
             conn, card_id, ws_str, &source, now,
         ))

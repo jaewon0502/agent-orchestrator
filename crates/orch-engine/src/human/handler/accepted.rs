@@ -20,6 +20,7 @@ use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionStatus, Banner, CardState, MessageKey,
     MessageRef, Scalar, Snapshot, UxEventBody,
 };
+use orch_store::read::CardRow;
 use orch_store::{Connection, StoreError, Transaction};
 use serde_json::{Map, Value, json};
 
@@ -662,6 +663,28 @@ fn keep_held(
         json!({"state": card.state, "reason": why.reason("manual fix")}),
         now,
     )
+}
+
+/// Log that the folder a person was given for `card` before is `human/<kept>` now. It may hold
+/// work of theirs, and no answer names it.
+pub(super) fn log_folder_kept(conn: &mut Connection, card: &CardRow, kept: &str, now: f64) {
+    let _ = orch_store::write(conn, |tx| {
+        warn(
+            tx,
+            "card_state",
+            &[
+                ("card", &card.id),
+                ("goal", &card.goal_id),
+                ("repo", &card.repo_id),
+                ("lineage", &card.lineage_id),
+            ],
+            json!({
+                "state": card.state,
+                "reason": format!("the earlier folder is kept as human/{kept}"),
+            }),
+            now,
+        )
+    });
 }
 
 fn warn(
