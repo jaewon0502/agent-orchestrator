@@ -1,7 +1,7 @@
 //! The canonical repository's integrity check (DESIGN §7.1, §24.2): a repository that is no
 //! longer what was last accepted stops the merge queue and every new attempt until a person
-//! resumes. It ends nothing and keeps the manager from no start: the stop is a pause with a
-//! reason of its own ([`crate::control::REPOSITORY_CHANGED_PAUSE_REASON`]).
+//! resumes. It ends nothing and keeps the manager from no start: the stop has a
+//! scope of its own (§27.3 `repo`, [`crate::control::REPOSITORY_STOP_KV_KEY`]).
 
 use orch_store::{Connection, read, write};
 use serde_json::{Value, json};
@@ -72,7 +72,7 @@ fn one_line(text: &str) -> String {
 /// Stop the merge queue and new attempts for what `look` found, until a person resumes.
 pub(super) fn stop(conn: &mut Connection, repo: &str, look: &Look, now: f64) -> Result<()> {
     write(conn, |tx| {
-        control::pause_for_repository(tx, repo, &look.changes, look.seen.as_ref(), now)
+        control::stop_for_repository(tx, repo, &look.changes, look.seen.as_ref(), now)
             .map(drop)
             .map_err(|e| match e {
                 ControlError::Store(e) => e,
@@ -196,7 +196,7 @@ mod tests {
         let before = read::kv_get(&conn, &control::integrity_key("R1"))?;
         let resume = |conn: &mut Connection, now| {
             write(conn, |tx| {
-                control::resume(tx, "all", None, now).expect("resume");
+                control::resume(tx, "repo", Some("R1"), now).expect("resume");
                 Ok(())
             })
         };

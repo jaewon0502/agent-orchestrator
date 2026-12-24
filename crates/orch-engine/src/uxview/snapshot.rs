@@ -107,7 +107,8 @@ fn with_stalls(
 ) -> Result<Snapshot, SnapshotError> {
     let stops = read::active_stops(conn)?;
     let pause_info = pause_info(conn, facts)?;
-    let engine_health = engine(facts, &stops, pause_info);
+    let repository = repository(conn)?;
+    let engine_health = engine(facts, &stops, repository.as_ref(), pause_info);
     // Project RecoveryBanner and `goal.interrupted` when a foreground lease-loss pause has been
     // durably recorded in `kv` and is not overridden by a full stop or human pause.
     let lease_lost_recovery = pause_info.is_some_and(|p| p.lease_lost)
@@ -348,7 +349,7 @@ fn with_stalls(
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
-        repository_changes: repository_changes(conn)?,
+        repository: repository.as_ref(),
         holds,
         notices: &notices,
         cards: &shown_ids,
@@ -506,8 +507,6 @@ fn recent_merged<'a>(cards: &[&Head<'a>]) -> BTreeSet<&'a str> {
 struct PauseInfo {
     since: f64,
     lease_lost: bool,
-    /// Nobody paused: the canonical repository changed.
-    repository: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -519,7 +518,7 @@ struct CardV4Fields {
 
 /// Whether the queue is paused, since when, and whether it was caused by foreground lease loss.
 fn pause_info(conn: &Connection, facts: &EngineFacts) -> Result<Option<PauseInfo>, StoreError> {
-    if !crate::control::paused(conn)? {
+    if crate::control::pause_reason(conn)?.is_none() {
         return Ok(None);
     }
     let val = read::kv_get(conn, PAUSE_KV_KEY)?;
@@ -534,17 +533,20 @@ fn pause_info(conn: &Connection, facts: &EngineFacts) -> Result<Option<PauseInfo
     Ok(Some(PauseInfo {
         since: since.or(facts.started_at).unwrap_or(0.0),
         lease_lost: reason == Some("lease_lost"),
-        repository: reason == Some(crate::control::REPOSITORY_CHANGED_PAUSE_REASON),
     }))
 }
 
-/// How the canonical repository changed, when that is what paused the queue.
-fn repository_changes(conn: &Connection) -> Result<Option<Vec<String>>, StoreError> {
+/// The stop for a changed canonical repository, if it stands.
+fn repository(conn: &Connection) -> Result<Option<todo::Repository>, StoreError> {
     Ok(crate::control::repository_stop(conn)?.map(|stop| {
         let changes = stop["changes"].as_array().into_iter().flatten();
-        changes
-            .filter_map(|c| c.as_str().map(str::to_owned))
-            .collect()
+        todo::Repository {
+            id: stop["repo"].as_str().unwrap_or_default().to_owned(),
+            since: stop["since"].as_f64().unwrap_or(0.0),
+            changes: changes
+                .filter_map(|c| c.as_str().map(str::to_owned))
+                .collect(),
+        }
     }))
 }
 
@@ -552,15 +554,16 @@ fn repository_changes(conn: &Connection) -> Result<Option<Vec<String>>, StoreErr
 /// foreground lease loss (either in `kv` or `facts.lease == LeaseState::Lost`, which pauses
 /// nothing in unattended mode) reads as
 /// `"lease_lost"` (Mock rules D2, `recovery_lease_lost.json`). A stop for a changed repository
-/// gives no reason: the contract has no word for it, and no person paused.
-fn engine(facts: &EngineFacts, stops: &[StopRow], pause: Option<PauseInfo>) -> EngineHealth {
-    let repository = pause.is_some_and(|p| p.repository);
-    let human = pause.is_some_and(|p| !p.lease_lost && !p.repository)
-        || stops.iter().any(|s| s.scope == "all");
+/// is no pause: it is one of the `stops`, with the scope `repo`.
+fn engine(
+    facts: &EngineFacts,
+    stops: &[StopRow],
+    repository: Option<&todo::Repository>,
+    pause: Option<PauseInfo>,
+) -> EngineHealth {
+    let human = pause.is_some_and(|p| !p.lease_lost) || stops.iter().any(|s| s.scope == "all");
     let reason = if human {
         Some("human")
-    } else if repository {
-        None
     } else if pause.is_some_and(|p| p.lease_lost)
         || (facts.lease == LeaseState::Lost && facts.modes.run_mode == RunMode::Foreground)
     {
@@ -569,7 +572,7 @@ fn engine(facts: &EngineFacts, stops: &[StopRow], pause: Option<PauseInfo>) -> E
         None
     };
     let state = match facts.state {
-        EngineState::Running if repository || reason.is_some() => EngineState::Paused,
+        EngineState::Running if reason.is_some() => EngineState::Paused,
         state => state,
     };
     EngineHealth {
@@ -585,6 +588,11 @@ fn engine(facts: &EngineFacts, stops: &[StopRow], pause: Option<PauseInfo>) -> E
                 targets: s.target.iter().cloned().collect(),
                 since: s.created_at,
             })
+            .chain(repository.map(|r| StopState {
+                scope: "repo".to_owned(),
+                targets: vec![r.id.clone()],
+                since: r.since,
+            }))
             .collect(),
         paused_reason: (state == EngineState::Paused)
             .then_some(reason)
@@ -1185,31 +1193,49 @@ mod tests {
     /// §7.1: nobody paused, and the row says why the queue stands, also once the repository
     /// is as it was again.
     #[test]
-    fn a_stop_for_a_changed_repository_is_no_persons_pause_and_always_has_its_reason() {
+    fn a_stop_for_a_changed_repository_is_a_stop_of_its_own_that_says_what_changed() {
         let db = tempfile::tempdir().unwrap();
         let mut conn = orch_store::open(db.path().join("orch.db")).unwrap();
         orch_store::migrate(&mut conn).unwrap();
         let mut facts = EngineFacts::new("run-1", 1.0);
-        facts.lease = LeaseState::Lost;
-        for (changes, detail) in [
+        facts.lease = LeaseState::Held;
+        use orch_contract::MessageKey as K;
+        for (changes, keys, detail) in [
             (
-                vec!["hooks: added pre-commit".to_owned()],
-                "hooks: added pre-commit",
+                vec![
+                    "hooks: added pre-commit".to_owned(),
+                    "hooks: added pre-push".to_owned(),
+                    "main: moved".to_owned(),
+                ],
+                vec![K::RepoChangeHooks, K::RepoChangeMain],
+                Some("hooks: added pre-commit; hooks: added pre-push; main: moved"),
             ),
-            (vec![], "no difference left"),
+            (
+                vec!["unreadable: no HEAD".to_owned()],
+                vec![],
+                Some("unreadable: no HEAD"),
+            ),
+            (vec![], vec![], None),
         ] {
             orch_store::write(&mut conn, |tx| {
-                crate::control::pause_for_repository(tx, "R1", &changes, None, 2.0)
+                crate::control::stop_for_repository(tx, "R1", &changes, None, 2.0)
                     .map_err(|_| StoreError::Invalid("pause"))
             })
             .unwrap();
             let snap = snapshot(&conn, &facts, 3.0, &mut TodoVersions::new()).unwrap();
-            assert_eq!(snap.engine.state, EngineState::Paused);
+            assert_eq!(snap.engine.state, EngineState::Running);
             assert_eq!(snap.engine.paused_reason, None);
-            assert_eq!(snap.recovery, None);
+            let stop = &snap.engine.stops[0];
+            assert_eq!(
+                (stop.scope.as_str(), &stop.targets[..]),
+                ("repo", &["R1".to_owned()][..])
+            );
             let row = &snap.todo.decide_now[0];
-            assert_eq!(row.item_id, "resume_pause:all");
-            assert_eq!(row.detail.as_ref().map(|d| d.text()), Some(detail));
+            assert_eq!(row.item_id, "resume_scope:R1");
+            assert!(row.actions[0].human_only);
+            let told = row.repo_changes.as_ref().expect("what changed");
+            assert_eq!(told.iter().map(|m| m.key).collect::<Vec<_>>(), keys);
+            assert_eq!(row.detail.as_ref().map(|d| d.text()), detail);
         }
     }
 

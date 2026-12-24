@@ -265,11 +265,16 @@ pub fn stalls(conn: &Connection, now: f64) -> Result<HashMap<String, Stalled>, S
     let world = World {
         conn,
         now,
-        paused: crate::control::pause_reason(conn)?.map(|reason| match reason.as_str() {
-            crate::control::LEASE_LOST_PAUSE_REASON => Stall::LeaseLost,
-            crate::control::REPOSITORY_CHANGED_PAUSE_REASON => Stall::Dispatch(reason),
-            _ => Stall::Paused,
-        }),
+        paused: if crate::control::repository_changed(conn)? {
+            Some(Stall::Dispatch(
+                crate::control::REPOSITORY_CHANGED_REASON.to_owned(),
+            ))
+        } else {
+            crate::control::pause_reason(conn)?.map(|reason| match reason.as_str() {
+                crate::control::LEASE_LOST_PAUSE_REASON => Stall::LeaseLost,
+                _ => Stall::Paused,
+            })
+        },
         stops: read::active_stops(conn)?,
         unavailable: applied::unavailable(conn, now)?,
     };

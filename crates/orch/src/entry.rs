@@ -1027,17 +1027,28 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
     if matches!(answering(root), Ok(false)) {
         return Err(refuse(Msg::SayNoManager, &[]));
     }
-    let (asked, row) = if matches!(params, ActionParams::Resume { target: None, .. }) {
-        let standing = orch_client::standing(root)
-            .map_err(|e| refuse(Msg::ActFailed, &[("why", &say(L, why(&e), &[]))]))?;
-        let row = standing.ok_or_else(|| refuse(Msg::ActNothingStopped, &[]))?;
-        (light::resume_question(&row), Some(row))
-    } else {
-        (light::question(&params), row)
-    };
-    agreed(&asked)?;
     // The row says which state the person was shown.
-    Ok(light::act(params, row.as_ref(), |_| Ok(())))
+    let run = |params, row: Option<&_>| light::act(params, row, |_| Ok(()));
+    if !matches!(params, ActionParams::Resume { target: None, .. }) {
+        agreed(&light::question(&params))?;
+        return Ok(run(params, row.as_ref()));
+    }
+    let standing = orch_client::standing(root)
+        .map_err(|e| refuse(Msg::ActFailed, &[("why", &say(L, why(&e), &[]))]))?;
+    let mut said = None;
+    for (params, row) in standing {
+        let before = said.map_or_else(String::new, |reply: Reply| reply.out);
+        let reply = match agreed(&light::resume_question(&params, &row)) {
+            Ok(()) => run(params, Some(&row)),
+            Err(reply) => reply,
+        };
+        let reply = reply.after(before);
+        if reply.code != 0 {
+            return Ok(reply);
+        }
+        said = Some(reply);
+    }
+    said.ok_or_else(|| refuse(Msg::ActNothingStopped, &[]))
 }
 
 /// A report line in the words of the screens.

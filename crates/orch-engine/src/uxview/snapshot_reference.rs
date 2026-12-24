@@ -165,7 +165,7 @@ fn reference_snapshot(
 ) -> Result<Snapshot, SnapshotError> {
     let stops = read::active_stops(conn)?;
     let pause_info = pause_info(conn, facts)?;
-    let engine_health = engine(facts, &stops, pause_info);
+    let engine_health = engine(facts, &stops, None, pause_info);
     // Project RecoveryBanner and `goal.interrupted` when a foreground lease-loss pause has been
     // durably recorded in `kv` and is not overridden by a full stop or human pause.
     let lease_lost_recovery = pause_info.is_some_and(|p| p.lease_lost)
@@ -347,7 +347,7 @@ fn reference_snapshot(
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
-        repository_changes: None,
+        repository: None,
         holds,
         notices: &notices,
         cards: &shown_ids,

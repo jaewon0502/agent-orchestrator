@@ -229,6 +229,15 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
             since: stop.created_at,
         });
     }
+    if let Some((repo, since)) = local::repository_stop(conn)? {
+        let target = checked(TargetRef::new(Kind::Repo, &repo))?;
+        todo.push(decision(TodoKind::ResumeScope, &repo, Some(target)));
+        stops.push(StopState {
+            scope: "repo".into(),
+            targets: vec![repo],
+            since,
+        });
+    }
     let paused = local::paused(conn)?;
     let day_start: f64 = checked(conn.query_row(
         "SELECT CAST(strftime('%s',?,'unixepoch','localtime','start of day','utc') AS REAL)",

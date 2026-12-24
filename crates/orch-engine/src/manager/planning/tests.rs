@@ -546,7 +546,7 @@ fn preparing_on_a_main_that_somebody_else_moved_waits_for_the_person() -> Test {
     assert_eq!(canonical.rev_parse("refs/heads/main")?, theirs);
 
     orch_store::write(&mut other, |tx| {
-        crate::control::resume(tx, "all", None, 31.0)
+        crate::control::resume(tx, "repo", Some("R1"), 31.0)
             .map_err(|_| orch_store::StoreError::Invalid("resume"))
     })?;
     settle(&mut resident);
@@ -1843,7 +1843,7 @@ fn a_changed_repository_ends_the_preparation_which_starts_again_once_accepted() 
     });
     orch_store::write(&mut other, |tx| {
         let changes = ["hooks: added post-checkout".to_owned()];
-        crate::control::pause_for_repository(tx, "R1", &changes, None, 11.0)
+        crate::control::stop_for_repository(tx, "R1", &changes, None, 11.0)
             .map_err(|_| orch_store::StoreError::Invalid("pause"))
     })?;
     let started = Instant::now();
@@ -1856,7 +1856,7 @@ fn a_changed_repository_ends_the_preparation_which_starts_again_once_accepted() 
 
     room.python_exits(0)?;
     orch_store::write(&mut other, |tx| {
-        crate::control::resume(tx, "all", None, 12.0)
+        crate::control::resume(tx, "repo", Some("R1"), 12.0)
             .map_err(|_| orch_store::StoreError::Invalid("resume"))
     })?;
     settle(&mut resident);
@@ -2059,7 +2059,7 @@ fn nothing_lands_from_a_repository_that_nobody_accepted() -> Test {
     assert!(!landed());
 
     orch_store::write(&mut room.db, |tx| {
-        crate::control::resume(tx, "all", None, 11.0)
+        crate::control::resume(tx, "repo", Some("R1"), 11.0)
             .map_err(|_| orch_store::StoreError::Invalid("resume"))
     })?;
     let asked = room.send_to(&board, "l-4", None, land);
@@ -2096,7 +2096,7 @@ fn auto_lands_nothing_from_a_repository_that_changed() -> Test {
     assert!(!landed());
 
     orch_store::write(&mut other, |tx| {
-        crate::control::resume(tx, "all", None, 11.0)
+        crate::control::resume(tx, "repo", Some("R1"), 11.0)
             .map_err(|_| orch_store::StoreError::Invalid("resume"))
     })?;
     settle(&mut resident);

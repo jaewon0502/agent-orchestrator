@@ -1241,8 +1241,9 @@ fn a_failed_baseline_delays_all_ready_cards_and_requires_fresh_integrity() {
 
 /// The changes the queue is stopped for, when it is stopped for a changed repository.
 fn stop_of(f: &Registered) -> Option<serde_json::Value> {
-    let pause = read::kv_get(&f.conn, control::PAUSE_KV_KEY).unwrap()?;
-    (pause["reason"] == control::REPOSITORY_CHANGED_PAUSE_REASON).then(|| pause["changes"].clone())
+    control::repository_stop(&f.conn)
+        .unwrap()
+        .map(|stop| stop["changes"].clone())
 }
 
 /// Plant a hook in the canonical repository, as a worker that reached it could.
@@ -1256,7 +1257,7 @@ fn plant_hook(repo: &Path) -> PathBuf {
 
 fn person_resumes(f: &mut Registered, now: f64) {
     orch_store::write(&mut f.conn, |tx| {
-        control::resume(tx, "all", None, now).unwrap();
+        control::resume(tx, "repo", Some("R1"), now).unwrap();
         Ok(())
     })
     .unwrap();
@@ -1406,12 +1407,26 @@ fn a_person_sees_the_changed_repository_and_confirms_before_work_goes_on() {
     resident.step(&mut judge).unwrap();
     let shown = ask(&socket, SNAPSHOT);
     let row_ = &shown["result"]["todo"]["decide_now"][0];
-    assert_eq!(row_["item_id"], "resume_pause:all", "{shown}");
+    assert_eq!(row_["item_id"], "resume_scope:R1", "{shown}");
     assert_eq!(row_["level"], "high");
+    assert_eq!(row_["repo_changes"][0]["key"], "repo_change.hooks");
+    assert_eq!(shown["result"]["engine"]["state"], "running");
+    let activity = &shown["result"]["cards"][0]["activity"];
+    assert_eq!(activity["object"]["text"], "environment:repo_changed");
+    let version = row_["version"].as_i64().unwrap();
     assert_eq!(row_["detail"]["text"], "hooks: added post-checkout");
     assert_eq!(row_["actions"][0]["human_only"], true);
 
-    let resume = act_params("r-1", "resume", r#""resume_pause:all""#, r#""scope":"all""#);
+    let resume = act_params(
+        "r-1",
+        "resume",
+        r#""resume_scope:R1""#,
+        r#""scope":"repo","target":"R1""#,
+    )
+    .replace(
+        r#""expect":{"#,
+        &format!(r#""expect":{{"item_version":{version}"#),
+    );
     let asked = answer_while_waiting(&mut resident, &socket, resume);
     assert!(stop_of(&f).is_some(), "asking lifts nothing");
     ask_while_waiting(&mut resident, &socket, confirm_line("r-2", &asked));
@@ -3183,16 +3198,29 @@ fn operate() -> orch_engine::human::server::ServerOptions {
     }))
 }
 
-/// One request over the manager's human socket and its answer.
+/// One request over the manager's human socket and its answer, from a screen that greets with the
+/// engine's own contract version.
 fn ask(socket: &std::path::Path, line: &str) -> serde_json::Value {
+    let version = orch_contract::CONTRACT_VERSION;
+    let hello =
+        format!(r#"{{"v":1,"id":"h","op":"ux_hello","args":{{"contract_version":"{version}"}}}}"#);
+    answers(socket, &[&hello, line]).pop().unwrap()
+}
+
+/// The answers to `lines`, sent one after the other over one connection.
+fn answers(socket: &std::path::Path, lines: &[&str]) -> Vec<serde_json::Value> {
     use std::io::{BufRead, Write};
     let mut c = std::os::unix::net::UnixStream::connect(socket).unwrap();
     c.set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .unwrap();
-    c.write_all(format!("{line}\n").as_bytes()).unwrap();
-    let mut answer = String::new();
-    std::io::BufReader::new(c).read_line(&mut answer).unwrap();
-    serde_json::from_str(&answer).unwrap()
+    let mut read = std::io::BufReader::new(c.try_clone().unwrap());
+    let one = |line: &&str| {
+        c.write_all(format!("{line}\n").as_bytes()).unwrap();
+        let mut answer = String::new();
+        read.read_line(&mut answer).unwrap();
+        serde_json::from_str(&answer).unwrap()
+    };
+    lines.iter().map(one).collect()
 }
 
 const SNAPSHOT: &str = r#"{"v":1,"id":"q-1","op":"ux_query","args":{"name":"snapshot"}}"#;

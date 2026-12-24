@@ -7,8 +7,7 @@
 
 use orch_client::{ClientError, StatusReport, StopOutcome};
 use orch_contract::{
-    ActionParams, ActionResponse, ActionStatus, EngineState, Locale, MessageKey, StatusJson,
-    TodoItem,
+    ActionParams, ActionResponse, ActionStatus, EngineState, Locale, StatusJson, TodoItem,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -223,6 +222,12 @@ impl Reply {
         }
     }
 
+    /// This reply, with what an earlier one said before it.
+    pub(crate) fn after(mut self, said: String) -> Self {
+        self.out.insert_str(0, &said);
+        self
+    }
+
     pub(crate) fn emit(self) -> ExitCode {
         // A reader that left (`orch status | head`) does not change the result.
         let _ = std::io::stdout().write_all(self.out.as_bytes());
@@ -322,19 +327,16 @@ pub(crate) fn question(params: &ActionParams) -> String {
     say(DEFAULT_LOCALE, words(params).0, &names(params))
 }
 
-/// As [`question`] for a resume of everything that lifts `row`: it shows what the row tells of,
-/// as what changed in a repository (§7.1).
-pub(crate) fn resume_question(row: &TodoItem) -> String {
-    let all = question(&ActionParams::Resume {
-        scope: "all".into(),
-        target: None,
-    });
-    let Some(detail) = &row.detail else {
-        return all;
+/// As [`question`] for a resume that lifts what `row` tells of: what changed in a repository is
+/// shown with it (§7.1).
+pub(crate) fn resume_question(params: &ActionParams, row: &TodoItem) -> String {
+    let asked = question(params);
+    let Some(detail) = row.detail.as_ref().filter(|_| row.repo_changes.is_some()) else {
+        return asked;
     };
     let detail: String = detail.text.chars().filter(|c| !c.is_control()).collect();
     let changed = say(DEFAULT_LOCALE, Msg::ActPausedFor, &[("detail", &detail)]);
-    format!("{changed}\n{all}")
+    format!("{changed}\n{asked}")
 }
 
 /// As [`question`] for a full stop: it says how many attempts end (§18.1).
@@ -347,14 +349,40 @@ pub(crate) fn stop_question(root: &Path) -> String {
 
 /// Run one action the person named (§11.2, §18.1). Where the engine asks for a person's own word
 /// (§27.5), `agree` gets it for the question it is given, or says what to answer instead.
+///
+/// A resume of everything that names no row also asks about a repository that changed outside orch:
+/// that stop is lifted only by an answer to what changed.
 pub(crate) fn act(
     params: ActionParams,
     row: Option<&TodoItem>,
-    agree: impl FnOnce(&str) -> Result<(), Reply>,
+    agree: impl Fn(&str) -> Result<(), Reply>,
 ) -> Reply {
+    let everything = row.is_none() && matches!(params, ActionParams::Resume { target: None, .. });
+    let first = once(params, row, &agree);
+    if !everything || first.as_ref().is_ok_and(|reply| reply.code != 0) {
+        return first.unwrap_or_else(|nothing| nothing);
+    }
+    let standing = orch_client::state_root().and_then(|root| orch_client::standing(&root));
+    let mut rows = standing.unwrap_or_default().into_iter();
+    let Some((params, row)) = rows.find(|(_, row)| row.repo_changes.is_some()) else {
+        return first.unwrap_or_else(|nothing| nothing);
+    };
+    let said = first.map_or_else(|_| String::new(), |reply| reply.out);
+    let second = match agree(&resume_question(&params, &row)) {
+        Ok(()) => once(params, Some(&row), &|_: &str| Ok(())).unwrap_or_else(|gone| gone),
+        Err(reply) => reply,
+    };
+    second.after(said)
+}
+
+/// One action. `Err` is the answer to a resume that found nothing to lift.
+fn once(
+    params: ActionParams,
+    row: Option<&TodoItem>,
+    agree: &impl Fn(&str) -> Result<(), Reply>,
+) -> Result<Reply, Reply> {
     let l = DEFAULT_LOCALE;
-    let mut asked = question(&params);
-    let everything = matches!(params, ActionParams::Resume { target: None, .. });
+    let asked = question(&params);
     let done = line(l, words(&params).1, &names(&params));
     let not_stopped = match &params {
         ActionParams::Resume { target: None, .. } => Some(line(l, Msg::ActNothingStopped, &[])),
@@ -369,19 +397,8 @@ pub(crate) fn act(
         && reply.status == ActionStatus::NeedsConfirm
         && let Some(challenge) = &reply.challenge
     {
-        // Short of a full stop, only a changed repository is asked about: what changed is shown.
-        if everything && challenge.op_label.key == MessageKey::ActionResumeLabel {
-            match orch_client::state_root().and_then(|root| orch_client::standing(&root)) {
-                Ok(Some(row)) => asked = resume_question(&row),
-                Ok(None) => {}
-                Err(error) => {
-                    let why = say(l, why(&error), &[]);
-                    return Reply::err(1, line(l, Msg::ActFailed, &[("why", &why)]));
-                }
-            }
-        }
         if let Err(reply) = agree(&asked) {
-            return reply;
+            return Ok(reply);
         }
         let challenge_id = challenge.challenge_id.clone();
         sent = send(ActionParams::Confirm { challenge_id }, None);
@@ -390,9 +407,9 @@ pub(crate) fn act(
         && reply.status == ActionStatus::Rejected
         && reply.error.as_ref().is_some_and(|e| e.code == "not_found")
     {
-        return Reply::err(1, said);
+        return Err(Reply::err(1, said));
     }
-    match sent {
+    Ok(match sent {
         Ok(reply) => answered(
             &reply,
             done,
@@ -408,7 +425,7 @@ pub(crate) fn act(
                 line(l, Msg::ActFailed, &[("why", &why)]),
             )
         }
-    }
+    })
 }
 
 pub(crate) fn unknown_vendor(name: &str) -> Reply {
@@ -590,20 +607,25 @@ mod tests {
     /// Going on with a changed repository accepts it, so what changed is in the question.
     #[test]
     fn the_question_of_a_resume_shows_what_changed() {
-        let mut row = json!({"item_id": "resume_pause:all", "version": 3, "kind": "resume_pause",
-            "urgency": "decide_now", "level": "high", "target": null,
-            "title": {"key": "todo.resume_pause.title", "args": {}, "text_args": {}},
+        let mut row = json!({"item_id": "resume_scope:R1", "version": 3, "kind": "resume_scope",
+            "urgency": "decide_now", "level": "high", "target": {"kind": "R", "id": "R1"},
+            "title": {"key": "todo.resume_scope.repo_changed.title", "args": {"repo_id": "R1"},
+                "text_args": {}},
             "detail": {"text": "main: moved\u{1b}[2J", "origin": "worker", "tainted": true,
                 "truncated": false},
-            "created_at": 1.0, "actions": []});
+            "repo_changes": [], "created_at": 1.0, "actions": []});
+        let params = ActionParams::Resume {
+            scope: "repo".into(),
+            target: Some("R1".into()),
+        };
         let asked = |row: &serde_json::Value| {
-            resume_question(&serde_json::from_value(row.clone()).unwrap())
+            resume_question(&params, &serde_json::from_value(row.clone()).unwrap())
         };
         let changed = asked(&row);
         assert!(changed.contains("main: moved") && !changed.contains('\u{1b}'));
-        assert!(changed.ends_with(&ko(Msg::ActAskResumeAll)));
+        assert!(changed.ends_with(&question(&params)));
         row["detail"] = json!(null);
-        assert_eq!(asked(&row), ko(Msg::ActAskResumeAll));
+        assert_eq!(asked(&row), question(&params));
     }
 
     /// Hangul syllables and jamo, the letters R5 keeps out of source.

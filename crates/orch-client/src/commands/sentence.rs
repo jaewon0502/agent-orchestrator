@@ -71,16 +71,29 @@ fn look(root: &Path) -> Result<(SocketClient, Snapshot), ClientError> {
     Ok((client, serde_json::from_value(view).map_err(|_| invalid())?))
 }
 
-/// The row of the full stop or the pause that a resume of everything lifts, and `None` when
-/// there is neither. Its detail is what changed in a repository that was changed outside orch.
-/// Nothing is sent: the person sees it first (DESIGN §7.1, §18.1).
+/// What a resume lifts, each with the row that tells of it: a full stop or a pause first, then the
+/// stop for a repository that changed outside orch, whose row says what changed. Nothing is sent:
+/// the person sees each one first (DESIGN §7.1, §18.1).
 ///
 /// # Errors
-/// The manager is absent or its answer cannot be read.
-pub fn standing(root: &Path) -> Result<Option<TodoItem>, ClientError> {
+/// The manager does not answer, or its answer is no snapshot.
+pub fn standing(root: &Path) -> Result<Vec<(ActionParams, TodoItem)>, ClientError> {
     let (_, view) = look(root)?;
-    let lifted = |row: &TodoItem| matches!(row.kind, TodoKind::ResumeAll | TodoKind::ResumePause);
-    Ok(view.todo.decide_now.into_iter().find(lifted))
+    let resume = |scope: &str, target| ActionParams::Resume {
+        scope: scope.into(),
+        target,
+    };
+    let mut found = Vec::new();
+    for row in view.todo.decide_now {
+        if matches!(row.kind, TodoKind::ResumeAll | TodoKind::ResumePause) {
+            found.insert(0, (resume("all", None), row));
+        } else if row.repo_changes.is_some()
+            && let Some(repo) = row.target.as_ref().map(|t| t.id.clone())
+        {
+            found.push((resume("repo", Some(repo)), row));
+        }
+    }
+    Ok(found)
 }
 
 /// What lifts the hold of `id`, a card or a lineage: a retry on the route the manager recommends,

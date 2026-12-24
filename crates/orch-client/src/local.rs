@@ -199,7 +199,8 @@ fn project(
     let pending = inspect(read::active_stops(conn))?;
     let stopped = pending.iter().any(|s| s.scope == "all")
         || !matches!(root.join("stop-request").symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
-    let paused = paused(conn)?;
+    // Nothing starts under either.
+    let paused = paused(conn)? || repository_stop(conn)?.is_some();
     let mut attempts = HashMap::new();
     for attempt in inspect(read::list_running_attempts(conn))? {
         if !matches!(attempt.host_id.as_str(), "local" | "mac")
@@ -342,6 +343,12 @@ fn project(
         stopped,
         last_denial,
     })
+}
+
+/// The repository that changed outside orch, and since when it stands for that (§27.3 `repo`).
+pub(crate) fn repository_stop(conn: &Connection) -> Result<Option<(String, f64)>, ClientError> {
+    let stop = inspect(read::kv_get(conn, "repository_stop"))?;
+    Ok(stop.and_then(|v| Some((v["repo"].as_str()?.to_owned(), v["since"].as_f64()?))))
 }
 
 pub(crate) fn paused(conn: &Connection) -> Result<bool, ClientError> {

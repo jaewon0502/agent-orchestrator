@@ -107,13 +107,21 @@ pub(super) struct PendingLanding<'a> {
     pub created_at: f64,
 }
 
+/// A canonical repository that changed outside orch (§27.3 scope `repo`).
+pub(super) struct Repository {
+    pub id: String,
+    pub since: f64,
+    /// How it differs, as the codes of [`crate::gitops::Canonical::integrity_problems`].
+    pub changes: Vec<String>,
+}
+
 /// What the board is made from.
 pub(super) struct Inputs<'a> {
     pub stops: &'a [StopRow],
     /// When the queue was paused, if it is.
     pub paused_since: Option<f64>,
-    /// How the canonical repository changed, when that is what paused the queue.
-    pub repository_changes: Option<Vec<String>>,
+    /// The stop for a canonical repository that changed outside orch.
+    pub repository: Option<&'a Repository>,
     pub holds: Vec<HoldRow<'a>>,
     pub notices: &'a [Notice],
     /// The ids of the cards in the snapshot: a row names only those.
@@ -454,21 +462,17 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
             true,
         ));
     } else if let Some(since) = inputs.paused_since {
-        // A queue stopped for a changed repository is lifted as a full stop is: by a person
-        // who confirms it (§26.4).
-        let changes = inputs.repository_changes.as_deref();
-        let level = changes.map_or(Level::Warn, |_| Level::High);
-        let confirmed = changes.is_some();
-        let mut row = resume_row(TodoKind::ResumePause, "all", None, level, since, confirmed);
-        row.detail = changes.map(|c| {
-            if c.is_empty() {
-                // It was put back by hand. The stop still waits for a person.
-                shown("no difference left", TextOrigin::Engine)
-            } else {
-                shown(&c.join("; "), TextOrigin::Worker)
-            }
-        });
-        add(row);
+        add(resume_row(
+            TodoKind::ResumePause,
+            "all",
+            None,
+            Level::Warn,
+            since,
+            false,
+        ));
+    }
+    if let Some(changed) = inputs.repository {
+        add(repository_row(changed));
     }
     for stop in inputs.stops {
         if let (false, Some(target)) = (stop.scope == "all", stop.target.as_deref()) {
@@ -639,6 +643,53 @@ fn resume_row(
         created_at,
         vec![action],
     )
+}
+
+/// The row of a repository that changed outside orch (§27.4 `repo_changes`). Its detail has the
+/// names of what changed, and a repository that cannot be read has nothing else.
+fn repository_row(changed: &Repository) -> TodoItem {
+    let mut row = resume_row(
+        TodoKind::ResumeScope,
+        "repo",
+        Some(&changed.id),
+        Level::High,
+        changed.since,
+        true,
+    );
+    row.target = TargetRef::new(Kind::Repo, &changed.id).ok();
+    row.title = message(
+        MessageKey::TodoResumeScopeRepoChangedTitle,
+        &[("repo_id", Scalar::Str(changed.id.clone()))],
+        Vec::new(),
+    );
+    let mut keys = Vec::new();
+    for key in changed.changes.iter().filter_map(|c| repo_change(c)) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let lines = keys.into_iter().map(|key| message(key, &[], Vec::new()));
+    row.repo_changes = Some(lines.collect());
+    row.detail = (!changed.changes.is_empty())
+        .then(|| shown(&changed.changes.join("; "), TextOrigin::Worker));
+    row
+}
+
+/// The line for one code of a change, by the part of the repository it is in. `None` for one
+/// that could not be read.
+fn repo_change(code: &str) -> Option<MessageKey> {
+    Some(match code.split_once(':')?.0 {
+        "config" | "config.worktree" => MessageKey::RepoChangeConfig,
+        "hooks" => MessageKey::RepoChangeHooks,
+        "HEAD" => MessageKey::RepoChangeHead,
+        "main" => MessageKey::RepoChangeMain,
+        "refs" | "packed-refs" | "info/refs" | "reftable" => MessageKey::RepoChangeRefs,
+        "worktrees" | "commondir" => MessageKey::RepoChangeWorktrees,
+        "baseline" => MessageKey::RepoChangeNoBaseline,
+        part if part.starts_with("objects") => MessageKey::RepoChangeObjects,
+        part if part.starts_with("info/") => MessageKey::RepoChangeInfo,
+        _ => return None,
+    })
 }
 
 fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {

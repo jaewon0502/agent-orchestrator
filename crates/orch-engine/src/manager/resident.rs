@@ -3705,7 +3705,7 @@ pub(super) mod tests {
     fn changed_repository(db: &mut Connection, now: f64) -> Test {
         orch_store::write(db, |tx| {
             let changes = ["hooks: added post-checkout".to_owned()];
-            crate::control::pause_for_repository(tx, "R1", &changes, None, now)
+            crate::control::stop_for_repository(tx, "R1", &changes, None, now)
                 .map_err(|_| orch_store::StoreError::Invalid("pause"))
         })?;
         Ok(())
@@ -4570,18 +4570,22 @@ pub(super) mod tests {
         };
         assert!(!blocked(&mut resident, 100.0));
         changed_repository(&mut db, 100.0)?;
+        resident.publish();
+        let row = "resume_scope:R1";
+        let board = resident.humans.as_ref().ok_or("no screens")?.desk.board();
+        let version = board.shown_version(row);
         let req = orch_contract::ActionRequest {
             request_id: "r-1".into(),
             action: orch_contract::ActionKind::Resume,
-            item_id: None,
+            item_id: Some(row.into()),
             target: None,
             params: orch_contract::ActionParams::Resume {
-                scope: "all".into(),
-                target: None,
+                scope: "repo".into(),
+                target: Some("R1".into()),
             },
             expect: orch_contract::Expect {
                 snapshot_seq: None,
-                item_version: None,
+                item_version: version,
                 blueprint: None,
                 merge_id: None,
             },

@@ -164,6 +164,25 @@ fn missing_installation_returns_four_without_creating_anything() {
 }
 
 #[test]
+fn a_changed_repository_is_a_stop_of_its_own_while_no_manager_runs() {
+    let dir = installation();
+    let db = store(dir.path());
+    db.execute_batch(
+        r#"DELETE FROM stops; DELETE FROM kv;
+           INSERT INTO kv(key,value,updated_at) VALUES
+             ('repository_stop','{"repo":"R1","since":4.0,"changes":["main: moved"]}',4);"#,
+    )
+    .unwrap();
+    let s = status(dir.path()).unwrap().status.unwrap();
+    assert_eq!(s.engine.paused_reason, None);
+    let [stop] = &s.engine.stops[..] else {
+        panic!("{:?}", s.engine.stops);
+    };
+    assert_eq!((stop.scope.as_str(), stop.since), ("repo", 4.0));
+    assert!(s.todo.iter().any(|t| t.item_id == "resume_scope:R1"));
+}
+
+#[test]
 fn offline_projection_is_read_only_and_counts_all_cards_but_one_decision_per_lineage() {
     let dir = installation();
     let root = dir.path();
@@ -495,16 +514,27 @@ fn a_resume_reads_the_row_of_what_stands() {
     ))
     .unwrap();
     running["snapshot"]["contract_version"] = json!(CONTRACT_VERSION);
-    let row = json!({"item_id": "resume_pause:all", "version": 3, "kind": "resume_pause",
-        "urgency": "decide_now", "level": "high", "target": null,
+    let pause = json!({"item_id": "resume_pause:all", "version": 3, "kind": "resume_pause",
+        "urgency": "decide_now", "level": "warn", "target": null,
         "title": {"key": "todo.resume_pause.title", "args": {}, "text_args": {}},
-        "detail": {"text": "main: moved", "origin": "worker", "tainted": true,
-            "truncated": false},
-        "created_at": 1.0, "actions": []});
-    for expected in [None, Some(3)] {
-        if expected.is_some() {
+        "detail": null, "created_at": 1.0, "actions": []});
+    let changed: Value = serde_json::from_str(include_str!(
+        "../../../orch-mock/scenarios/home_repo_changed.json"
+    ))
+    .unwrap();
+    let changed = &changed["snapshot"]["todo"]["decide_now"][0];
+    let mut expected = Vec::new();
+    for row in [None, Some(changed), Some(&pause)] {
+        if let Some(row) = row {
             let rows = &mut running["snapshot"]["todo"]["decide_now"];
             rows.as_array_mut().unwrap().push(row.clone());
+            // The pause comes first, whatever the order on the board is.
+            let of = if row == changed {
+                ("repo", Some("R1"))
+            } else {
+                ("all", None)
+            };
+            expected.insert(0, of);
         }
         let dir = installation();
         let server = listener(dir.path());
@@ -513,7 +543,11 @@ fn a_resume_reads_the_row_of_what_stands() {
             scope.spawn(|| answer(&server, 2, |_, _| snapshot.clone()));
             standing(dir.path()).unwrap()
         });
-        assert_eq!(found.map(|r| r.version), expected);
+        let of = found.iter().map(|(params, _)| match params {
+            ActionParams::Resume { scope, target } => (scope.as_str(), target.as_deref()),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(of.collect::<Vec<_>>(), expected);
     }
 }
 
