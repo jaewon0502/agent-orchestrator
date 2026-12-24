@@ -2047,6 +2047,42 @@ impl Operate {
         }
     }
 
+    fn unseen_answer(&self, s: &Phase0Session, n: i64) -> bool {
+        s.questions.get(self.row).is_some_and(|q| {
+            let answer = (s.goal_id.clone(), q.question_id.clone(), n);
+            self.unseen.borrow().contains(&answer)
+        })
+    }
+
+    /// Note the answers whose number means something else than before. `chosen` is the question
+    /// that was selected. The first questions of a goal change nothing.
+    fn note_questions(&mut self, chosen: Option<String>) {
+        let Some(frame) = &self.frame else { return };
+        let mut now = HashMap::new();
+        let mut unseen = self.unseen.borrow_mut();
+        for s in sessions(&frame.snapshot).filter(|s| s.phase == Phase::Questioning) {
+            let new = subject(s).questions;
+            if let Some(old) = self
+                .last_questions
+                .get(&s.goal_id)
+                .filter(|old| **old != new)
+            {
+                let current = self.goal.as_ref() == Some(&s.goal_id);
+                for (i, q) in new.iter().enumerate() {
+                    let moved = current && i == self.row && chosen.as_ref() != Some(&q.question_id);
+                    if moved || !old.contains(q) {
+                        let id = |n| (s.goal_id.clone(), q.question_id.clone(), n);
+                        unseen.extend(q.options.iter().map(|o| id(o.n)));
+                    }
+                }
+            }
+            now.insert(s.goal_id.clone(), new);
+        }
+        unseen.retain(|(goal, ..)| now.contains_key(goal));
+        drop(unseen);
+        self.last_questions = now;
+    }
+
     /// Many terminals report a held key as one press after another. Each would send the same
     /// again as soon as the last answer is there.
     fn press(&mut self, code: KeyCode, row: usize, now: Instant) {

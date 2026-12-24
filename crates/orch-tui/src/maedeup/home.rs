@@ -385,7 +385,9 @@ fn goal(l: Locale, b: &mut Buffer, r: Rect, goal: &Goal) {
         chips.push_span(chip);
     }
     let taken = (chips.width() as u16 + 1).min(room);
-    let wide = room >= taken + 25 && goal.total > 0 && state.is_none();
+    // A bar would vouch for a count that cannot be right; the engine's own numbers stay.
+    let sane = goal.total > 0 && (0..=goal.total).contains(&goal.merged);
+    let wide = room >= taken + 25 && sane && state.is_none();
     let left = room - if wide { 9 } else { 0 };
     let title = left.saturating_sub(taken);
     clipped(b, area(r, 0, 0, title, 1), 0, &goal.title, TEXT);
@@ -914,19 +916,21 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let measured = ui.local.iter().filter(|item| item.bytes.is_some()).count();
     let host = local.then(|| unsure_host(ui)).flatten();
     let header = if let Some(host) = &host {
+        let [n, all] = [measured, ui.local.len()].map(|n| n.to_string());
         let readings = if measured == 0 {
-            "작업자 측정 불가".to_owned()
+            T::MemNotRead.text(l).to_owned()
         } else {
-            format!("실측 {measured}/{}", ui.local.len())
+            T::MemRead.fill(l, &[("n", &n), ("all", &all)])
         };
-        let full = format!(
-            " 메모리 · {host} · {} · 하위 포함 · {readings} ",
-            metrics::METRIC
-        );
-        if Line::from(full.as_str()).width() + 2 <= usize::from(a.width) {
+        let mut values = vec![("host", host.as_str()), ("readings", &readings)];
+        let short = T::MemUnsureShort.fill(l, &values);
+        values.push(("metric", metrics::metric(l)));
+        let full = T::MemUnsure.fill(l, &values);
+        // The frame and the space on both sides.
+        if Line::from(full.as_str()).width() + 4 <= usize::from(a.width) {
             full
         } else {
-            format!(" 메모리 · {host} · {readings} ")
+            short
         }
     } else if local {
         if measured == 0 {
@@ -949,6 +953,18 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     };
     let r = if a.height >= 3 {
         panel(b, a, span(format!(" {header} "), TEXT), EDGE)
+    } else if let Some(host) = &host {
+        let label = format!("{}  ", T::MemHostOnly.fill(l, &[("host", host)]));
+        let x = Line::from(label.as_str()).width() as u16;
+        bar(b, a, 0, Line::default());
+        // Room for the longest reading and the count of the others. Half a reading misleads,
+        // and the panel behind `t` has them all.
+        if a.width < x.saturating_add(18) {
+            clipped(b, a, 0, label.trim_end(), TEXT);
+            return;
+        }
+        line(b, a, 0, label, TEXT);
+        area(a, x, 0, a.width - x, 1)
     } else {
         let label = if local {
             if measured > 0 {
@@ -1039,7 +1055,7 @@ fn unsure_host(ui: &Maedeup) -> Option<String> {
     let hosts = &ui.board.resources;
     let host = hosts.iter().find(|h| !h.normal)?;
     if hosts.len() == 1 && host.name == "local" {
-        return Some(format!("호스트 {}", host.note));
+        return Some(T::MemThisHost.fill(ui.locale, &[("note", &host.note)]));
     }
     // A long name must not push out what is said about it.
     let mut name = host.name.clone();

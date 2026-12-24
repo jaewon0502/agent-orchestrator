@@ -483,7 +483,7 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
         Open::Undo => {
             heading(l, T::PickUndo, out);
             refused_undo_line(v, out);
-            undone_line(v, out);
+            undone_line(l, &undone(v), out);
             let all = undos(v, &b);
             for (n, action) in all.iter().enumerate() {
                 let (name, what) = if *action == ActionKind::UndoLastMerge {
@@ -590,11 +590,10 @@ fn refused_undo_line(v: &View, out: &mut Lines) {
     }
 }
 
-fn undone_line(v: &View, out: &mut Lines) {
-    let cards = undone(v);
+fn undone_line(l: Locale, cards: &[&str], out: &mut Lines) {
     if !cards.is_empty() {
-        let cards = list(cards.into_iter().map(str::to_owned), "");
-        let text = format!("  {} · {cards}", T::HeldUndo.text(v.locale));
+        let cards = list(cards.iter().map(|&card| card.to_owned()), "");
+        let text = format!("  {} · {cards}", T::HeldUndo.text(l));
         out.push(Line::from(span(text, GOLD)));
     }
 }
@@ -656,7 +655,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
             }
         }
     }
-    results(l, b, out);
+    results(l, b, &undone(v), out);
     outputs(l, b, out);
     heading(l, T::TrustedBase, out);
     if let Some(base) = &b.trusted_base {
@@ -855,7 +854,8 @@ fn percent(share: f64) -> String {
     format!("{:.0}%", share * 100.0)
 }
 
-pub(super) fn results(l: Locale, b: &Briefing, out: &mut Lines) {
+/// `undone`: the cards of the goal whose merge was taken back since.
+pub(super) fn results(l: Locale, b: &Briefing, undone: &[&str], out: &mut Lines) {
     heading(l, T::Results, out);
     let s = &b.stats;
     let minutes = match s.duration_s / 60 {
@@ -877,7 +877,7 @@ pub(super) fn results(l: Locale, b: &Briefing, out: &mut Lines) {
         ),
         TEXT,
     )));
-    undone_line(v, out);
+    undone_line(l, undone, out);
     let none = T::NotGiven.text(l);
     let models = s.models.iter().map(|m| {
         // Asked for, but no CLI said that this model answered (§4.6).

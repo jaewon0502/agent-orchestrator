@@ -9,7 +9,7 @@ use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, GoalPhase, GoalRow, Level,
     LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo, PackageChange,
-    PlaybookKind, QuotaKnowledge, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
+    PlaybookKind, QuotaKnowledge, RouteSkip, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -98,6 +98,33 @@ fn affected_card(item: &TodoItem) -> Option<&str> {
         })
 }
 
+/// The CLI whose login is gone and the command that brings it back. The row of a manager that
+/// has no route at all asks about no single CLI.
+fn lost_login(item: &TodoItem) -> Option<(&'static str, &'static str)> {
+    if !matches!(item.kind, TodoKind::CredentialMissing | TodoKind::AgyLogin) {
+        return None;
+    }
+    let mut params = item.actions.iter().flat_map(|a| &a.params);
+    let harness = params.find(|p| p.name == "harness")?.choices.first()?;
+    Some(match harness.value.as_str() {
+        "claude" => ("Claude", "claude auth login"),
+        "agy" => ("agy", "orch login agy"),
+        "codex" => ("Codex", "orch login codex"),
+        _ => return None,
+    })
+}
+
+/// The accounts passed over for the design of a goal that waits for one (§27.7 `PlanningWait`).
+fn passed_over<'a>(item: &TodoItem, snapshot: &'a Snapshot) -> &'a [RouteSkip] {
+    let goal = item
+        .target
+        .as_ref()
+        .filter(|_| item.title.key == MessageKey::TodoPhase0WaitingNoRouteTitle);
+    goal.and_then(|goal| snapshot.phase0.iter().find(|s| s.goal_id == goal.id))
+        .and_then(|session| session.waiting.as_ref())
+        .map_or(&[], |wait| &wait.skipped)
+}
+
 fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
     match ecosystem {
         Ecosystem::Pypi => "PyPI",
@@ -127,10 +154,14 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         OneWayReview => T::KindOneWay.text(l),
         ProofFailed => T::KindProof.text(l),
         HillclimbDecision => T::KindHillclimb.text(l),
-        Phase0Waiting => T::KindPhase0.text(l),
+        // The other title says that no account can design the goal now.
+        Phase0Waiting if item.title.key == MessageKey::TodoPhase0WaitingTitle => {
+            T::KindPhase0.text(l)
+        }
         PrepFailed => T::KindPrep.text(l),
         PlanFailed => T::KindPlan.text(l),
         Se4Approval | Se4Unknown => T::KindOutside.text(l),
+        CredentialMissing if lost_login(item).is_none() => T::KindNoRoute.text(l),
         CredentialMissing | TokenAge | AgyLogin | OfferingToken => T::KindAccount.text(l),
         NoCrossVerifier => T::KindNoCross.text(l),
         BaselineBlocked => T::KindBaseline.text(l),
@@ -168,8 +199,8 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     let mut detail = plain(id);
     // A row about a login names no target, so it says what the person can do (§6.3, §23.1).
     if let Some((cli, command)) = lost_login(item) {
-        let text = T::LostLogin.text(snapshot.modes.locale);
-        detail = text.replace("{cli}", cli).replace("{command}", command);
+        let values = [("cli", cli), ("command", command)];
+        detail = T::LostLogin.fill(snapshot.modes.locale, &values);
     } else if item.kind == CredentialMissing && item.target.is_none() {
         detail = T::NoRouteLogin.text(snapshot.modes.locale).into();
     }
@@ -879,7 +910,10 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
                 notice(snapshot.modes.locale, reason)
             ));
         }
-        let note = if blocked.is_some_and(|r| r.key == MessageKey::PlaceBlockedStaleSample) {
+        let stale = blocked.is_some_and(|r| r.key == MessageKey::PlaceBlockedStaleSample);
+        let read = p.free_gib.is_some_and(|g| g.is_finite() && g >= 0.);
+        let normal = !stale && read && p.pressure.as_deref() == Some("normal");
+        let note = if stale {
             T::MemStale.text(l).into()
         } else {
             host_memory(l, p.free_gib, p.pressure.as_deref())
@@ -1220,7 +1254,8 @@ mod tests {
             assert!(row.contains(&format!("결정 {}번", i + 1)));
         }
         assert!(board.blockers[2].contains("패키지 추가 요청 · npm · leaflet"));
-        assert!(board.blockers[2].contains("환경 대기"));
+        // The words of the engine, which names what the card waits for.
+        assert!(board.blockers[2].contains("실행 환경 준비 대기 중"));
         assert!(
             board.decisions[2]
                 .fields

@@ -22,7 +22,7 @@ pub enum Left {
     Nothing,
     /// Goals that go on only with a choice.
     Goals(usize),
-    /// Workers that a person's own pause lets finish.
+    /// Workers that a pause lets finish.
     Workers(i64),
 }
 
@@ -34,7 +34,12 @@ pub fn left(snapshot: &Snapshot) -> Left {
     {
         return Left::Nothing;
     }
-    if engine.paused_reason.as_deref() == Some("human") {
+    // A stop for a changed repository has no reason: the contract has no word for it yet.
+    let lets_finish = match engine.paused_reason.as_deref() {
+        Some(reason) => reason == "human",
+        None => engine.state == EngineState::Paused,
+    };
+    if lets_finish {
         return match snapshot.counters.running {
             0 => Left::Nothing,
             running => Left::Workers(running),

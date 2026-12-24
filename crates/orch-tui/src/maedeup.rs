@@ -3,6 +3,7 @@
 //! Rendering and navigation never perform I/O. Real snapshots are read-only;
 //! the simulated approval and pause paths are confined to the design preview.
 mod facts;
+pub mod first;
 mod home;
 mod layout;
 mod live;

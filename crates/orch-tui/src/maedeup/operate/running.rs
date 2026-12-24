@@ -907,6 +907,9 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
             title(T::CardsNow, l, out);
         }
         let (state, why) = standing(s, card);
+        let stage = card.activity.as_ref().and_then(|line| line.stage.as_ref());
+        // A stage that counts stands for the state, one that only names it again is left out.
+        let counted = stage.filter(|stage| counts(card.state, stage.key));
         let picked = above + n == v.row;
         let mut text = format!(
             "{} {} {} · {}",
@@ -963,6 +966,12 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
         }
         let first = out.len();
         out.push(Line::from(span(text, if picked { WHITE } else { color })));
+        // The kind says what sort of hold it is, the stored words say what happened.
+        if card.state == CardState::Held
+            && let Some(reason) = &card.hold_reason
+        {
+            block(l, reason, out);
+        }
         if picked {
             let enter = format!("    Enter  {}", T::CardPeek.text(l));
             out.push(Line::from(span(enter, TEXT)));

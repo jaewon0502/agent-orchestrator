@@ -21,8 +21,8 @@ use orch_adapter_codex::CodexAdapter;
 use orch_client::intent::{self, Intent};
 use orch_client::{ClientError, SocketAccess, SocketClient, human_socket};
 use orch_contract::{
-    ActionStatus, FolderInfo, FolderKind, LeaseState, Level, LoginState, MessageRef, RunMode,
-    Snapshot,
+    ActionParams, ActionStatus, CliDetect, DetectReport, FolderInfo, FolderKind, LeaseState, Level,
+    LoginState, MessageRef, RunMode, Snapshot,
 };
 use orch_engine::manager::install::{self, Found, InstallError};
 use orch_engine::manager::ports::Clock as _;
@@ -34,6 +34,7 @@ use orch_engine::state::StatePaths;
 use orch_engine::uxview::doctor::DoctorInputs;
 use orch_tui::i18n::{self, Part};
 use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, Left, LinkAccess, left};
+use orch_tui::maedeup::first::{self, Places};
 use orch_tui::maedeup::{operate, terminal};
 
 use crate::light::{self, DEFAULT_LOCALE as L, Msg, Reply, line, say, why};
@@ -932,8 +933,8 @@ pub(crate) fn open(place: &Place) -> Reply {
         (_, None) => {}
     }
     match opened {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(_) => refuse(Msg::OpenScreen, &[]).emit(),
+        Ok(_) => Reply::out(0, String::new()),
+        Err(_) => refuse(Msg::OpenScreen, &[]),
     }
 }
 
@@ -1153,7 +1154,7 @@ pub(crate) fn doctor(place: &Place) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_contract::GoalPhase;
+    use orch_contract::{EngineState, GoalPhase};
 
     fn picture() -> Snapshot {
         let text = include_str!("../../orch-mock/scenarios/exit_foreground_busy.json");

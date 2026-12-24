@@ -165,7 +165,7 @@ fn body(v: &Side, b: &Briefing, out: &mut Lines) {
         let text = format!("1  {} · {title}", T::SummaryUrgent.text(l));
         out.push(Line::from(span(text, WHITE)));
     }
-    results(l, b, out);
+    results(l, b, &[], out);
     if let Some(proof) = &b.proof {
         heading(l, T::Proofs, out);
         for a in &proof.artifacts {

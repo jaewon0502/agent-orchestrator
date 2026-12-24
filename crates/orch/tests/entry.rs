@@ -118,6 +118,17 @@ impl Typed<'_> {
         self.until(text, |t| t.text().contains(text));
     }
 
+    /// `kind` is the one thing the manager behind this screen has for the person to decide.
+    fn waits_for(&mut self, kind: &str) {
+        self.until(kind, |t| {
+            let out = t.home.command(ORCH).args(["status", "--json"]).output();
+            let doc: serde_json::Value =
+                serde_json::from_slice(&out.unwrap().stdout).unwrap_or_default();
+            let rows = doc["todo"].as_array();
+            rows.is_some_and(|rows| rows.len() == 1 && rows[0]["kind"] == kind)
+        });
+    }
+
     /// What came since the screen took the terminal.
     fn screen(&self) -> String {
         let text = self.text();
@@ -142,6 +153,12 @@ impl Typed<'_> {
     fn types(&mut self, keys: &str) {
         let to = self.keys.as_mut().unwrap();
         to.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Enter on the first-run page, once it was there long enough to be read.
+    fn starts(&mut self) {
+        thread::sleep(Duration::from_millis(900));
+        self.types("\r");
     }
 
     /// Leave with `q` and answer the question of the screen, which comes once the screen shows

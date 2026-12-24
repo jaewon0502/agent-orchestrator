@@ -855,7 +855,7 @@ impl Operate {
         }
         let a = area(r, 0, r.height - height, r.width, height);
         b.set_style(a, Style::new().bg(PANEL));
-        rows.render(a, b);
+        rows.render(spare(a), b);
         let room = r.height.saturating_sub(4 + height);
         let room = area(r, 2, 3, r.width - 4, room);
         let most = r.height.saturating_sub(1 + height + result);
@@ -949,6 +949,30 @@ impl Operate {
             }
             self.follow.set(offset == end);
         }
+        let height = usize::from(body.height);
+        let rows = |(first, last): (usize, usize)| {
+            let to = |line: usize| count(&lines[..line], body.width);
+            (to(first), to(last))
+        };
+        let answers = focus.map_or_else(Vec::new, |(start, _)| self.answer_lines(start));
+        if let Some(n) = self.wanted.take()
+            && let Some((_, at)) = answers.iter().find(|(answer, _)| answer.2 == n)
+        {
+            // At the bottom of the page nothing after it shows that the number could mean.
+            let (top, bottom) = rows(*at);
+            offset = bottom
+                .saturating_sub(height)
+                .min(top)
+                .clamp(base, end.max(base));
+        }
+        self.unseen.borrow_mut().retain(|answer| {
+            !answers.iter().any(|(shown, at)| {
+                let (top, bottom) = rows(*at);
+                let below = offset + height;
+                shown == answer
+                    && ((top >= offset && bottom <= below) || (top <= offset && bottom >= below))
+            })
+        });
         self.scroll
             .set(u16::try_from(offset.saturating_sub(base)).unwrap_or(u16::MAX));
         // Its name tells which one it is. A row that is longer than the page may be read on past
@@ -1076,7 +1100,8 @@ impl Operate {
             Some(_) => T::KeysExit,
             None => T::KeysPick,
         };
-        let width = r.width.saturating_sub(4);
+        // The frame, its margin and the column that `spare` leaves free.
+        let width = r.width.saturating_sub(5);
         let asked = count(&lines, width) as u16;
         lines.push(Line::from(span(keys.text(l), GOLD)));
         // The question grows with its text, and never hides the keys that answer it.

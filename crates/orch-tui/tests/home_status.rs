@@ -2,10 +2,7 @@
 //! reading and called it normal, and a count outside its total is not a progress report.
 use orch_contract::{MessageKey, Snapshot};
 use orch_mock::MockEngine;
-use orch_tui::maedeup::{
-    Maedeup,
-    metrics::{AgentMemory, METRIC},
-};
+use orch_tui::maedeup::{Maedeup, metrics::AgentMemory};
 use ratatui::{
     Terminal,
     backend::TestBackend,
@@ -159,7 +156,12 @@ fn a_normal_host_and_an_empty_list_leave_the_home_as_it_was() {
     }
     let page = screen(&measured(&nowhere, [Some(32), Some(16)]), SIZES[0]);
     // What is measured has another name on Linux.
-    let title = format!(" 메모리 · {METRIC} · 하위 포함 · 실측 2/2 ");
+    let metric = match std::env::consts::OS {
+        "macos" => "실제 점유",
+        "linux" => "RSS",
+        _ => "메모리",
+    };
+    let title = format!(" 메모리 · {metric} · 하위 포함 · 실측 2/2 ");
     assert!(memory(&page).contains(&title), "{page}");
 }
 
@@ -177,8 +179,9 @@ fn a_count_outside_its_total_has_no_bar() {
         s.goals[0].cards_merged = merged;
         s.goals[0].cards_total = total;
         let ratio = format!("{merged}/{total}");
-        for size in &SIZES[..3] {
-            let page = screen(&home(&s), *size);
+        // Wide enough for the bar beside the title and the kind of work.
+        for size in [(160, 50), (140, 34)] {
+            let page = screen(&home(&s), size);
             let row = page.lines().find(|row| row.contains(&ratio)).expect(&page);
             assert_eq!(row.contains(['━', '─']), bar, "{size:?}: {row}");
         }
