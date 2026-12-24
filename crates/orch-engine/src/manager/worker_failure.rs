@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use orch_contract::Outcome;
-use orch_store::{StoreError, Transaction, routes, work, write};
+use orch_store::{StoreError, Transaction, read, routes, work, write};
 use serde_json::{Value, json};
 
 use super::cli::Usage;
@@ -23,27 +23,38 @@ fn disabled(tx: &Transaction<'_>, offering: &str) -> std::result::Result<bool, S
     )?)
 }
 
-/// Try the routes again that had no login or no model. A person logs in or gets the model back
-/// outside orch, and only a new start of the manager tells it so. A route that still fails is
-/// turned off again by its first turn. One turned off for CLI drift stays off: the same CLI
-/// would drift again.
-pub(super) fn retry_routes(tx: &Transaction<'_>, now: f64) -> std::result::Result<(), StoreError> {
-    for failure in [
-        WorkerFailure::LoginRequired,
-        WorkerFailure::ModelUnavailable,
-    ] {
-        for id in routes::enable(tx, failure.classification().1, now)? {
-            event(
-                tx,
-                "offering_enabled",
-                Level::Info,
-                &[("offering", &id)],
-                json!({"reason": "manager started"}),
-                now,
-            )?;
+/// §5: what the end of an attempt says of its route, whichever card it was. Infra failures on
+/// several cards in a row rest the route; an attempt it carried through ends the streak.
+/// A leak and a result the manager could not collect say nothing of it.
+pub(super) fn note_route(
+    tx: &Transaction<'_>,
+    card: &str,
+    attempt: &str,
+    mark: &EndMark,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let Some(a) = read::get_attempt(tx, attempt)? else {
+        return Ok(());
+    };
+    match mark.outcome {
+        Outcome::Transient | Outcome::TimeoutInfra
+            if !mark.leaked && mark.reason.as_deref() != Some(SNAPSHOT_FAILED) =>
+        {
+            if let Some(until) = routes::infra_failed(tx, &a.offering_id, card, now)? {
+                event(
+                    tx,
+                    "offering_disabled",
+                    Level::Warn,
+                    &[("offering", &a.offering_id)],
+                    json!({"reason":"infrastructure failures on several cards","until":until}),
+                    now,
+                )?;
+            }
+            Ok(())
         }
+        Outcome::Succeeded | Outcome::TaskFail => routes::infra_worked(tx, &a.offering_id),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 impl WorkerFailure {

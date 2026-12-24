@@ -68,7 +68,7 @@ pub enum Stall {
     LineageHeld,
     /// Waits for this card, of its lineage or of overlapping paths, to leave review.
     Behind(String),
-    /// Every route it could use is off or out of quota.
+    /// Every route it could use is off, resting after infra failures or out of quota.
     NoRoute,
     /// Too many changes wait to be merged.
     MergeQueueFull,
@@ -168,7 +168,7 @@ pub struct Stalled {
 }
 
 /// The next time a reason changes with nothing written: a card's back-off, a verifier's
-/// exclusion or a quota block running out.
+/// exclusion, a quota block or a route's rest running out.
 ///
 /// # Errors
 /// A database failure.
@@ -190,7 +190,8 @@ pub fn next_retry(conn: &Connection, now: f64) -> Result<Option<f64>, StoreError
         [now],
         |r| r.get(0),
     )?;
-    Ok(next.into_iter().chain(reset).reduce(f64::min))
+    let tried = orch_store::routes::unavailable(conn, now)?.next_try();
+    Ok(next.into_iter().chain(reset).chain(tried).reduce(f64::min))
 }
 
 struct World<'a> {

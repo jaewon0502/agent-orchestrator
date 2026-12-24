@@ -117,6 +117,8 @@ impl EndMark {
             .as_deref()
             .map(|s| py_prefix(&redact(s), 500).to_owned());
         let outcome = enum_text(&self.outcome);
+        let worker = matches!(&source, Source::Worker(u) if *u != Usage::default());
+        let ran = !matches!(source, Source::Restart);
         let (level, payload) = match source {
             // `_after_attempt`: a counted failure or a dropped leak is a warning.
             Source::Worker(_) | Source::PolicyBlock(..) => (
@@ -156,11 +158,21 @@ impl EndMark {
         )? {
             return Ok(());
         }
-        if let Some(usage) = &used
-            && let Some(a) = read::get_attempt(tx, id)?
-        {
-            let duration = seen.then(|| (now - a.started_at).max(0.0));
-            charge(tx, &a, usage.clone(), duration, now)?;
+        if ran {
+            super::worker_failure::note_route(tx, &c.id, id, self, now)?;
+        }
+        // §12: one ledger row per worker turn that reported usage, as in the reference.
+        if worker && let Some(a) = read::get_attempt(tx, id)? {
+            let row = work::LedgerRow {
+                attempt_id: Some(id),
+                offering_id: &a.offering_id,
+                usage: usage.clone(),
+                duration_s: Some((now - a.started_at).max(0.0)),
+            };
+            let ledger_id = work::ledger_append(tx, &row, now)?;
+            if orch_store::user_version(tx)? >= 4 {
+                let _ = orch_store::v4::set_ledger_role_tag(tx, ledger_id, Some("build"))?;
+            }
         }
         if self.result_tree.as_ref().is_some_and(|s| !s.is_empty())
             && read::kv_get(tx, &key(c, "resume_seed"))?.is_some()

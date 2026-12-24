@@ -694,7 +694,7 @@ pub(super) fn stopped(stops: &[StopRow], scope: &str, id: &str) -> bool {
         .any(|s| s.scope == "all" || (s.scope == scope && s.target.as_deref() == Some(id)))
 }
 
-/// Whether a route may take work: not stopped, off or out of quota.
+/// Whether a route may take work: not stopped, off, resting or out of quota.
 pub(super) fn offering_available(
     o: &Offering,
     stops: &[StopRow],
@@ -708,6 +708,7 @@ pub(super) fn offering_available(
             .models
             .get(&o.limit_owner)
             .is_some_and(|m| m.contains(&o.model))
+        && off.rests(&o.harness, &o.route, &o.limit_owner).is_none()
 }
 
 pub(super) fn event(

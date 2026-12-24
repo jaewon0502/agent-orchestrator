@@ -4,9 +4,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
+use serde_json::json;
 
-use crate::{Connection, StoreError, Transaction};
+use crate::{Connection, StoreError, Transaction, read, write};
+
+/// Infra failures in a row, each on another card, that switch a route off (§5).
+const BREAKER_CARDS: usize = 3;
+/// How long the route then rests before it is tried again.
+const BREAKER_REST_S: f64 = 1800.0;
+/// `kv` keys of the infra breakers. The value names the cards of the streak and, once the
+/// route is off, until when.
+const BREAKER: &str = "infra_breaker:";
 
 pub struct Offering<'a> {
     pub id: &'a str,
@@ -79,6 +88,68 @@ pub fn exhaust(tx: &Transaction<'_>, owner: &str, until: f64, now: f64) -> Resul
     )?)
 }
 
+/// What a breaker covers: every offering of one CLI, route and credential.
+fn breaker(harness: &str, route: &str, limit_owner: &str) -> String {
+    format!("{BREAKER}{harness}:{route}:{limit_owner}")
+}
+
+fn breaker_of(conn: &Connection, offering: &str) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT harness, route, limit_owner FROM offerings WHERE id = ?1",
+            [offering],
+            |r| {
+                Ok(breaker(
+                    &r.get::<_, String>(0)?,
+                    &r.get::<_, String>(1)?,
+                    &r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?)
+}
+
+/// Count an infra failure of `card` against the route of `offering` (§5). Returns until when
+/// the route rests, if this failure switched it off: the third card in a row, or the first
+/// failure after a rest.
+///
+/// # Errors
+/// A database failure.
+pub fn infra_failed(
+    tx: &Transaction<'_>,
+    offering: &str,
+    card: &str,
+    now: f64,
+) -> Result<Option<f64>, StoreError> {
+    let Some(key) = breaker_of(tx, offering)? else {
+        return Ok(None);
+    };
+    let saved = read::kv_get(tx, &key)?.unwrap_or_default();
+    let until = saved["until"].as_f64();
+    if until.is_some_and(|t| t > now) {
+        // It was already running when the route went off.
+        return Ok(None);
+    }
+    let mut cards: Vec<_> = saved["cards"].as_array().cloned().unwrap_or_default();
+    if !cards.iter().any(|c| c == card) {
+        cards.push(card.into());
+    }
+    let off = (until.is_some() || cards.len() >= BREAKER_CARDS).then_some(now + BREAKER_REST_S);
+    write::kv_set(tx, &key, &json!({"cards": cards, "until": off}), now)?;
+    Ok(off)
+}
+
+/// The route of `offering` did its part of an attempt: its streak ends, and its rest too.
+///
+/// # Errors
+/// A database failure.
+pub fn infra_worked(tx: &Transaction<'_>, offering: &str) -> Result<(), StoreError> {
+    if let Some(key) = breaker_of(tx, offering)? {
+        tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+    }
+    Ok(())
+}
+
 /// Read both sets once before scheduling. A limit owner can cover many
 /// routes, including one the manager has not yet tried.
 #[derive(Default)]
@@ -86,6 +157,27 @@ pub struct Unavailable {
     pub disabled: BTreeSet<String>,
     pub exhausted: BTreeSet<String>,
     pub models: BTreeMap<String, BTreeSet<String>>,
+    /// Breakers of the routes that rest after infra failures, and until when.
+    resting: BTreeMap<String, f64>,
+}
+
+impl Unavailable {
+    /// Until when the route rests after infra failures on several cards (§5).
+    #[must_use]
+    pub fn rests(&self, harness: &str, route: &str, limit_owner: &str) -> Option<f64> {
+        if self.resting.is_empty() {
+            return None;
+        }
+        self.resting
+            .get(&breaker(harness, route, limit_owner))
+            .copied()
+    }
+
+    /// When the first resting route is tried again.
+    #[must_use]
+    pub fn next_try(&self) -> Option<f64> {
+        self.resting.values().copied().reduce(f64::min)
+    }
 }
 
 /// # Errors
@@ -124,6 +216,15 @@ pub fn unavailable(conn: &Connection, now: f64) -> Result<Unavailable, StoreErro
         }
         routes.exhausted.insert(owner);
     }
+    // ';' follows ':' in ASCII, so this is every key with the prefix.
+    let mut query = conn.prepare(
+        "SELECT key, json_extract(value, '$.until') FROM kv \
+         WHERE key >= 'infra_breaker:' AND key < 'infra_breaker;' \
+           AND json_extract(value, '$.until') > ?1",
+    )?;
+    routes.resting = query
+        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(routes)
 }
 
@@ -155,6 +256,57 @@ mod tests {
                     scoped
                 );
             }
+            Ok(())
+        })
+    }
+
+    fn offering<'a>(id: &'a str, model: &'a str, owner: &'a str) -> Offering<'a> {
+        Offering {
+            id,
+            harness: "fake",
+            route: "local",
+            model_alias: model,
+            model,
+            effort: None,
+            model_vendor: "vendor",
+            limit_owner: owner,
+        }
+    }
+
+    #[test]
+    fn infra_failures_on_three_cards_in_a_row_rest_the_route() -> Result<(), StoreError> {
+        let mut db = Connection::open_in_memory()?;
+        migrate(&mut db)?;
+        let rests = |conn: &Connection, owner: &str, now: f64| {
+            unavailable(conn, now).map(|off| off.rests("fake", "local", owner))
+        };
+        write(&mut db, |tx| {
+            for o in [
+                offering("one", "a", "pool"),
+                offering("two", "b", "pool"),
+                offering("other", "a", "else"),
+            ] {
+                disable(tx, &o, "", 1.)?;
+            }
+            // Two models of one account share a breaker, and one card counts once.
+            assert_eq!(infra_failed(tx, "one", "C1", 1.)?, None);
+            assert_eq!(infra_failed(tx, "one", "C1", 2.)?, None);
+            assert_eq!(infra_failed(tx, "two", "C2", 3.)?, None);
+            assert_eq!(rests(tx, "pool", 3.)?, None);
+            assert_eq!(infra_failed(tx, "one", "C3", 4.)?, Some(1804.));
+            assert_eq!(rests(tx, "pool", 5.)?, Some(1804.));
+            assert_eq!(rests(tx, "else", 5.)?, None);
+            assert_eq!(unavailable(tx, 5.)?.next_try(), Some(1804.));
+            // An attempt that was already running does not make the rest longer.
+            assert_eq!(infra_failed(tx, "one", "C4", 1000.)?, None);
+            // Then one more try: a failure rests it at once, and work ends the streak.
+            assert_eq!(rests(tx, "pool", 1804.)?, None);
+            assert_eq!(infra_failed(tx, "one", "C5", 1810.)?, Some(3610.));
+            infra_worked(tx, "two")?;
+            assert_eq!(rests(tx, "pool", 1811.)?, None);
+            assert_eq!(infra_failed(tx, "one", "C6", 1812.)?, None);
+            // A route the config never named has no breaker.
+            assert_eq!(infra_failed(tx, "unknown", "C1", 1.)?, None);
             Ok(())
         })
     }

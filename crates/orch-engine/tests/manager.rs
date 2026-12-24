@@ -262,6 +262,28 @@ impl Fixture {
         )
     }
 
+    /// The routes as an applied configuration keeps them.
+    fn offerings_on_record(&mut self) {
+        for o in &self.offerings {
+            self.conn
+                .execute(
+                    "INSERT INTO offerings(id, harness, route, model_alias, model, effort, \
+                     model_vendor, limit_owner, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                    (
+                        &o.id,
+                        &o.harness,
+                        &o.route,
+                        &o.model_alias,
+                        &o.model,
+                        &o.effort,
+                        &o.model_vendor,
+                        &o.limit_owner,
+                    ),
+                )
+                .unwrap();
+        }
+    }
+
     fn success(&self) -> WorkResult {
         WorkResult::Succeeded {
             tree: self.changed.clone(),
@@ -865,6 +887,59 @@ fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
         assert!(f.engine().tick().unwrap());
         assert_eq!(f.worker.steps[1].0, next_model);
     }
+}
+
+/// §5: a third card in a row that fails for the infrastructure rests the whole route, so the
+/// card moves to another account instead of the next model of the same one.
+#[test]
+fn infra_failures_on_several_cards_move_work_to_another_route() {
+    let mut f = Fixture::new(false);
+    f.offerings_on_record();
+    let first = f.offerings[0].id.clone();
+    orch_store::write(&mut f.conn, |tx| {
+        for card in ["C00007", "C00008"] {
+            assert_eq!(
+                orch_store::routes::infra_failed(tx, &first, card, 1.)?,
+                None
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+    f.worker.results = [
+        WorkResult::Infra(WorkerFailure::Transient),
+        WorkResult::Infra(WorkerFailure::Transient),
+        blocked(None),
+    ]
+    .into();
+    let clock = Manual(std::cell::Cell::new(100.0));
+    assert!(f.timed(&clock).tick().unwrap());
+    let rested: String = f
+        .conn
+        .query_row(
+            "SELECT json_extract(subject_ids, '$.offering') || ' ' || \
+             json_extract(payload, '$.until') FROM events WHERE kind = 'offering_disabled'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rested, format!("{first} 1900.0"));
+    clock.0.set(130.);
+    assert!(f.timed(&clock).tick().unwrap());
+    // After the rest the same account gets one more try, and work it ends clears the streak.
+    clock.0.set(1900.);
+    assert!(f.timed(&clock).tick().unwrap());
+    let models: Vec<_> = f.worker.steps.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(models, ["amber", "cyan", "blue"]);
+    let left: i64 = f
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM kv WHERE key = 'infra_breaker:fake:local:one'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
 }
 
 #[test]
