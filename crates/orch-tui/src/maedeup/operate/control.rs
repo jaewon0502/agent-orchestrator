@@ -20,8 +20,12 @@ fn row<'a>(v: &Side<'a>, id: &str) -> Option<&'a TodoItem> {
 }
 
 /// The request for the shown plan. An older engine gives no hash, and without the changes on
-/// the screen there is nothing that the person could have read (§27.4).
+/// the screen there is nothing that the person could have read (§27.4). Files with a problem
+/// cannot be applied, whatever else the row holds.
 fn confirm(row: &TodoItem) -> Option<P> {
+    if !problems(row).is_empty() {
+        return None;
+    }
     row.detail.as_ref()?;
     let plan_hash = row.control_apply.as_ref()?.plan_hash.clone();
     Some(P::ControlApply { plan_hash })

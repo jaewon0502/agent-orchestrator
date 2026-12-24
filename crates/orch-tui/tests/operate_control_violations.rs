@@ -4,7 +4,7 @@
 mod rig;
 
 use crossterm::event::KeyCode;
-use orch_contract::ActionParams as P;
+use orch_contract::{ActionKind, ActionParams as P};
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
@@ -149,4 +149,76 @@ fn text_of_the_files_is_named_as_such_and_cannot_draw() {
     }
     assert!(shown.contains("] ab.toml"), "{shown}");
     assert!(shown.contains("x[2Jy"), "{shown}");
+}
+
+/// A row that can be applied, with its plan, its hash and its action, and `violations` beside
+/// them.
+fn planned(violations: Value) -> Value {
+    let mut data = scenario("control_apply_review");
+    data["script"] = json!([]);
+    let row = &mut data["snapshot"]["todo"]["decide_now"][0];
+    assert!(row["control_apply"]["plan_hash"].is_string() && row["actions"][0].is_object());
+    row["violations"] = violations;
+    data
+}
+
+fn contradiction() -> Value {
+    planned(json!([problem("policy.toml", "human", "quota.x")]))
+}
+
+#[test]
+fn a_plan_beside_a_problem_is_not_offered() {
+    let shown = opened(&contradiction(), (100, 50)).draw();
+    assert!(shown.contains("quota.x"), "{shown}");
+    assert!(!shown.contains(ko(T::KeysControl)), "{shown}");
+    assert!(shown.contains(ko(T::KeysFullText)), "{shown}");
+}
+
+#[test]
+fn a_plan_beside_a_problem_is_not_sent() {
+    let mut r = Rig::home(&contradiction());
+    // On the home Enter opens the page only.
+    r.enter();
+    r.until_shown(ko(T::ControlFiles));
+    r.idle();
+    assert_eq!(r.kinds(), []);
+    for _ in 0..2 {
+        r.settle();
+        r.enter();
+        r.idle();
+        assert_eq!(r.kinds(), []);
+    }
+}
+
+/// The problem arrives while the person reads a plan that could be applied.
+#[test]
+fn a_problem_that_arrives_takes_the_open_plan_back() {
+    let mut data = planned(Value::Null);
+    let mut item = contradiction()["snapshot"]["todo"]["decide_now"][0].clone();
+    item["version"] = json!(2);
+    data["script"] = json!([{"after_s": 5, "event": {"kind": "todo_upsert", "item": item}}]);
+    let mut r = opened(&data, (100, 50));
+    assert!(r.draw().contains(ko(T::KeysControl)));
+    r.advance(5.0);
+    r.until_shown("quota.x");
+    r.settle();
+    r.enter();
+    r.idle();
+    assert_eq!(r.kinds(), []);
+    assert!(!r.draw().contains(ko(T::KeysControl)), "{}", r.draw());
+}
+
+#[test]
+fn a_plan_without_a_problem_is_offered_and_sent_once() {
+    for none in [Value::Null, json!([])] {
+        let mut r = opened(&planned(none), (100, 50));
+        let shown = r.draw();
+        for text in [ko(T::ControlWhy), ko(T::KeysControl)] {
+            assert!(shown.contains(text), "no {text:?}:\n{shown}");
+        }
+        assert!(!shown.contains(ko(T::Violations)), "{shown}");
+        r.enter();
+        r.idle();
+        assert_eq!(r.kinds(), [ActionKind::ControlApply]);
+    }
 }
