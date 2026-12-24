@@ -23,8 +23,8 @@ use crate::{
 use orch_contract::{
     ActionKind, AnswerChoice, ApprovalMode, DisplayText, EngineState, FolderKind,
     GoalPhase as Phase, LeaseState, LimitRow, Locale, MessageKey, MessageRef, OneWayFlag,
-    Phase0Session, PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode, Scalar,
-    StepStatus, Violation,
+    OneWayKind, Phase0Session, PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode,
+    Scalar, StepStatus, Violation,
 };
 use ratatui::{
     buffer::Buffer,
@@ -254,6 +254,21 @@ fn progress(l: Locale, s: &Phase0Session, limits: &[LimitRow], out: &mut Vec<Lin
     }
 }
 
+/// What a hard-to-undo change is about. `None` for a kind that this version does not know.
+fn kind_name(kind: OneWayKind) -> Option<T> {
+    Some(match kind {
+        OneWayKind::DbMigration => T::OneWayDb,
+        OneWayKind::PublicApi => T::OneWayApi,
+        OneWayKind::DependencyMajor => T::OneWayDependency,
+        OneWayKind::DataFormat => T::OneWayFormat,
+        OneWayKind::AuthPermission => T::OneWayAccess,
+        OneWayKind::DestructiveData => T::OneWayDestroys,
+        OneWayKind::License => T::OneWayLicense,
+        OneWayKind::CiRelease => T::OneWayRelease,
+        _ => return None,
+    })
+}
+
 /// One change that is hard to undo: why it is, the files it is in and the way back, and with
 /// `now` when the person let it in. An approval that is not there is not known (§27.3).
 pub(super) fn one_way(
@@ -262,10 +277,12 @@ pub(super) fn one_way(
     now: Option<f64>,
     out: &mut Vec<Line<'static>>,
 ) {
-    out.push(Line::from(span(
-        format!("  {}", notice(l, &flag.why)),
-        GOLD,
-    )));
+    let why = notice(l, &flag.why);
+    let why = match kind_name(flag.kind) {
+        Some(kind) => format!("  {} · {why}", kind.text(l)),
+        None => format!("  {why}"),
+    };
+    out.push(Line::from(span(why, GOLD)));
     let mut say = |text: String| out.push(Line::from(span(format!("    {text}"), TEXT)));
     if !flag.paths.is_empty() {
         say(plain(&flag.paths.join(", ")));
