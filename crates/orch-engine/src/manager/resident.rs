@@ -2679,6 +2679,17 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.baseline.as_ref() == Some(&input) {
             return Ok(Readiness::Known);
         }
+        // A check may have measured this tree, as the recheck of the last merge does (DN-13).
+        let key = super::applied::snapshot_of(&self.conn).map(|policy| {
+            let place = super::readiness::Place::local(&runner, &policy);
+            super::readiness::full_test_key(&place, &input.full)
+        });
+        if let Some(key) = &key
+            && super::baseline::stored(&self.conn, &self.repo, &input.tree, key)?.is_some()
+        {
+            self.baseline = Some(input);
+            return Ok(Readiness::Known);
+        }
         // It takes as long as a check, and no place is set aside for it (§17.5): it runs
         // neither beside the workers nor beside a review.
         if !self.running.is_empty() || self.review > 0 {
@@ -2689,9 +2700,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             aside(Some(pump), conn, || {
                 let usable = runner
                     .run(&git, &input.tree, &input.full, true)
-                    .is_ok_and(|run| run.usable_baseline());
+                    .ok()
+                    .filter(|run| run.usable_baseline());
                 // Asked at once, before the stop can be lifted again.
-                (usable, !usable && runner.interrupted())
+                let stopped = usable.is_none() && runner.interrupted();
+                (usable, stopped)
             })
         })?;
         if let Some(error) = failed {
@@ -2700,8 +2713,18 @@ impl<'a, P: Pool> Resident<'a, P> {
         if stopped {
             return Ok(Readiness::Stopped);
         }
-        if !usable || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree {
+        let Some(run) = usable else {
             return Ok(Readiness::Unusable);
+        };
+        if self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree {
+            return Ok(Readiness::Unusable);
+        }
+        if let Some(key) = &key {
+            let (repo, now) = (self.repo.clone(), self.clock.now());
+            let runs = std::slice::from_ref(&run.report);
+            orch_store::write(&mut self.conn, |tx| {
+                super::baseline::save(tx, &repo, &input.tree, key, runs, now)
+            })?;
         }
         self.baseline = Some(input);
         Ok(Readiness::Ran)
@@ -3741,6 +3764,38 @@ pub(super) mod tests {
             crate::control::stop_for_repository(tx, "R1", &changes, None, now)
                 .map_err(|_| orch_store::StoreError::Invalid("pause"))
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_main_tree_that_was_measured_once_is_not_measured_again() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        // A card of its lineage runs, so C00002 may not start.
+        orch_store::write(&mut db, |tx| {
+            tx.execute("UPDATE cards SET state = 'running' WHERE id = 'C00001'", [])?;
+            Ok(())
+        })?;
+        with_full_test(&mut db)?;
+        let runs = tmp.path().join("runs");
+        let git = runtime::registered(&paths, &db, "R1")?;
+        let test = format!(
+            "def test_ok():\n    open({:?}, 'a').write('x')\n",
+            runs.to_str().ok_or("non-UTF-8 path")?
+        );
+        commit_main(&git, "test_ok.py", &test)?;
+        for _ in 0..2 {
+            // A new manager reads what the one before it stored.
+            let mut measure = roomy;
+            let mut resident =
+                Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+            assert_eq!(resident.step(&mut Nothing::default())?, Step::Idle);
+            assert!(resident.baseline.is_some());
+            assert_eq!(fs::read_to_string(&runs)?, "x");
+        }
         Ok(())
     }
 
