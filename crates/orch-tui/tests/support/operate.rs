@@ -170,6 +170,30 @@ impl Rig {
         rig
     }
 
+    /// The home as the feed fills it.
+    pub fn home(data: &Value) -> Self {
+        Self::home_at(data, 0.0, OPERATE)
+    }
+
+    pub fn home_at(data: &Value, seconds: f64, level: u8) -> Self {
+        let mut r = Self::start(data, seconds, level);
+        // The terminal loop starts past the welcome too.
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!r.screen.home_mut().key(enter));
+        if r.screen.open_goal().is_some() {
+            r.press(KeyCode::Esc);
+        }
+        r.refresh();
+        r.settle();
+        r
+    }
+
+    /// The feed's next reading of the engine.
+    pub fn refresh(&mut self) {
+        let state = self.mock.lock().unwrap().state().clone();
+        self.screen.home_mut().refresh(Some(&state));
+    }
+
     /// The screen as it opens. With `down` no engine answers until the wire is repaired.
     pub fn opening(data: &Value, seconds: f64, level: u8, down: bool) -> Self {
         let mut mock = MockEngine::from_json(&data.to_string()).unwrap();

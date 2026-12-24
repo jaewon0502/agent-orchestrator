@@ -376,6 +376,28 @@ screen_text! {
     OpenGoal = "keys.open",
     RowOpen = "home.row.open",
     RowRead = "home.row.read",
+    TimeShort = "time.short",
+    TimeMinutes = "time.minutes",
+    TimeHours = "time.hours",
+    TimeDays = "time.days",
+    TimeAgo = "time.ago",
+    BannerResumed = "home.banner.resumed",
+    BannerInterrupted = "home.banner.interrupted",
+    BannerMore = "home.banner.more",
+    BannerClose = "home.banner.close",
+    Summaries = "summaries.title",
+    SummaryAway = "summaries.away",
+    SummaryMorning = "summaries.morning",
+    SummaryDone = "summaries.goal_done",
+    SummaryOther = "summaries.other",
+    SummaryUnread = "summaries.unread",
+    SummaryPeriod = "summaries.period",
+    SummariesNone = "summaries.none",
+    SummariesFailed = "summaries.failed",
+    SummaryUrgent = "summaries.urgent",
+    SummaryHolds = "summaries.holds",
+    KeysSummaries = "keys.summaries",
+    KeysSummary = "keys.summary",
     WaitQuestions = "wait.questions",
     WaitBlueprint = "wait.blueprint",
     WaitFailure = "wait.failure",
@@ -489,6 +511,23 @@ screen_text! {
 impl ScreenText {
     pub fn text(self, locale: Locale) -> &'static str {
         localized(locale, self.key())
+    }
+
+    /// The text with its `{name}` places filled. The values are never scanned again, so clean
+    /// them first and nothing in them can add a place.
+    pub(crate) fn fill(self, locale: Locale, values: &[(&str, &str)]) -> String {
+        let (mut out, mut rest) = (String::new(), self.text(locale));
+        while let Some((before, name, after)) = rest
+            .split_once('{')
+            .and_then(|(before, rest)| rest.split_once('}').map(|(n, a)| (before, n, a)))
+        {
+            out.push_str(before);
+            let value = values.iter().find(|(own, _)| *own == name);
+            debug_assert!(value.is_some(), "{self:?} has no value for {name}");
+            out.push_str(value.map_or("", |(_, value)| value));
+            rest = after;
+        }
+        out + rest
     }
 }
 
@@ -748,6 +787,22 @@ mod tests {
             };
             assert_eq!(names(Locale::Ko), names(Locale::En), "{key:?}");
         }
+    }
+
+    #[test]
+    fn the_places_of_a_screen_text_are_the_same_in_both_languages() {
+        for text in ScreenText::ALL {
+            let names = |locale| -> BTreeSet<_> {
+                let mut parts = text.text(locale).split('{');
+                parts.next();
+                parts
+                    .map(|p| p.split_once('}').expect("closed").0)
+                    .collect()
+            };
+            assert_eq!(names(Locale::Ko), names(Locale::En), "{text:?}");
+        }
+        let time = [("d", "{h}"), ("h", "3")];
+        assert_eq!(ScreenText::TimeDays.fill(Locale::En, &time), "{h} d 3 h");
     }
 
     #[test]

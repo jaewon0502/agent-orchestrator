@@ -50,6 +50,16 @@ struct Board {
     /// What the engine reports about each account, or that it does not know.
     limits: Vec<(String, String)>,
     blockers: Vec<String>,
+    /// What happened without the person, the recovery of a goal first (§26.6).
+    banners: Vec<Banner>,
+}
+#[derive(Default, Clone, Debug)]
+struct Banner {
+    text: String,
+    /// The key that opens or closes it, if it has one.
+    key: &'static str,
+    /// What it is about, for one that a key closes on this screen alone.
+    closes: Option<String>,
 }
 #[derive(Default, Clone, Debug)]
 struct Goal {
@@ -167,6 +177,8 @@ pub struct Maedeup {
     row_keys: String,
     /// The surrounding screen may act on this engine now.
     writable: bool,
+    /// The recovery banner that the person closed.
+    closed: Option<String>,
 }
 
 impl Maedeup {
@@ -193,6 +205,7 @@ impl Maedeup {
             choices: None,
             row_keys: String::new(),
             writable: false,
+            closed: None,
         }
     }
 
@@ -256,6 +269,29 @@ impl Maedeup {
     /// The item id and version of the selected row, as it is drawn.
     fn selected_row(&self) -> Option<&(String, i64)> {
         self.board.decisions.get(self.selected)?.identity.as_ref()
+    }
+
+    /// Select the row of this item.
+    fn select_item(&mut self, id: &str) {
+        let is = |d: &Decision| d.identity.as_ref().is_some_and(|(own, _)| own == id);
+        if let Some(at) = self.board.decisions.iter().position(is) {
+            self.select(at);
+        }
+    }
+
+    fn banners(&self) -> impl Iterator<Item = &Banner> {
+        let open = |b: &&Banner| b.closes.is_none() || b.closes != self.closed;
+        self.board.banners.iter().filter(open)
+    }
+
+    /// What the banner that `x` closes is about.
+    fn closable(&self) -> Option<&String> {
+        self.banners().find_map(|b| b.closes.as_ref())
+    }
+
+    /// Close it on this screen. Nothing changes in the engine.
+    fn close_banner(&mut self) {
+        self.closed = self.closable().cloned();
     }
 
     fn can_choose(&self, d: &Decision) -> bool {
@@ -530,6 +566,7 @@ impl Maedeup {
                 self.reset_scroll();
                 self.show_diff = expand;
             }
+            Char('x') if self.page == Home && self.closable().is_some() => self.close_banner(),
             Char('x') if self.page == Review && self.source == Source::Demo => {
                 let item = &mut self.board.decisions[self.selected];
                 item.deferred = !item.deferred;

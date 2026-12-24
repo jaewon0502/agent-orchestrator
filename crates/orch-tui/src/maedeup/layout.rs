@@ -5,6 +5,7 @@ use super::{Density, Maedeup, Preferences};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Layout {
+    pub banners: u16,
     pub hero: u16,
     pub decision: u16,
     pub memory: u16,
@@ -23,10 +24,18 @@ impl Layout {
             ui.board.stopped,
             ui.board.decisions.len(),
             ui.board.jobs.len(),
+            ui.banners().count(),
         )
     }
 
-    fn new(p: Preferences, height: u16, stopped: bool, decisions: usize, jobs: usize) -> Self {
+    fn new(
+        p: Preferences,
+        height: u16,
+        stopped: bool,
+        decisions: usize,
+        jobs: usize,
+        banners: usize,
+    ) -> Self {
         let compact = p.density == Density::Compact;
         let roomy = p.density == Density::Roomy;
         let jobs = if p.details {
@@ -35,6 +44,12 @@ impl Layout {
             0
         };
         let mut plan = Self {
+            // Below the smallest window the rows go to what a key acts on.
+            banners: banners.min(match height {
+                24.. => 2,
+                12.. => 1,
+                _ => 0,
+            }) as u16,
             hero: 2,
             decision: if decisions == 0 { 0 } else { 4 },
             memory: u16::from(p.memory),
@@ -45,7 +60,7 @@ impl Layout {
             stride: 1,
         };
         // Header, commands, optional blocker, one title row for the card table.
-        let mut fixed = 2 + u16::from(p.blockers || stopped) + u16::from(jobs > 0);
+        let mut fixed = 2 + plan.banners + u16::from(p.blockers || stopped) + u16::from(jobs > 0);
         // Below the smallest window something else needs the rows. Resources go first, then
         // cards; the summary, the selected decision and a full stop stay.
         let full = fixed + plan.hero + plan.decision + plan.memory + plan.visible;
@@ -175,25 +190,26 @@ mod tests {
                 };
                 let stopped = bits & 64 != 0;
                 for jobs in [1, 3, 7, 10, 50, 200] {
-                    for decisions in [0, 1, 3, 7] {
+                    for (decisions, banners) in [(0, 0), (1, 0), (3, 1), (7, 0), (7, 3)] {
                         let mut previous = 0;
                         for h in 9..14 {
-                            let q = Layout::new(p, h, stopped, decisions, jobs);
+                            let q = Layout::new(p, h, stopped, decisions, jobs, banners);
                             assert!(q.visible >= previous, "{p:?} at {h}");
                             let table = q.visible + u16::from(q.visible > 0);
-                            let fixed = 2 + u16::from(p.blockers || stopped);
+                            let fixed = 2 + q.banners + u16::from(p.blockers || stopped);
                             let used = fixed + q.hero + q.decision + q.memory + table;
                             assert!(used <= h, "{p:?} at {h} needs {used} rows");
                             assert!(q.hero >= 2 && (q.decision >= 4) == (decisions > 0));
                             previous = q.visible;
                         }
                         for h in 14..=70 {
-                            let q = Layout::new(p, h, stopped, decisions, jobs);
+                            let q = Layout::new(p, h, stopped, decisions, jobs, banners);
                             assert!(
                                 q.visible >= previous && usize::from(q.visible) <= jobs,
                                 "{p:?} at {h}"
                             );
                             let used = 3
+                                + q.banners
                                 + u16::from(p.blockers || stopped)
                                 + q.hero
                                 + q.memory

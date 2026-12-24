@@ -31,6 +31,18 @@ pub(crate) fn decode_diff(reply: &serde_json::Value, path: Option<&str>) -> Opti
     valid_diff(&view, path).then_some(view)
 }
 
+/// The summaries in a raw reply, if all of them can be shown.
+pub(crate) fn decode_briefings(reply: &serde_json::Value, limit: usize) -> Option<Vec<Briefing>> {
+    let list = serde_json::from_value::<Vec<Briefing>>(reply.clone()).ok()?;
+    let mut ids = HashSet::new();
+    let valid = list.len() <= limit
+        && list.iter().all(|b| {
+            id_number(&b.briefing_id, Kind::Briefing).is_some_and(|id| ids.insert(id))
+                && briefing::valid_context(b)
+        });
+    valid.then_some(list)
+}
+
 impl<C: EngineClient> EngineLink<C> {
     /// DiffView echoes paths, but not the goal or card. Send exactly one typed selector.
     pub fn diff(
@@ -63,14 +75,7 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::InvalidAction);
         }
         self.checked_query("briefings", &json!({"limit": limit}), |value| {
-            let list = serde_json::from_value::<Vec<Briefing>>(value).ok()?;
-            let mut ids = HashSet::new();
-            let valid = list.len() <= limit
-                && list.iter().all(|b| {
-                    id_number(&b.briefing_id, Kind::Briefing).is_some_and(|id| ids.insert(id))
-                        && briefing::valid_context(b)
-                });
-            valid.then_some(list)
+            decode_briefings(&value, limit)
         })
     }
 }

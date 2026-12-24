@@ -1,5 +1,5 @@
 //! Read-only projection of the current contract snapshot. No display string is an action.
-use super::{Board, Decision, Goal, Job, Resource, metrics};
+use super::{Banner, Board, Decision, Goal, Job, Resource, metrics};
 use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, GoalPhase, GoalRow, Level,
@@ -596,6 +596,68 @@ fn group_blockers(
     board.jobs.sort_by_key(|j| !j.issue);
 }
 
+/// The decisions, the most urgent first and the oldest first among equals.
+pub(super) fn decide_order(snapshot: &Snapshot) -> Vec<&TodoItem> {
+    let mut todos: Vec<_> = snapshot.todo.decide_now.iter().collect();
+    todos.sort_by(|a, b| {
+        let rank = |level| match level {
+            Level::High => 0,
+            Level::Warn => 1,
+            _ => 2,
+        };
+        rank(a.level)
+            .cmp(&rank(b.level))
+            .then_with(|| a.created_at.total_cmp(&b.created_at))
+    });
+    todos
+}
+
+/// What happened to goals while no engine or no screen was there (§26.6).
+fn recovery(snapshot: &Snapshot) -> Option<Banner> {
+    const TITLE: usize = 20;
+    let (l, recovery) = (snapshot.modes.locale, snapshot.recovery.as_ref()?);
+    let text = match recovery.cause.as_str() {
+        "restart" => T::BannerResumed,
+        "lease_lost" => T::BannerInterrupted,
+        _ => return None,
+    };
+    let first = recovery.goal_ids.first()?;
+    let mut goals = plain(first);
+    let mut rows = snapshot.goals.iter();
+    if let Some(row) = rows.find(|g| g.goal_id == *first) {
+        let title = plain(&row.title.text);
+        let cut = title.chars().count() > TITLE;
+        let title: String = title.chars().take(TITLE).collect();
+        goals.push_str(&format!(" '{title}{}'", if cut { "…" } else { "" }));
+    }
+    if let more @ 1.. = recovery.goal_ids.len() - 1 {
+        goals = T::BannerMore.fill(l, &[("goal", &goals), ("n", &more.to_string())]);
+    }
+    let cards = recovery.cards_left.to_string();
+    Some(Banner {
+        text: text.fill(l, &[("goals", &goals), ("cards", &cards)]),
+        key: T::BannerClose.text(l),
+        closes: Some(format!(
+            "{} {} {}",
+            snapshot.run_id,
+            recovery.cause,
+            recovery.goal_ids.join(" ")
+        )),
+    })
+}
+
+fn banners(snapshot: &Snapshot) -> Vec<Banner> {
+    let rows = snapshot.banners.iter();
+    let rows = rows.filter(|b| b.expires_at.is_none_or(|at| at > snapshot.at));
+    let summary = |id: &str| id.starts_with("away:") || id.starts_with("morning:");
+    let rows = rows.map(|b| Banner {
+        text: notice(snapshot.modes.locale, &b.message),
+        key: if summary(&b.banner_id) { "b" } else { "" },
+        closes: None,
+    });
+    recovery(snapshot).into_iter().chain(rows).collect()
+}
+
 pub(super) fn project(snapshot: &Snapshot) -> Board {
     let all_stopped = snapshot.engine.stops.iter().any(|stop| stop.scope == "all");
     // A queue pause blocks new attempts but leaves running cards alone (§26.7).
@@ -615,17 +677,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
         EngineState::Offline => "연결 끊김",
         _ => "상태 미상",
     };
-    let mut todos: Vec<_> = snapshot.todo.decide_now.iter().collect();
-    todos.sort_by(|a, b| {
-        let rank = |level| match level {
-            Level::High => 0,
-            Level::Warn => 1,
-            _ => 2,
-        };
-        rank(a.level)
-            .cmp(&rank(b.level))
-            .then_with(|| a.created_at.total_cmp(&b.created_at))
-    });
+    let todos = decide_order(snapshot);
     let mut notes: Vec<_> = snapshot.todo.fyi.iter().collect();
     notes.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
     let mut board = Board {
@@ -667,8 +719,9 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
         limits: snapshot
             .limits
             .iter()
-            .map(|l| limit(l, snapshot.at))
+            .map(|l| limit(snapshot.modes.locale, l, snapshot.at))
             .collect(),
+        banners: banners(snapshot),
         ..Board::default()
     };
     group_blockers(&mut board, &todos, snapshot, engine_blocked);
@@ -714,18 +767,21 @@ fn goal_states(goal: &GoalRow, snapshot: &Snapshot) -> Vec<&'static str> {
     states
 }
 
-fn duration(seconds: f64) -> String {
+pub(super) fn duration(l: Locale, seconds: f64) -> String {
     let minutes = (seconds.max(0.) / 60.) as u64;
-    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
-        (0, 0, 0) => "1분 미만".into(),
-        (0, 0, m) => format!("{m}분"),
-        (0, h, m) => format!("{h}시간 {m}분"),
-        (d, h, _) => format!("{d}일 {h}시간"),
-    }
+    let (d, h, m) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    let text = match (d, h, m) {
+        (0, 0, 0) => T::TimeShort,
+        (0, 0, _) => T::TimeMinutes,
+        (0, ..) => T::TimeHours,
+        _ => T::TimeDays,
+    };
+    let [d, h, m] = [d, h, m].map(|n| n.to_string());
+    text.fill(l, &[("d", &d), ("h", &h), ("m", &m)])
 }
 
 /// A missing value is named as missing. An old observation keeps its age beside it.
-fn limit(row: &LimitRow, now: f64) -> (String, String) {
+fn limit(l: Locale, row: &LimitRow, now: f64) -> (String, String) {
     let used = match (row.knowledge, row.used_pct) {
         (QuotaKnowledge::Exact, Some(used)) => format!("사용 {used:.0}%"),
         (QuotaKnowledge::LowerBound, Some(used)) => format!("사용 {used:.0}% 이상"),
@@ -736,12 +792,12 @@ fn limit(row: &LimitRow, now: f64) -> (String, String) {
         .as_deref()
         .map_or_else(|| "기간 모름".into(), plain);
     let resets = match row.resets_at {
-        Some(at) if at > now => format!("{} 뒤 초기화", duration(at - now)),
+        Some(at) if at > now => format!("{} 뒤 초기화", duration(l, at - now)),
         Some(_) => "초기화 시각 지남".into(),
         None => "초기화 시각 모름".into(),
     };
     let seen = match row.observed_at {
-        Some(at) => format!("{} 전 확인", duration(now - at)),
+        Some(at) => format!("{} 전 확인", duration(l, now - at)),
         None => "확인한 적 없음".into(),
     };
     (

@@ -378,15 +378,15 @@ fn wrapped(b: &mut Buffer, a: Rect, text: &str, color: Color) {
     }
 }
 
-/// One goal's page, before it is laid out.
-struct Sheet {
-    head: String,
-    about: String,
-    note: Option<(String, Color)>,
-    keys: T,
-    lines: Vec<Line<'static>>,
+/// A page of a goal, or one over the home, before it is laid out.
+pub(super) struct Sheet {
+    pub head: String,
+    pub about: String,
+    pub note: Option<(String, Color)>,
+    pub keys: T,
+    pub lines: Vec<Line<'static>>,
     /// The first line of the selected row, and the line after it.
-    focus: Option<(usize, usize)>,
+    pub focus: Option<(usize, usize)>,
 }
 
 fn size(bytes: usize) -> String {
@@ -419,6 +419,9 @@ impl Operate {
         if let Some(compose) = &self.compose {
             self.frame.as_ref()?;
             return Some(self.compose_sheet(l, compose));
+        }
+        if !self.over.is_empty() {
+            return self.over_sheet();
         }
         if let Some(s) = self.session() {
             return Some(self.phase0_sheet(l, s));
@@ -968,7 +971,7 @@ impl Operate {
             span(T::StopKey.text(l), GOLD),
             span(format!(" · {}", keys.text(l)), MUTED),
         ];
-        if self.pages().len() > 1 {
+        if self.over.is_empty() && self.pages().len() > 1 {
             text.push(span(format!(" · {}", T::SwitchGoal.text(l)), MUTED));
         }
         let rows = Paragraph::new(Line::from(text)).wrap(Wrap { trim: true });
@@ -1095,7 +1098,7 @@ impl Widget for &Operate {
             rows.render(spare(r), b);
             return;
         }
-        if self.goal_page || self.compose.is_some() {
+        if self.goal_page || self.compose.is_some() || !self.over.is_empty() {
             self.draw_goal(r, b);
         } else {
             self.draw_home(r, b);

@@ -80,9 +80,21 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
 
     let compact = p.density == Density::Compact;
     let bottom = 1 + u16::from(p.blockers || data.stopped);
-    let body = area(a, 1, 1, a.width - 2, a.height - 1 - bottom);
     let count = data.decisions.len();
     let plan = Layout::home(ui, a.height);
+    let top = 1 + plan.banners;
+    let body = area(a, 1, top, a.width - 2, a.height - top - bottom);
+    for (i, banner) in ui.banners().take(plan.banners.into()).enumerate() {
+        let r = area(a, 1, 1 + i as u16, a.width - 2, 1);
+        let key = match banner.key {
+            "" => Line::default(),
+            key => Line::from(span(format!(" · {key}"), WHITE)),
+        };
+        let text = Line::from(banner.text.as_str()).width() as u16;
+        let text = text.min(r.width.saturating_sub(key.width() as u16));
+        clipped(b, area(r, 0, 0, text, 1), 0, &banner.text, GOLD);
+        row(b, area(r, text, 0, r.width - text, 1), 0, key);
+    }
     let Layout {
         hero,
         decision,

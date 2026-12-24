@@ -8,9 +8,11 @@ mod draw;
 mod finish;
 mod home;
 mod intake;
+mod over;
 mod page;
 mod picture;
 mod running;
+mod summaries;
 
 use super::{Maedeup, Page as HomePage, mapping, terminal::Options};
 use crate::{
@@ -229,6 +231,10 @@ pub struct Operate {
     result: Option<ActionResult>,
     /// Which module draws a goal after launch.
     modules: fn(Phase) -> Option<&'static Module>,
+    /// The open pages that belong to no goal, the shown one last.
+    over: Vec<over::Over>,
+    /// The summary that this screen last told the engine was read.
+    marked: Option<String>,
     /// A new goal being written. It takes the place of the goal page.
     compose: Option<intake::Compose>,
     /// The started goal, until the feed has its page.
@@ -401,6 +407,8 @@ impl Operate {
             fetch: None,
             result: None,
             modules: page::module,
+            over: Vec::new(),
+            marked: None,
             compose: None,
             started: None,
             at_input: false,
@@ -471,7 +479,9 @@ impl Operate {
 
     /// The goal on the goal page.
     pub fn open_goal(&self) -> Option<&str> {
-        self.goal.as_deref().filter(|_| self.goal_page)
+        self.goal
+            .as_deref()
+            .filter(|_| self.goal_page && self.over.is_empty())
     }
 
     /// Whether an answer or a new state is still awaited.
@@ -538,7 +548,8 @@ impl Operate {
     /// What is drawn for a goal, or for the home if `goal` is empty.
     fn content(&self, s: &Snapshot, goal: &str) -> Option<Content> {
         if goal.is_empty() {
-            return Some(Self::home_content(s));
+            let over = self.over_content(s);
+            return over.or_else(|| Some(Self::home_content(s)));
         }
         if let Some(session) = find(s, goal) {
             return Some(Content::Phase0(Box::new(content(session))));
@@ -725,6 +736,7 @@ impl Operate {
         self.home.set_writable(writable);
         self.home.set_row_keys(self.row_keys());
         self.look_up(now);
+        self.mark_read(now);
     }
 
     /// Run the open page's query, and again when the page or the connection changed.
@@ -748,6 +760,7 @@ impl Operate {
             });
         let wanted = match &self.compose {
             Some(compose) => Some((compose.look(), None)),
+            None if !self.over.is_empty() => self.over_look().map(|look| (look, None)),
             None => wanted,
         };
         let Some((want, base)) = wanted else {
@@ -810,6 +823,9 @@ impl Operate {
     }
 
     fn row_name(&self) -> Option<String> {
+        if let Some(rows) = self.over_rows() {
+            return rows.get(self.row).cloned();
+        }
         if self.at_home() {
             return None;
         }
@@ -820,16 +836,23 @@ impl Operate {
     /// Keep the selection on the row called `name` wherever it is now. An Enter must not go to
     /// the row that took its place.
     fn keep_row(&mut self, name: Option<String>, now: Instant) {
-        if self.at_home() {
+        let over = self.over_rows();
+        if self.at_home() && over.is_none() {
             return;
         }
         let name = name.or_else(|| self.picked.take());
-        let Some((rows, at)) = self.page().map(|(m, view)| {
-            let rows = (m.rows)(&view);
-            let is = |i: &usize| name.is_some() && (m.row_name)(&view, *i) == name;
+        let find = |rows: usize, named: &dyn Fn(usize) -> Option<String>| {
+            let is = |i: &usize| name.is_some() && named(*i) == name;
             let at = Some(self.row).filter(is).or_else(|| (0..rows).find(is));
             (rows, at)
-        }) else {
+        };
+        let found = match over {
+            Some(rows) => Some(find(rows.len(), &|i| rows.get(i).cloned())),
+            None => self
+                .page()
+                .map(|(m, view)| find((m.rows)(&view), &|i| (m.row_name)(&view, i))),
+        };
+        let Some((rows, at)) = found else {
             self.picked = name;
             return;
         };
@@ -1289,6 +1312,10 @@ impl Operate {
                 self.back(now);
                 return false;
             }
+            if !self.over.is_empty() {
+                self.close_over(now);
+                return false;
+            }
             if self.goal_page {
                 self.leave_page(now);
                 return false;
@@ -1350,7 +1377,7 @@ impl Operate {
             return false;
         }
         let code = latin;
-        if !self.goal_page {
+        if !self.goal_page && self.over.is_empty() {
             // Whoever holds the lease asks what happens to running goals. One question is enough.
             if code == Char('q') {
                 return true;
@@ -1365,6 +1392,13 @@ impl Operate {
                 }
                 return false;
             }
+            if self.home.page() == HomePage::Home && code == Char('b') {
+                match self.frame {
+                    Some(_) => self.open_over(over::Page::Summaries, now),
+                    None => self.tell(self.away),
+                }
+                return false;
+            }
             if self.home.page() == HomePage::Home && self.act_on_home(code, now) {
                 return false;
             }
@@ -1374,6 +1408,8 @@ impl Operate {
             return false;
         }
         match code {
+            Esc if !self.over.is_empty() => self.close_over(now),
+            Tab | BackTab if !self.over.is_empty() => {}
             Esc if self.settling.is_some() => {
                 self.settling = None;
                 self.notice = None;
@@ -1419,7 +1455,9 @@ impl Operate {
             Char('q') => return true,
             Tab | BackTab => self.switch(code == Tab, now),
             _ => {
+                let over = self.over_rows().map(|rows| rows.len());
                 let rows = match (self.session(), self.page()) {
+                    _ if !self.over.is_empty() => over.unwrap_or(0),
                     (Some(s), _) if self.answering() && !self.at_input => s.questions.len(),
                     (None, Some((m, view))) => (m.rows)(&view),
                     _ => 0,
@@ -1460,6 +1498,7 @@ impl Operate {
     fn show(&mut self, goal: String, now: Instant) {
         self.goal = Some(goal);
         self.goal_page = true;
+        self.over.clear();
         self.row = 0;
         self.picked = None;
         self.at_input = false;
@@ -1775,6 +1814,9 @@ impl Operate {
             // The questions are out of view, so no key answers them.
             return;
         }
+        if !self.over.is_empty() {
+            return self.act_over(code, now);
+        }
         self.press(code, self.row, now);
         let Some(s) = self.session() else {
             return self.act_on_page(code, now);
@@ -2064,8 +2106,8 @@ impl Operate {
 
     /// Whether the page asks questions.
     fn answering(&self) -> bool {
-        self.session()
-            .is_some_and(|s| s.phase == Phase::Questioning && !s.questions.is_empty())
+        let session = self.session().filter(|_| self.over.is_empty());
+        session.is_some_and(|s| s.phase == Phase::Questioning && !s.questions.is_empty())
     }
 
     fn type_key(&mut self, key: KeyEvent, literal: bool, now: Instant) {

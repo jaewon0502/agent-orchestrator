@@ -1,7 +1,8 @@
 //! The keys of the home: what the selected row of `todo` offers (DESIGN.md §26.4, §26.11).
-use super::{Content, Operate, T, draw::label, find, page::Step, running};
+use super::{Content, Operate, T, draw::label, find, over::Page, page::Step, running};
 use crate::link::ForegroundFrame;
-use orch_contract::{Snapshot, TargetRef, TodoItem, ids::Kind};
+use crate::maedeup::mapping::decide_order;
+use orch_contract::{Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind};
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -18,6 +19,7 @@ enum Act {
         press: bool,
     },
     Run(Step),
+    Over(Page),
     /// Nothing here can act on it: only its text can be read.
     Read,
 }
@@ -41,9 +43,9 @@ pub(super) fn goal_of(s: &Snapshot, target: &TargetRef) -> Option<String> {
 }
 
 impl Operate {
-    /// Whether the home is on the screen, and not the page of a goal.
+    /// Whether the home or a page over it is on the screen, and not the page of a goal.
     pub(super) fn at_home(&self) -> bool {
-        !self.goal_page && self.compose.is_none()
+        self.compose.is_none() && (!self.goal_page || !self.over.is_empty())
     }
 
     /// What a request from here is about: a goal's page, or the home as `""`.
@@ -102,6 +104,12 @@ impl Operate {
                 press: false,
             });
         }
+        if key == "enter"
+            && row.kind == TodoKind::BriefingUnread
+            && let Some(target) = &row.target
+        {
+            return Some(Act::Over(Page::Summary(target.id.clone())));
+        }
         if let Some(step) = running::row_step(s, row, key) {
             return Some(Act::Run(step));
         }
@@ -124,6 +132,13 @@ impl Operate {
         let Some(name) = running::key_name(code).filter(|n| ROW_KEYS.contains(&n.as_str())) else {
             return false;
         };
+        if name == "x" && self.home.closable().is_some() {
+            // The next press may act on the row, so it must not be the same one held down.
+            self.press(code, self.home.selected, now);
+            self.home.close_banner();
+            self.repaint(now);
+            return true;
+        }
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         if self.home.selected_row().is_none() || (!writable && name != "enter") {
             return false;
@@ -153,8 +168,23 @@ impl Operate {
                 }
             }
             Act::Run(step) => self.run_step(step, now),
+            Act::Over(page) => self.open_over(page, now),
         }
         true
+    }
+
+    /// Leave the pages over the home for its most urgent row. Nothing is sent: the person has not
+    /// read that row yet.
+    pub(super) fn go_urgent(&mut self, now: Instant) {
+        let first = self
+            .snapshot()
+            .and_then(|s| Some(decide_order(s).first()?.item_id.clone()));
+        let Some(id) = first else { return };
+        self.over.clear();
+        self.goal_page = false;
+        self.home.select_item(&id);
+        self.notice = None;
+        self.repaint(now);
     }
 
     /// The keys of the selected row, for the home to draw. Only what a press here does.
@@ -165,14 +195,18 @@ impl Operate {
         };
         let l = self.locale();
         let mut keys = Vec::new();
+        let closes = self.home.closable().is_some();
         for name in ROW_KEYS.into_iter().filter(|n| writable || *n == "enter") {
+            if name == "x" && closes {
+                continue;
+            }
             let Some(act) = self.act_of(s, row, name) else {
                 continue;
             };
             let spec = row.actions.iter().find(|a| a.key == name);
             let text = match (&act, spec) {
                 (Act::Read, _) => T::RowRead.text(l).into(),
-                (Act::Page { press: false, .. }, _) => T::RowOpen.text(l).into(),
+                (Act::Page { press: false, .. } | Act::Over(_), _) => T::RowOpen.text(l).into(),
                 (_, Some(spec)) => label(l, &spec.label),
                 (_, None) => continue,
             };

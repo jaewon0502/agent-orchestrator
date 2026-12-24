@@ -9,22 +9,6 @@ use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
 
-/// The home as the feed fills it.
-fn home(data: &Value) -> Rig {
-    let mut r = Rig::start(data, 0.0, OPERATE);
-    if r.screen.open_goal().is_some() {
-        r.press(KeyCode::Esc);
-    }
-    refresh(&mut r);
-    r.settle();
-    r
-}
-
-fn refresh(r: &mut Rig) {
-    let state = r.mock.lock().unwrap().state().clone();
-    r.screen.home_mut().refresh(Some(&state));
-}
-
 fn spec(key: &str, action: Value) -> Value {
     json!({"action": action, "query": null, "copy": null, "key": key,
         "label": {"key": "action.resume.label", "args": {}}, "human_only": false,
@@ -33,7 +17,7 @@ fn spec(key: &str, action: Value) -> Value {
 
 #[test]
 fn both_groups_share_one_numbering_with_the_newest_word_first() {
-    let mut r = home(&scenario("home_running"));
+    let mut r = Rig::home(&scenario("home_running"));
     let shown = r.draw();
     assert!(shown.contains("1/5 · 결정 3 · 참고 2"), "{shown}");
     // 4 is the briefing, which is newer than the CLI of 5.
@@ -53,7 +37,7 @@ fn enter_opens_the_page_of_the_goal_at_the_selected_row() {
     let mut data = scenario("home_running");
     data["script"] = json!([]);
     for (key, card, other) in [('1', "C00019", "C00014"), ('2', "C00014", "C00019")] {
-        let mut r = home(&data);
+        let mut r = Rig::home(&data);
         r.key(key);
         r.settle();
         r.enter();
@@ -82,7 +66,7 @@ fn a_row_without_a_goal_runs_its_own_action() {
     row["title"] = json!({"key": "todo.resume_pause.title", "args": {}, "text_args": {}});
     row["actions"] = json!([spec("enter", json!("resume"))]);
     data["snapshot"]["todo"]["decide_now"] = json!([row]);
-    let mut r = home(&data);
+    let mut r = Rig::home(&data);
     r.enter();
     r.idle();
     let sent = r.sent();
@@ -96,7 +80,7 @@ fn a_row_without_a_goal_runs_its_own_action() {
 fn a_row_that_changed_since_it_was_drawn_runs_nothing() {
     let mut data = scenario("home_running");
     data["script"] = json!([]);
-    let mut r = home(&data);
+    let mut r = Rig::home(&data);
     data["snapshot"]["todo"]["decide_now"][2]["version"] = json!(7);
     let newer = orch_mock::MockEngine::from_json(&data.to_string()).unwrap();
     r.screen.home_mut().refresh(Some(newer.state()));
@@ -111,7 +95,7 @@ fn a_row_key_is_dead_without_the_right_to_act_but_the_page_opens() {
     let mut data = scenario("home_running");
     data["script"] = json!([]);
     let mut r = Rig::start(&data, 0.0, READ_ONLY);
-    refresh(&mut r);
+    r.refresh();
     r.settle();
     for c in ['x', 'c', 'r'] {
         r.key(c);

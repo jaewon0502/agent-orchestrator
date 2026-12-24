@@ -656,7 +656,8 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
             }
         }
     }
-    results(v, b, out);
+    results(l, b, out);
+    outputs(l, b, out);
     heading(l, T::TrustedBase, out);
     if let Some(base) = &b.trusted_base {
         let tests = format!(
@@ -748,7 +749,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
     focus
 }
 
-fn heading(l: Locale, title: T, out: &mut Lines) {
+pub(super) fn heading(l: Locale, title: T, out: &mut Lines) {
     if !out.is_empty() {
         out.push(Line::default());
     }
@@ -781,7 +782,7 @@ fn choice(l: Locale, n: usize, name: &str, what: T, out: &mut Lines) {
     out.push(Line::from(span(format!("     {}", what.text(l)), TEXT)));
 }
 
-fn artifact(l: Locale, a: &ProofArtifact, selected: bool, out: &mut Lines) {
+pub(super) fn artifact(l: Locale, a: &ProofArtifact, selected: bool, out: &mut Lines) {
     // A flaky or unrun proof is not a pass, whatever else it says (§25.6).
     let (mark, state, color) = match a.status.as_str() {
         _ if a.flaky => ("⚠", T::ProofFlaky, GOLD),
@@ -854,8 +855,7 @@ fn percent(share: f64) -> String {
     format!("{:.0}%", share * 100.0)
 }
 
-fn results(v: &View, b: &Briefing, out: &mut Lines) {
-    let l = v.locale;
+pub(super) fn results(l: Locale, b: &Briefing, out: &mut Lines) {
     heading(l, T::Results, out);
     let s = &b.stats;
     let minutes = match s.duration_s / 60 {
@@ -923,6 +923,10 @@ fn results(v: &View, b: &Briefing, out: &mut Lines) {
             TEXT,
         )));
     }
+}
+
+fn outputs(l: Locale, b: &Briefing, out: &mut Lines) {
+    let none = T::NotGiven.text(l);
     if b.outputs.is_empty() {
         fact(l, T::TryIt, none.to_owned(), GOLD, out);
     }
