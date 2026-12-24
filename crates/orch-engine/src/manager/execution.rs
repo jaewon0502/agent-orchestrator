@@ -923,8 +923,9 @@ fn previews(local: &Local, job: &Check<'_>, builds: &[&Card], red: &Red<'_>) -> 
             &build.spec.owns_paths,
             |c| match local.run(git, job.base_tree, c, true) {
                 Ok(run) => Ok(Some(run.report)),
-                Err(Problem::Infra) => Err(infra(RED)),
                 Err(Problem::Invalid | Problem::Failed) => Ok(None),
+                // The base has nothing of the card in it.
+                Err(Problem::Infra | Problem::TimedOut | Problem::Killed(_)) => Err(infra(RED)),
             },
         )?;
     }
