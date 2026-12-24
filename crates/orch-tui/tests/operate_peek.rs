@@ -244,3 +244,21 @@ fn a_card_of_the_goal_page_opens_too_and_esc_leads_back_to_it() {
     assert!(r.draw().contains("▸ C00012"));
     assert!(r.none_sent());
 }
+
+/// Nobody chose the first card, so Enter belongs to the decision that comes.
+#[test]
+fn a_decision_that_arrives_takes_the_place_of_the_first_card() {
+    let mut r = Rig::load("hold_three_strikes", 0.0);
+    if r.screen.open_goal().is_none() {
+        r.key('g');
+    }
+    r.settle();
+    assert!(r.draw().contains("▸ C00014"));
+    r.advance(13.0);
+    r.until_shown("보류 원인 보기");
+    r.settle();
+    assert_eq!(r.screen.notice(), None);
+    r.enter();
+    r.until_shown(ko(T::Dependents));
+    assert!(r.none_sent());
+}

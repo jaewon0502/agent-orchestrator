@@ -80,10 +80,12 @@ pub(super) static PAGE: Module = Module {
 
 fn row_name(v: &View, at: usize) -> Option<String> {
     let Some(row) = open_hold(v) else {
-        return entries(v).nth(at).map(|entry| match entry {
+        return Some(match entries(v).nth(at)? {
             Entry::Recovery(_) => "recovery".into(),
             Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => row.item_id.clone(),
             Entry::Preview => PREVIEW.into(),
+            // Nobody chose the first row: a decision that arrives takes its place.
+            Entry::Card(_) if at == 0 => return None,
             Entry::Card(card) => card.card_id.clone(),
         });
     };
