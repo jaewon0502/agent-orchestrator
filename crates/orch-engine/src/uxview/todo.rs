@@ -181,6 +181,8 @@ pub(super) struct Phase0Row {
     goal_id: String,
     created_at: f64,
     actions: Vec<ActionSpec>,
+    /// The next step of the engine waits for an account (§25.1).
+    wait: Option<drive::RouteWait>,
 }
 
 fn open_screen(query: &str, label: MessageKey) -> ActionSpec {
@@ -198,7 +200,8 @@ fn open_screen(query: &str, label: MessageKey) -> ActionSpec {
 }
 
 /// The goals among `sessions` that wait for a person (§26.4): questions to answer, a design to
-/// confirm, a plan to start, or a recovery menu to choose from.
+/// confirm, or a recovery menu to choose from. A goal whose next model call finds no account is
+/// one too, though a limit that resets needs nobody.
 pub(super) fn phase0_rows(
     conn: &Connection,
     sessions: &[Phase0Session],
@@ -207,16 +210,22 @@ pub(super) fn phase0_rows(
     let mut rows = Vec::new();
     for s in sessions {
         let menu = || s.failure.as_ref().map(|f| f.actions.clone());
+        let step = match s.phase {
+            GoalPhase::Intake => Some(drive::Step::Questions),
+            GoalPhase::Blueprint => Some(drive::Step::Blueprint),
+            GoalPhase::Planning => Some(drive::Step::Cards),
+            _ => None,
+        };
+        let turn = step
+            .map(|step| drive::load(conn, &s.goal_id, step))
+            .transpose()?
+            .unwrap_or_default();
         let (kind, actions) = match s.phase {
+            _ if turn.wait.is_some() => (TodoKind::Phase0Waiting, Vec::new()),
             GoalPhase::Questioning => (TodoKind::Phase0Waiting, Vec::new()),
             GoalPhase::Blueprint => {
                 // Auto counts down, and a design being made again is the engine's turn.
-                if s.blueprint.is_none()
-                    || s.countdown_deadline.is_some()
-                    || drive::load(conn, &s.goal_id, drive::Step::Blueprint)?
-                        .ask
-                        .is_some()
-                {
+                if s.blueprint.is_none() || s.countdown_deadline.is_some() || turn.ask.is_some() {
                     continue;
                 }
                 let open = open_screen("blueprint", MessageKey::ViewBlueprint);
@@ -240,8 +249,9 @@ pub(super) fn phase0_rows(
         rows.push(Phase0Row {
             kind,
             goal_id: s.goal_id.clone(),
-            created_at: goal.updated_at,
+            created_at: turn.wait.map_or(goal.updated_at, |w| w.since),
             actions,
+            wait: turn.wait,
         });
     }
     Ok(rows)
@@ -319,7 +329,17 @@ fn proof_failed_row(bundle: &ProofBundle) -> TodoItem {
 }
 
 fn phase0_row(waiting: &Phase0Row) -> TodoItem {
+    use drive::RouteGap;
     let (level, title) = match waiting.kind {
+        _ if let Some(wait) = waiting.wait => (
+            Level::High,
+            match wait.gap {
+                RouteGap::NoRoute => MessageKey::OnboardCheckNoRoute,
+                RouteGap::LimitExhausted => MessageKey::RouteSkipLimitExhausted,
+                RouteGap::LoginNeeded => MessageKey::RouteSkipLoginNeeded,
+                RouteGap::TurnedOff => MessageKey::RouteSkipTurnedOff,
+            },
+        ),
         TodoKind::PrepFailed => (Level::High, MessageKey::TodoPrepFailedTitle),
         TodoKind::PlanFailed => (Level::High, MessageKey::TodoPlanFailedTitle),
         _ => (Level::Info, MessageKey::TodoPhase0WaitingTitle),

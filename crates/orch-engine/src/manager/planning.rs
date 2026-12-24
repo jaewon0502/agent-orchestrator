@@ -12,8 +12,8 @@ mod prompt;
 
 pub(super) use brief::{BRIEF_MAX, goal_brief};
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -31,7 +31,7 @@ use serde_json::json;
 use super::applied;
 use super::blind::{Snapshot, refusal};
 use super::cli::{Failure, Request, Response, Usage, Workspace};
-use super::engine::{Engine, Error, Result};
+use super::engine::{Error, Result, offering_available};
 use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
 use crate::estimate;
@@ -41,8 +41,8 @@ use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, confirm_blueprint, load_blueprint, save_blueprint,
     validate_blueprint,
 };
-use crate::phase0::drive::{self, COUNTDOWN_S, Drive, Step};
-use crate::phase0::folder::{self, FolderGuard};
+use crate::phase0::drive::{self, COUNTDOWN_S, Drive, RouteGap, RouteWait, Step};
+use crate::phase0::folder::FolderGuard;
 use crate::phase0::gate;
 use crate::phase0::proof::{ProofSelector, load_bundle};
 use crate::phase0::seed::{self, SeedError, SeedRequest, initial_steps, prepare_seed, set_step};
@@ -302,7 +302,7 @@ impl Planning {
             return Ok(true);
         };
         match task.step {
-            Step::Questions => take_questions(conn, &goal, &answer, now)?,
+            Step::Questions => take_questions(conn, cx, &goal, &answer, now)?,
             Step::Blueprint => take_blueprint(conn, cx, &goal, &answer, now)?,
             Step::Cards => take_cards(conn, cx, &goal, &answer, now)?,
             Step::Fix => take_fix(conn, cx, &goal, &answer, now)?,
@@ -456,10 +456,10 @@ impl Planning {
         if self.planner.is_none() || self.waiting(&s.goal_id) {
             return Ok(false);
         }
-        let Some(stamp) = current(conn, &s.goal_id, step)? else {
+        if current(conn, &s.goal_id, step)?.is_none() {
             return Ok(false);
-        };
-        let state = drive::load(conn, &s.goal_id, step)?;
+        }
+        let mut state = drive::load(conn, &s.goal_id, step)?;
         let root = &cx.paths.root;
         let (schema, prompt) = match step {
             Step::Questions => (
@@ -502,8 +502,18 @@ impl Planning {
                 )
             }
         };
-        let Some(offering) = self.route(conn, cx)? else {
-            self.retry_at.insert(s.goal_id.clone(), now + RETRY_S);
+        let offering = match self.route(conn, now)? {
+            Ok(offering) => offering,
+            Err((gap, until)) => {
+                let again = until.map_or(now + RETRY_S, |at| at.min(now + RETRY_S));
+                self.retry_at.insert(s.goal_id.clone(), again);
+                return wait_for_route(conn, cx, s, state, (gap, until), now);
+            }
+        };
+        if state.wait.take().is_some() {
+            orch_store::write(conn, |tx| drive::save(tx, &s.goal_id, &state, now))?;
+        }
+        let Some(stamp) = current(conn, &s.goal_id, step)? else {
             return Ok(false);
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -554,17 +564,113 @@ impl Planning {
         Ok(true)
     }
 
-    fn route(&self, conn: &mut Connection, cx: &Context<'_>) -> Result<Option<Offering>> {
+    /// The first route free for a planning call, or why there is none and when one comes back.
+    fn route(
+        &self,
+        conn: &Connection,
+        now: f64,
+    ) -> Result<std::result::Result<Offering, (RouteGap, Option<f64>)>> {
         let Ok(config) = applied::routes(conn, "plan") else {
-            return Ok(None);
+            return Ok(Err((RouteGap::NoRoute, None)));
         };
-        let mut engine = Engine::for_phase(conn, cx.repo, cx.git, &[], None, cx.clock);
-        engine.refresh_routes()?;
-        Ok(config
-            .workers
-            .into_iter()
-            .find(|o| !self.resting.contains_key(&o.id) && engine.available(o)))
+        let stops = read::active_stops(conn)?;
+        let rests = |o: &Offering, at: f64| self.resting.get(&o.id).is_some_and(|end| *end > at);
+        let free = |at: f64| -> Result<Option<&Offering>> {
+            let off = orch_store::routes::unavailable(conn, at)?;
+            let mut workers = config.workers.iter();
+            Ok(workers.find(|o| !rests(o, at) && offering_available(o, &stops, &off)))
+        };
+        if let Some(offering) = free(now)? {
+            return Ok(Ok(offering.clone()));
+        }
+        let limited = |o: &Offering| -> Result<bool> {
+            let off = orch_store::routes::unavailable(conn, now)?;
+            Ok(off.exhausted.contains(&o.limit_owner)
+                || (off.models.get(&o.limit_owner)).is_some_and(|m| m.contains(&o.model)))
+        };
+        let mut ends: Vec<f64> = Vec::new();
+        {
+            let sql = "SELECT exhausted_until FROM limit_state WHERE exhausted_until > ?1";
+            let mut q = conn.prepare(sql).map_err(orch_store::StoreError::from)?;
+            let mut rows = q.query([now]).map_err(orch_store::StoreError::from)?;
+            while let Some(row) = rows.next().map_err(orch_store::StoreError::from)? {
+                ends.push(row.get(0).map_err(orch_store::StoreError::from)?);
+            }
+        }
+        ends.extend(self.resting.values());
+        ends.sort_by(f64::total_cmp);
+        for at in ends {
+            if let Some(first) = free(at)? {
+                let gap = if limited(first)? {
+                    RouteGap::LimitExhausted
+                } else {
+                    RouteGap::NoRoute
+                };
+                return Ok(Err((gap, Some(at))));
+            }
+        }
+        // None comes back by itself: name the reason when they share one.
+        let mut gaps = BTreeSet::new();
+        for o in &config.workers {
+            gaps.insert(if needs_login(conn, &o.id)? {
+                RouteGap::LoginNeeded
+            } else {
+                RouteGap::TurnedOff
+            });
+        }
+        let one = (gaps.len() == 1).then(|| gaps.pop_first()).flatten();
+        Ok(Err((one.unwrap_or(RouteGap::NoRoute), None)))
     }
+}
+
+/// Whether a call on this offering found no login.
+fn needs_login(conn: &Connection, offering: &str) -> Result<bool> {
+    let (_, reason) = WorkerFailure::LoginRequired.classification();
+    Ok(conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM offerings
+             WHERE id = ?1 AND disabled = 1 AND disabled_reason = ?2)",
+            [offering, reason],
+            |r| r.get(0),
+        )
+        .map_err(orch_store::StoreError::from)?)
+}
+
+/// Keep why the goal waits for an account and until when, for its row and the event log
+/// (§25.1). Writes only when that changed.
+fn wait_for_route(
+    conn: &mut Connection,
+    cx: &Context<'_>,
+    s: &Phase0Session,
+    state: Drive,
+    (gap, until): (RouteGap, Option<f64>),
+    now: f64,
+) -> Result<bool> {
+    if state.wait.is_some_and(|w| w.gap == gap && w.until == until) {
+        return Ok(false);
+    }
+    let since = state.wait.map_or(now, |w| w.since);
+    let next = Drive {
+        wait: Some(RouteWait { gap, until, since }),
+        ..state
+    };
+    orch_store::write(conn, |tx| {
+        drive::save(tx, &s.goal_id, &next, now)?;
+        super::engine::event(
+            tx,
+            "goal_state",
+            crate::events::Level::Warn,
+            &[("goal", &s.goal_id), ("repo", cx.repo)],
+            json!({
+                "state": s.phase.as_str(),
+                "reason": "no route for the planning call",
+                "route": gap,
+                "until": until,
+            }),
+            now,
+        )
+    })?;
+    Ok(true)
 }
 
 // ----------------------------------------------------------------------------- the goal's state
@@ -750,7 +856,13 @@ fn hint(v: &Violation) -> String {
 
 // ------------------------------------------------------------------------------- the answers
 
-fn take_questions(conn: &mut Connection, goal: &Goal, answer: &str, now: f64) -> Result<()> {
+fn take_questions(
+    conn: &mut Connection,
+    cx: &Context<'_>,
+    goal: &Goal,
+    answer: &str,
+    now: f64,
+) -> Result<()> {
     let s = &goal.session;
     let questions = match draft::questions(answer, draft::question_limit(s.approval_mode)) {
         Ok(questions) if session::valid_questions(&questions) => questions,
@@ -761,6 +873,16 @@ fn take_questions(conn: &mut Connection, goal: &Goal, answer: &str, now: f64) ->
                 return note(conn, &s.goal_id, state, malformed(&why), now);
             }
             // A goal can be designed without questions (§25.1).
+            orch_store::write(conn, |tx| {
+                super::engine::event(
+                    tx,
+                    "goal_state",
+                    crate::events::Level::Warn,
+                    &[("goal", &s.goal_id), ("repo", cx.repo)],
+                    json!({"state": s.phase.as_str(), "reason": "no usable questions"}),
+                    now,
+                )
+            })?;
             Vec::new()
         }
     };

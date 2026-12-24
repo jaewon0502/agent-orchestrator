@@ -63,7 +63,7 @@ impl WorkerFailure {
         Ok(self)
     }
 
-    fn classification(self) -> (Outcome, &'static str) {
+    pub(super) fn classification(self) -> (Outcome, &'static str) {
         match self {
             Self::Transient => (Outcome::Transient, "temporary worker failure"),
             Self::AgyQuotaLeft => (Outcome::Transient, "agy 429 with quota left"),

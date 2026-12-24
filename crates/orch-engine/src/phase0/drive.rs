@@ -35,19 +35,27 @@ pub(crate) enum Step {
     Fix,
 }
 
-impl Step {
-    /// The stage its calls are timed under.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Questions => "questions",
-            Self::Blueprint => "blueprint",
-            Self::Cards => "plan",
-            Self::Fix => "fix",
-        }
-    }
+/// Why no account can make the model call a goal needs next (§25.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RouteGap {
+    /// None is connected, or they are out for more than one reason.
+    NoRoute,
+    LimitExhausted,
+    LoginNeeded,
+    TurnedOff,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The step waits for an account.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RouteWait {
+    pub gap: RouteGap,
+    /// When a route comes back by itself; none when a person has to act.
+    pub until: Option<f64>,
+    pub since: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Drive {
     pub step: Step,
     /// Answers of this step the engine refused.
@@ -56,6 +64,9 @@ pub(crate) struct Drive {
     pub problems: Vec<String>,
     /// What the person, or the recovery of a failed preparation, asked to change.
     pub ask: Option<String>,
+    /// Set while no route can take the step's next call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<RouteWait>,
 }
 
 impl Drive {

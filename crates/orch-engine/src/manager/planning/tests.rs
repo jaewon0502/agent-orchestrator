@@ -10,8 +10,8 @@ use orch_contract::{
 };
 
 use super::*;
-use crate::human::handler::{Board, Desk};
-use crate::human::server::{Handler, PeerContext};
+use crate::human::handler::Board;
+use crate::manager::engine::Engine;
 use crate::manager::ports::{Check, CheckResult, Checker, Review, Verdict, Work, WorkResult};
 use crate::manager::resident::tests::{Nothing, StepClock, Test, apply_policy, registered};
 use crate::manager::resident::{Resident, Step as Tick};
@@ -202,7 +202,7 @@ impl Room {
         assert!(matches!(done, ConfirmBlueprintOutcome::Confirmed(_)));
     }
 
-    fn rows(&self) -> Vec<TodoKind> {
+    fn decide_now(&self) -> Vec<orch_contract::TodoItem> {
         let facts = EngineFacts::new("run", 1.0);
         let snap = crate::uxview::snapshot(
             &self.db,
@@ -211,7 +211,21 @@ impl Room {
             &mut crate::uxview::TodoVersions::new(),
         )
         .unwrap();
-        snap.todo.decide_now.iter().map(|i| i.kind).collect()
+        snap.todo.decide_now
+    }
+
+    fn rows(&self) -> Vec<TodoKind> {
+        self.decide_now().iter().map(|i| i.kind).collect()
+    }
+
+    /// The reasons the event log has for this goal.
+    fn reasons(&self) -> Test<Vec<String>> {
+        let mut q = self.db.prepare(
+            "SELECT json_extract(payload, '$.reason') FROM events
+             WHERE kind = 'goal_state' AND level = 'warn' ORDER BY id",
+        )?;
+        Ok(q.query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?)
     }
 }
 
@@ -948,6 +962,61 @@ fn a_pause_starts_no_call_and_launches_nothing() -> Test {
     run_until_settled(&room, &script);
     assert_eq!(room.phase(), GoalPhase::Intake);
     assert!(script.asked().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_goal_without_a_free_account_says_why_and_goes_on_when_one_is_back() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[QUESTIONS]);
+    room.db.execute(
+        "INSERT INTO limit_state(limit_owner, window_name, exhausted_until, updated_at)
+         SELECT DISTINCT limit_owner, '', 500.0, 1.0 FROM offerings",
+        [],
+    )?;
+    let waits = |room: &Room| {
+        let rows = room.decide_now();
+        let shown = rows.iter().map(|i| (i.kind, i.title.key, i.created_at));
+        shown.collect::<Vec<_>>()
+    };
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Intake);
+    let row = |key| [(TodoKind::Phase0Waiting, key, 10.0)];
+    assert_eq!(waits(&room), row(MessageKey::RouteSkipLimitExhausted));
+    let wait = drive::load(&room.db, &room.goal, Step::Questions)?.wait;
+    assert_eq!(wait.and_then(|w| w.until), Some(500.0));
+
+    // The same reason is written once. Another one takes its place and keeps the row's age.
+    room.clock.0.set(100.0);
+    run_until_settled(&room, &script);
+    assert_eq!(room.reasons()?.len(), 1);
+    room.db.execute(
+        "UPDATE offerings SET disabled = 1, disabled_reason = 'worker login required'",
+        [],
+    )?;
+    run_until_settled(&room, &script);
+    assert_eq!(waits(&room), row(MessageKey::RouteSkipLoginNeeded));
+    room.db
+        .execute("UPDATE offerings SET disabled_reason = 'by hand'", [])?;
+    run_until_settled(&room, &script);
+    assert_eq!(waits(&room), row(MessageKey::RouteSkipTurnedOff));
+    assert!(script.asked().is_empty());
+
+    room.db.execute("UPDATE offerings SET disabled = 0", [])?;
+    room.clock.0.set(500.0);
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    let title = MessageKey::TodoPhase0WaitingTitle;
+    assert_eq!(room.decide_now()[0].title.key, title);
+    Ok(())
+}
+
+#[test]
+fn two_unreadable_lists_of_questions_are_named_in_the_log() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    run_until_settled(&room, &Script::new(&["nonsense", "{}", &design("Notes")]));
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+    assert_eq!(room.reasons()?, ["no usable questions"]);
     Ok(())
 }
 
