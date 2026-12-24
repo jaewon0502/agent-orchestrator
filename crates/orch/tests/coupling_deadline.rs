@@ -208,6 +208,6 @@ fn a_cli_that_does_not_start_is_not_taken_for_a_task_failure() {
         .args(["", "/nonexistent/cli"])
         .current_dir(&root.0)
         .process_group(0);
-    // As a signal's end, which every adapter reads as a passing fault of the machine.
-    assert_eq!(cmd.status().unwrap().code(), Some(137));
+    // Every adapter reads this status as a CLI that never ran.
+    assert_eq!(cmd.status().unwrap().code(), Some(125));
 }

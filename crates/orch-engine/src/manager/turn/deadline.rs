@@ -29,8 +29,9 @@ const GRACES: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(10)]
 const MARGIN: Duration = Duration::from_secs(120);
 /// How often the manager is looked for.
 const TICK: Duration = Duration::from_secs(1);
-/// 129 and up read as a signal: a CLI that did not start says nothing about its login.
-const NOT_STARTED: u8 = 128 + libc::SIGKILL as u8;
+/// The status of a turn whose CLI did not start, as `env` and `docker` end when they fail
+/// themselves: nothing ran, so nothing says that the CLI, its login or the task is at fault.
+pub(super) const NOT_STARTED: u8 = 125;
 
 static ORCH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -82,10 +83,15 @@ pub fn run(args: &[OsString]) -> ExitCode {
     let Some((turn, cli, args)) = Turn::parse(args) else {
         return ExitCode::from(2);
     };
-    match turn.keep(Command::new(cli).args(args)) {
-        Ok(code) => code,
-        Err(_) => ExitCode::from(NOT_STARTED),
-    }
+    let Ok((mut child, mut signals)) = turn.start(Command::new(cli).args(args)) else {
+        return ExitCode::from(NOT_STARTED);
+    };
+    turn.keep(&mut child, &mut signals).unwrap_or_else(|_| {
+        // The CLI ran, so this end may not read as one that never did.
+        end_group();
+        let _ = child.kill();
+        ExitCode::from(128 + libc::SIGKILL as u8)
+    })
 }
 
 struct Turn {
@@ -116,12 +122,15 @@ impl Turn {
         unsafe { libc::getppid() != self.manager }
     }
 
-    fn keep(&self, cli: &mut Command) -> io::Result<ExitCode> {
-        let mut signals = Signals::catch()?;
+    fn start(&self, cli: &mut Command) -> io::Result<(Child, Signals)> {
+        let signals = Signals::catch()?;
         if self.orphaned() {
             return Err(io::ErrorKind::NotFound.into());
         }
-        let mut child = cli.spawn()?;
+        Ok((cli.spawn()?, signals))
+    }
+
+    fn keep(&self, child: &mut Child, signals: &mut Signals) -> io::Result<ExitCode> {
         // The pipes are the CLI's alone, so that each ends when the CLI closes it.
         let null = OpenOptions::new()
             .read(true)
@@ -131,11 +140,11 @@ impl Turn {
             // SAFETY: both descriptors are open, and nothing here uses the old ones again.
             unsafe { libc::dup2(null.as_raw_fd(), fd) };
         }
-        self.report(&child, "running", None);
+        self.report(child, "running", None);
         let reason = loop {
             if let Some(status) = child.try_wait()? {
                 if self.orphaned() {
-                    self.report(&child, "parent_gone", Some(status));
+                    self.report(child, "parent_gone", Some(status));
                     end_group();
                 } else if let Some(dir) = &self.reports {
                     // The manager took the result: only a turn it lost leaves a report.
@@ -152,12 +161,12 @@ impl Turn {
             }
             for signal in signals.wait(left.min(TICK)) {
                 if signal != libc::SIGCHLD {
-                    send(&child, signal);
+                    send(child, signal);
                 }
             }
         };
-        let status = self.stop(&mut child, &mut signals);
-        self.report(&child, reason, status);
+        let status = self.stop(child, signals);
+        self.report(child, reason, status);
         end_group();
         let _ = child.kill();
         Ok(same_end(child.wait()?))

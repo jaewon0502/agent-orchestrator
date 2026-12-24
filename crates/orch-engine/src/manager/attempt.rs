@@ -467,6 +467,7 @@ impl Engine<'_> {
                 WorkResult::Infra(
                     WorkerFailure::Transient
                     | WorkerFailure::Killed
+                    | WorkerFailure::NotStarted
                     | WorkerFailure::Timeout
                     | WorkerFailure::Snapshot,
                 )

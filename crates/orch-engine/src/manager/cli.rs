@@ -283,9 +283,11 @@ impl<A: Adapter> CliWorker<A> {
             Err(Failure::Spent(e, usage)) => (Err(*e), Some(usage)),
             Err(e) => (Err(e), None),
         };
+        let ran =
+            watch.started() && !matches!(ended, Err(Failure::Infra(WorkerFailure::NotStarted)));
         facts.usage = spent
             .filter(|usage| usage.ledger().is_some())
-            .or_else(|| watch.started().then(Usage::default));
+            .or_else(|| ran.then(Usage::default));
         let (response, stopped) = match watch.judge(ended) {
             Ok(response) => (response, false),
             // The worker was cut short. Its work so far stays, the last minute included

@@ -47,6 +47,8 @@ pub enum WorkerFailure {
     /// The CLI ended by a SIGKILL and left no other reason. Under memory pressure that is the
     /// system's (§5).
     Killed,
+    /// The CLI could not be started: nothing ran, so nothing was used either.
+    NotStarted,
     LoginRequired,
     ModelUnavailable,
     BillingBlocked,

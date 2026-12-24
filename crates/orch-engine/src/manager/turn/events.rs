@@ -12,6 +12,7 @@ use orch_harness::{
 };
 use serde_json::{Value, json};
 
+use super::deadline::NOT_STARTED;
 use super::watch::call_cap;
 use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerFailure};
 use crate::gitops::glob_text;
@@ -724,6 +725,8 @@ impl Stream {
             return Err(self.failure(Timeout));
         } else if runaway {
             return Err(Failure::Task);
+        } else if !self.initialized && status.code() == Some(NOT_STARTED.into()) {
+            WorkerFailure::NotStarted
         } else if !self.rate && !self.transient && killed(status) {
             WorkerFailure::Killed
         } else if self.rate || self.transient || matches!(status.code(), None | Some(129..=159)) {
@@ -795,6 +798,16 @@ mod tests {
         assert!(matches!(
             classify(Stream::default(), 137),
             Err(Failure::Infra(WorkerFailure::Killed))
+        ));
+        // The turn's own deadline process could not start the CLI. A CLI that ran does not
+        // end with that status, and once it began it is no such end.
+        assert!(matches!(
+            classify(Stream::default(), 125),
+            Err(Failure::Infra(WorkerFailure::NotStarted))
+        ));
+        assert!(matches!(
+            classify(stream(), 125),
+            Err(Failure::Infra(Transient))
         ));
         // What the vendor said before explains the end better.
         let mut s = Stream::default();

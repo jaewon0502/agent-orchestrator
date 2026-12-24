@@ -621,6 +621,14 @@ fn every_started_run_has_its_ledger_row_with_what_it_used() {
         // It ran, and what it used is not known: a row, but no counts for the attempt.
         (true, login(), "auth_invalid", Some(0), None),
         (false, login(), "auth_invalid", None, None),
+        // The process that keeps the deadline ran, but the CLI under it never did.
+        (
+            true,
+            Failure::Infra(WorkerFailure::NotStarted),
+            "transient",
+            None,
+            None,
+        ),
     ] {
         let mut f = fixture("");
         let mut worker = CliWorker {

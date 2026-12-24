@@ -309,7 +309,7 @@ impl Planning {
                     failure.apply_route(tx, used, workers.iter(), now)
                 })?;
             }
-            WorkerFailure::Transient => {}
+            WorkerFailure::Transient | WorkerFailure::NotStarted => {}
             // As for a verifier: the failure may repeat, but says nothing about the workers
             // on the same route.
             _ => {

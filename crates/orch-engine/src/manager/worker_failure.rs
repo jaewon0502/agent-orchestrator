@@ -59,6 +59,7 @@ impl WorkerFailure {
                 "time limit reached on a machine under memory or CPU pressure (not counted)",
             ),
             Self::Killed => (Outcome::Transient, "worker was killed from outside"),
+            Self::NotStarted => (Outcome::Transient, "the CLI could not be started"),
             Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
