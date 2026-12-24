@@ -10,8 +10,8 @@ use crate::maedeup::{
     theme::*,
 };
 use orch_contract::{
-    ArtifactForm, Blueprint, FieldOrigin, GoalPhase as Phase, LandingTarget, LimitPreset, Locale,
-    Phase0Session, PlaybookKind, Scalar, Snapshot,
+    ApprovalMode, ArtifactForm, Blueprint, FieldOrigin, GoalPhase as Phase, LandingTarget,
+    LimitPreset, Locale, Phase0Session, PlaybookKind, Scalar, Snapshot,
 };
 use ratatui::text::Line;
 use std::{collections::HashMap, time::Instant};
@@ -311,8 +311,10 @@ impl Operate {
 
     /// The keys that change one value of the design. The engine answers with a new version.
     pub(super) fn design_key(&mut self, key: char, now: Instant) {
-        if key == 'v' {
-            return self.open_design(now);
+        match key {
+            'v' => return self.open_design(now),
+            'm' => return self.other_mode(now),
+            _ => {}
         }
         let shown = self.session().and_then(|s| s.blueprint.as_ref());
         let Some(bp) = shown.filter(|b| b.confirmed.is_none()) else {
@@ -340,6 +342,28 @@ impl Operate {
         };
         let displayed = self.displayed();
         if self.ready(now) {
+            self.send(params, displayed, false, now);
+        }
+    }
+
+    /// Ask for the other approval mode of this goal (§24.3). The engine asks back what that means,
+    /// and the page says the new mode only with the engine's news.
+    fn other_mode(&mut self, now: Instant) {
+        let Some(s) = self.session() else { return };
+        if self.design_failed(s) {
+            return self.tell(T::DesignFailed);
+        }
+        if s.blueprint.as_ref().is_none_or(|b| b.confirmed.is_some()) {
+            return;
+        }
+        let mode = match s.approval_mode {
+            ApprovalMode::Auto => ApprovalMode::ReviewImportant,
+            _ => ApprovalMode::Auto,
+        };
+        let goal_id = s.goal_id.clone();
+        let displayed = self.displayed();
+        if self.ready(now) {
+            let params = P::GoalSetApprovalMode { goal_id, mode };
             self.send(params, displayed, false, now);
         }
     }
