@@ -119,7 +119,7 @@ impl EndMark {
         let outcome = enum_text(&self.outcome);
         let worker = matches!(&source, Source::Worker(u) if *u != Usage::default());
         let ran = !matches!(source, Source::Restart);
-        let (level, payload) = match source {
+        let (level, mut payload) = match source {
             // `_after_attempt`: a counted failure or a dropped leak is a warning.
             Source::Worker(_) | Source::PolicyBlock(..) => (
                 if self.leaked || self.counts_as_failure {
@@ -160,6 +160,12 @@ impl EndMark {
         }
         if ran {
             super::worker_failure::note_route(tx, &c.id, id, self, now)?;
+        }
+        // The ledger has no column for paid use yet (§12), so the end's event keeps it.
+        if let Some(a) = read::get_attempt(tx, id)?
+            && orch_store::routes::spends_credits(tx, &a.offering_id, now)?
+        {
+            payload["paid"] = true.into();
         }
         // §12: one ledger row per worker turn that reported usage, as in the reference.
         if worker && let Some(a) = read::get_attempt(tx, id)? {

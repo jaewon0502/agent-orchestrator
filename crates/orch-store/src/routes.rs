@@ -113,6 +113,51 @@ pub fn exhaust_models(
     Ok(until)
 }
 
+const CREDITS: &str = "limit_credits:";
+
+/// Note that `owner` goes on with bought credits past its used-up plan (§12), or, with
+/// `false`, that it was refused all the same. The note lasts as long as the limit.
+///
+/// # Errors
+/// A database failure.
+pub fn note_credits(
+    tx: &Transaction<'_>,
+    owner: &str,
+    on: bool,
+    now: f64,
+) -> Result<(), StoreError> {
+    let key = format!("{CREDITS}{owner}");
+    if !on {
+        tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+        return Ok(());
+    }
+    let until: Option<f64> = tx.query_row(
+        "SELECT MAX(exhausted_until) FROM limit_state WHERE limit_owner = ?1",
+        [owner],
+        |r| r.get(0),
+    )?;
+    write::kv_set(tx, &key, &json!({ "until": until }), now)
+}
+
+/// Whether work on `offering` costs bought credits now (§12).
+///
+/// # Errors
+/// A database failure.
+pub fn spends_credits(conn: &Connection, offering: &str, now: f64) -> Result<bool, StoreError> {
+    let off = unavailable(conn, now)?;
+    if off.credits.is_empty() {
+        return Ok(false);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT limit_owner, model FROM offerings WHERE id = ?1",
+            [offering],
+            |r| Ok(off.on_credits(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
 /// The earliest reset that has passed and was not yet let go of ([`forget_resets`]).
 ///
 /// # Errors
@@ -203,11 +248,25 @@ pub struct Unavailable {
     pub disabled: BTreeSet<String>,
     pub exhausted: BTreeSet<String>,
     pub models: BTreeMap<String, BTreeSet<String>>,
+    /// Accounts that go on with bought credits past their used-up plan.
+    pub credits: BTreeSet<String>,
     /// Breakers of the routes that rest after infra failures, and until when.
     resting: BTreeMap<String, f64>,
 }
 
 impl Unavailable {
+    /// Whether the plan of `owner` has nothing left for `model`.
+    #[must_use]
+    pub fn used_up(&self, owner: &str, model: &str) -> bool {
+        self.exhausted.contains(owner) || self.models.get(owner).is_some_and(|m| m.contains(model))
+    }
+
+    /// Whether `model` would run on bought credits of `owner`.
+    #[must_use]
+    pub fn on_credits(&self, owner: &str, model: &str) -> bool {
+        self.credits.contains(owner) && self.used_up(owner, model)
+    }
+
     /// Until when the route rests after infra failures on several cards (§5).
     #[must_use]
     pub fn rests(&self, harness: &str, route: &str, limit_owner: &str) -> Option<f64> {
@@ -270,6 +329,14 @@ pub fn unavailable(conn: &Connection, now: f64) -> Result<Unavailable, StoreErro
     routes.resting = query
         .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    let mut query = conn.prepare(
+        "SELECT substr(key, length('limit_credits:') + 1) FROM kv \
+         WHERE key >= 'limit_credits:' AND key < 'limit_credits;' \
+           AND json_extract(value, '$.until') > ?1",
+    )?;
+    routes.credits = query
+        .query_map([now], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(routes)
 }
 
@@ -322,6 +389,30 @@ mod tests {
             // A new period starts with the models that reach it.
             exhaust_models(tx, "pool", "week_a", models(&["a2"]), 60., 31.)?;
             assert_eq!(unavailable(tx, 32.)?.models["pool"], models(&["a2"]));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn credits_last_as_long_as_the_limit_they_cover() -> Result<(), StoreError> {
+        let mut db = Connection::open_in_memory()?;
+        migrate(&mut db)?;
+        write(&mut db, |tx| {
+            disable(tx, &offering("a", "big", "pool"), "off", 1.)?;
+            assert!(!spends_credits(tx, "a", 1.)?);
+            exhaust(tx, "pool", "", 40., 1.)?;
+            assert!(!spends_credits(tx, "a", 2.)?);
+            note_credits(tx, "pool", true, 2.)?;
+            assert!(spends_credits(tx, "a", 3.)?);
+            assert!(!spends_credits(tx, "a", 40.)?);
+            // The account was refused although it had credits.
+            note_credits(tx, "pool", false, 4.)?;
+            assert!(unavailable(tx, 5.)?.credits.is_empty());
+            // One model's window: the others still run on the plan.
+            exhaust_models(tx, "other", "week_big", ["big".into()].into(), 40., 5.)?;
+            note_credits(tx, "other", true, 5.)?;
+            let off = unavailable(tx, 6.)?;
+            assert!(off.on_credits("other", "big") && !off.on_credits("other", "small"));
             Ok(())
         })
     }

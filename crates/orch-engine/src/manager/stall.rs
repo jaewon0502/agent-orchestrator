@@ -225,7 +225,7 @@ pub fn stalls(conn: &Connection, now: f64) -> Result<HashMap<String, Stalled>, S
             _ => Stall::Paused,
         }),
         stops: read::active_stops(conn)?,
-        unavailable: orch_store::routes::unavailable(conn, now)?,
+        unavailable: applied::unavailable(conn, now)?,
     };
     let goals = read::list_goals(conn, None, None)?;
     let mut found = HashMap::new();
@@ -425,7 +425,9 @@ impl World<'_> {
     ) -> Result<Option<Stall>, StoreError> {
         if let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
             let build = card.spec.kind == CardKind::Build;
-            let routed = routed(card, &config, retry, |o| self.available(o));
+            let routed = routed(card, &config.workers, &config.verifiers, retry, |o| {
+                self.available(o)
+            });
             let pinned = if orch_store::user_version(self.conn)? >= 4 {
                 orch_store::v4::get_card_v4_fields(self.conn, &card.id)?
                     .and_then(|f| f.pinned_offering)
@@ -489,20 +491,20 @@ impl World<'_> {
     }
 }
 
-/// Whether an `available` route would take the card: one whose vendor has not refused it and,
-/// for a build, whose work another model can judge (§8.4).
+/// Whether an `available` one of `workers` would take the card: one whose vendor has not
+/// refused it and, for a build, whose work another model can judge (§8.4).
 pub(super) fn routed(
     card: &Card,
-    config: &applied::Config,
+    workers: &[router::Offering],
+    verifiers: &[router::Offering],
     retry: &work::CardRetry,
     available: impl Fn(&router::Offering) -> bool,
 ) -> bool {
-    config.workers.iter().any(|o| {
+    workers.iter().any(|o| {
         available(o)
             && !retry.blocked_vendors.contains(&o.model_vendor)
             && (card.spec.kind != CardKind::Build
-                || config
-                    .verifiers
+                || verifiers
                     .iter()
                     .any(|v| available(v) && !router::same_model(&o.model, &v.model)))
     })

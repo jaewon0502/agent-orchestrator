@@ -57,6 +57,43 @@ pub(super) fn note_route(
     }
 }
 
+/// A worker of `used` runs on bought credits past `limit` (§12): its account counts as used
+/// up, so that new work goes elsewhere first. Told once until the reset.
+pub(super) fn note_credits(
+    conn: &mut orch_store::Connection,
+    limit: WorkerFailure,
+    used: &Offering,
+    all: &[Offering],
+    now: f64,
+) -> Result<()> {
+    if routes::unavailable(conn, now)?.on_credits(&used.limit_owner, &used.model) {
+        return Ok(());
+    }
+    write(conn, |tx| {
+        let mut facts = limit.exhaust(tx, used, all.iter(), now)?;
+        facts["paid"] = true.into();
+        routes::note_credits(tx, &used.limit_owner, true, now)?;
+        exhausted(tx, used, facts, now)
+    })?;
+    Ok(())
+}
+
+fn exhausted(
+    tx: &Transaction<'_>,
+    used: &Offering,
+    facts: Value,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    event(
+        tx,
+        "offering_exhausted",
+        Level::Warn,
+        &[("offering", &used.id), ("limit_owner", &used.limit_owner)],
+        facts,
+        now,
+    )
+}
+
 impl WorkerFailure {
     /// DN-12 counts earlier positive probes on this card, even if the
     /// earlier refusal came from the other role or another agy model.
@@ -106,6 +143,37 @@ impl WorkerFailure {
         }
     }
 
+    /// Switch off what the limit covers until its reset. Returns the facts of its event.
+    fn exhaust<'a>(
+        self,
+        tx: &Transaction<'_>,
+        used: &Offering,
+        all: impl Iterator<Item = &'a Offering>,
+        now: f64,
+    ) -> std::result::Result<Value, StoreError> {
+        let reset = match self {
+            Self::LimitUntil(t) | Self::ModelLimit(_, Some(t)) if t as f64 > now => t as f64,
+            _ => now + 3600.,
+        };
+        let owner = &used.limit_owner;
+        let window = match &self {
+            Self::ModelLimit(window, _) if window.covers(used) => Some(window.as_str()),
+            _ => None,
+        };
+        let until = match (self, window) {
+            (Self::ModelLimit(covered, _), Some(window)) => {
+                let models: BTreeSet<_> = all
+                    .filter(|o| o.limit_owner == *owner && covered.covers(o))
+                    .map(|o| o.model.clone())
+                    .chain([used.model.clone()])
+                    .collect();
+                routes::exhaust_models(tx, owner, window, models, reset, now)?
+            }
+            _ => routes::exhaust(tx, owner, "", reset, now)?,
+        };
+        Ok(json!({"until": until, "window": window}))
+    }
+
     pub(super) fn apply_route<'a>(
         self,
         tx: &Transaction<'_>,
@@ -119,36 +187,10 @@ impl WorkerFailure {
             | Self::LimitUntil(_)
             | Self::ModelLimit(..)
             | Self::BillingBlocked => {
-                let reset = match self {
-                    Self::LimitUntil(t) | Self::ModelLimit(_, Some(t)) if t as f64 > now => {
-                        t as f64
-                    }
-                    _ => now + 3600.,
-                };
-                let window = match &self {
-                    Self::ModelLimit(window, _) if window.covers(used) => Some(window),
-                    _ => None,
-                };
-                let until = match window {
-                    Some(window) => {
-                        let models: BTreeSet<_> = all
-                            .filter(|o| o.limit_owner == used.limit_owner && window.covers(o))
-                            .map(|o| o.model.clone())
-                            .chain([used.model.clone()])
-                            .collect();
-                        let name = window.as_str();
-                        routes::exhaust_models(tx, &used.limit_owner, name, models, reset, now)?
-                    }
-                    None => routes::exhaust(tx, &used.limit_owner, "", reset, now)?,
-                };
-                event(
-                    tx,
-                    "offering_exhausted",
-                    Level::Warn,
-                    &[("offering", &used.id), ("limit_owner", &used.limit_owner)],
-                    json!({"until":until,"window":window.map(super::ports::ModelWindow::as_str)}),
-                    now,
-                )?;
+                let limit = self.exhaust(tx, used, all, now)?;
+                // Refused all the same: whatever credits it had are of no use.
+                routes::note_credits(tx, &used.limit_owner, false, now)?;
+                exhausted(tx, used, limit, now)?;
             }
             Self::LoginRequired | Self::ModelUnavailable | Self::Drift => {
                 let mut seen = BTreeSet::new();

@@ -11,7 +11,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use orch_store::Connection;
+use orch_store::routes::Unavailable;
+use orch_store::{Connection, StoreError};
 
 use super::engine::{Error, Result};
 use crate::admission::{GIB, Mode};
@@ -228,6 +229,21 @@ fn vm_size(hosts: &BTreeMap<String, HostConfig>) -> i64 {
 
 pub(super) fn routes(conn: &Connection, role: &str) -> Result<Config> {
     applied(conn, role, &RECENT).ok_or(Error::Invalid("applied worker routes unavailable"))
+}
+
+/// What may not take work now (§4.4). An account that can go on with bought credits past its
+/// plan may, where the applied policy allows that (§12); it is then still in `credits`.
+pub(super) fn unavailable(
+    conn: &Connection,
+    now: f64,
+) -> std::result::Result<Unavailable, StoreError> {
+    let mut off = orch_store::routes::unavailable(conn, now)?;
+    if !off.credits.is_empty()
+        && !control_of(conn).is_some_and(|c| c.policy.credits.allow_claude_overage_fallback)
+    {
+        off.credits.clear();
+    }
+    Ok(off)
 }
 
 #[cfg(test)]

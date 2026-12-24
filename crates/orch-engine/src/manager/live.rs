@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use orch_contract::{ActivityVerb, DisplayText, LimitObservation, QuotaSource, UxEventBody};
 use orch_harness::event::{Event, EventBody, RateLimit, RateStatus};
 
+use super::ports::{ModelWindow, WorkerFailure};
 use crate::activity::ActivityTracker;
 use crate::policy::control::ControlConfig;
 use crate::quota::AccountSpec;
@@ -70,6 +71,39 @@ impl Output {
         });
         Self::now("", events.collect())
     }
+}
+
+/// The longest provider window is a month. A later reset (a millisecond value, a wrong clock)
+/// is no evidence of one and takes the default.
+const MAX_RESET_AHEAD_S: f64 = 32.0 * 24.0 * 3600.0;
+
+/// The reset a rate-limit event names, in whole epoch seconds.
+pub(super) fn reset_of(rate: &RateLimit, now: f64) -> Option<i64> {
+    #[allow(clippy::cast_possible_truncation)]
+    rate.resets_at
+        .filter(|t| t.is_finite() && *t > 0.0 && *t <= now + MAX_RESET_AHEAD_S)
+        .map(|t| t.ceil() as i64)
+}
+
+/// The limit a CLI went past on bought credits (§12), while its turn goes on.
+pub(super) fn past_limit(output: &Output) -> Option<WorkerFailure> {
+    output.events.iter().find_map(|event| {
+        let EventBody::RateLimit(rate) = &event.body else {
+            return None;
+        };
+        let full = rate.utilization.is_some_and(|u| u >= 1.0);
+        if rate.using_overage != Some(true) && !(full && rate.overage_enabled == Some(true)) {
+            return None;
+        }
+        let window = rate.window.as_deref().unwrap_or_default();
+        // The reset of the credits themselves is not the plan's.
+        let reset = reset_of(rate, output.at).filter(|_| window != "overage");
+        Some(match (ModelWindow::new(window), reset) {
+            (Some(window), reset) => WorkerFailure::ModelLimit(window, reset),
+            (None, Some(reset)) => WorkerFailure::LimitUntil(reset),
+            (None, None) => WorkerFailure::LimitReached,
+        })
+    })
 }
 
 /// The outputs of one turn that the manager has not taken yet. Past its bounds the oldest
@@ -271,6 +305,40 @@ mod tests {
         outbox.put(Output::now(&half, Vec::new()));
         assert_eq!(outbox.take().len(), 1);
         assert!(outbox.take().is_empty());
+    }
+
+    #[test]
+    fn a_turn_on_bought_credits_names_the_limit_it_went_past() {
+        let past = |window: &str, used, enabled, using| {
+            past_limit(&output(
+                10.0,
+                EventBody::RateLimit(RateLimit {
+                    status: RateStatus::Allowed,
+                    window: Some(window.into()),
+                    resets_at: Some(900.0),
+                    utilization: used,
+                    overage_enabled: enabled,
+                    using_overage: using,
+                }),
+            ))
+        };
+        let until = Some(WorkerFailure::LimitUntil(900));
+        assert_eq!(past("seven_day", Some(1.0), Some(true), None), until);
+        assert_eq!(past("seven_day", None, None, Some(true)), until);
+        assert_eq!(
+            past("seven_day_opus", Some(1.0), Some(true), None),
+            Some(WorkerFailure::ModelLimit(
+                ModelWindow::new("seven_day_opus").unwrap(),
+                Some(900)
+            ))
+        );
+        assert_eq!(
+            past("overage", None, None, Some(true)),
+            Some(WorkerFailure::LimitReached)
+        );
+        // Credits that are only switched on, and a full window without them.
+        assert_eq!(past("seven_day", Some(0.9), Some(true), Some(false)), None);
+        assert_eq!(past("seven_day", Some(1.0), Some(false), None), None);
     }
 
     #[test]

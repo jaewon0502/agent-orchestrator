@@ -126,8 +126,8 @@ pub(super) fn release(conn: &mut Connection, cards: &[Card], now: f64) -> Result
         return Ok(());
     };
     let stops = read::active_stops(conn)?;
-    let before = routes::unavailable(conn, reset - 1.0)?;
-    let after = routes::unavailable(conn, now)?;
+    let before = applied::unavailable(conn, reset - 1.0)?;
+    let after = applied::unavailable(conn, now)?;
     let mut waited = Vec::new();
     for card in cards {
         if card.state != CardState::Ready || !rules::deps_ready(card, cards) {
@@ -136,7 +136,7 @@ pub(super) fn release(conn: &mut Connection, cards: &[Card], now: f64) -> Result
         let config = applied::routes(conn, kind_str(card.spec.kind))?;
         let retry = work::get_card_retry(conn, &card.id)?.unwrap_or_default();
         let routed = |off| {
-            stall::routed(card, &config, &retry, |o| {
+            stall::routed(card, &config.workers, &config.verifiers, &retry, |o| {
                 offering_available(o, &stops, off)
             })
         };
@@ -153,6 +153,37 @@ pub(super) fn release(conn: &mut Connection, cards: &[Card], now: f64) -> Result
         routes::forget_resets(tx, now)
     })?;
     Ok(())
+}
+
+/// Leave the workers that may start `card` now. One that would spend bought credits is left
+/// out while another route takes the card (§12). A card the person pinned goes where they
+/// sent it.
+pub(super) fn choose_workers(
+    conn: &Connection,
+    card: &Card,
+    config: &mut applied::Config,
+    now: f64,
+) -> Result<()> {
+    let off = applied::unavailable(conn, now)?;
+    if off.credits.is_empty() || pinned(conn, card)? {
+        return Ok(());
+    }
+    let stops = read::active_stops(conn)?;
+    let retry = work::get_card_retry(conn, &card.id)?.unwrap_or_default();
+    let mut free = config.workers.clone();
+    free.retain(|o| !off.on_credits(&o.limit_owner, &o.model));
+    if stall::routed(card, &free, &config.verifiers, &retry, |o| {
+        offering_available(o, &stops, &off)
+    }) {
+        config.workers = free;
+    }
+    Ok(())
+}
+
+fn pinned(conn: &Connection, card: &Card) -> Result<bool> {
+    Ok(orch_store::user_version(conn)? >= 4
+        && orch_store::v4::get_card_v4_fields(conn, &card.id)?
+            .is_some_and(|f| f.pinned_offering.is_some()))
 }
 
 /// A wait of 0 to 120 s that differs from card to card and from reset to reset.

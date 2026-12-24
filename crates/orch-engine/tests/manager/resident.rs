@@ -9,10 +9,10 @@ use orch_engine::admission::{
 };
 use orch_engine::criteria::{DoneCriterion, Expect};
 use orch_engine::manager::claim::Claim;
-use orch_engine::manager::cli::{CliWorker, Usage};
+use orch_engine::manager::cli::CliWorker;
 use orch_engine::manager::live::Output;
-use orch_engine::manager::ports::Facts;
 use orch_engine::manager::resident::{Completion, Pool, Resident, Step};
+use orch_harness::event::{Event, EventBody, RateLimit, RateStatus};
 
 use super::cli::{Straying, ledger};
 use super::*;
@@ -38,6 +38,8 @@ struct Script {
     on_join: RefCell<Option<Box<dyn FnOnce()>>>,
     /// The group each started worker reports at its start.
     start_group: Cell<Option<i64>>,
+    /// What running workers print.
+    outputs: RefCell<Vec<(String, Output)>>,
 }
 
 impl Pool for &Script {
@@ -94,6 +96,10 @@ impl Pool for &Script {
 
     fn spawned(&mut self) -> Vec<(String, i64)> {
         std::mem::take(&mut *self.groups.borrow_mut())
+    }
+
+    fn heard(&mut self) -> Vec<(String, Output)> {
+        std::mem::take(&mut *self.outputs.borrow_mut())
     }
 
     fn initialized(&mut self) -> Vec<String> {
@@ -5617,6 +5623,83 @@ fn cards_that_waited_for_a_limit_start_one_after_another() {
         .query_row("SELECT COUNT(*) FROM limit_state", [], |r| r.get(0))
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// Two routes of two accounts for chores, the critic's first.
+const TWO_ACCOUNTS: &str = r#"
+    [roles.chore]
+    offerings = [
+      { harness="claude", route="claude_plan", model="critic" },
+      { harness="codex", route="codex_chatgpt", model="writer", effort="high" },
+      { harness="codex", route="codex_chatgpt", model="other", effort="high" },
+    ]
+"#;
+const CRITIC: &str = "claude.claude_plan.critic.none";
+
+/// §12: an account past its plan and on bought credits gets work only once no other account
+/// can take it, and that work is marked as paid.
+#[test]
+fn bought_credits_are_spent_only_when_no_other_account_can_take_the_card() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::with_routes(TWO_ACCOUNTS);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let on = |i: usize| pool.starts.borrow()[i].work().offering.id.clone();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(on(0), CRITIC);
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    for _ in 0..2 {
+        pool.outputs.borrow_mut().push((
+            attempt.clone(),
+            Output::now(
+                "",
+                vec![Event::new(
+                    "claude",
+                    EventBody::RateLimit(RateLimit {
+                        status: RateStatus::Allowed,
+                        window: Some("seven_day".into()),
+                        resets_at: Some(Fixed.now() + 9000.),
+                        utilization: Some(1.0),
+                        overage_enabled: Some(true),
+                        using_overage: None,
+                    }),
+                )],
+            ),
+        ));
+    }
+    resident.step(&mut judge).unwrap();
+    let paid = |kind: &str| -> Vec<Option<bool>> {
+        let mut q = f
+            .conn
+            .prepare("SELECT json_extract(payload,'$.paid') FROM events WHERE kind=? ORDER BY n")
+            .unwrap();
+        q.query_map([kind], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    // Told once.
+    assert_eq!(paid("offering_exhausted"), [Some(true)]);
+    pool.finish(0, WorkResult::Infra(WorkerFailure::Transient));
+    resident.step(&mut judge).unwrap();
+    assert_eq!(paid("attempt_finished"), [Some(true)]);
+    f.conn.execute("DELETE FROM card_retry", []).unwrap();
+    // The plan of the other account is there, so nothing is bought.
+    resident.step(&mut judge).unwrap();
+    assert_eq!(on(1), WRITER);
+    pool.finish(1, WorkResult::Infra(WorkerFailure::LimitReached));
+    resident.step(&mut judge).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(on(2), CRITIC);
+    assert_eq!(paid("attempt_finished"), [Some(true), None]);
+    pool.finish(2, blocked());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(paid("attempt_finished"), [Some(true), None, Some(true)]);
 }
 
 /// A queue stopped because git cannot update main is why every queued card waits.

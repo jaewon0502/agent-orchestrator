@@ -17,13 +17,10 @@ use super::watch::call_cap;
 use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerFailure};
 use crate::gitops::glob_text;
 use crate::manager::cli::Usage;
+use crate::manager::live::reset_of;
 use crate::manager::ports::ModelWindow;
 use crate::manager::worker_status::{BLOCKED_REASONS, parse_worker_status};
 use crate::router::same_model;
-
-// The longest provider window is a month. A later reset (a millisecond
-// value, a wrong clock) is no evidence of one and takes the default.
-const MAX_RESET_AHEAD: Duration = Duration::from_secs(32 * 24 * 3600);
 
 // Match the worker report and the subset of verdicts accepted by blind::run.
 pub(super) fn schema(role: Role) -> String {
@@ -620,12 +617,7 @@ impl Stream {
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .unwrap_or_default();
-                let reset = rate
-                    .resets_at
-                    .filter(|t| {
-                        t.is_finite() && *t > 0. && *t <= (now + MAX_RESET_AHEAD).as_secs_f64()
-                    })
-                    .map(|t| t.ceil() as i64);
+                let reset = reset_of(&rate, now.as_secs_f64());
                 self.exhausted(rate.window.as_deref().and_then(ModelWindow::new), reset);
             }
             EventBody::Error(error) => match error.kind {

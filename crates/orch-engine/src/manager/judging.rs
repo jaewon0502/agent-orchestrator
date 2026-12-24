@@ -363,6 +363,8 @@ impl Engine<'_> {
             }
             available.push(o);
         }
+        // Between judges as diverse, one that spends bought credits comes last (§12).
+        available.sort_by_key(|o| self.on_credits(o));
         let Some((o, rank)) = router::select_verify(available, &builds) else {
             return Ok(false);
         };

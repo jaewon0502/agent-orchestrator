@@ -252,7 +252,7 @@ impl<'a> Engine<'a> {
 
     pub(super) fn refresh_routes(&mut self) -> Result<()> {
         self.stops = read::active_stops(self.conn)?;
-        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
+        self.unavailable = super::applied::unavailable(self.conn, self.now())?;
         Ok(())
     }
 
@@ -263,6 +263,11 @@ impl<'a> Engine<'a> {
 
     pub(super) fn available(&self, o: &Offering) -> bool {
         offering_available(o, &self.stops, &self.unavailable)
+    }
+
+    /// Whether work on `o` would cost bought credits (§12): it comes after every other route.
+    pub(super) fn on_credits(&self, o: &Offering) -> bool {
+        self.unavailable.on_credits(&o.limit_owner, &o.model)
     }
 
     pub(super) fn due(&self, id: &str) -> bool {
@@ -371,7 +376,7 @@ impl<'a> Engine<'a> {
         if !self.due(card) || crate::control::paused(self.conn)? {
             return Ok(false);
         }
-        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
+        self.unavailable = super::applied::unavailable(self.conn, self.now())?;
         let now = self.now();
         if let Some(places) = &mut self.places {
             places.sample(now, &[]);
@@ -407,7 +412,7 @@ impl<'a> Engine<'a> {
         if !integrity::intact(self.conn, self.git, self.repo, now)? {
             return Ok(progress);
         }
-        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
+        self.unavailable = super::applied::unavailable(self.conn, self.now())?;
         let pause = crate::control::paused(self.conn);
         let paused = pause.as_ref().copied().unwrap_or(true);
         let mut first = pause.err().map(Error::Store);
@@ -703,11 +708,7 @@ pub(super) fn offering_available(
     !stopped(stops, "offering", &o.id)
         && !stopped(stops, "vendor", &o.model_vendor)
         && !off.disabled.contains(&o.id)
-        && !off.exhausted.contains(&o.limit_owner)
-        && !off
-            .models
-            .get(&o.limit_owner)
-            .is_some_and(|m| m.contains(&o.model))
+        && (off.credits.contains(&o.limit_owner) || !off.used_up(&o.limit_owner, &o.model))
         && off.rests(&o.harness, &o.route, &o.limit_owner).is_none()
 }
 

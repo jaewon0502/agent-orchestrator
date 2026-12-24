@@ -639,72 +639,13 @@ impl Planning {
             until,
             since: now,
         };
-        let Ok(config) = applied::routes(conn, "plan") else {
-            return Ok(Err(wait(RouteGap::NoRoute, None, Vec::new())));
-        };
-        let stops = read::active_stops(conn)?;
-        let rests =
-            |o: &Offering, at: f64| self.resting.get(&o.id).is_some_and(|(end, _)| *end > at);
-        let free = |at: f64| -> Result<Option<&Offering>> {
-            let off = orch_store::routes::unavailable(conn, at)?;
-            let mut workers = config.workers.iter();
-            Ok(workers.find(|o| !rests(o, at) && offering_available(o, &stops, &off)))
-        };
-        if let Some(offering) = free(now)? {
-            return Ok(Ok(offering.clone()));
-        }
-        let off = orch_store::routes::unavailable(conn, now)?;
-        let limited = |o: &Offering| {
-            off.exhausted.contains(&o.limit_owner)
-                || (off.models.get(&o.limit_owner)).is_some_and(|m| m.contains(&o.model))
-        };
-        let switched = Unavailable {
-            disabled: off.disabled.clone(),
-            ..Unavailable::default()
-        };
-        let mut skipped = Vec::new();
-        for o in &config.workers {
-            let gap = if needs_login(conn, &o.id)? {
-                RouteGap::LoginNeeded
-            } else if !offering_available(o, &stops, &switched) {
-                RouteGap::TurnedOff
-            } else if limited(o) {
-                RouteGap::LimitExhausted
-            } else if let Some((_, gap)) = self.resting.get(&o.id) {
-                *gap
-            } else {
-                RouteGap::TurnedOff
-            };
-            skipped.push((o.id.clone(), gap));
-        }
-        let mut ends: Vec<f64> = Vec::new();
-        {
-            let sql = "SELECT exhausted_until FROM limit_state WHERE exhausted_until > ?1";
-            let mut q = conn.prepare(sql).map_err(orch_store::StoreError::from)?;
-            let mut rows = q.query([now]).map_err(orch_store::StoreError::from)?;
-            while let Some(row) = rows.next().map_err(orch_store::StoreError::from)? {
-                ends.push(row.get(0).map_err(orch_store::StoreError::from)?);
-            }
-        }
-        ends.extend(self.resting.values().map(|(end, _)| end));
-        ends.sort_by(f64::total_cmp);
-        for at in ends {
-            if let Some(first) = free(at)? {
-                let gap = if limited(first) {
-                    RouteGap::LimitExhausted
-                } else {
-                    let rest = self.resting.get(&first.id);
-                    rest.map_or(RouteGap::NoRoute, |(_, gap)| *gap)
-                };
-                return Ok(Err(wait(gap, Some(at), skipped)));
-            }
-        }
-        // None comes back by itself: name the reason when they share one.
-        let one = match &skipped[..] {
-            [(_, first), rest @ ..] if rest.iter().all(|(_, gap)| gap == first) => *first,
-            _ => RouteGap::NoRoute,
-        };
-        Ok(Err(wait(one, None, skipped)))
+        let mut engine = Engine::for_phase(conn, cx.repo, cx.git, &[], None, cx.clock);
+        engine.refresh_routes()?;
+        Ok(config
+            .workers
+            .into_iter()
+            .filter(|o| !self.resting.contains_key(&o.id) && engine.available(o))
+            .min_by_key(|o| engine.on_credits(o)))
     }
 }
 

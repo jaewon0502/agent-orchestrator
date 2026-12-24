@@ -1396,6 +1396,14 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// report. None of it is needed to go on, so a failure here never stops a step.
     fn hear(&mut self, now: f64) {
         let outputs = self.pool.heard();
+        for (id, output) in &outputs {
+            if let Some(running) = self.running.get(id)
+                && let Some(limit) = super::live::past_limit(output)
+            {
+                let (used, all) = (running.claim.work().offering, &running.config.all);
+                let _ = super::worker_failure::note_credits(&mut self.conn, limit, used, all, now);
+            }
+        }
         let Some(humans) = &self.humans else {
             return;
         };
@@ -2026,9 +2034,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 }
                 return Ok(false);
             }
+            let workers = config.workers.clone();
             config
                 .workers
                 .retain(|o| !self.binding_retry.contains_key(&o.id));
+            super::claim::choose_workers(&self.conn, card, &mut config, now)?;
             if config.workers.is_empty() {
                 self.note_card_block(&card.id, Some("worker_unavailable"))?;
                 continue;
@@ -2174,6 +2184,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             let job = claim.work();
             let id = job.attempt_id.to_owned();
             let peak = peaks::expected(&self.conn, &job.offering.harness, card.spec.kind)?;
+            // The end of the attempt asks which routes there are, not which could start it.
+            config.workers = workers;
             let running = Running {
                 claim,
                 config,
