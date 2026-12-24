@@ -25,8 +25,9 @@ static TURN_SUPERVISOR: OnceLock<TurnSupervisor> = OnceLock::new();
 /// Install the host's process wrapper before starting any turns. The wrapper
 /// receives the prepared command and the time left after login. The worker must
 /// stay in the wrapper's process group so shutdown signals reach both of them.
-/// Login probes are never wrapped. Returns false if the host already installed
-/// a wrapper.
+/// Login probes are never wrapped. A wrapper that cannot start the command ends
+/// with status 125, which reports [`RunFailure::not_started`]. Returns false if
+/// the host already installed a wrapper.
 #[must_use]
 pub fn install_turn_supervisor(supervisor: TurnSupervisor) -> bool {
     TURN_SUPERVISOR.set(supervisor).is_ok()
@@ -339,9 +340,11 @@ impl LaunchSpec<'_> {
         launch
             .check_config()
             .map_err(|reason| turn.refusal(reason))?;
+        let not_started = turn.thread_id().is_none() && exit.code() == Some(NOT_STARTED);
         turn.finish(exit.success(), &stderr, rollout)
             .map_err(|refusal| RunFailure {
                 killed: refusal.reason == Failure::TaskFailed && killed(exit),
+                not_started,
                 ..refusal
             })
     }
@@ -417,6 +420,9 @@ fn login(launch: &Prepared<'_>, until: Instant, cancel: &Cancel) -> Result<(), F
 }
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// The status of a turn supervisor that could not start the CLI.
+const NOT_STARTED: i32 = 125;
 
 /// By a SIGKILL, also one that a turn supervisor passes on as its exit status.
 fn killed(exit: ExitStatus) -> bool {

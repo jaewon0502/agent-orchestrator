@@ -313,6 +313,9 @@ fn main() {
         wait_for_signals(&home, mode != "graceful", mode == "drift-stubborn");
         return;
     }
+    if mode == "not-started" {
+        exit(125);
+    }
     if mode == "auth" {
         eprintln!("Not logged in");
         exit(1);
@@ -510,6 +513,9 @@ fn main() {
     }
     if mode == "killed-status" {
         exit(137);
+    }
+    if mode == "started-then-125" {
+        exit(125);
     }
     if mode == "old-limit" || mode == "limit-then-auth" {
         eprintln!("UsageLimitReached");

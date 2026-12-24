@@ -878,6 +878,22 @@ fn a_worker_that_was_killed_is_told_from_one_that_failed() {
     }
 }
 
+/// Nothing ran, so nothing was spent: a caller must not count it as a started run.
+#[test]
+fn a_supervisor_that_could_not_start_the_cli_is_told_from_a_cli_that_failed() {
+    let f = Fixture::new();
+    for (mode, not_started) in [
+        ("not-started", true),
+        ("started-then-125", false),
+        ("failed", false),
+        ("auth", false),
+    ] {
+        let failure = f.spec().run_with_limits(mode, TIME).err().unwrap();
+        assert_eq!(failure.not_started, not_started, "{mode}");
+        assert!(!failure.killed, "{mode}");
+    }
+}
+
 #[test]
 fn stale_stderr_warnings_cannot_turn_a_failed_worker_into_a_quota_refusal() {
     let f = Fixture::new();

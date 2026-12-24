@@ -44,6 +44,8 @@ pub struct RunFailure {
     /// A SIGKILL ended the CLI, and nothing it said explains its end. The task may not be
     /// at fault (DESIGN.md §5).
     pub killed: bool,
+    /// The turn supervisor could not start the CLI: no login, quota or token was used.
+    pub not_started: bool,
     /// Counts parsed from stdout's `turn.completed` before refusal, for accounting
     /// only. Never substitute rollout totals or infer that the answer was accepted.
     /// A mid-stream refusal can race with stdout. Only a completion already
@@ -60,6 +62,7 @@ impl From<Failure> for RunFailure {
         Self {
             reason,
             killed: false,
+            not_started: false,
             usage: None,
             limits: Vec::new(),
             rollout_reports_chatgpt: false,
