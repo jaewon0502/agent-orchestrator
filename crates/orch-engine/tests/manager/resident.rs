@@ -1846,6 +1846,46 @@ fn an_unstoppable_worker_prevents_recovery_from_sending_a_second_attempt() {
     assert_eq!(pool.starts.borrow().len(), 1);
 }
 
+/// Nothing but a new start tells orch that the person logged in again.
+#[test]
+fn a_route_without_a_login_is_tried_again_after_a_restart() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    for (id, why) in [(WRITER, "worker login required"), (SECOND, "worker drift")] {
+        let changed = f
+            .conn
+            .execute(
+                "UPDATE offerings SET disabled = 1, disabled_reason = ?2 WHERE id = ?1",
+                (id, why),
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "{id}");
+    }
+    let pool = Script::default();
+    let mut measure = available;
+    drop(Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap());
+
+    let off = orch_store::routes::unavailable(&f.conn, Fixed.now())
+        .unwrap()
+        .disabled;
+    assert!(!off.contains(WRITER));
+    assert!(off.contains(SECOND), "only a missing login comes back");
+    let told: Vec<String> = f
+        .conn
+        .prepare(
+            "SELECT json_extract(subject_ids, '$.offering') FROM events \
+             WHERE kind = 'offering_enabled'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(told, [WRITER]);
+}
+
 /// A process in its own group working in `dir`, as a worker or someone's editor would.
 fn in_group(dir: &std::path::Path) -> std::process::Child {
     use std::os::unix::process::CommandExt;
