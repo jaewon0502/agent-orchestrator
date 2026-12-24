@@ -820,6 +820,36 @@ fn an_ai_asked_about_a_hold_gives_a_guess_and_no_action() {
     assert_eq!(card.unwrap().state, orch_contract::CardState::Held);
 }
 
+/// §25.5: the suggestion waits in the hint box with its mark, and only what the person made of
+/// it goes out.
+#[test]
+fn a_suggested_hint_is_changed_by_the_person_before_it_is_sent() {
+    let mut r = Rig::start(&scenario("s4_ask_ai_explain"), 0.0);
+    r.size = (200, 80);
+    r.diagnose();
+    r.key('5');
+    r.until_shown(ko(T::AiHint));
+    r.settle();
+    r.key('1');
+    r.settle();
+    assert!(r.draw().contains(ko(T::AiBased)));
+    r.press(KeyCode::Enter);
+    assert_eq!(r.screen.notice(), Some(T::EditFirst));
+    assert_eq!(r.sent().len(), 1, "only the question");
+    for c in " 날짜도요.".chars() {
+        r.key(c);
+    }
+    r.settle();
+    r.press(KeyCode::Enter);
+    r.until_shown(ko(T::HumanOnly));
+    let sent = r.sent();
+    let P::HoldRetryHint { hint, .. } = &sent[1].params else {
+        panic!("{sent:?}")
+    };
+    assert!(hint.starts_with(ko(T::AiBased)) && hint.ends_with(" 날짜도요."));
+    assert!(hint.contains("명세대로 모르는 열은 거절하세요"), "{hint}");
+}
+
 #[test]
 fn a_route_keeps_its_number_when_it_is_the_only_one() {
     for routes in [1, 2] {

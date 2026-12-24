@@ -589,11 +589,18 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
         }
     };
     match chosen.params {
-        None => Step::Write {
-            id: HINT.into(),
-            title: T::AskHint,
-            one_line: false,
-            pinned: true,
+        None => match suggested(v.locale, d) {
+            Some(text) => Step::Edit {
+                id: HINT.into(),
+                title: T::AskHint,
+                text,
+            },
+            None => Step::Write {
+                id: HINT.into(),
+                title: T::AskHint,
+                one_line: false,
+                pinned: true,
+            },
         },
         // Accepting the new plan belongs to the board row, which carries its version (§27.5).
         Some(params) if chosen.action == ActionKind::HoldAcceptReplan => {
@@ -602,6 +609,14 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
         // The engine asks for the confirmation of all of these but opening the folder (§27.5).
         Some(params) => Step::Send(on_hold(row, params)),
     }
+}
+
+/// The hint an AI suggested for this hold, marked as such, for the person to change (§25.5).
+fn suggested(l: Locale, d: &FailureDiagnosis) -> Option<String> {
+    let explain = d.cause_ask.as_ref()?.explain.as_ref()?;
+    let hint = plain(&explain.suggested_hint.text().replace('\n', " "));
+    let text = format!("{}: {hint}", T::AiBased.text(l));
+    (!hint.trim().is_empty()).then(|| text.chars().take(HINT_MAX).collect())
 }
 
 fn accepts_replan(s: &Snapshot, row: &TodoItem) -> Option<P> {
@@ -1219,7 +1234,8 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
 }
 
 /// What the AI said that the person asked about this hold. It stands under a title that calls
-/// it a guess, and its hint is only text here: the person sends one with the hint of the hold.
+/// it a guess. Its hint goes nowhere by itself: the person changes and sends it as the hint of
+/// the hold ([`suggested`]).
 fn guess(l: Locale, ask: &CauseAsk, out: &mut Lines) {
     title(T::AiGuess, l, out);
     if ask.state == CauseAskState::Asked {

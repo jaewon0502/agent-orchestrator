@@ -246,6 +246,8 @@ screen_text! {
     AiGuess = "run.ai_guess",
     AiAsked = "run.ai_asked",
     AiHint = "run.ai_hint",
+    AiBased = "run.ai_based",
+    EditFirst = "run.edit_first",
     PremiseReview = "run.premise_review",
     Premise = "run.premise",
     Evidence = "run.evidence",

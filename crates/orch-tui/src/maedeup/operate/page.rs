@@ -129,6 +129,13 @@ pub(super) enum Step {
         /// Drop the text when [`Module::content`] changes. `false` if it is about the goal alone.
         pinned: bool,
     },
+    /// The input line about exactly this content, as a pinned [`Step::Write`], with `text` in it
+    /// for the person to change. It does not go out as it is.
+    Edit {
+        id: String,
+        title: T,
+        text: String,
+    },
     Tell(T),
     /// Put this text on the clipboard. It is shown too, for when that fails.
     Copy(String),
