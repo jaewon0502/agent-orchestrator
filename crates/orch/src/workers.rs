@@ -351,12 +351,12 @@ pub struct Sample<'a> {
     pub bytes: Option<u64>,
 }
 
-#[cfg(target_os = "macos")]
 impl Sample<'_> {
-    /// Use the manager's admitted peak. With no footprint evidence keep
-    /// the entire reservation outstanding. Linux RSS is not cgroup usage.
+    /// Use the manager's admitted peak. With no reading keep the entire reservation
+    /// outstanding. On Linux the reading is the group's resident memory, for a worker here
+    /// has no cgroup of its own.
     #[must_use]
-    pub fn mac_reservation(&self, expected_peak: i64) -> orch_engine::admission::Reservation {
+    pub fn reservation(&self, expected_peak: i64) -> orch_engine::admission::Reservation {
         orch_engine::admission::Reservation {
             attempt_id: self.attempt_id.to_owned(),
             expected_peak,
@@ -421,7 +421,6 @@ impl Pool for ManagedPool {
         self.running.cancel(attempt_id);
     }
 
-    #[cfg(target_os = "macos")]
     fn measurements(&self) -> Vec<(String, i64)> {
         self.running
             .samples()
@@ -429,7 +428,7 @@ impl Pool for ManagedPool {
             .filter_map(|sample| {
                 // The engine retains the admitted peak. Report only current
                 // footprints so missing evidence leaves that peak reserved.
-                let r = sample.mac_reservation(0);
+                let r = sample.reservation(0);
                 (r.current > 0).then_some((r.attempt_id, r.current))
             })
             .collect()

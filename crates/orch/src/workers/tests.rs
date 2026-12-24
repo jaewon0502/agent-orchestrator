@@ -261,11 +261,10 @@ fn three_overlapping_invocations_finish_independently_and_match_their_claims() {
     let samples = pool.samples();
     assert_eq!(samples.len(), 3);
     assert!(samples.iter().all(|s| s.bytes.is_none()));
-    #[cfg(target_os = "macos")]
     assert!(
         samples
             .iter()
-            .all(|s| s.mac_reservation(8192).unreserved() == 8192)
+            .all(|s| s.reservation(8192).unreserved() == 8192)
     );
     for (card, attempt) in [("C00001", "A4"), ("C00004", "A2")] {
         let duplicate = registry.bind(paths, card, &routes[2]).unwrap().unwrap();
