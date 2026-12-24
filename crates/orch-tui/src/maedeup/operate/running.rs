@@ -301,6 +301,19 @@ fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
     })
 }
 
+/// What a key of a row does where no goal's page is open. A lookup needs the page of its goal.
+pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> {
+    let spec = row.actions.iter().find(|a| a.key == key)?;
+    if !sole_key(row, spec) {
+        return None;
+    }
+    if let Some(text) = command(spec) {
+        return Some(Step::Copy(text.into()));
+    }
+    let params = row_params(s, row, spec.action?)?;
+    Some(Step::Send(on_row(row, params)))
+}
+
 /// A diagnosis exists for a held card, except for a hard-to-undo change a person held back.
 fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
     item.kind == TodoKind::Unhold
@@ -627,7 +640,7 @@ fn write(v: &View, id: &str, text: String) -> Option<Request> {
     (id == HINT && offered && fits).then(|| *on_hold(row, params))
 }
 
-fn key_name(code: KeyCode) -> Option<String> {
+pub(super) fn key_name(code: KeyCode) -> Option<String> {
     match code {
         KeyCode::Enter => Some("enter".into()),
         KeyCode::Char(c) => Some(c.to_string()),

@@ -533,8 +533,8 @@ fn the_home_counts_only_the_rows_a_page_can_answer() {
     let others = rows.len() - holds;
     let head = format!("결정{holds}건·볼수만있음{others}건");
     assert!(shown.contains(&head), "{shown}");
-    // The page of each row says the same.
-    r.press(KeyCode::Enter);
+    // The page of each row says the same. Enter itself opens the goal of these rows.
+    let _ = r.screen.home.key(KeyEvent::from(KeyCode::Enter));
     let mut named = 0;
     for _ in rows {
         named += usize::from(!r.draw().replace(' ', "").contains("◆볼수만있음"));

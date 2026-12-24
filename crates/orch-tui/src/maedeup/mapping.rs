@@ -626,6 +626,8 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
             .cmp(&rank(b.level))
             .then_with(|| a.created_at.total_cmp(&b.created_at))
     });
+    let mut notes: Vec<_> = snapshot.todo.fyi.iter().collect();
+    notes.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
     let mut board = Board {
         run_id: Some(snapshot.run_id.clone()),
         project: plain(
@@ -654,7 +656,14 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
                 total: g.cards_total,
             })
             .collect(),
-        decisions: todos.iter().map(|item| decision(item, snapshot)).collect(),
+        decisions: todos
+            .iter()
+            .map(|item| decision(item, snapshot))
+            .chain(notes.into_iter().map(|item| Decision {
+                fyi: true,
+                ..decision(item, snapshot)
+            }))
+            .collect(),
         limits: snapshot
             .limits
             .iter()
@@ -970,7 +979,7 @@ mod tests {
             let (board, decisions) = with_reason(state, Some(code), engine);
             assert_eq!(detail(&board), format!("{action} · {}", ko(why)));
             // It is no decision, and a card that only waits is no blocker.
-            assert_eq!(board.decisions.len(), decisions);
+            assert_eq!(board.asks(), decisions);
             let (before, _) = with_reason(state, None, engine);
             assert_eq!(board.blockers.len(), before.blockers.len(), "{code}");
         }
@@ -1062,7 +1071,7 @@ mod tests {
     fn snapshot_preserves_decisions_and_proof_without_guessing_rss() {
         let mock = MockEngine::load("home_running").unwrap();
         let board = project(mock.state());
-        assert_eq!(board.decisions.len(), mock.state().todo.decide_now.len());
+        assert_eq!(board.asks(), mock.state().todo.decide_now.len());
         assert!(board.jobs.iter().any(|j| j.stage == 4));
         assert_eq!(board.resources[0].used_gib, None);
         assert!(board.resources[0].note.contains("182.0 GiB"));
@@ -1178,7 +1187,8 @@ mod tests {
         mock.advance(12.).unwrap();
         let board = project(mock.state());
         assert_eq!(mock.state().todo.fyi.len(), 1);
-        assert_eq!(board.decisions.len(), 1);
+        assert_eq!((board.asks(), board.decisions.len()), (1, 2));
+        assert!(board.decisions[1].fyi);
         assert_eq!(
             board.decisions[0].title,
             "패키지 추가 요청 · 시스템 · libomp"

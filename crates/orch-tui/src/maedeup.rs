@@ -82,6 +82,15 @@ struct Decision {
     diff: Option<&'static str>,
     deferred: bool,
     preview_merge: bool,
+    /// The engine marks it as something to know, not as a decision (§26.4).
+    fyi: bool,
+}
+
+impl Board {
+    /// The rows that ask for a decision. They come first, and the others go on with the numbers.
+    fn asks(&self) -> usize {
+        self.decisions.iter().filter(|d| !d.fyi).count()
+    }
 }
 
 impl Decision {
@@ -154,6 +163,8 @@ pub struct Maedeup {
     tick: u64,
     celebration: Option<u64>,
     choices: Option<HashSet<String>>,
+    /// The keys of the selected row, from the surrounding screen that runs them.
+    row_keys: String,
     /// The surrounding screen may act on this engine now.
     writable: bool,
 }
@@ -180,6 +191,7 @@ impl Maedeup {
             tick: 0,
             celebration: None,
             choices: None,
+            row_keys: String::new(),
             writable: false,
         }
     }
@@ -226,6 +238,24 @@ impl Maedeup {
     /// every row counts as a decision, as on the read-only home.
     fn set_choices(&mut self, choices: Option<HashSet<String>>) {
         self.choices = choices;
+    }
+
+    /// What the keys do to the selected row.
+    fn set_row_keys(&mut self, keys: String) {
+        self.row_keys = keys;
+    }
+
+    /// The first of them, which is Enter wherever the row has it.
+    fn enter_does(&self) -> &str {
+        match self.row_keys.split(" · ").next() {
+            Some(first) if !first.is_empty() => first,
+            _ => "Enter 검토",
+        }
+    }
+
+    /// The item id and version of the selected row, as it is drawn.
+    fn selected_row(&self) -> Option<&(String, i64)> {
+        self.board.decisions.get(self.selected)?.identity.as_ref()
     }
 
     fn can_choose(&self, d: &Decision) -> bool {
@@ -336,7 +366,7 @@ impl Maedeup {
             Mood::Rest
         } else if self.celebration.is_some() {
             Mood::Merged
-        } else if self.board.decisions.is_empty() {
+        } else if self.board.asks() == 0 {
             Mood::Working
         } else {
             Mood::Turn

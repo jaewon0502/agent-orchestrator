@@ -37,7 +37,7 @@ fn refused(message: &Value) -> Value {
         "error": {"code": "refused", "message": message}})
 }
 
-/// The running goal G3 with three decisions on the home. Feedback gets `response`.
+/// The running goal G3 with three decisions and two rows to know about on the home. Feedback gets `response`.
 fn running(language: &str, response: &Value) -> Value {
     let mut data = scenario("home_running");
     data["snapshot"]["modes"]["locale"] = json!(language);
@@ -69,9 +69,9 @@ fn feedback(data: &Value) -> Rig {
 
 /// What the person selected, what `g` opens and which keys there are.
 fn oriented(shown: &str) {
-    has(shown, "2/3");
+    has(shown, "2/5");
     has(shown, "보류 검토 · 로그인 화면");
-    has(shown, "Enter 검토");
+    has(shown, "Enter");
     has(shown, "병목");
 }
 

@@ -121,6 +121,10 @@ impl Layout {
             }
         }
         plan.visible += take(jobs - plan.visible);
+        if !compact && p.expanded && decisions > 3 {
+            // The other rows of the list, once every card is in view.
+            plan.decision += take((decisions - 3).min(6) as u16);
+        }
         if roomy && jobs > 1 && spare >= jobs - 1 {
             plan.stride = 2;
             spare -= jobs - 1;
@@ -171,7 +175,7 @@ mod tests {
                 };
                 let stopped = bits & 64 != 0;
                 for jobs in [1, 3, 7, 10, 50, 200] {
-                    for decisions in [0, 1, 3] {
+                    for decisions in [0, 1, 3, 7] {
                         let mut previous = 0;
                         for h in 9..14 {
                             let q = Layout::new(p, h, stopped, decisions, jobs);

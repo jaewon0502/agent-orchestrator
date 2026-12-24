@@ -43,6 +43,8 @@ pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     let d = &ui.board.decisions[ui.selected];
     let (title, tone) = if d.deferred {
         ("보류 중", GOLD)
+    } else if d.fyi {
+        ("참고·정리", MUTED)
     } else if ui.can_choose(d) {
         ("결정", GOLD)
     } else {
@@ -67,7 +69,7 @@ pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     line(b, r, 0, prefix, tone);
     clipped(b, area(r, x, 0, width, 1), 0, &d.subject, WHITE);
     line(b, area(r, x + width, 0, r.width, 1), 0, suffix, GOLD);
-    let mut timing = format!("{} 대기", d.age);
+    let mut timing = format!("{} {}", d.age, if d.fyi { "전" } else { "대기" });
     if let Some((_, context)) = d.risk.split_once(" · ") {
         timing.push_str(&format!(" · {context}"));
     }

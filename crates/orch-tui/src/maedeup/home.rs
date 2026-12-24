@@ -165,7 +165,7 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     if data.stopped && ui.source == Source::Demo {
         keys.push_span(span("Enter 재개  ", GOLD));
     } else if count > 0 {
-        keys.push_span(span("↑↓ 선택  Enter 검토  ", GOLD));
+        keys.push_span(span(format!("↑↓ 선택  {}  ", ui.enter_does()), GOLD));
     }
     if a.width < 64 && tasks && ui.view.get().max_scroll > 0 {
         let hint = if ui.job_offset == 0 {
@@ -178,11 +178,11 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         keys = Line::from(vec![
             span(
                 if data.stopped && ui.source == Source::Demo {
-                    "Enter 재개 "
+                    "Enter 재개 ".into()
                 } else if count > 0 {
-                    "↑↓ Enter 검토 "
+                    format!("↑↓ {} ", ui.enter_does())
                 } else {
-                    ""
+                    String::new()
                 },
                 GOLD,
             ),
@@ -227,10 +227,11 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
 
 // Give the selected decision the space released by the card table. Avoid
 // projecting the action itself: it still requires the full review page.
-fn focused(ui: &Maedeup, a: Rect, b: &mut Buffer, already_shown: usize) {
+fn focused(ui: &Maedeup, a: Rect, b: &mut Buffer, room: usize) {
     let data = &ui.board;
     let d = &data.decisions[ui.selected];
-    let remaining = data.decisions.len().saturating_sub(1 + already_shown);
+    let shown = beside(ui, room);
+    let remaining = (data.decisions.len() - 1).saturating_sub(shown.len());
     let rows = usize::from(a.height.saturating_sub(2));
     let show = remaining.min(4).min(rows);
     let extra = rows.saturating_sub(show);
@@ -275,7 +276,8 @@ fn focused(ui: &Maedeup, a: Rect, b: &mut Buffer, already_shown: usize) {
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != ui.selected)
-        .skip(already_shown)
+        .enumerate()
+        .filter_map(|(n, row)| (!shown.contains(&n)).then_some(row))
         .take(show)
     {
         clipped(
@@ -359,8 +361,9 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     };
     let r = area(a, x, 0, a.width - x - tracks, a.height);
     let y = u16::from(show);
-    let count = data.decisions.len();
-    let choices = data.decisions.iter().filter(|d| ui.can_choose(d)).count();
+    let count = data.asks();
+    let asks = data.decisions.iter().filter(|d| !d.fyi);
+    let choices = asks.filter(|d| ui.can_choose(d)).count();
     let (state, c) = if data.stopped {
         ("전체 멈춤".into(), RED)
     } else if ui.celebration.is_some() {
@@ -465,21 +468,33 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     }
 }
 
+/// Which of the other rows the list shows below the selected one, as places among the others.
+fn beside(ui: &Maedeup, room: usize) -> std::ops::Range<usize> {
+    let others = ui.board.decisions.len() - 1;
+    let start = ui.selected.min(others.saturating_sub(room));
+    start..(start + room).min(others)
+}
+
 fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let all = &ui.board.decisions;
     let item = &all[ui.selected];
-    let (turn, tone) = if ui.can_choose(item) {
+    let (turn, tone) = if item.fyi {
+        ("참고·정리", EDGE)
+    } else if ui.can_choose(item) {
         ("◆ 당신 차례", GOLD)
     } else {
         ("볼 수만 있음", EDGE)
     };
-    let r = panel(
-        b,
-        a,
-        span(format!(" {turn}  {}/{} ", ui.selected + 1, all.len()), tone),
-        tone,
-    );
-    let badge_text = if item.deferred {
+    let asks = ui.board.asks();
+    let mut title = format!(" {turn}  {}/{} ", ui.selected + 1, all.len());
+    if asks > 0 && asks < all.len() {
+        // The two groups share one numbering (§26.4).
+        title.push_str(&format!("· 결정 {asks} · 참고 {} ", all.len() - asks));
+    }
+    let r = panel(b, a, span(title, tone), tone);
+    let badge_text = if item.fyi {
+        " 참고 "
+    } else if item.deferred {
         " 보류 "
     } else if !ui.can_choose(item) {
         " 보기 "
@@ -518,24 +533,33 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         clipped(b, r, 1, risk, GOLD);
     }
     if r.height >= 3 {
-        let hint = if ui.board.stopped && ui.source == Source::Demo {
+        let hint = if !ui.row_keys.is_empty() {
+            ui.row_keys.as_str()
+        } else if ui.board.stopped && ui.source == Source::Demo {
             "Enter 재개"
         } else if item.deferred {
             "Enter 보류 검토"
         } else {
             "Enter 검토"
         };
-        let w = if r.width >= 73 { 17 } else { 0 };
+        let w = if r.width >= 73 {
+            (Line::from(hint).width() as u16 + 2).clamp(17, r.width / 2)
+        } else {
+            0
+        };
         clipped(b, area(r, 0, 2, r.width - w, 1), 0, &item.detail, TEXT);
         if w > 0 {
-            row(b, r, 2, Line::from(span(hint, WHITE)).right_aligned());
+            let a = area(r, r.width - w, 2, w, 1);
+            row(b, a, 0, Line::from(span(hint, WHITE)).right_aligned());
         }
     }
+    let shown = beside(ui, usize::from(r.height.saturating_sub(3)));
     for (i, (index, d)) in all
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != ui.selected)
-        .take(usize::from(r.height.saturating_sub(3)))
+        .skip(shown.start)
+        .take(shown.len())
         .enumerate()
     {
         let title = format!(
@@ -545,7 +569,8 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
             d.title
         );
         let y = i as u16 + 3;
-        clipped(b, area(r, 0, y, r.width - 12, 1), 0, &title, TEXT);
+        let tone = if d.fyi { MUTED } else { TEXT };
+        clipped(b, area(r, 0, y, r.width - 12, 1), 0, &title, tone);
         row(
             b,
             r,

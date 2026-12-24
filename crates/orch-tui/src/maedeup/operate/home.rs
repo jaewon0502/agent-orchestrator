@@ -1,0 +1,184 @@
+//! The keys of the home: what the selected row of `todo` offers (DESIGN.md §26.4, §26.11).
+use super::{Content, Operate, T, draw::label, find, page::Step, running};
+use crate::link::ForegroundFrame;
+use orch_contract::{Snapshot, TargetRef, TodoItem, ids::Kind};
+use ratatui::crossterm::event::KeyCode;
+use serde_json::{Value, json};
+use std::time::Instant;
+
+/// The keys a row may name (§26.11). The other letters belong to the home.
+const ROW_KEYS: [&str; 5] = ["enter", "x", "c", "d", "r"];
+
+/// What a key does to the selected row.
+enum Act {
+    /// Open the goal's page, at this row if the page lists it, and press the key there.
+    Page {
+        goal: String,
+        row: Option<String>,
+        press: bool,
+    },
+    Run(Step),
+    /// Nothing here can act on it: only its text can be read.
+    Read,
+}
+
+/// The goal that a target belongs to.
+pub(super) fn goal_of(s: &Snapshot, target: &TargetRef) -> Option<String> {
+    match target.kind {
+        Kind::Goal => Some(target.id.clone()),
+        Kind::Card => {
+            let mut cards = s.cards.iter();
+            let card = cards.find(|c| c.card_id == target.id)?;
+            Some(card.goal_id.clone())
+        }
+        Kind::Briefing => {
+            let mut goals = s.goals.iter();
+            let goal = goals.find(|g| g.briefing_id.as_ref() == Some(&target.id))?;
+            Some(goal.goal_id.clone())
+        }
+        _ => None,
+    }
+}
+
+impl Operate {
+    /// Whether the home is on the screen, and not the page of a goal.
+    pub(super) fn at_home(&self) -> bool {
+        !self.goal_page && self.compose.is_none()
+    }
+
+    /// What a request from here is about: a goal's page, or the home as `""`.
+    pub(super) fn here(&self) -> String {
+        if self.at_home() {
+            return String::new();
+        }
+        self.goal.clone().unwrap_or_default()
+    }
+
+    /// What a request from the home depends on. Counts and activity change all the time and no
+    /// request depends on them.
+    pub(super) fn home_content(s: &Snapshot) -> Content {
+        let rows = s.todo.decide_now.iter().chain(&s.todo.fyi);
+        let rows: Vec<Value> = rows.map(|i| json!([i.item_id, i.version])).collect();
+        Content::Home(json!({
+            "rows": rows,
+            "state": s.engine.state,
+            "paused": s.engine.paused_reason,
+            "stops": s.engine.stops,
+        }))
+    }
+
+    /// The row selected on the home, if the newest frame still has it as it was drawn.
+    fn home_row(&self) -> Option<&TodoItem> {
+        let (id, version) = self.home.selected_row()?;
+        let todo = &self.snapshot()?.todo;
+        let mut rows = todo.decide_now.iter().chain(&todo.fyi);
+        rows.find(|i| i.item_id == *id && i.version == *version)
+    }
+
+    /// The page of the row's goal, and the row's name there if it can be selected.
+    fn page_of(&self, s: &Snapshot, row: &TodoItem) -> Option<(String, Option<String>)> {
+        let goal = match (&row.target, &row.package) {
+            (Some(target), None) => goal_of(s, target)?,
+            (_, Some(package)) => package.goal_id.clone(),
+            (None, None) => return None,
+        };
+        if find(s, &goal).is_some() {
+            return Some((goal, None));
+        }
+        let (module, view) = self.view(s, &goal)?;
+        let named = |i| (module.row_name)(&view, i).as_ref() == Some(&row.item_id);
+        let listed = (0..(module.rows)(&view)).any(named);
+        Some((goal, listed.then(|| row.item_id.clone())))
+    }
+
+    fn act_of(&self, s: &Snapshot, row: &TodoItem, key: &str) -> Option<Act> {
+        let page = self.page_of(s, row);
+        if key == "enter"
+            && let Some((goal, row)) = page
+        {
+            return Some(Act::Page {
+                goal,
+                row,
+                press: false,
+            });
+        }
+        if let Some(step) = running::row_step(s, row, key) {
+            return Some(Act::Run(step));
+        }
+        let looks = || {
+            let mut specs = row.actions.iter();
+            specs.any(|a| a.key == key && a.query.is_some())
+        };
+        match page {
+            Some((goal, Some(row))) if looks() => Some(Act::Page {
+                goal,
+                row: Some(row),
+                press: true,
+            }),
+            _ => (key == "enter").then_some(Act::Read),
+        }
+    }
+
+    /// Run a key of the selected row. `false` leaves the key to the home itself.
+    pub(super) fn act_on_home(&mut self, code: KeyCode, now: Instant) -> bool {
+        let Some(name) = running::key_name(code).filter(|n| ROW_KEYS.contains(&n.as_str())) else {
+            return false;
+        };
+        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
+        if self.home.selected_row().is_none() || (!writable && name != "enter") {
+            return false;
+        }
+        let (Some(s), Some(row)) = (self.snapshot(), self.home_row()) else {
+            // The home can be drawn from an older or a newer reading than the connection's.
+            if self.frame.is_some() {
+                self.tell(T::Changed);
+            }
+            return self.frame.is_some();
+        };
+        let Some(act) = self.act_of(s, row, &name) else {
+            return false;
+        };
+        self.press(code, self.home.selected, now);
+        match act {
+            Act::Read => return false,
+            Act::Page { goal, row, press } => {
+                self.show(goal, now);
+                self.picked = row;
+                if self.picked.is_some() {
+                    self.keep_row(None, now);
+                    self.row_shown.set(true);
+                }
+                if press {
+                    self.act_on_page(code, now);
+                }
+            }
+            Act::Run(step) => self.run_step(step, now),
+        }
+        true
+    }
+
+    /// The keys of the selected row, for the home to draw. Only what a press here does.
+    pub(super) fn row_keys(&self) -> String {
+        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
+        let (Some(s), Some(row)) = (self.snapshot(), self.home_row()) else {
+            return String::new();
+        };
+        let l = self.locale();
+        let mut keys = Vec::new();
+        for name in ROW_KEYS.into_iter().filter(|n| writable || *n == "enter") {
+            let Some(act) = self.act_of(s, row, name) else {
+                continue;
+            };
+            let spec = row.actions.iter().find(|a| a.key == name);
+            let text = match (&act, spec) {
+                (Act::Read, _) => T::RowRead.text(l).into(),
+                (Act::Page { press: false, .. }, _) => T::RowOpen.text(l).into(),
+                (_, Some(spec)) => label(l, &spec.label),
+                (_, None) => continue,
+            };
+            let name = if name == "enter" { "Enter" } else { name };
+            keys.push(format!("{name} {text}"));
+        }
+        keys.join(" · ")
+    }
+}

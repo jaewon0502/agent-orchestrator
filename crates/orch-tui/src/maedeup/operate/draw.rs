@@ -836,7 +836,10 @@ impl Operate {
         }
         let a = area(r, 0, r.height - height, r.width, height);
         b.set_style(a, Style::new().bg(PANEL));
-        rows.render(spare(a), b);
+        rows.render(a, b);
+        let room = r.height.saturating_sub(4 + height);
+        self.draw_modal(l, area(r, 2, 3, r.width - 4, room), b);
+        self.painted.set(self.frame.is_some());
     }
 
     fn draw_goal(&self, r: Rect, b: &mut Buffer) {

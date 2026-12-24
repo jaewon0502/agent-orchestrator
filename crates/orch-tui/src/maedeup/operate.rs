@@ -6,6 +6,7 @@
 mod attach;
 mod draw;
 mod finish;
+mod home;
 mod intake;
 mod page;
 mod picture;
@@ -118,6 +119,8 @@ enum Content {
         open: Option<String>,
         value: Value,
     },
+    /// The rows and the state of the engine that the home shows.
+    Home(Value),
 }
 
 enum Reply {
@@ -532,7 +535,11 @@ impl Operate {
         self.view(self.snapshot()?, self.goal.as_deref()?)
     }
 
+    /// What is drawn for a goal, or for the home if `goal` is empty.
     fn content(&self, s: &Snapshot, goal: &str) -> Option<Content> {
+        if goal.is_empty() {
+            return Some(Self::home_content(s));
+        }
         if let Some(session) = find(s, goal) {
             return Some(Content::Phase0(Box::new(content(session))));
         }
@@ -547,6 +554,9 @@ impl Operate {
             return Basis::Goals(goals.unwrap_or_default());
         };
         let content = s.and_then(|s| {
+            if goal.is_empty() {
+                return Some(Self::home_content(s));
+            }
             if let Some(session) = find(s, goal) {
                 return Some(Content::Phase0(Box::new(content(session))));
             }
@@ -600,11 +610,15 @@ impl Operate {
     }
 
     fn current(&self) -> Option<Content> {
-        self.content(self.snapshot()?, self.goal.as_deref()?)
+        let goal = self.here();
+        if goal.is_empty() && !self.at_home() {
+            return None;
+        }
+        self.content(self.snapshot()?, &goal)
     }
 
     fn subject(&self) -> Option<Content> {
-        match self.session() {
+        match self.session().filter(|_| !self.at_home()) {
             Some(session) => Some(Content::Phase0(Box::new(subject(session)))),
             None => self.current(),
         }
@@ -709,6 +723,7 @@ impl Operate {
         self.home.set_choices(Some(choices));
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         self.home.set_writable(writable);
+        self.home.set_row_keys(self.row_keys());
         self.look_up(now);
     }
 
@@ -795,6 +810,9 @@ impl Operate {
     }
 
     fn row_name(&self) -> Option<String> {
+        if self.at_home() {
+            return None;
+        }
         let (m, view) = self.page()?;
         (m.row_name)(&view, self.row)
     }
@@ -802,6 +820,9 @@ impl Operate {
     /// Keep the selection on the row called `name` wherever it is now. An Enter must not go to
     /// the row that took its place.
     fn keep_row(&mut self, name: Option<String>, now: Instant) {
+        if self.at_home() {
+            return;
+        }
         let name = name.or_else(|| self.picked.take());
         let Some((rows, at)) = self.page().map(|(m, view)| {
             let rows = (m.rows)(&view);
@@ -952,7 +973,7 @@ impl Operate {
             name = None;
         }
         let after = self.subject();
-        if asks.is_some() {
+        if asks.is_some() && (self.asker.is_some() || self.compose.is_some()) {
             self.goal_page = true;
         }
         if before != after || asked != asks {
@@ -1089,7 +1110,7 @@ impl Operate {
         };
         let Some(sent) = self.sent.take() else { return };
         let about = sent.about;
-        let same_goal = self.goal.as_deref().unwrap_or_default() == sent.goal;
+        let same_goal = self.here() == sent.goal;
         let here = same_goal && self.opened() == sent.open;
         let response = match result {
             Ok(response) => response,
@@ -1344,6 +1365,9 @@ impl Operate {
                 }
                 return false;
             }
+            if self.home.page() == HomePage::Home && self.act_on_home(code, now) {
+                return false;
+            }
             return self.home.key(key);
         }
         if code != Char('q') && self.hold_countdown(code, now) {
@@ -1544,10 +1568,7 @@ impl Operate {
         // A heartbeat replaces the frame every few seconds. Go on with the newest one, but only
         // if this goal still reads as it was drawn.
         let same = self.compose.is_some()
-            || self
-                .goal
-                .as_ref()
-                .is_some_and(|goal| self.content(&latest.snapshot, goal) == self.current());
+            || self.content(&latest.snapshot, &self.here()) == self.current();
         self.absorb(latest, now);
         if !same || !self.read(now) {
             self.tell(T::Changed);
@@ -1600,11 +1621,14 @@ impl Operate {
         // The goal page answers these with new content. An answer can repeat the recorded one.
         let settles =
             matches!(before, Some(Content::Phase0(_))) && !matches!(params, P::Phase0Answer { .. });
-        let goal = self.goal.clone().unwrap_or_default();
+        let goal = self.here();
         let starts = matches!(params, P::Phase0Start { .. });
         let basis = self.basis((!starts).then_some(goal.as_str()));
         // Without a target it concerns more than the goal whose page it was sent from.
-        let about = self.goal.clone().filter(|_| target.is_some());
+        let about = match (&target, self.snapshot()) {
+            (Some(target), Some(s)) if self.at_home() => home::goal_of(s, target),
+            _ => self.goal.clone().filter(|_| target.is_some()),
+        };
         let request = ActionRequest::new(request_id(), params, item_id, target, expect);
         let sent = self.admitted(now, |watch, frame| match &shown {
             Some(shown) => watch.act_on_diagnosis(
@@ -1617,7 +1641,7 @@ impl Operate {
         });
         match sent {
             Ok(reply) => {
-                self.asker = self.goal.clone();
+                self.asker = self.goal.clone().filter(|_| !self.at_home());
                 self.asked = about.clone();
                 self.sent = Some(Sent {
                     reply,
@@ -1667,10 +1691,8 @@ impl Operate {
                 && latest.writable()
                 && frame.challenge().is_none()
                 && latest.challenge().is_none()
-                && self
-                    .goal
-                    .as_ref()
-                    .is_none_or(|goal| self.content(new, goal) == self.content(old, goal));
+                && (self.goal.is_none() && !self.at_home()
+                    || self.content(new, &self.here()) == self.content(old, &self.here()));
             if !same {
                 return Err(refused);
             }
@@ -1700,13 +1722,13 @@ impl Operate {
             Ok(reply) => {
                 self.sent = Some(Sent {
                     reply,
-                    goal: self.goal.clone().unwrap_or_default(),
+                    goal: self.here(),
                     about: self.asked.clone(),
                     open: self.opened(),
                     question: None,
                     from_draft: false,
-                    settles: self.session().is_some(),
-                    basis: self.basis(self.goal.as_deref()),
+                    settles: !self.at_home() && self.session().is_some(),
+                    basis: self.basis(Some(&self.here())),
                     before: self.current(),
                 });
                 self.notice = None;
@@ -1753,12 +1775,7 @@ impl Operate {
             // The questions are out of view, so no key answers them.
             return;
         }
-        // Many terminals report a held key as one press after another. Each would send the
-        // same again as soon as the last answer is there.
-        let last = self.last_act.replace((code, self.row, now));
-        self.held = last.is_some_and(|(key, row, at)| {
-            (key, row) == (code, self.row) && now.saturating_duration_since(at) < SETTLE
-        });
+        self.press(code, self.row, now);
         let Some(s) = self.session() else {
             return self.act_on_page(code, now);
         };
@@ -1890,40 +1907,13 @@ impl Operate {
         }
     }
 
-    fn unseen_answer(&self, s: &Phase0Session, n: i64) -> bool {
-        s.questions.get(self.row).is_some_and(|q| {
-            let answer = (s.goal_id.clone(), q.question_id.clone(), n);
-            self.unseen.borrow().contains(&answer)
-        })
-    }
-
-    /// Note the answers whose number means something else than before. `chosen` is the question
-    /// that was selected. The first questions of a goal change nothing.
-    fn note_questions(&mut self, chosen: Option<String>) {
-        let Some(frame) = &self.frame else { return };
-        let mut now = HashMap::new();
-        let mut unseen = self.unseen.borrow_mut();
-        for s in sessions(&frame.snapshot).filter(|s| s.phase == Phase::Questioning) {
-            let new = subject(s).questions;
-            if let Some(old) = self
-                .last_questions
-                .get(&s.goal_id)
-                .filter(|old| **old != new)
-            {
-                let current = self.goal.as_ref() == Some(&s.goal_id);
-                for (i, q) in new.iter().enumerate() {
-                    let moved = current && i == self.row && chosen.as_ref() != Some(&q.question_id);
-                    if moved || !old.contains(q) {
-                        let id = |n| (s.goal_id.clone(), q.question_id.clone(), n);
-                        unseen.extend(q.options.iter().map(|o| id(o.n)));
-                    }
-                }
-            }
-            now.insert(s.goal_id.clone(), new);
-        }
-        unseen.retain(|(goal, ..)| now.contains_key(goal));
-        drop(unseen);
-        self.last_questions = now;
+    /// Many terminals report a held key as one press after another. Each would send the same
+    /// again as soon as the last answer is there.
+    fn press(&mut self, code: KeyCode, row: usize, now: Instant) {
+        let last = self.last_act.replace((code, row, now));
+        self.held = last.is_some_and(|(key, at_row, at)| {
+            (key, at_row) == (code, row) && now.saturating_duration_since(at) < SETTLE
+        });
     }
 
     /// Bring the selected row back into view. The key that asked for it does nothing else.
@@ -1938,6 +1928,10 @@ impl Operate {
         let Some(step) = self.page().map(|(m, view)| (m.key)(&view, code)) else {
             return;
         };
+        self.run_step(step, now);
+    }
+
+    fn run_step(&mut self, step: Step, now: Instant) {
         match step {
             Step::Nothing => {}
             Step::Tell(text) => self.tell(text),

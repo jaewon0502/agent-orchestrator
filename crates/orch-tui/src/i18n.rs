@@ -374,6 +374,8 @@ screen_text! {
     StopKey = "keys.stop",
     SwitchGoal = "keys.switch",
     OpenGoal = "keys.open",
+    RowOpen = "home.row.open",
+    RowRead = "home.row.read",
     WaitQuestions = "wait.questions",
     WaitBlueprint = "wait.blueprint",
     WaitFailure = "wait.failure",
