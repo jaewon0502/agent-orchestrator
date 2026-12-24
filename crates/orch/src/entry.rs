@@ -917,7 +917,10 @@ pub(crate) fn open(place: &Place) -> Reply {
     let opened = operate::open(
         place.paths.root.clone(),
         socket,
-        terminal::Options::default(),
+        terminal::Options {
+            at_keyboard: Some(at_the_keyboard),
+            ..terminal::Options::default()
+        },
     );
     let mut held = keeper.end();
     tell_news(held.as_mut().and_then(|h| h.news.take()));
