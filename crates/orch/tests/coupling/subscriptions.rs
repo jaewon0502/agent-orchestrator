@@ -251,7 +251,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             goal_prompt: "Document the work",
             full_test: None,
             handoff: None,
-            e2e_after_build: false,
+            test_after_build: false,
             attempt_id: attempt,
             offering: &offering,
             effort: offering.effort.as_deref(),

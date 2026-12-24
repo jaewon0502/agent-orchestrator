@@ -118,6 +118,7 @@ pub(super) fn sample() -> Board {
             name: name.into(),
             used_gib: Some(gib),
             note: note.into(),
+            ..Resource::default()
         })
         .into(),
         blockers: vec![

@@ -24,7 +24,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use orch_client::{EngineClient as _, SocketAccess, SocketClient};
+use orch_client::{EngineClient as _, SocketAccess, SocketClient, read_snapshot};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResult, ActionSpec, ActionStatus, AnswerChoice,
     ApprovalMode, AttachmentIn, Blueprint, BlueprintRef, CardKind, CardState, DisplayText,
@@ -1195,7 +1195,10 @@ fn stale_phase_and_ambiguous_target_follow_section_27_5_rules() {
                 && p.questions[1].answer.is_some()
         })
     });
-    let seq_before_stale = link.snapshot().unwrap().seq;
+    // The change of phase is one of several events of that action. The rest can still be on
+    // their way, so wait for all that the engine has published.
+    let seq_before_stale = read_snapshot(&eng.sock).unwrap().seq;
+    poll_until(&mut link, |s| s.seq == seq_before_stale);
 
     // 1. Re-sending Phase0QuestionsDone with explicit target after leaving Questioning must
     //    return STALE and leave phase & feed untouched.

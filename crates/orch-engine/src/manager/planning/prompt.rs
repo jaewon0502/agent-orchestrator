@@ -46,8 +46,10 @@ settings, dependency files or anything under .orch.
 - \"milestones\": M1, M2 and M3, each once. M1 is the smallest thing that works from end to end, \
 M2 widens it, and M3 brings it together and shows the whole goal.
 - \"proofs\" of a milestone: commands that show its result at work once its cards are merged. \
-\"argv\" is a command without a shell; write \"python\" for the interpreter. Give the exit code and \
-the texts its output must contain. M1 and M3 need at least one.
+\"argv\" is a command without a shell; write \"python\" for the interpreter. A person reads it and \
+runs it again, so write what they would type, such as python -m app add milk. The top folder and \
+\"src\" are already on the import path: never wrap a command in \"python -c\" to set it. Give the \
+exit code and the texts its output must contain. M1 and M3 need at least one.
 ";
 
 const CARDS: &str = "

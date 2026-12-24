@@ -334,8 +334,8 @@ impl Engine<'_> {
                 }
             }
         }
-        let e2e_after_build =
-            c.spec.end_to_end && self.red_base(c, cards, &base).ok().flatten().is_some();
+        let test_after_build = c.spec.kind == CardKind::Test
+            && self.red_base(c, cards, &base).ok().flatten().is_some();
         if self.interrupted() || !bind(o) || self.interrupted() {
             return Ok(Scheduled::Idle);
         }
@@ -386,7 +386,7 @@ impl Engine<'_> {
             goal_prompt: super::planning::goal_brief(self.conn, &goal)?,
             full_test,
             handoff,
-            e2e_after_build,
+            test_after_build,
             attempt_id: id,
             started_at: now,
             offering: o.clone(),
@@ -727,7 +727,7 @@ impl Engine<'_> {
         } else {
             test_ids(c).to_vec()
         };
-        let red_base = if c.spec.end_to_end {
+        let red_base = if c.spec.kind == CardKind::Test {
             self.red_base(c, cards, &a.base_sha)?
         } else {
             None
@@ -867,7 +867,7 @@ impl Engine<'_> {
             None
         };
         let (paths, ids) = goal_inputs(c, cards);
-        let red_base = if c.spec.end_to_end {
+        let red_base = if c.spec.kind == CardKind::Test {
             self.red_base(c, cards, &a.base_sha)?
         } else {
             None
