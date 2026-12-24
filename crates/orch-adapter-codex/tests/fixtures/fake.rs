@@ -504,6 +504,13 @@ fn main() {
     if mode == "terminal" {
         println!(r#"{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}"#);
     }
+    if mode == "killed" {
+        let own = std::process::id().to_string();
+        let _ = std::process::Command::new("/bin/kill").args(["-9", &own]).status();
+    }
+    if mode == "killed-status" {
+        exit(137);
+    }
     if mode == "old-limit" || mode == "limit-then-auth" {
         eprintln!("UsageLimitReached");
         if mode == "limit-then-auth" {

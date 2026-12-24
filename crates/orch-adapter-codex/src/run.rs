@@ -13,7 +13,7 @@ use rustix::process::{
 };
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -340,6 +340,10 @@ impl LaunchSpec<'_> {
             .check_config()
             .map_err(|reason| turn.refusal(reason))?;
         turn.finish(exit.success(), &stderr, rollout)
+            .map_err(|refusal| RunFailure {
+                killed: refusal.reason == Failure::TaskFailed && killed(exit),
+                ..refusal
+            })
     }
 }
 
@@ -413,6 +417,12 @@ fn login(launch: &Prepared<'_>, until: Instant, cancel: &Cancel) -> Result<(), F
 }
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// By a SIGKILL, also one that a turn supervisor passes on as its exit status.
+fn killed(exit: ExitStatus) -> bool {
+    let signal = Signal::KILL.as_raw();
+    exit.signal() == Some(signal) || exit.code() == Some(128 + signal)
+}
 
 fn append(dest: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Failure> {
     if dest.len() + bytes.len() > OUTPUT_LIMIT {

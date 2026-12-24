@@ -865,6 +865,20 @@ fn a_refusal_keeps_only_completed_turn_counts_for_accounting() {
 }
 
 #[test]
+fn a_worker_that_was_killed_is_told_from_one_that_failed() {
+    let f = Fixture::new();
+    for (mode, reason, killed) in [
+        ("killed", Failure::TaskFailed, true),
+        ("killed-status", Failure::TaskFailed, true),
+        ("failed", Failure::TaskFailed, false),
+        ("auth", Failure::LoginRequired, false),
+    ] {
+        let failure = f.spec().run_with_limits(mode, TIME).err().unwrap();
+        assert_eq!((failure.reason, failure.killed), (reason, killed), "{mode}");
+    }
+}
+
+#[test]
 fn stale_stderr_warnings_cannot_turn_a_failed_worker_into_a_quota_refusal() {
     let f = Fixture::new();
     for (mode, reason) in [
