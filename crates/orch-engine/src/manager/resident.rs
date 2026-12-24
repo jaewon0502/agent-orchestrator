@@ -1757,8 +1757,9 @@ impl<'a, P: Pool> Resident<'a, P> {
             );
             let clock = self.clock;
             let mut delays = self.delays.lend();
+            let admit = !self.review_waits(cards, &card.id, paused)?;
             self.review = peak;
-            let beside = self.beside(true, |conn, pump| {
+            let beside = self.beside(admit, |conn, pump| {
                 runtime::advance(
                     PhaseContext {
                         paths: &paths,
@@ -1815,6 +1816,20 @@ impl<'a, P: Pool> Resident<'a, P> {
         } else {
             Reviewed::Idle
         })
+    }
+
+    /// Whether another card in review than `next` was refused for memory and still waits for it.
+    /// No worker starts while `next` is checked or judged then: it would take the room first.
+    fn review_waits(&self, cards: &[Card], next: &str, paused: bool) -> Result<bool> {
+        for card in cards.iter().filter(|c| c.id != next) {
+            if self.due(card, paused)?.is_some()
+                && read::kv_get(&self.conn, &stall::card_block_key(&card.id))?
+                    .is_some_and(|why| why == "admission")
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the memory rules let a review that may take `peak` go on beside the workers.

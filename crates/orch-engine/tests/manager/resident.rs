@@ -1707,6 +1707,71 @@ fn a_review_beside_a_worker_waits_for_its_own_memory() {
     assert_eq!(row(&f, "C00003").state, "running");
 }
 
+/// The room a finished card waits for is not given to a new worker while another finished card
+/// is checked and judged.
+#[test]
+fn no_worker_starts_before_a_review_that_waits_for_memory() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    // With files of its own, C00005 is the worker that could start any time. The size is the one
+    // that the fake worker expects.
+    f.conn
+        .execute_batch(
+            "UPDATE cards SET spec = json_set(spec, '$.size_planned', 'standard');
+             UPDATE cards SET spec = json_set(spec, '$.owns_paths[0]', 'five.txt')
+             WHERE id = 'C00005';
+             UPDATE lineages SET owns_paths = '[\"five.txt\"]' WHERE id = 'L5';",
+        )
+        .unwrap();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let peak = prior_peak("codex", CardKind::Chore, None, None);
+    let room = Cell::new(3 * peak);
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            h: room.get() + Mode::Max.reserve(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.extend([pass(), pass()]);
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+        clock.0.set(clock.now() + MAX_WAIT_S);
+    }
+    assert_eq!(resident.active(), 3);
+    // Two workers end. There is room for the third one, and for nothing else.
+    room.set(peak);
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let change = Action::Change("three.txt", "draft\n", false);
+    pool.finish(1, pool.run(1, &f, change));
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    for id in [CARD, "C00003"] {
+        assert_eq!(row(&f, id).state, "checking");
+        assert_eq!(reason(&f, id, clock.now()), "environment:admission");
+    }
+    room.set(8 * peak);
+    clock.0.set(clock.now() + H_WINDOW_S + MAC_PERIOD_S);
+    assert_eq!(judged(&f, &mut resident, &mut judge), "PASS");
+    assert_eq!(row(&f, "C00003").state, "checking");
+    assert_eq!(row(&f, "C00005").state, "ready");
+    assert_eq!(resident.active(), 1);
+    // Once nobody waits for room, workers start again.
+    for _ in 0..8 {
+        if resident.active() == 2 {
+            break;
+        }
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(resident.active(), 2);
+}
+
 /// The answer of a judge is not thrown away because a worker beside it used up the account.
 #[test]
 fn a_verdict_stands_when_a_worker_used_up_the_account_meanwhile() {
@@ -5379,6 +5444,8 @@ fn one_model_builds_and_judges_only_the_goal_a_person_accepted_it_for() {
     apply_files_with_routes(&f.conn, "", "[run]\nmode = 'unattended'\n", 4, true);
     let branch = act(&mut f.conn, land(LandingTarget::Branch));
     assert_eq!(error(branch), "error.single_judge");
+    // The word given before does not count there, and giving it again is no answer either.
+    assert_eq!(error(act(&mut f.conn, accept())), "error.single_judge");
 }
 
 /// The person is asked only when no other model is left: nothing to accept is refused.
@@ -5444,8 +5511,6 @@ fn a_judge_refused_by_admission_is_the_cards_reason() {
     assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
     // Judges run beside workers: one that runs is not what this card waits for.
     f.conn
-    // The word given before does not count there, and giving it again is no answer either.
-    assert_eq!(error(act(&mut f.conn, accept())), "error.single_judge");
         .execute("UPDATE cards SET state='running' WHERE id=?", [SIBLING])
         .unwrap();
     assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
