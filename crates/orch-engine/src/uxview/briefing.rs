@@ -18,6 +18,7 @@ use orch_contract::{
 };
 use orch_store::{Connection, StoreError, read, v4};
 
+use crate::manager::undo::has_merged_revert;
 use crate::phase0::proof::{ProofSelector, load_bundle};
 
 /// Upper bound on briefings kept in the in-memory `ux_query("briefings")` list cache.
@@ -361,7 +362,13 @@ pub fn generate_goal_done_briefing(
         i64::try_from(cards.iter().filter(|c| c.state == "merged").count()).unwrap_or(i64::MAX);
     let holds_new =
         i64::try_from(cards.iter().filter(|c| c.state == "held").count()).unwrap_or(i64::MAX);
-    let landed_merges = v4::list_landed_merges_for_undo(conn, goal_id)?;
+    // A merge that was undone since is no longer part of the result.
+    let mut landed_merges = Vec::new();
+    for merge_id in v4::list_landed_merges_for_undo(conn, goal_id)? {
+        if !has_merged_revert(conn, &merge_id)? {
+            landed_merges.push(merge_id);
+        }
+    }
     let merges = i64::try_from(landed_merges.len()).unwrap_or(i64::MAX);
     let undo_merge_id = landed_merges.first().cloned();
     let checks_passed = count_passed_checks_for_goal(conn, goal_id)?;
@@ -915,6 +922,33 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A person undid the card and an agent did it again: M1 is out, M3 is in.
+    #[test]
+    fn a_merge_that_was_undone_is_not_counted_or_offered_for_undo() {
+        let (_dir, mut conn) = setup_db();
+        let merged = |conn: &Connection, id: &str, revert_of: Option<&str>, at: f64| {
+            conn.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, \
+                 expected_old_sha, revert_of, enqueued_at, updated_at, merged_at) \
+                 VALUES (?1, 'R1', 'C00001', 'merged', ?1, 'old', ?2, ?3, ?3, ?3)",
+                (id, revert_of, at),
+            )
+            .unwrap();
+        };
+        merged(&conn, "M2", Some("M1"), NOW - 40.0);
+        let undone = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW - 35.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((undone.stats.merges, undone.undo_merge_id), (0, None));
+
+        merged(&conn, "M3", None, NOW - 30.0);
+        let again = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.stats.merges, 1);
+        assert_eq!(again.undo_merge_id.as_deref(), Some("M3"));
     }
 
     #[test]
