@@ -8,7 +8,7 @@ use orch_contract::{BasePolarity, VerdictValue};
 use orch_harness::event::Problem;
 
 use super::scope::Scope;
-use crate::{gitops::Canonical, model::Card, router::Offering};
+use crate::{decisions::Decision, gitops::Canonical, model::Card, router::Offering};
 
 #[derive(Clone, Copy)]
 pub struct Work<'a> {
@@ -22,6 +22,8 @@ pub struct Work<'a> {
     pub handoff: Option<&'a serde_json::Value>,
     /// The person's own skills for this card as text; empty for none (§24.4).
     pub skills: &'a str,
+    /// The decisions of the project the card has to keep to (§10).
+    pub decisions: &'a [Decision],
     /// A premise review (§25.5 U54): what the two attempts that failed at one gate left.
     /// Empty for every other attempt.
     pub review: &'a [serde_json::Value],

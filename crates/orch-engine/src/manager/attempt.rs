@@ -26,6 +26,7 @@ use super::proofs::CardProofs;
 use super::snapshot::restart_seed;
 use super::stopped::KILLED;
 use super::{integrity, oneway, rules};
+use crate::decisions;
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
 use crate::mergeq::MAIN_REF;
@@ -373,6 +374,11 @@ impl Engine<'_> {
             )?;
             return Ok(Scheduled::Held);
         }
+        // What the attempt is told and what it is checked against: see `decisions::for_attempt`.
+        let now = self.now();
+        let records = decisions::load(self.git, &base)?;
+        self.note_broken_decisions(&records.broken, now)?;
+        let decisions = decisions::applying(&records.in_force(now), &c.spec);
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
         let full_test = read::kv_get(self.conn, &format!("repo:{}:full_test", self.repo))?
             .filter(Value::is_object)
@@ -399,7 +405,6 @@ impl Engine<'_> {
         if self.interrupted() || !bind(o) || self.interrupted() {
             return Ok(Scheduled::Idle);
         }
-        let now = self.now();
         let id = write(self.conn, |tx| {
             let id = work::issue_id(tx, IdKind::Attempt)?;
             work::insert_attempt(
@@ -454,6 +459,7 @@ impl Engine<'_> {
             mocks: crate::loopback::mocks(self.conn, self.repo)?,
             handoff,
             skills,
+            decisions,
             review: match &route.review {
                 Some((review, _)) => review.failed.clone(),
                 None => Vec::new(),
@@ -468,6 +474,44 @@ impl Engine<'_> {
             start_tree: start,
             seed_tree: seed,
         })))
+    }
+
+    /// Say once of each version of a file that it is no decision record, though it is named like
+    /// one: no worker is told of it (§10).
+    fn note_broken_decisions(&mut self, broken: &[(String, String)], now: f64) -> Result<()> {
+        const NAMED: usize = 10;
+        let key = format!("repo:{}:broken_decisions", self.repo);
+        let told = read::kv_get(self.conn, &key)?.unwrap_or_else(|| json!([]));
+        if told == json!(broken) {
+            return Ok(());
+        }
+        let new: Vec<_> = broken
+            .iter()
+            .filter(|file| {
+                !told
+                    .as_array()
+                    .is_some_and(|told| told.contains(&json!(file)))
+            })
+            .map(|(path, _)| path)
+            .collect();
+        write(self.conn, |tx| {
+            kv_set(tx, &key, &json!(broken), now)?;
+            if new.is_empty() {
+                return Ok(());
+            }
+            event(
+                tx,
+                "source_repo",
+                Level::Warn,
+                &[("repo", self.repo)],
+                json!({
+                    "about":"unreadable decision records", "count":new.len(),
+                    "paths":new.iter().take(NAMED).collect::<Vec<_>>(),
+                }),
+                now,
+            )
+        })?;
+        Ok(())
     }
 
     /// Only a still-current running attempt can consume a completion. An

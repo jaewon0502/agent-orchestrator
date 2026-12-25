@@ -3,6 +3,8 @@
 
 #[path = "manager/cli.rs"]
 pub(crate) mod cli;
+#[path = "manager/decisions.rs"]
+mod decisions;
 #[path = "manager/merge_infra.rs"]
 mod merge_infra;
 #[path = "manager/oneway.rs"]
@@ -44,6 +46,8 @@ struct Workers {
     steps: Vec<(String, String)>,
     seeds: Vec<Option<String>>,
     handoffs: Vec<Option<serde_json::Value>>,
+    /// The numbers of the decisions each attempt was told of.
+    told: Vec<Vec<String>>,
 }
 
 impl Worker for Workers {
@@ -53,6 +57,7 @@ impl Worker for Workers {
             .push((job.offering.model.clone(), job.effort.unwrap().into()));
         self.seeds.push(job.seed_tree.map(str::to_owned));
         self.handoffs.push(job.handoff.cloned());
+        self.told.push(numbers(job.decisions));
         self.results.pop_front().expect("unexpected attempt")
     }
 }
@@ -61,6 +66,10 @@ impl Worker for Workers {
 struct Checks {
     results: VecDeque<CheckResult>,
     rechecks: Vec<String>,
+}
+
+fn numbers(decisions: &[orch_engine::decisions::Decision]) -> Vec<String> {
+    decisions.iter().map(|d| d.number.clone()).collect()
 }
 
 impl Checker for Checks {

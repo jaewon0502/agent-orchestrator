@@ -229,9 +229,31 @@ fn auto_takes_one_plan_of_a_lineage_by_itself_and_asks_about_the_next() -> Test 
         room.line(ADD),
         Some((ActivityVerb::PremiseReview, replanning))
     );
+    // A decision that came to `main` since the reviewed attempt started counts for the new cards.
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let main = git.rev_parse(crate::mergeq::MAIN_REF)?;
+    let file = room.paths.root.join("record.md");
+    fs::write(&file, "+++\nscope = [\"src/**\"]\n+++\n# Keep it flat\n")?;
+    let added = git.run(
+        &["hash-object", "-w", file.to_str().ok_or("path")?],
+        crate::gitops::Run::default(),
+    )?;
+    let entry = crate::gitops::TreeEntry {
+        mode: crate::gitops::FILE_MODE.into(),
+        kind: "blob".into(),
+        oid: String::from_utf8(added.stdout)?.trim().into(),
+    };
+    let mut entries = git.ls_tree(&main)?;
+    entries.insert("docs/decisions/0001-flat.md".into(), entry);
+    let decided = git.commit_for_tree(&git.write_tree(&entries)?, Some(&main))?;
+    git.set_ref(crate::mergeq::MAIN_REF, &decided)?;
+    orch_store::write(&mut room.db, |tx| {
+        seed::remember_main(tx, "R1", &[Some(decided)], 10.0)
+    })?;
     script.say(&plan(&[again("add-header")]));
     prove(&mut room, &script);
     assert_eq!(script.asked().len(), 1);
+    assert!(script.asked()[0].contains("0001 Keep it flat"));
     assert!(room.decide_now().is_empty());
     assert_eq!(room.named("add").state, "cancelled");
     let new = room.named("add-header");

@@ -42,6 +42,7 @@ use super::finish;
 use super::logins::waits_for_login;
 use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
+use crate::decisions;
 use crate::estimate;
 use crate::gitops::Canonical;
 use crate::intake::{IntakeResult, Note};
@@ -722,6 +723,10 @@ impl Planning {
                         None => {}
                     }
                 }
+                if step != Step::Questions {
+                    let decided = decided(&call.git, call.tree.as_deref(), now);
+                    call.prompt.push_str(&decided);
+                }
                 let reply = planner.plan(&call);
                 (planner, Some(reply))
             })
@@ -991,6 +996,12 @@ impl Source {
 fn main_tree(git: &Canonical) -> Option<String> {
     let main = git.rev_parse("refs/heads/main").ok()?;
     git.tree_of(&main).ok()
+}
+
+/// What a plan made from `tree` is told of the decisions there (§10).
+fn decided(git: &Canonical, tree: Option<&str>, now: f64) -> String {
+    let records = tree.and_then(|tree| decisions::load(git, tree).ok());
+    prompt::decisions(&records.unwrap_or_default().in_force(now))
 }
 
 /// The playbook of `goal` and the signal it was picked for (§25.1). The signal is not stored, so
