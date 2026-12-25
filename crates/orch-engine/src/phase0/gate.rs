@@ -212,6 +212,33 @@ pub(crate) fn unbriefed_goals(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+fn unwritten_key(goal_id: &str) -> String {
+    format!("goal:{goal_id}:briefing_unwritten")
+}
+
+/// How often in a row the completion briefing of the goal could not be written, and when last.
+pub(crate) fn unwritten(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<(u32, f64)>, StoreError> {
+    let kept = read::kv_get(conn, &unwritten_key(goal_id))?;
+    Ok(kept.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+pub(crate) fn note_unwritten(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    tries: u32,
+    now: f64,
+) -> Result<(), StoreError> {
+    kv_set(tx, &unwritten_key(goal_id), &json!([tries, now]), now)
+}
+
+pub(crate) fn clear_unwritten(tx: &Transaction<'_>, goal_id: &str) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM kv WHERE key = ?1", [&unwritten_key(goal_id)])?;
+    Ok(())
+}
+
 /// Whether proofs still hold back the completion briefing of a goal whose cards are merged.
 pub(crate) fn holds_briefing(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
     if drive::load(conn, goal_id, Step::Fix)?.ask.is_some() || failing(conn, goal_id)?.is_some() {
