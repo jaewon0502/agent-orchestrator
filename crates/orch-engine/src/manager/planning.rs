@@ -1398,10 +1398,13 @@ fn take_fix(
     let (Some(failed), Some(bp)) = (failed_bundle(conn, &state)?, &goal.blueprint) else {
         return forget(conn, id);
     };
-    let problems = match draft::repair(answer, bp, failed.milestone, cx.python) {
+    let missed = failed.artifacts.iter().find(|a| missed(a));
+    let first = missed.and_then(|a| a.proof_id.as_deref());
+    let first = first.unwrap_or_default();
+    let problems = match draft::repair(answer, bp, first, cx.python) {
         Err(why) => malformed(&why),
         Ok(draft::Repair::Commands(steps)) => {
-            let next = with_commands(bp, &failed, steps, now);
+            let next = with_commands(bp, (failed.milestone, first), steps, now);
             // Also a rule that came after the design was confirmed.
             let violations = validate_blueprint(&next);
             if violations.is_empty() {
@@ -1446,12 +1449,12 @@ fn take_fix(
     forget(conn, id)
 }
 
-/// The design `bp` with `steps` before the first proof that failed in `failed`, in the place of
-/// the commands that an earlier repair put there: only those are not required. The design stays
-/// confirmed: no proof that a person saw is changed or left out.
+/// The design `bp` with `steps` before the proof `first` of `milestone`, in the place of the
+/// commands that an earlier repair of the same proof put there. The design stays confirmed: no
+/// proof that a person saw is changed or left out.
 fn with_commands(
     bp: &Blueprint,
-    failed: &ProofBundle,
+    (milestone, first): (orch_contract::Milestone, &str),
     steps: Vec<ProofStep>,
     now: f64,
 ) -> Blueprint {
@@ -1460,20 +1463,16 @@ fn with_commands(
     next.hash.clear();
     next.created_at = now;
     let ids: Vec<String> = steps.iter().map(|p| p.proof_id.clone()).collect();
-    let mut artifacts = failed.artifacts.iter();
-    let first = artifacts
-        .find(|a| missed(a))
-        .and_then(|a| a.proof_id.as_ref());
+    let earlier = draft::stored_for(first);
     let proofs = &mut next.contracts.verification.proofs;
-    let at = proofs.iter().position(|p| Some(&p.proof_id) == first);
+    proofs.retain(|p| !p.proof_id.starts_with(&earlier));
+    let at = proofs.iter().position(|p| p.proof_id == first);
     let at = at.unwrap_or_default();
-    let kept = proofs[..at].iter().rposition(|p| p.required);
-    let from = kept.map_or(0, |n| n + 1);
-    let old: Vec<_> = proofs.splice(from..at, steps).map(|p| p.proof_id).collect();
+    proofs.splice(at..at, steps);
     let mut stages = next.contracts.work.milestones.iter_mut();
-    if let Some(stage) = stages.find(|m| m.milestone == failed.milestone) {
-        stage.proofs.retain(|id| !old.contains(id));
-        let at = stage.proofs.iter().position(|id| Some(id) == first);
+    if let Some(stage) = stages.find(|m| m.milestone == milestone) {
+        stage.proofs.retain(|id| !id.starts_with(&earlier));
+        let at = stage.proofs.iter().position(|id| id == first);
         let at = at.unwrap_or_default();
         stage.proofs.splice(at..at, ids);
     }

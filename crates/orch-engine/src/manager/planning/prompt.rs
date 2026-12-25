@@ -129,7 +129,9 @@ fn metrics(datasets: &Datasets) -> String {
         "- \"metric\" of a proof is null, or says that its command writes predictions which the \
          manager scores. The command writes them to the path in the variable {PRED_OUT}, in the \
          form the goal or the repository asks for, and takes the seed of everything random from \
-         {SEED}; its output and exit code show nothing else. The manager runs it with three seeds, \
+         {SEED}; its output and exit code show nothing else. It runs in a copy of its own and sees \
+         nothing that another proof left, so it prepares itself what it needs, such as a trained \
+         model. The manager runs it with three seeds, \
          and a gain counts only beyond their noise. M1 measures where the work starts, so its \
          command already writes simple predictions. M2 has to beat that, and M3 again on data \
          kept apart until then. Give each of the three one such proof with the same metric.\n\
@@ -217,8 +219,10 @@ pass and names the failed proof in \"proofs\".
 stores what it shows. \"commands\" are the ones that store it, as \"argv\" and \"stdin\". Each \
 starts the same program as a proof of the design, tells it to store something and ends by itself. \
 The manager puts them before the first failed proof and proves the milestone again. Every proof \
-stays as it is. A proof whose \"required\" is false is such a command of an earlier repair, and \
-new ones take the place of those right before the failed proof: repeat what is still needed.
+stays as it is. A proof whose id is that of the failed proof, \"-data-\" and a number is such a \
+command of an earlier repair, and new ones take the place of all of these: repeat what is still \
+needed. A proof that the manager scores by a metric runs in a copy of its own and sees nothing of \
+the commands before it: only cards repair that one.
 - Never plan output whose only use is to satisfy a proof, such as a search that prints the word it \
 did not find.
 - No card is \"end_to_end\": the goal has that card already. This overrides the rule above.
