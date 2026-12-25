@@ -654,6 +654,7 @@ screen_text! {
     PeekResult = "peek.kind.result",
     PeekError = "peek.kind.error",
     PeekRetry = "peek.kind.retry",
+    PeekLimit = "peek.kind.limit",
     PeekPremise = "peek.mode.premise",
     PeekArena = "peek.mode.arena",
     PeekQuestion = "peek.mode.question",

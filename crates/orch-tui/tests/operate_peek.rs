@@ -497,3 +497,27 @@ fn a_wide_window_shows_the_work_beside_the_home() {
     r.until_shown("npx vitest run");
     assert!(!r.draw().contains("C00012▸"), "{}", r.draw());
 }
+
+#[test]
+fn a_warning_of_a_limit_and_a_compaction_are_named_in_words() {
+    let mut data = scenario("peek_testing");
+    let entries = data["queries"]["peek"]["entries"].as_array_mut().unwrap();
+    for (row, (kind, name, text)) in entries.iter_mut().zip([
+        (
+            "rate_limit",
+            "seven_day",
+            "seven_day: allowed_warning (85%)",
+        ),
+        ("compaction", "auto", "compaction (auto, 120000 tokens)"),
+    ]) {
+        (row["kind"], row["name"]) = (json!(kind), json!(name));
+        row["summary"]["text"] = json!(text);
+    }
+    let mut r = on_card(&data, "C00012");
+    r.enter();
+    let limit = format!("{} {}", ko(T::PeekLimit), ko(T::WindowWeek));
+    r.until_shown(&limit);
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::DoCompact)), "{shown}");
+    assert!(!shown.contains("rate_limit"), "{shown}");
+}

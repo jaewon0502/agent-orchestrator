@@ -997,7 +997,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
         limits: snapshot
             .limits
             .iter()
-            .map(|l| limit(snapshot.modes.locale, l, snapshot.at))
+            .map(|row| limit(l, &snapshot.limits, row, snapshot.at))
             .collect(),
         banners: banners(snapshot),
         facts: Some(Facts::new(snapshot)),
@@ -1148,7 +1148,7 @@ pub(super) fn left(l: Locale, eta: &EtaEstimate) -> Option<String> {
 }
 
 /// A missing value is named as missing. An old observation keeps its age beside it.
-fn limit(l: Locale, row: &LimitRow, now: f64) -> (String, String) {
+fn limit(l: Locale, rows: &[LimitRow], row: &LimitRow, now: f64) -> (String, String) {
     let percent = |used: f64| format!("{used:.0}");
     let used = match (row.knowledge, row.used_pct) {
         (QuotaKnowledge::Exact, Some(used)) => T::UsedExact.fill(l, &[("n", &percent(used))]),
@@ -1160,7 +1160,7 @@ fn limit(l: Locale, row: &LimitRow, now: f64) -> (String, String) {
     let window = row
         .window
         .as_deref()
-        .map_or_else(|| T::WindowUnknown.text(l).into(), plain);
+        .map_or_else(|| T::WindowUnknown.text(l).into(), |w| facts::window(l, w));
     let resets = match row.resets_at {
         Some(at) if at > now => T::ResetsIn.fill(l, &[("time", &duration(l, at - now))]),
         Some(_) => T::ResetPast.text(l).into(),
@@ -1171,7 +1171,7 @@ fn limit(l: Locale, row: &LimitRow, now: f64) -> (String, String) {
         None => T::NeverSeen.text(l).into(),
     };
     (
-        format!("{} · {}", plain(&row.vendor), plain(&row.account)),
+        facts::account(rows, row),
         format!("{window} · {used} · {resets} · {seen}"),
     )
 }

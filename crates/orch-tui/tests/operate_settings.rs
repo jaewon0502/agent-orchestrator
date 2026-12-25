@@ -256,6 +256,19 @@ fn the_question_about_a_route_names_it() {
     assert!(rows[label.unwrap() + 1].contains("claude-a"), "{shown}");
 }
 
+#[test]
+fn the_limits_are_named_as_on_the_home() {
+    let mut data = scenario("settings_default");
+    let now = data["snapshot"]["at"].as_f64().unwrap();
+    data["quota"] = json!([{"account": "anthropic:subscription", "vendor": "anthropic",
+        "unobserved_source": "none", "concurrency_cap": null, "observations": [
+            {"account": "anthropic:subscription", "window": "seven_day", "used_frac": 0.42,
+             "resets_at": now + 86400.0, "observed_at": now - 180.0, "source": "passive"}]}]);
+    let mut r = opened(&data);
+    r.size = (160, 60);
+    r.until_shown(&format!("Claude {} 42%", ko(T::WindowWeek)));
+}
+
 /// The person matches a route to `routes.toml` here, so its id stands behind its name.
 #[test]
 fn a_route_has_its_name_and_its_id() {

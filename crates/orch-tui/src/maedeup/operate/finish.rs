@@ -11,6 +11,7 @@ use super::{
 use crate::{
     link::briefing,
     maedeup::{
+        facts::product,
         mapping::{check, model_name, notice, plain},
         theme::*,
     },
@@ -750,8 +751,10 @@ pub(super) fn results(l: Locale, b: &Briefing, undone: &[&str], out: &mut Lines)
             Some(p) if p > 0.0 && p < 1.0 => "<1%".to_owned(),
             Some(p) => format!("{p:.0}%"),
         };
-        let alone = s.limits.iter().filter(|o| o.vendor == d.vendor).count() == 1;
-        let name = if alone { &d.vendor } else { &d.account };
+        let mut name = product(&d.vendor);
+        if s.limits.iter().filter(|o| o.vendor == d.vendor).count() > 1 {
+            name.push_str(&format!("({})", d.account));
+        }
         format!("{name} {used}")
     });
     fact(l, T::LimitUse, list(limits, none), TEXT, out);
