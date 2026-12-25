@@ -437,6 +437,16 @@ pub(super) fn lets_in(item: &TodoItem) -> bool {
     })
 }
 
+/// The row whose new plan Enter takes on the open diagnosis, so all of that plan has to be read.
+pub(super) fn takes_plan<'a>(v: &View<'a>) -> Option<&'a TodoItem> {
+    if evidence::opened(v).is_some() {
+        return None;
+    }
+    let (row, d) = open_hold(v).zip(report(v))?;
+    let chosen = answers(v, row, d).into_iter().nth(v.row)?;
+    (chosen.action == ActionKind::HoldAcceptReplan).then_some(row)
+}
+
 /// The page a row's lookup opens.
 fn row_page(v: &View, item: &TodoItem, spec: &ActionSpec) -> Option<String> {
     match (spec.query.as_deref()?, item.kind) {
@@ -1510,6 +1520,7 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     if let Some(text) = refused_fix(l, row) {
         out.push(Line::from(span(text, GOLD)));
     }
+    let plan = out.len();
     if let Some(report) = &d.premise_report {
         premise(l, report, out);
     }
@@ -1534,7 +1545,10 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
                 }
             }
             let (mark, color) = if n == v.row {
-                focus = Some((out.len(), out.len() + 1));
+                // What the plan asks for belongs to the answer that takes it.
+                let takes = answer.action == ActionKind::HoldAcceptReplan;
+                let first = if takes { plan } else { out.len() };
+                focus = Some((first, out.len() + 1));
                 ("▸", WHITE)
             } else {
                 (" ", TEXT)
