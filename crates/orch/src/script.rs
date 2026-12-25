@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd as _;
 use std::thread;
 use std::time::Duration;
 
-use orch_client::ClientError;
+use orch_client::{ClientError, intent};
 use orch_contract::ids::{Kind, parse_id};
 use orch_contract::{
     ActionParams, CardState, DisplayText, EventPage, EventRow, GoalRow, RawLogPage, Snapshot,
@@ -22,7 +22,7 @@ use crate::light::{self, Msg, Reply, exit_code, line, locale, plain, say, why};
 
 /// The first words of the commands of §19.3 that this file or a later version runs. Another form
 /// of one is a mistake, never a goal: a sentence that starts with one goes in quotes.
-pub(crate) const WORDS: [&str; 22] = [
+const WORDS: [&str; 22] = [
     "approve",
     "artifact",
     "card",
@@ -52,6 +52,13 @@ const LEVELS: [&str; 2] = ["warn", "high"];
 
 /// How often `orch events -f` looks for new events, as the screens do.
 const EVERY: Duration = Duration::from_secs(2);
+
+/// Whether `args` are a command of [`WORDS`] or a mistake in one. What reads as an action that a
+/// sentence can name, as `orch unhold L42` does, stays a sentence (§18.1).
+pub(crate) fn takes(args: &[OsString]) -> bool {
+    let words: Vec<_> = args.iter().map(|w| w.to_str().unwrap_or("")).collect();
+    WORDS.contains(&words[0]) && intent::read(&words.join(" ")).is_none()
+}
 
 pub(crate) fn run(words: &[OsString]) -> Reply {
     let words: Vec<_> = words.iter().map(|w| w.to_str().unwrap_or("")).collect();

@@ -1933,7 +1933,7 @@ codex = "app_server"               # Codex(선택)는 "app_server"만
 
 Rust 판의 범위는 이렇다.
 - 있는 것: `orch`, `orch login`, `orch status`, `orch goal list|show|cancel`, `orch events`, `orch log attempt`, `orch policy diff|apply`, `orch pause`, `orch stop`과 `orch resume`(카드·offering·회사 옵션까지), `orch offering enable|disable`, `orch cred add`. 화면과 같은 `orch-client`로 같은 질의와 동작을 보내므로 접속 단계(§2.1)와 사람 확인(§27.5)도 화면과 같다. 확인이 필요한 동작은 그 터미널에서 내용을 보여 주고 `Enter`만 받는다. 터미널이 없으면 아무것도 하지 않고 끝나며, 확인을 건너뛰는 옵션은 두지 않는다.
-- `orch init`은 첫 실행 화면(§23.1)이, `orch goal add`는 `orch "문장"`이 대신한다. `orch unhold`는 보류마다 고를 동작이 여럿이라(§27.5 `hold_*`) 화면과 `orch "L42 보류 풀어 줘"`로 한다. 나머지는 아직 없다.
+- `orch init`은 첫 실행 화면(§23.1)이, `orch goal add`는 `orch "문장"`이 대신한다. `orch unhold`는 보류마다 고를 동작이 여럿이라(§27.5 `hold_*`) 화면이나 문장으로 한다. `orch unhold <id>`는 `orch "L42 보류 풀어 줘"`와 같은 문장으로 읽고, 옵션을 붙인 형식은 없다. 나머지는 아직 없다.
 - 표에 있는 명령의 첫 낱말로 시작하는데 형식이 맞지 않거나 아직 없는 명령이면 새 목표로 받지 않고 종료 코드 2로 끝난다. 그 낱말로 시작하는 문장은 따옴표로 묶어 쓴다.
 
 ### 19.4 설치, 상주, 원격 호스트 1회 준비 계약
