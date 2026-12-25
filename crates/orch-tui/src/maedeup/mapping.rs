@@ -482,6 +482,7 @@ impl Stall<'_> {
             | T::StallCheck
             | T::StallWorker
             | T::StallNoBuild
+            | T::StallPicked
             | T::StallUnreadable
             | T::CardEnv => true,
             _ => false,
@@ -624,6 +625,8 @@ fn told<'a>(
         ("order", "undo_checks") => T::StallUndoChecks,
         ("card", "no_build") => T::StallNoBuild,
         ("card", "unreadable") => T::StallUnreadable,
+        // The route on a card that does not run is the one a person picked (§25.4).
+        ("environment", "no_route") if card.route.is_some() => T::StallPicked,
         ("environment", "no_route") => T::StallNoRoute,
         // Not a person's pause. How it ends depends on more than this card (a goal that was
         // under way needs `recovery_resume`), so the recovery row says that, not the reason.
