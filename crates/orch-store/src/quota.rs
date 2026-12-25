@@ -9,17 +9,28 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
-use crate::StoreError;
 use crate::v4::{QuotaObservationRow, query_all, quota_obs_from_row};
+use crate::{StoreError, read, write};
 
 /// Two readings belong to one window when their reset times are this close.
 pub const SAME_RESET_S: f64 = 60.0;
 /// Seconds a stored limit reading says where the account stands. One that has not changed is
 /// stored again after that.
 pub const READING_HOLDS_S: f64 = 30.0 * 60.0;
+/// `kv` key of when the manager last started.
+const STARTED: &str = "quota:manager_started";
 
 /// The start and the end of another call on the account, where they are known.
 type Span = (Option<f64>, Option<f64>);
+
+/// The manager starts at `now`. A call that its end cut off used the account and has no ledger row,
+/// so a reading from before says nothing of the calls to come.
+///
+/// # Errors
+/// A database failure.
+pub fn manager_started(tx: &Transaction<'_>, now: f64) -> Result<(), StoreError> {
+    write::kv_set(tx, STARTED, &json!(now), now)
+}
 
 /// Record in the ledger row `id` how many percentage points its call moved each limit window.
 /// It stays NULL where the reports do not tell, and it is taken back from the calls this one
@@ -43,7 +54,8 @@ pub(crate) fn record_moved(tx: &Transaction<'_>, id: i64) -> Result<(), StoreErr
          AND offering_id IN (SELECT id FROM offerings WHERE limit_owner = ?1)",
         params![account, began, ended],
     )?;
-    let since = began - READING_HOLDS_S;
+    let started = read::kv_get(tx, STARTED)?.and_then(|v| v.as_f64());
+    let since = started.unwrap_or(0.0).max(began - READING_HOLDS_S);
     let others = others(tx, id, &account, since)?;
     // A reading says where the account stood at `began` when nothing was used in between but by
     // the call that made it.
