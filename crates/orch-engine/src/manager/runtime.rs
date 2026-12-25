@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::chosen::Chosen;
 use super::cli::{Adapter, CliWorker, Failure, Request, Response, Workspace};
 use super::engine::{Engine, Error, Result};
 use super::envcache::Project;
@@ -589,6 +590,16 @@ pub(crate) fn full_test(
 /// policy: [`validate_environment`] refuses it as before.
 pub(super) fn policy_current(conn: &orch_store::Connection, snapshot: &applied::Snapshot) -> bool {
     applied::snapshot_of(conn).is_none_or(|s| s == *snapshot)
+}
+
+/// Whether work on `card` may still start with `config`: since it was read no policy was applied,
+/// and the person chose no other models for the card or its goal.
+pub(super) fn config_current(
+    conn: &orch_store::Connection,
+    card: &crate::model::Card,
+    config: &applied::Config,
+) -> Result<bool> {
+    Ok(policy_current(conn, &config.snapshot) && Chosen::of_card(conn, card)? == config.chosen)
 }
 
 #[cfg(test)]
@@ -1274,10 +1285,9 @@ pub(super) fn advance(
         engine.check_attempt(c, &engine.cards()?, &a, Some(&checks))?;
     }
     if let (Some(finish), Some(config)) = (finish, &config) {
-        // Applied from the resident's socket while the check ran: the verifier does not
-        // start with the policy read before, and the next turn goes on with the new one.
-        if matches!(finish, ReviewMode::Resident { .. })
-            && !policy_current(engine.conn, &config.snapshot)
+        // Applied or chosen from the resident's socket while the check ran: the verifier does
+        // not start with what was read before, and the next turn goes on with the new.
+        if matches!(finish, ReviewMode::Resident { .. }) && !config_current(engine.conn, c, config)?
         {
             return Ok(Turn::Idle);
         }

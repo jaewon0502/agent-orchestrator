@@ -7339,6 +7339,115 @@ fn the_routes_of_a_choice_are_shown_before_it_is_made() {
     let Some(python) = pytest::python() else {
         return;
     };
+/// A choice answered while the environment is probed: the worker does not start with the routes
+/// read before it.
+#[test]
+fn a_model_picked_while_the_dispatch_probes_the_environment_is_the_one_that_starts() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (wrapper, slow, started) = slow_python(dir.path(), &python);
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &wrapper, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    fs::write(&slow, "").unwrap();
+    let pins = format!(r#"{{"chore":"{SECOND}"}}"#);
+    let line = goal_models("r-1", r#"["openai","anthropic"]"#, &pins);
+    let person = ask_when_started(f.paths.human_socket(), started, slow, line);
+    resident.step(&mut judge).unwrap();
+    let ended = person.join();
+    assert_released(dir.path());
+    let (done, _) = ended.unwrap();
+    assert_eq!(done["result"]["status"], "done", "{done}");
+    assert!(pool.starts.borrow().is_empty());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow()[0].work().offering.id, SECOND);
+    resident.request_stop();
+    pool.finish(0, blocked());
+    resident.step(&mut judge).unwrap();
+}
+
+/// The same for the judge, while the checks of the card run.
+#[test]
+fn a_judge_picked_while_a_check_runs_is_the_one_that_judges() {
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_slow.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let routes = r#"
+        [roles.chore]
+        offerings = [{ harness="codex", route="codex_chatgpt", model="writer", effort="high" }]
+        [roles.verify]
+        offerings = [
+          { harness="claude", route="claude_plan", model="critic" },
+          { harness="codex", route="codex_chatgpt", model="other", effort="high" },
+        ]
+    "#;
+    let f = Registered::with_cards_and_policy(spec, chore(SIBLING), |conn| {
+        policy_with_routes(conn, routes);
+    });
+    let held = tempfile::tempdir().unwrap();
+    let hold = held.path().join("hold");
+    let tree = one_file(&f.git, "test_slow.py", &held_test(&hold, ""));
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    fs::write(&hold, "").unwrap();
+    let (socket, db) = (f.paths.human_socket(), f.paths.db());
+    let person = std::thread::spawn(move || {
+        let conn = orch_store::open(&db).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while read::get_card(&conn, CARD).unwrap().unwrap().state != "checking" {
+            assert!(Instant::now() < deadline, "the check never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pins = format!(r#"{{"verify":"{SECOND}"}}"#);
+        let line = goal_models("r-1", r#"["openai","anthropic"]"#, &pins);
+        let answer = ask(&socket, &line);
+        fs::remove_file(&hold).unwrap();
+        answer
+    });
+    resident.step(&mut judge).unwrap();
+    let ended = person.join();
+    assert_released(held.path());
+    let done = ended.unwrap();
+    assert_eq!(done["result"]["status"], "done", "{done}");
+    assert_eq!(judge.results.len(), 1, "nobody judged yet");
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(row(&f, CARD).state, "merged");
+    let by: String = f
+        .conn
+        .query_row("SELECT verifier_offering FROM verdicts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(by, SECOND);
+}
+
     let f = Registered::new();
     let pool = Script::default();
     let mut measure = available;

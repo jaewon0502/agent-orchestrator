@@ -37,7 +37,7 @@ pub(crate) fn difficulty(size: Size) -> Difficulty {
 }
 
 /// What a person chose for a goal, and for one card of it.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Chosen {
     goal: Option<GoalModelOverride>,
     card: Option<String>,

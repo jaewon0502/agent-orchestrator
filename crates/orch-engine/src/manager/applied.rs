@@ -59,6 +59,8 @@ fn active_offerings(conn: &Connection) -> Option<BTreeMap<String, Offering>> {
 
 pub(super) struct Config {
     pub workers: Vec<Offering>,
+    /// The models a person chose, which the routes follow.
+    pub chosen: Chosen,
     pub verifiers: Vec<Offering>,
     pub all: Vec<Offering>,
     pub mode: Mode,
@@ -200,6 +202,7 @@ fn applied(conn: &Connection, role: &str, chosen: &Chosen, recent: &Recent) -> O
     }
     Some(Config {
         workers: chosen.routes(&config, role),
+        chosen: chosen.clone(),
         verifiers: chosen.routes(&config, "verify"),
         all: active.into_values().collect(),
         mode: match config.policy.memory.mode {
