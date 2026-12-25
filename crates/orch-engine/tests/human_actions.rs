@@ -1283,6 +1283,14 @@ fn cards_held_by_the_same_failure_are_tried_again_together_or_not_at_all() {
     let keys: Vec<_> = group.actions.iter().map(|a| a.key.as_str()).collect();
     assert_eq!(keys, ["enter", "d"]);
     assert!(group.actions[0].human_only);
+    // Each of the others is a decision of its own (§11.1).
+    let rows = db.snapshot().todo.decide_now;
+    let alone = rows.iter().filter(|i| i.covers.is_none());
+    let alone: Vec<_> = alone.map(|i| (i.item_id.as_str(), i.title.key)).collect();
+    let title = MessageKey::TodoUnholdBlockedTitle;
+    let ids_alone = [2, 4, 6, 7, 8, 9, 10, 11].map(|n| format!("unhold:C{n:05}"));
+    let want: Vec<_> = ids_alone.iter().map(|id| (id.as_str(), title)).collect();
+    assert_eq!(alone, want);
 
     let state = |db: &Db, id: &str| read::get_card(&db.conn, id).unwrap().unwrap().state;
     let ask = |db: &mut Db, id: &str, ids: &[String], version| {
