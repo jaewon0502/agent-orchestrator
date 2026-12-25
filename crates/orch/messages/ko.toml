@@ -37,7 +37,7 @@ act_unknown_vendor = "모르는 회사 이름입니다: {name}. claude, codex, g
 act_accepted = "받았습니다. 관리 프로그램이 처리하는 중입니다."
 act_refused = "관리 프로그램이 받지 않았습니다({code})."
 act_unclear = "관리 프로그램의 답이 맞지 않아 됐는지 확인하지 못했습니다. orch status 로 확인하세요."
-act_agent_cli = "하지 못했습니다. 에이전트 CLI 아래에서 실행했거나 관리 프로그램의 답을 읽을 수 없습니다."
+act_agent_cli = "하지 못했습니다. 사람이 쓰는 터미널에서 실행하지 않았거나, 관리 프로그램의 답을 읽을 수 없습니다."
 act_failed = "됐는지 확인하지 못했습니다. orch status 로 확인하세요. {why}"
 
 why_busy = "관리 프로그램이 바빠 답하지 못했습니다. 잠시 뒤 다시 하세요."
@@ -145,5 +145,20 @@ cred_logged_in = "{harness} 로그인을 확인했습니다."
 cred_no_login = "{harness} 로그인이 아직 확인되지 않습니다. 로그인을 끝까지 했는지 보고 다시 하세요."
 cred_unchecked = "{harness} 로그인을 마쳤습니다. 다음에 orch가 일을 시작할 때 확인합니다."
 
-# What the commands for scripts and tests print (DESIGN §19.3).
+# What the commands for scripts and tests print (DESIGN §19.3). {title} is the text of a goal,
+# which the contract keeps free of what a terminal acts on.
+act_ask_cancel = "목표 {target} 의 작업을 그만둡니다. 이미 합친 변경은 남습니다. 맞으면 Enter, 아니면 q: "
+act_ask_enable = "실행 경로 {target} 를 다시 켭니다. 맞으면 Enter, 아니면 q: "
+act_ask_disable = "실행 경로 {target} 를 끕니다. 새 작업은 맡기지 않고, 이미 시작한 작업은 끝까지 돕니다. 맞으면 Enter, 아니면 q: "
+act_ask_apply = "설정 파일의 이 변경을 적용합니다. 맞으면 Enter, 아니면 q: "
+act_enabled = "실행 경로 {target} 를 켰습니다."
+act_disabled = "실행 경로 {target} 를 껐습니다. 지금 도는 작업까지 끝내려면 orch stop --offering {target} 을 실행하세요."
+act_applied = "설정 파일의 변경을 적용했습니다."
 script_form = "orch {word} 를 이렇게 쓰는 명령은 없습니다. 하려는 일을 적은 문장이면 따옴표로 묶어 주세요: orch \"...\" 쓸 수 있는 명령은 orch --help 에 나옵니다."
+read_at_terminal = "보여 드리지 못했습니다. 사람이 쓰는 터미널에서만 볼 수 있는 내용이거나, 관리 프로그램의 답을 읽을 수 없습니다."
+read_failed = "보여 드리지 못했습니다. {why}"
+goal_row = "{goal} {phase} 카드 {merged}/{total}  {title}"
+goal_unknown = "{goal} 라는 목표가 없습니다. 있는 목표는 orch goal list 에 나옵니다."
+log_gone = "{attempt} 의 로그가 없습니다. 지금 떠 있는 관리 프로그램이 최근에 돌린 시도의 로그만 볼 수 있습니다."
+policy_same = "적용할 변경이 없습니다."
+policy_no_plan = "바뀌는 내용이 오지 않아 여기서는 적용할 수 없습니다."

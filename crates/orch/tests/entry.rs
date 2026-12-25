@@ -877,16 +877,6 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
         orch.shows(&ko("open_cancelled"));
         assert_eq!(orch.ends().0, 1);
     }
-    // A command that is not there, or not in this form, is no goal (§19.3).
-    for args in [
-        &["goal", "add"][..],
-        &["say", "stop the page"],
-        &["top", "now"],
-    ] {
-        let (code, text) = home.types(args).ends();
-        assert_eq!(code, 2, "{text}");
-        assert!(text.contains(&about("script_form", args[0])), "{text}");
-    }
     let (code, text) = home.types(&["release L7"]).ends();
     assert_eq!(code, 1);
     assert!(text.contains(&about("act_no_hold", "L7")), "{text}");
@@ -1016,6 +1006,90 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     orch.opens();
     orch.leaves("3", &ko("stop_accepted"));
     home.no_manager();
+}
+
+/// The commands of §19.3 at a terminal, with the manager that a person's own files started.
+#[test]
+fn a_terminal_without_the_screen_reads_and_confirms_what_the_screens_do() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.starts();
+    orch.opens();
+    orch.quits();
+    assert_eq!(orch.ends().0, 0);
+    let run = |args: &[&str], want: i32| {
+        let (code, text) = home.types(args).ends();
+        assert_eq!(code, want, "{args:?} {text}");
+        text
+    };
+    let answers = |args: &[&str], question: &str, key: &str, want: i32, said: &str| {
+        let mut orch = home.types(args);
+        orch.shows(question);
+        orch.types(key);
+        orch.shows(said);
+        assert_eq!(orch.ends().0, want, "{args:?}");
+    };
+
+    // Two words that a person took for a command never become a goal.
+    for args in [
+        &["goal", "add"][..],
+        &["say", "stop the page"],
+        &["top", "now"],
+    ] {
+        assert!(run(args, 2).contains(&about("script_form", args[0])));
+    }
+    assert!(run(&["goal", "list"], 0).contains(&about("summary_goals", "0")));
+    // In quotes the same words are a sentence.
+    let goal = ko("act_ask_goal");
+    answers(&["say stop on the page"], &goal, "\r", 0, &ko("say_taken"));
+    assert!(run(&["goal", "show", "G1"], 0).contains("G1 "));
+    assert!(run(&["events"], 0).contains("  policy_applied  "));
+    assert!(run(&["log", "attempt", "A999"], 1).contains(&about("log_gone", "A999")));
+
+    // The person's own change of the files, read and confirmed here.
+    assert!(run(&["policy", "apply"], 0).contains(&ko("policy_same")));
+    let policy = home.0.join("config/control/policy.toml");
+    let before = fs::read_to_string(&policy).unwrap();
+    let after = before.replace("human_reserve_pct = 20", "human_reserve_pct = 30");
+    assert_ne!(before, after);
+    fs::write(&policy, after).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !run(&["policy", "diff"], 0).contains("human_reserve_pct") {
+        assert!(Instant::now() < deadline, "the change does not show");
+        thread::sleep(Duration::from_millis(200));
+    }
+    let (apply, ask) = (&["policy", "apply"][..], ko("act_ask_apply"));
+    answers(apply, &ask, "q\r", 1, &ko("open_cancelled"));
+    // Nobody is there to confirm it.
+    let out = home.command(ORCH).args(apply).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(run(&["policy", "diff"], 0).contains("human_reserve_pct"));
+    answers(apply, &ask, "\r", 0, &ko("act_applied"));
+    assert!(run(&["policy", "diff"], 0).contains(&ko("policy_same")));
+
+    let paths = StatePaths::new(home.state());
+    let offerings = orch_engine::manager::install::offerings(&paths).unwrap();
+    let id = offerings[0].id.as_str();
+    let off = || {
+        let db = orch_store::open_read_only(paths.db()).unwrap();
+        db.query_row("SELECT disabled FROM offerings WHERE id = ?1", [id], |r| {
+            r.get::<_, bool>(0)
+        })
+        .unwrap()
+    };
+    for (verb, now) in [("disable", true), ("enable", false)] {
+        let (ask, done) = (format!("act_ask_{verb}"), format!("act_{verb}d"));
+        let args = ["offering", verb, id];
+        answers(&args, &about(&ask, id), "q\r", 1, &ko("open_cancelled"));
+        assert_eq!(off(), !now);
+        answers(&args, &about(&ask, id), "\r", 0, &about(&done, id));
+        assert_eq!(off(), now);
+    }
+    run(&["offering", "disable", "nobody"], 1);
 }
 
 /// A signal from outside ends the screen, and the shell gets its terminal back.

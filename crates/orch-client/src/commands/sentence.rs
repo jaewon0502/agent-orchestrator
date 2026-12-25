@@ -7,6 +7,7 @@ use orch_contract::{
     CONTRACT_VERSION, Expect, FailureDiagnosis, FolderInfo, FolderKind, Snapshot, TargetRef,
     TodoItem, TodoKind, ids::Kind,
 };
+use serde::de::DeserializeOwned;
 use std::{
     hash::{BuildHasher, RandomState},
     path::Path,
@@ -90,12 +91,30 @@ fn accepted(id: &str, result: ActionResponse) -> Result<String, GoalError> {
     Ok(goal_id)
 }
 
-fn look(root: &Path) -> Result<(SocketClient, Snapshot), ClientError> {
+fn connect(root: &Path) -> Result<SocketClient, ClientError> {
     if !endpoint_exists(root)? {
         return Err(ClientError::Offline("manager unavailable".into()));
     }
     let mut client = SocketClient::new(human_socket(root));
     client.hello()?;
+    Ok(client)
+}
+
+/// The answer to one read-only query (DESIGN §§19.3, 27.5).
+///
+/// # Errors
+/// The manager is absent, does not show this to the caller or has no such thing.
+pub fn query<T: DeserializeOwned>(
+    root: &Path,
+    name: &str,
+    args: &serde_json::Value,
+) -> Result<T, ClientError> {
+    let answer = connect(root)?.query(name, args)?;
+    serde_json::from_value(answer).map_err(|_| invalid())
+}
+
+fn look(root: &Path) -> Result<(SocketClient, Snapshot), ClientError> {
+    let mut client = connect(root)?;
     let view = client.query("snapshot", &serde_json::json!({}))?;
     Ok((client, serde_json::from_value(view).map_err(|_| invalid())?))
 }

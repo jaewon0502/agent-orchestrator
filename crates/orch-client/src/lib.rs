@@ -9,8 +9,8 @@
 mod commands;
 #[cfg(unix)]
 pub use commands::{
-    GoalError, StatusReport, StopOutcome, act, human_socket, release, standing, state_root, status,
-    stop, submit_goal,
+    GoalError, StatusReport, StopOutcome, act, human_socket, query, release, standing, state_root,
+    status, stop, submit_goal,
 };
 pub mod intent;
 #[cfg(unix)]

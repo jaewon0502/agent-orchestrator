@@ -1133,7 +1133,7 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
 }
 
 /// A report line in the words of the screens.
-fn worded(message: &MessageRef) -> String {
+pub(crate) fn worded(message: &MessageRef) -> String {
     let parts = i18n::message(locale(), message).unwrap_or_default();
     parts
         .iter()
