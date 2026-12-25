@@ -664,6 +664,7 @@ mod tests {
                 tree,
                 recheck: false,
                 acceptance_paths: &[],
+                decisions: &[],
                 test_ids: &[],
                 required_test_ids: &[],
                 on_base: BasePolarity::MustFail,

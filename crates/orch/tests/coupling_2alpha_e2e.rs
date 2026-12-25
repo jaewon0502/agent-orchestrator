@@ -433,6 +433,7 @@ impl Checker for NonexecChecker {
             job.from_tree,
             job.tree,
             job.acceptance_paths,
+            job.decisions,
             job.test_ids,
             None,
             None,

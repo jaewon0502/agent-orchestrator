@@ -893,6 +893,37 @@ fn a_fix_the_rules_refuse_names_the_rule_and_the_files() {
     assert_eq!(told.args["check_id"], Scalar::Str("secret".into()));
 }
 
+/// The folder has what the worker did, also where a decision forbids it. Handed in, the
+/// person's change is held to the decisions of its base like any other.
+#[test]
+fn a_fix_keeps_to_the_decisions_of_its_base() {
+    let mut db = Db::new("running");
+    let shared = held_card(&mut db);
+    let source = db.dir.path().join("source");
+    git(&source, &["checkout", "-q", "main"]);
+    fs::create_dir_all(source.join("docs/decisions")).unwrap();
+    let record = "+++\nscope = [\"*.txt\"]\nforbid_paths = [\"app.txt\"]\n+++\n# Leave app.txt\n";
+    fs::write(source.join("docs/decisions/0001-app.md"), record).unwrap();
+    git(&source, &["add", "docs"]);
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    git(&source, &[&who[..], &["commit", "-q", "-m", "x"]].concat());
+    git(&source, &["push", "-q", shared.to_str().unwrap(), "main"]);
+    worker_attempt(&mut db, &shared, NOW - 50.0);
+
+    let folder = open_folder(&mut db, "o-1");
+    let app = folder.join("app.txt");
+    assert_eq!(fs::read_to_string(&app).unwrap(), "worker\n");
+    fs::write(&app, "person\n").unwrap();
+    let told = hand_in_refused(&mut db, "d-1");
+    assert_eq!(told.key, MessageKey::HoldWorkspaceBrokenRule);
+    assert_eq!(told.args["code"], Scalar::Str("decision_path".into()));
+    assert_eq!(told.text_args["paths"].text(), "app.txt");
+
+    fs::write(&app, "start\n").unwrap();
+    fs::write(folder.join("notes.txt"), "person\n").unwrap();
+    hand_back(&mut db, "d-2");
+}
+
 /// The folder a person wrote in is moved only for a new one that is there, and they hear where
 /// it went as often as they ask.
 #[test]

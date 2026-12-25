@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use crate::clean::strip_controls;
 use crate::hex;
-use crate::intake::{self, IntakeInput, IntakeResult, LineageInfo};
+use crate::intake::{self, Base, IntakeInput, IntakeResult, LineageInfo};
 use crate::manager::codec::{Unreadable, card_from_row, goal_from_row};
 use crate::model::{Card, CardSpec, Effect};
 use crate::redact::redact;
@@ -1411,7 +1411,7 @@ fn run_intake(
     goal: &read::GoalRow,
     specs: &[CardSpec],
     replaced: &[String],
-    base_paths: Option<&[String]>,
+    base: Option<&Base>,
     now: f64,
     issue: &mut dyn intake::IssueId,
 ) -> Result<intake::IntakeResult, StoreError> {
@@ -1424,7 +1424,7 @@ fn run_intake(
         existing_cards: &cards,
         lineages: &lineages,
         now,
-        base_paths,
+        base,
         // A plan launches once. Whatever comes after it is a repair ([`add_cards`]).
         repair: cards.iter().any(|c| c.goal_id == goal.id),
     };
@@ -1442,7 +1442,7 @@ pub(crate) fn try_intake(
     goal_id: &str,
     specs: &[CardSpec],
     replaced: &[String],
-    base_paths: Option<&[String]>,
+    base: Option<&Base>,
     now: f64,
 ) -> Result<IntakeResult, SessionError> {
     let mut goal = read::get_goal(conn, goal_id)?.ok_or(SessionError::NotFound)?;
@@ -1454,7 +1454,7 @@ pub(crate) fn try_intake(
     }
     // Far above any stored id, so that a trial id names nothing.
     let mut next = 1_i64 << 60;
-    run_intake(conn, &goal, specs, replaced, base_paths, now, &mut |kind| {
+    run_intake(conn, &goal, specs, replaced, base, now, &mut |kind| {
         next += 1;
         let letter = if kind == Kind::Card { 'C' } else { 'L' };
         format!("{letter}{next}")

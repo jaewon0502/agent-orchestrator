@@ -19,9 +19,10 @@ use super::codec::{self, card_from_row, goal_from_row, spec_to_value};
 use super::ports::{Checker, Clock, Judge, Ports, Worker};
 use super::{CommitError, holds, integrity, rules};
 use crate::acceptance::{self, Pin, PinError};
+use crate::decisions;
 use crate::events::{self, EmitError, Level};
 use crate::gitops::{Canonical, CanonicalError, glob_text};
-use crate::intake::{self, IntakeInput, IntakeResult, LineageInfo};
+use crate::intake::{self, Base, IntakeInput, IntakeResult, LineageInfo};
 use crate::mergeq::{CandidateError, MAIN_REF};
 use crate::model::{Card, CardKind, CardSpec, CardState, GoalState, HoldKind, kind_str};
 use crate::router::Offering;
@@ -310,14 +311,14 @@ impl<'a> Engine<'a> {
             })
             .collect::<Vec<_>>();
         // DN-14: the start tree is checked again even if main was unavailable here.
-        let base = tree_paths(self.git, MAIN_REF).ok();
         let now = self.now();
+        let base = base(self.git, MAIN_REF, now).ok();
         let input = IntakeInput {
             goal: &goal,
             existing_cards: &cards,
             lineages: &lineages,
             now,
-            base_paths: base.as_deref(),
+            base: base.as_ref(),
             repair: false,
         };
         Ok(write(self.conn, |tx| {
@@ -696,6 +697,14 @@ pub(super) fn last_success(conn: &Connection, id: &str) -> Result<Option<Attempt
             a.outcome.as_deref() == Some("succeeded")
                 && a.result_tree.as_ref().is_some_and(|t| !t.is_empty())
         }))
+}
+
+/// What intake reads of the tree of `rev`.
+pub(super) fn base(git: &Canonical, rev: &str, now: f64) -> Result<Base> {
+    Ok(Base {
+        paths: tree_paths(git, rev)?,
+        decisions: decisions::load(git, rev)?.in_force(now),
+    })
 }
 
 pub(super) fn tree_paths(git: &Canonical, rev: &str) -> Result<Vec<String>> {

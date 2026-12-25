@@ -282,6 +282,8 @@ pub struct Check<'a> {
     /// False for an attempt (including a test card's red check), true before a merge.
     pub recheck: bool,
     pub acceptance_paths: &'a [String],
+    /// Those its attempt had to keep to, whatever `main` says by now (§10).
+    pub decisions: &'a [Decision],
     pub test_ids: &'a [String],
     pub required_test_ids: &'a [String],
     /// The driving proofs the card names, to be shown on `tree` once its tests pass.

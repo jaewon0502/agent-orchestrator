@@ -66,6 +66,8 @@ impl Worker for Workers {
 struct Checks {
     results: VecDeque<CheckResult>,
     rechecks: Vec<String>,
+    /// The numbers of the decisions each check held the change against.
+    against: Vec<Vec<String>>,
 }
 
 fn numbers(decisions: &[orch_engine::decisions::Decision]) -> Vec<String> {
@@ -74,6 +76,7 @@ fn numbers(decisions: &[orch_engine::decisions::Decision]) -> Vec<String> {
 
 impl Checker for Checks {
     fn check(&mut self, job: Check<'_>) -> CheckResult {
+        self.against.push(numbers(job.decisions));
         if job.recheck {
             self.rechecks.push(job.tree.to_owned());
         } else {

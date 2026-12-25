@@ -398,9 +398,10 @@ fn the_first_goal_of_an_existing_repository_is_planned_from_its_code() -> Test {
     Ok(())
 }
 
-/// The design and the cards are told of the decisions in the person's repository.
+/// The design and the cards are told of the decisions in the person's repository, and a card
+/// that one of them leaves nothing to change goes back.
 #[test]
-fn a_plan_is_told_of_the_decisions() -> Test {
+fn a_plan_is_told_of_the_decisions_and_goes_back_when_a_card_can_only_break_one() -> Test {
     let room = Room::new(ApprovalMode::Auto)?;
     let source = existing(&room)?;
     let dir = source.join("docs/decisions");
@@ -416,7 +417,8 @@ fn a_plan_is_told_of_the_decisions() -> Test {
     )?;
     git(&source, &["add", "docs"]);
     git(&source, &["commit", "-q", "-m", "Start"]);
-    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    let flat = cards().replace("src/notes/", "src/");
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards(), &flat]);
     let mut measure = || None;
     let mut resident = open(&room, &mut measure, &script);
     settle(&mut resident);
@@ -426,7 +428,7 @@ fn a_plan_is_told_of_the_decisions() -> Test {
     assert_eq!(room.phase(), GoalPhase::Launching);
 
     let asked = script.asked();
-    assert_eq!(asked.len(), 3);
+    assert_eq!(asked.len(), 4);
     assert!(!asked[0].contains("Keep it flat"));
     for prompt in &asked[1..] {
         let (_, decided) = prompt
@@ -440,6 +442,11 @@ fn a_plan_is_told_of_the_decisions() -> Test {
         assert!(!decided.contains("Try a database"));
         assert!(rest.contains("from=proposed-decisions>>") && rest.contains("Try a database"));
     }
+    assert!(
+        asked[3].contains("protected_path at cards.add: ForbiddenByDecision(\"0001\")"),
+        "{}",
+        asked[3]
+    );
     Ok(())
 }
 

@@ -45,7 +45,7 @@ use crate::cards::IntakeError;
 use crate::decisions;
 use crate::estimate;
 use crate::gitops::Canonical;
-use crate::intake::{IntakeResult, Note};
+use crate::intake::{Base, IntakeResult, Note};
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, LIMIT_PRESETS, confirm_blueprint, load_blueprint,
@@ -1563,9 +1563,9 @@ fn try_plan(
     specs: &[CardSpec],
     now: f64,
 ) -> Result<(IntakeResult, Option<Violation>)> {
-    let paths = main_paths(git);
+    let base = main_base(git, now);
     let mut tried =
-        session::try_intake(conn, goal_id, specs, &[], paths.as_deref(), now).map_err(refused)?;
+        session::try_intake(conn, goal_id, specs, &[], base.as_ref(), now).map_err(refused)?;
     // A person knows a line of work by its first card. One that this plan starts has none yet.
     let first_card = |lineage: &str| -> Option<String> {
         conn.query_row(
@@ -1594,6 +1594,11 @@ fn main_paths(git: &Canonical) -> Option<Vec<String>> {
     let entries = git.ls_tree(&main_tree(git)?).ok()?;
     let paths = entries.keys().map(|p| p.to_string_lossy().into_owned());
     Some(paths.collect())
+}
+
+/// What intake reads of `main`, when git can.
+fn main_base(git: &Canonical, now: f64) -> Option<Base> {
+    super::engine::base(git, &main_tree(git)?, now).ok()
 }
 
 /// Write down which files of main the instructions of accepted cards name outside what the

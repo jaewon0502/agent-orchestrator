@@ -379,6 +379,14 @@ impl Engine<'_> {
         let records = decisions::load(self.git, &base)?;
         self.note_broken_decisions(&records.broken, now)?;
         let decisions = decisions::applying(&records.in_force(now), &c.spec);
+        if let Some(numbers) = decisions::leaving_nothing(&decisions, &c.spec) {
+            self.hold(
+                c,
+                HoldKind::CardProblem,
+                &format!("decision {numbers} forbids every path the card may change"),
+            )?;
+            return Ok(Scheduled::Held);
+        }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
         let full_test = read::kv_get(self.conn, &format!("repo:{}:full_test", self.repo))?
             .filter(Value::is_object)
@@ -788,14 +796,20 @@ impl Engine<'_> {
             .result_tree
             .as_deref()
             .ok_or(Error::Invalid("missing worker tree"))?;
+        let decisions = decisions::for_attempt(self.git, &a.base_sha, a.started_at, &c.spec)?;
         if let Some(checks) = local
             && checks.place.is_none()
         {
             let (paths, ids) = goal_inputs(c, cards);
             // A failed preliminary scan defers to the full check when a place is ready.
-            if let Ok(Some(fail)) =
-                checks.early_failure(self.git, &c.spec, (&a.start_tree, tree), &paths, &ids)
-                && !super::runtime::pending_stop(checks.paths)
+            if let Ok(Some(fail)) = checks.early_failure(
+                self.git,
+                &c.spec,
+                (&a.start_tree, tree),
+                &paths,
+                &ids,
+                &decisions,
+            ) && !super::runtime::pending_stop(checks.paths)
             {
                 let mark = EndMark::load(self.conn, &a.id)?;
                 self.checked(
@@ -932,6 +946,7 @@ impl Engine<'_> {
             tree,
             recheck: false,
             acceptance_paths: &paths,
+            decisions: &decisions,
             test_ids: &ids,
             required_test_ids: &required,
             proofs: proofs.as_ref(),
@@ -1071,6 +1086,7 @@ impl Engine<'_> {
             .ok_or(Error::Invalid("missing result tree"))?;
         let from = (tree, a.base_sha.as_str());
         let proofs = CardProofs::of(self.conn, self.git, checks.paths, c, from, self.now())?;
+        let decisions = decisions::for_attempt(self.git, &a.base_sha, a.started_at, &c.spec)?;
         let job = Check {
             git: self.git,
             card: c,
@@ -1083,6 +1099,7 @@ impl Engine<'_> {
             tree,
             recheck: false,
             acceptance_paths: &paths,
+            decisions: &decisions,
             test_ids: &ids,
             required_test_ids: test_ids(c),
             proofs: proofs.as_ref(),

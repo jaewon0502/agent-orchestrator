@@ -1110,6 +1110,21 @@ fn fix_builder(
     Ok(Value::Object(builder))
 }
 
+/// When the attempt a person hands back by hand counts as started: when its folder was opened. A
+/// worker may have run since. The engine goes on with the card's last attempt, and that is the
+/// one handed back now.
+pub(crate) fn fix_started_at(
+    ws: &Map<String, Value>,
+    attempts: &[read::AttemptRow],
+    now: f64,
+) -> f64 {
+    let opened_at = ws.get("opened_at").and_then(Value::as_f64).unwrap_or(now);
+    attempts
+        .iter()
+        .map(|a| a.started_at)
+        .fold(opened_at, f64::max)
+}
+
 /// Record a collected human workspace tree as an `offering_id = "human"` worker attempt
 /// (DESIGN §25.5). `change` is what git counts between the tree the folder was first filled
 /// with and `result_tree`.
@@ -1170,14 +1185,8 @@ pub fn complete_workspace_fix_with_tree(
         {
             return Ok(HoldActionOutcome::NoChanges { card_id: card.id });
         }
-        let opened_at = ws.get("opened_at").and_then(Value::as_f64).unwrap_or(now);
         let attempts = read::list_attempts_for_card(tx, card_id)?;
-        // A worker may have run while the folder was open. The engine goes on with the card's
-        // last attempt, and that is the one handed back now.
-        let started_at = attempts
-            .iter()
-            .map(|a| a.started_at)
-            .fold(opened_at, f64::max);
+        let started_at = fix_started_at(&ws, &attempts, now);
         if !check_failures.is_empty() {
             let attempt_id = work::issue_id(tx, IdKind::Attempt)?;
             let reason = check_failures.join(",");
