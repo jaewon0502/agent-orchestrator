@@ -127,18 +127,23 @@ const KNOWN: [Known; 11] = [
     },
 ];
 
+/// The files of a repository, by their path from its top.
+pub type Read<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
 /// A tool a repository has set up, and the file that says so.
 pub struct Configured {
     pub tool: &'static str,
     /// Where its settings are: a file, or a table of one (`pyproject.toml#tool.ruff`).
     pub config: String,
+    /// For `tsc`: what [`projects`] says.
+    projects: Vec<String>,
     guards: Option<(GuardrailKind, &'static str, Stack)>,
 }
 
 /// The tools set up at the top of a repository, whose files `read` gives. Only settings are
 /// read, and nothing runs.
 #[must_use]
-pub fn configured(read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<Configured> {
+pub fn configured(read: Read<'_>) -> Vec<Configured> {
     let mut shared: BTreeMap<&str, Option<Value>> = BTreeMap::new();
     let mut found = Vec::new();
     for known in &KNOWN {
@@ -155,11 +160,67 @@ pub fn configured(read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<Configured> {
             found.push(Configured {
                 tool: known.tool,
                 config,
+                projects: match known.tool {
+                    "tsc" => projects(read),
+                    _ => Vec::new(),
+                },
                 guards: known.guards,
             });
         }
     }
     found
+}
+
+/// The settings of the projects that `tsconfig.json` only points to. Such a file has no source of
+/// its own, so `tsc` reads nothing by it. Empty when it is a project itself.
+#[must_use]
+pub fn projects(read: Read<'_>) -> Vec<String> {
+    let points_to = |path: &str| -> Vec<String> {
+        let doc = read(path).and_then(|data| settings(path, &data));
+        let doc = doc.unwrap_or_default();
+        if doc["files"] != Value::Array(Vec::new()) || doc.get("include").is_some() {
+            return Vec::new();
+        }
+        let all = doc["references"].as_array().into_iter().flatten();
+        all.filter_map(|r| relative(path, r["path"].as_str()?))
+            .map(|to| match to.ends_with(".json") {
+                true => to,
+                false => format!("{to}/tsconfig.json"),
+            })
+            .collect()
+    };
+    let mut seen = Vec::new();
+    let mut left = points_to("tsconfig.json");
+    left.reverse();
+    let mut found = Vec::new();
+    while let Some(path) = left.pop() {
+        if seen.contains(&path) {
+            continue;
+        }
+        let more = points_to(&path);
+        if more.is_empty() {
+            found.push(path.clone());
+        }
+        left.extend(more.into_iter().rev());
+        seen.push(path);
+    }
+    found
+}
+
+/// The path that `to` names in the file `path`. `None` when it leads out of the repository.
+fn relative(path: &str, to: &str) -> Option<String> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    parts.pop();
+    for part in to.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// The guardrails an existing repository has, as far as they are for the language of `stack`.
@@ -176,7 +237,10 @@ pub fn detected(found: &[Configured], stack: Stack) -> Vec<GuardrailSpec> {
                 tool: c.tool.to_owned(),
                 enabled: command(c.tool).is_some(),
                 origin: DETECTED.to_owned(),
-                config_paths: vec![c.config.split('#').next().unwrap_or_default().to_owned()],
+                config_paths: std::iter::once(c.config.split('#').next().unwrap_or_default())
+                    .chain(c.projects.iter().map(String::as_str))
+                    .map(str::to_owned)
+                    .collect(),
                 warn_until: None,
             })
         })
@@ -562,7 +626,14 @@ pub fn checks(rules: &[GuardrailSpec]) -> Vec<Check> {
                     Vec::new()
                 },
                 timeout_s: TOOL_TIMEOUT_S,
-                display: argv.join(" "),
+                display: match (g.tool.as_str(), &g.config_paths[..]) {
+                    ("tsc", [_, projects @ ..]) if !projects.is_empty() => {
+                        let each = projects.iter();
+                        let each = each.map(|p| format!("{} -p {p}", argv.join(" ")));
+                        each.collect::<Vec<_>>().join("; ")
+                    }
+                    _ => argv.join(" "),
+                },
             },
             rules: vec![g.rule_id.clone()],
             warn_until: g.warn_until,
@@ -641,6 +712,35 @@ pub fn changed(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> bool {
         (Some(old), None) => !old.is_empty(),
         (None, _) => false,
     }
+}
+
+/// The tools that go by the settings closest to a file.
+const CLOSEST: [&str; 2] = ["ruff", "eslint"];
+
+/// The tool among `found` that the file `path` now has settings for and had none: they hold for
+/// the code beside them in the place of those the repository has.
+#[must_use]
+pub fn set_apart(
+    found: &[Configured],
+    path: &str,
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+) -> Option<&'static str> {
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let sets = |known: &Known, data: Option<&[u8]>| {
+        // At the top a file of the tool's own comes before a table.
+        let table = known
+            .table
+            .filter(|(file, _)| *file == name && !folder.is_empty());
+        let has = |table| Some(at(&settings(name, data?)?, table)?.clone());
+        data.is_some() && known.files.contains(&name)
+            || table.and_then(|(_, table)| has(table)).is_some()
+    };
+    KNOWN
+        .iter()
+        .filter(|k| CLOSEST.contains(&k.tool) && found.iter().any(|c| c.tool == k.tool))
+        .find(|k| sets(k, new) && !sets(k, old))
+        .map(|k| k.tool)
 }
 
 /// The settings of the file `path` as one value, by its name. `None` for a format that is not
@@ -779,43 +879,97 @@ fn checks_types(key: &str) -> bool {
         )
 }
 
-/// The first setting of the file `path` that lets pass what it stopped before, as its last key.
-/// `None` when there is none, and for a file whose settings are not read here.
+/// How many files `tsconfig.json` may extend, one by the other.
+const EXTENDS_MAX: usize = 10;
+
+/// The keys of the file `path` that decide what the compiler stops at, with those of the files it
+/// extends, and whether one of these is not in the repository.
+fn type_options(path: &str, read: Read<'_>, depth: usize) -> Option<(Map<String, Value>, bool)> {
+    let doc = settings(path, &read(path)?)?;
+    let bases = match &doc["extends"] {
+        Value::Array(all) => all.iter().filter_map(Value::as_str).collect(),
+        one => Vec::from_iter(one.as_str()),
+    };
+    let (mut all, mut unread) = (Map::new(), false);
+    for base in bases {
+        let file = base.starts_with('.').then(|| relative(path, base));
+        let found = file.flatten().filter(|_| depth > 0).and_then(|file| {
+            let mut names = [file.clone(), format!("{file}.json")].into_iter();
+            names.find_map(|file| type_options(&file, read, depth - 1))
+        });
+        let (options, more) = found.unwrap_or((Map::new(), true));
+        all.extend(options);
+        unread |= more;
+    }
+    let own = doc["compilerOptions"].as_object().into_iter().flatten();
+    let own = own.filter(|(key, _)| checks_types(key));
+    all.extend(own.map(|(key, value)| (key.clone(), value.clone())));
+    Some((all, unread))
+}
+
+/// A setting that lets pass what it stopped before.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Loosened {
+    /// Its last key.
+    pub key: String,
+    /// `false` when a file outside the repository may still set it.
+    pub sure: bool,
+}
+
+/// The first setting of the file `path` that is looser in `new` than in `old`. `None` when there
+/// is none, and for a file whose settings are not read here.
 #[must_use]
-pub fn loosened(path: &str, old: &[u8], new: Option<&[u8]>) -> Option<String> {
+pub fn loosened(path: &str, old: Read<'_>, new: Read<'_>) -> Option<Loosened> {
     let name = path.rsplit('/').next().unwrap_or(path);
+    let mut found = Vec::new();
+    if name.starts_with("tsconfig") {
+        let (old, _) = type_options(path, old, EXTENDS_MAX)?;
+        let (new, unread) = match new(path) {
+            Some(_) => type_options(path, new, EXTENDS_MAX)?,
+            None => (Map::new(), false),
+        };
+        let sure = |key: &String| !unread || new.contains_key(key);
+        compare(
+            "",
+            "",
+            &Value::Object(old),
+            &Value::Object(new.clone()),
+            &mut found,
+        );
+        let at = found.iter().position(sure).unwrap_or(0);
+        let key = found.into_iter().nth(at)?;
+        return Some(Loosened {
+            sure: sure(&key),
+            key,
+        });
+    }
+    let shared = KNOWN.iter().filter_map(|k| k.table);
+    let shared = shared.chain([
+        ("Cargo.toml", "workspace.lints"),
+        ("pyproject.toml", "tool.pytest"),
+        ("package.json", "jest"),
+    ]);
+    let mine: Vec<_> = shared.filter(|(file, _)| *file == name).collect();
+    let own = KNOWN.iter().flat_map(|k| k.files);
+    let mut own = own.chain(["setup.cfg", "tox.ini", "pytest.ini"].iter());
+    if mine.is_empty() && !own.any(|f| *f == name) {
+        return None;
+    }
     let tables = |data: &[u8]| -> Option<Value> {
-        let mut doc = settings(name, data)?;
-        if name.starts_with("tsconfig") {
-            let options = doc["compilerOptions"].as_object_mut()?;
-            options.retain(|key, _| checks_types(key));
-            return Some(Value::Object(std::mem::take(options)));
-        }
-        let shared = KNOWN.iter().filter_map(|k| k.table);
-        let shared = shared.chain([
-            ("Cargo.toml", "workspace.lints"),
-            ("pyproject.toml", "tool.pytest"),
-            ("package.json", "jest"),
-        ]);
-        let mine: Vec<_> = shared.filter(|(file, _)| *file == name).collect();
+        let doc = settings(name, data)?;
         if mine.is_empty() {
-            return KNOWN
-                .iter()
-                .flat_map(|k| k.files)
-                .chain(["setup.cfg", "tox.ini", "pytest.ini"].iter())
-                .any(|f| *f == name)
-                .then_some(doc);
+            return Some(doc);
         }
         let mine = mine
-            .into_iter()
-            .filter_map(|(_, table)| Some((table.to_owned(), at(&doc, table)?.clone())));
+            .iter()
+            .filter_map(|(_, table)| Some(((*table).to_owned(), at(&doc, table)?.clone())));
         Some(Value::Object(mine.collect()))
     };
-    let old = tables(old)?;
-    let new = new.map_or(Some(Value::Null), tables)?;
-    let mut found = Vec::new();
+    let old = tables(&old(path)?)?;
+    let new = new(path).map_or(Some(Value::Null), |data| tables(&data))?;
     compare("", "", &old, &new, &mut found);
-    found.into_iter().next()
+    let key = found.into_iter().next()?;
+    Some(Loosened { key, sure: true })
 }
 
 /// How much a word lets pass: the lower, the more.
@@ -915,7 +1069,16 @@ mod tests {
     use super::*;
 
     fn loosens(path: &str, old: &str, new: &str) -> Option<String> {
-        loosened(path, old.as_bytes(), Some(new.as_bytes()))
+        let found = loosened(path, &files(&[(path, old)]), &files(&[(path, new)]))?;
+        assert!(found.sure);
+        Some(found.key)
+    }
+
+    fn files<'a>(all: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<Vec<u8>> + 'a {
+        |name| {
+            let found = all.iter().find(|(file, _)| *file == name);
+            found.map(|(_, text)| text.as_bytes().to_vec())
+        }
     }
 
     #[test]
@@ -970,7 +1133,7 @@ mod tests {
         assert!(loosens("mypy.ini", ini, &excused).is_some());
         assert!(loosens("mypy.ini", ini, "[mypy]\n").is_some());
         // The file itself went away.
-        assert!(loosened("mypy.ini", ini.as_bytes(), None).is_some());
+        assert!(loosened("mypy.ini", &files(&[("mypy.ini", ini)]), &files(&[])).is_some());
 
         let eslint = r#"{"rules": {"no-eval": "error", "eqeqeq": ["error", "always"]}}"#;
         let off = eslint.replace("\"error\", \"al", "\"off\", \"al");
@@ -991,6 +1154,70 @@ mod tests {
             loosens("web/tsconfig.json", old, &loose).as_deref(),
             Some("strict")
         );
+        assert_eq!(
+            loosens("web/tsconfig.json", old, "{}").as_deref(),
+            Some("strict")
+        );
+    }
+
+    #[test]
+    fn a_tsconfig_has_the_settings_of_the_files_it_extends() {
+        const AT: &str = "web/tsconfig.json";
+        let strict = r#"{"compilerOptions": {"strict": true}}"#;
+        let base = r#"{"extends": "../base"}"#;
+        let key = |old: &[(&str, &str)], new: &[(&str, &str)]| {
+            loosened(AT, &files(old), &files(new)).map(|l| (l.key, l.sure))
+        };
+        let old = [(AT, strict)];
+        assert_eq!(key(&old, &[(AT, base), ("base.json", strict)]), None);
+        let loose = Some(("strict".to_owned(), true));
+        assert_eq!(key(&old, &[(AT, base), ("base.json", "{}")]), loose);
+        // What a package says is not in the repository.
+        let package = r#"{"extends": "@tsconfig/node20/tsconfig.json"}"#;
+        assert_eq!(
+            key(&old, &[(AT, package)]),
+            Some(("strict".to_owned(), false))
+        );
+        let off = r#"{"extends": "@tsconfig/node20/tsconfig.json", "compilerOptions": {"strict": false}}"#;
+        assert_eq!(key(&old, &[(AT, off)]), loose);
+        // Two that extend each other end too.
+        let round = [
+            (AT, base),
+            ("base.json", r#"{"extends": "./web/tsconfig"}"#),
+        ];
+        assert_eq!(key(&round, &round), None);
+    }
+
+    #[test]
+    fn a_tsconfig_that_only_points_to_projects_is_checked_by_each_of_them() {
+        let all = [
+            (
+                "tsconfig.json",
+                r#"{"files": [], "references": [{"path": "./tsconfig.app.json"}, {"path": "packages"}]}"#,
+            ),
+            (
+                "packages/tsconfig.json",
+                r#"{"files": [], "references": [{"path": "ui"}, {"path": "../tsconfig.app.json"}]}"#,
+            ),
+            ("tsconfig.app.json", r#"{"include": ["src"]}"#),
+        ];
+        let read = files(&all);
+        assert_eq!(
+            projects(&read),
+            ["tsconfig.app.json", "packages/ui/tsconfig.json"]
+        );
+        let rules = detected(&configured(&read), Stack::Vitest);
+        let found = checks(&rules);
+        let Some(Check::GuardrailCheck(check)) = found.first() else {
+            panic!("no check");
+        };
+        assert_eq!(
+            check.command.display,
+            "tsc --noEmit -p tsconfig.app.json; tsc --noEmit -p packages/ui/tsconfig.json"
+        );
+        // One with sources of its own is a project.
+        let own = r#"{"include": ["src"], "references": [{"path": "./tsconfig.node.json"}]}"#;
+        assert!(projects(&files(&[("tsconfig.json", own)])).is_empty());
     }
 
     #[test]

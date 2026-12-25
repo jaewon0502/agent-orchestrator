@@ -246,7 +246,7 @@ fn scan(
     let Weakening { broken, facts } = gate_weakening::of_change(
         git,
         spec.kind,
-        start,
+        (start, tree),
         &changes,
         &numbers,
         &collect.test_roots,

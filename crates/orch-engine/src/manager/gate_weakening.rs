@@ -114,12 +114,12 @@ impl File<'_> {
     }
 }
 
-/// Look at `changes` of a card of `kind` from the tree `start`. `added` are the numbers of the
-/// lines the change added to each file.
+/// Look at `changes` of a card of `kind` from the tree `start` to `end`. `added` are the numbers
+/// of the lines the change added to each file.
 pub(super) fn of_change(
     git: &Canonical,
     kind: CardKind,
-    start: &str,
+    (start, end): (&str, &str),
     changes: &[Change],
     added: &BTreeMap<String, Vec<usize>>,
     test_roots: &[String],
@@ -155,11 +155,12 @@ pub(super) fn of_change(
     if files.is_empty() {
         return Ok(Weakening::default());
     }
-    let tools = tools_of(git, start)?;
+    let (old, new) = (files_of(git, start)?, files_of(git, end)?);
+    let tools = guardrails::configured(&old);
     let mut found = Weakening::default();
     code(&files, &tools, &mut found);
     for file in &files {
-        settings(file, &mut found);
+        settings(file, &tools, (&old, &new), &mut found);
         if !file.test && protected::matches_any(&file.path, COMMAND_FILES, true) {
             commands(file, &mut found);
         }
@@ -174,13 +175,13 @@ pub(super) fn of_change(
     Ok(found)
 }
 
-/// The tools that the tree `start` has set up.
-pub(super) fn tools_of(
-    git: &Canonical,
-    start: &str,
-) -> Result<Vec<guardrails::Configured>, CanonicalError> {
-    let entries = git.ls_tree(start)?;
-    let read = |name: &str| {
+/// The files of `tree`, by their path.
+fn files_of<'a>(
+    git: &'a Canonical,
+    tree: &str,
+) -> Result<impl Fn(&str) -> Option<Vec<u8>> + 'a, CanonicalError> {
+    let entries = git.ls_tree(tree)?;
+    Ok(move |name: &str| {
         let entry = entries.get(std::ffi::OsStr::new(name))?;
         if !matches!(entry.mode.as_str(), FILE_MODE | EXEC_MODE) {
             return None;
@@ -192,8 +193,7 @@ pub(super) fn tools_of(
         })
         .ok()?;
         found
-    };
-    Ok(guardrails::configured(&read))
+    })
 }
 
 fn broken(rule: &str, file: &File<'_>, line: usize, what: String) -> Broken {
@@ -411,14 +411,32 @@ fn suppressions(
     }
 }
 
-/// Settings of a tool that let more pass now.
-fn settings(file: &File<'_>, found: &mut Weakening) {
-    let Some(old) = &file.old else { return };
-    if let Some(key) = guardrails::loosened(&file.path, old, file.new.as_deref()) {
-        let text = File::text(file.new.as_ref());
-        let at = text.find(&key).map_or(1, |at| line(text, at));
-        let what = format!("loosens the setting {}", clean_text(&key));
-        found.broken.push(broken(DISABLED, file, at, what));
+/// Settings of a tool that let more pass now, or that are new ones for a part of the code. `old`
+/// and `new` are the files before and after the change.
+fn settings(
+    file: &File<'_>,
+    tools: &[guardrails::Configured],
+    (old, new): (guardrails::Read<'_>, guardrails::Read<'_>),
+    found: &mut Weakening,
+) {
+    let text = File::text(file.new.as_ref());
+    let at = |key: &str| text.find(key).map_or(1, |at| line(text, at));
+    let (was, is) = (file.old.as_deref(), file.new.as_deref());
+    if let Some(tool) = guardrails::set_apart(tools, &file.path, was, is) {
+        let what = format!("gives {tool} other settings here than the repository has");
+        found.broken.push(broken(DISABLED, file, at(tool), what));
+    }
+    if file.old.is_none() {
+        return;
+    }
+    if let Some(loose) = guardrails::loosened(&file.path, old, new) {
+        let what = format!("loosens the setting {}", clean_text(&loose.key));
+        let hit = broken(DISABLED, file, at(&loose.key), what);
+        if loose.sure {
+            found.broken.push(hit);
+        } else {
+            found.facts.push(hit);
+        }
     }
 }
 
@@ -578,7 +596,7 @@ mod tests {
             .into_iter()
             .filter_map(|(path, lines)| Some((path, lines.numbers?)))
             .collect();
-        of_change(&git, kind, &old, &changes, &added, &[]).unwrap()
+        of_change(&git, kind, (&old, &new), &changes, &added, &[]).unwrap()
     }
 
     /// The rule and the place of all that a chore's change of one file breaks.
@@ -817,6 +835,41 @@ mod tests {
         );
         assert_eq!(found.broken.len(), 1);
         assert_eq!(found.broken[0].line, 2);
+    }
+
+    #[test]
+    fn settings_for_a_part_of_the_code_do_not_replace_those_of_the_repository() {
+        let nested = "src/app/pyproject.toml";
+        let table = "[project]\nname = \"app\"\n[tool.ruff.lint]\nselect = []\n";
+        for (top, text) in [
+            ("ruff.toml", "[lint]\nselect = [\"F\"]\n"),
+            ("pyproject.toml", "[tool.ruff.lint]\nselect = [\"F\"]\n"),
+        ] {
+            let old = [(top, text), (nested, "[project]\nname = \"app\"\n")];
+            for before in [&old[..1], &old[..]] {
+                let found = look(CardKind::Build, before, &[(top, text), (nested, table)]);
+                assert_eq!(found.broken.len(), 1, "{top}");
+                assert_eq!(
+                    (found.broken[0].path.as_str(), found.broken[0].line),
+                    (nested, 3)
+                );
+            }
+            // Without a table for ruff, those at the top still hold.
+            assert_eq!(look(CardKind::Build, &old[..1], &old).broken, []);
+        }
+        let found = look(CardKind::Build, &[], &[(nested, table)]);
+        assert_eq!(found.broken, []);
+    }
+
+    #[test]
+    fn a_tsconfig_is_read_with_what_it_extends() {
+        let strict = r#"{"compilerOptions": {"strict": true}}"#;
+        let old = [("tsconfig.json", strict), ("base.json", strict)];
+        let with = |text| look(CardKind::Build, &old, &[("tsconfig.json", text), old[1]]);
+        assert_eq!(with("{}").broken.len(), 1);
+        assert_eq!(with(r#"{"extends": "./base"}"#), Weakening::default());
+        let package = with(r#"{"extends": "@tsconfig/node20/tsconfig.json"}"#);
+        assert_eq!((package.broken.len(), package.facts.len()), (0, 1));
     }
 
     #[test]

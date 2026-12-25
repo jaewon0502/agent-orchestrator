@@ -4,6 +4,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use serde_json::Value;
 
 use super::{CopyDir, Local, Output, Problem, execute};
 use crate::gitops::Canonical;
+use crate::guardrails;
 use crate::manager::envcache::Project;
 use crate::stacks::Stack;
 
@@ -81,19 +83,46 @@ impl Local {
             .or_else(|| in_folder(self.python.parent().map(Path::to_path_buf)))
             .or_else(|| self.tools.find(name))
             .ok_or(Problem::NoRunner)?;
-        let mut cmd = if node {
-            let mut cmd = dir.command(&self.tools.find("node").ok_or(Problem::NoRunner)?)?;
-            cmd.arg(&program);
-            cmd
-        } else {
-            dir.command(&program)?
+        let read = |name: &str| std::fs::read(dir.work.join(name)).ok();
+        let projects = match check.tool.as_str() {
+            "tsc" => guardrails::projects(&read),
+            _ => Vec::new(),
         };
+        let run = |more: &[&str]| -> Result<Vec<Hit>, Problem> {
+            let mut cmd = if node {
+                let mut cmd = dir.command(&self.tools.find("node").ok_or(Problem::NoRunner)?)?;
+                cmd.arg(&program);
+                cmd
+            } else {
+                dir.command(&program)?
+            };
+            cmd.args(&argv[1..]).args(more);
+            self.finds(cmd, dir, check, &project, python.as_deref())
+        };
+        if projects.is_empty() {
+            return run(&[]);
+        }
+        let mut found = Vec::new();
+        for project in &projects {
+            found.extend(run(&["-p", project])?);
+        }
+        Ok(found)
+    }
+
+    /// The findings of one run of the tool of `check`.
+    fn finds(
+        &self,
+        mut cmd: Command,
+        dir: &CopyDir,
+        check: &GuardrailCheck,
+        project: &Project,
+        python: Option<&Path>,
+    ) -> Result<Vec<Hit>, Problem> {
         let mut vars = project.vars(OsStr::new(""));
         vars.retain(|(name, _)| name != "PATH");
         let own = check.command.env.iter().map(|v| (&v.name, &v.value));
         cmd.envs(vars)
             .envs(own)
-            .args(&argv[1..])
             // One line for each finding, however long it is.
             .env("NO_COLOR", "1")
             .env("TERM", "dumb")
@@ -105,13 +134,13 @@ impl Local {
             "mypy" => {
                 cmd.args(["--no-pretty", "--no-color-output", "--no-error-summary"])
                     .args(["--show-error-codes", "--hide-error-context"]);
-                if let Some(python) = &python {
+                if let Some(python) = python {
                     cmd.arg("--python-executable").arg(python);
                 }
             }
             "pyright" => {
                 cmd.arg("--outputjson");
-                if let Some(python) = &python {
+                if let Some(python) = python {
                     cmd.arg("--pythonpath").arg(python);
                 }
             }
@@ -198,8 +227,10 @@ fn read(tool: &str, work: &Path, output: &Output) -> Option<Vec<Hit>> {
                 Regex::new(r"^(.+?)\((\d+),\d+\): error (TS\d+):").expect("tsc lines")
             });
             let found = lines(&LINE, &text, &below, (1, 2, 3));
-            // TS18003: the project has no file yet.
-            if found.is_empty() && output.exit != 0 && !text.contains("error TS18003:") {
+            // TS18003: the project has no file yet. TS6305: it was to be built first, and what it
+            // finds without that is no fault of the code.
+            let nothing = found.is_empty() && output.exit != 0 && !text.contains("error TS18003:");
+            if nothing || text.contains("error TS6305:") {
                 return None;
             }
             found
@@ -313,6 +344,11 @@ mod tests {
             ("pyright", 3, "{}"),
             ("eslint", 2, "Oops! Something went wrong!"),
             (
+                "tsc",
+                2,
+                "ui/d.ts(1,19): error TS6305: Output file 'core/dist/c.d.ts' has not been built.\n",
+            ),
+            (
                 "import-linter",
                 1,
                 "Could not find package 'app' in your Python path.\n",
@@ -332,6 +368,37 @@ mod tests {
         ] {
             assert_eq!(answer(tool, exit, text), Some(vec![]), "{tool}");
         }
+    }
+
+    /// `tsc` reads nothing by a file that only points to projects, and ends well.
+    #[test]
+    fn the_projects_of_a_tsconfig_are_checked_one_by_one() {
+        use crate::test_program::install;
+
+        let Some(local) = crate::manager::local::test_local() else {
+            return;
+        };
+        let bin = tempfile::tempdir().unwrap();
+        install(&bin.path().join("node"), "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+        let local = Local::clone(&local).with_tools(crate::stacks::Tools::new(bin.path().into()));
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(at("node_modules/.bin")).unwrap();
+        install(
+            &at("node_modules/.bin/tsc"),
+            "#!/bin/sh\ncase \"$*\" in *'-p tsconfig.'*) ;; *) exit 0;; esac\n\
+             echo \"$3(1,1): error TS2322: no\"\nexit 2\n",
+        );
+        let solution = r#"{"files": [], "references": [
+            {"path": "./tsconfig.app.json"}, {"path": "./tsconfig.node.json"}]}"#;
+        std::fs::write(at("tsconfig.json"), solution).unwrap();
+        let read = |name: &str| std::fs::read(at(name)).ok();
+        let rules = guardrails::detected(&guardrails::configured(&read), Stack::Vitest);
+        let checks = guardrails::checks(&rules);
+        let check = crate::manager::guards::of_design(&checks).next().unwrap();
+        let found = local.findings_at(dir.path(), check).unwrap();
+        let paths: Vec<_> = found.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(paths, ["tsconfig.app.json", "tsconfig.node.json"]);
     }
 
     #[test]
