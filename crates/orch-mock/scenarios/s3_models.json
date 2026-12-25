@@ -1,5 +1,5 @@
 {
-  "about": "Models chosen on screen 3 (DESIGN.md §25.2 `w`, §25.4 `Space`). The plan waits without a countdown; its cards have the ids they keep when they start, how hard each is, and the route and the model the engine would give it now. The query orchestration{card_id} gives the routes of the role of one card: the ones it can be picked for, and one whose limit is used up with that reason. card_set_model takes the other route for one card, and the plan shows it. goal_set_models is taken, but for a choice that leaves no other model to judge: that one is refused with disabled.single_judge (§8.4).",
+  "about": "Models chosen on screen 3 (DESIGN.md §25.2 `w`, §25.4 `Space`). The plan waits without a countdown; its cards have the ids they keep when they start, how hard each is, and the route and the model the engine would give it now. The query orchestration{card_id} gives the routes of the role of one card: the ones it can be picked for, and one whose limit is used up with that reason. card_set_model takes the other route for one card, and the plan shows it. goal_set_models is taken, but for a choice that leaves no other model to judge: that one is refused with disabled.single_judge (§8.4). The query settings has a pin of the judge, which a goal without that company lets go of (U14).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -1908,6 +1908,943 @@
         "target": 0.7,
         "actual": null
       }
+    },
+    "settings": {
+      "rows": [
+        {
+          "key": "credits.api_daily_cap_usd",
+          "scope": null,
+          "value": 5.0,
+          "options": [
+            {
+              "value": 2.0,
+              "label": {
+                "key": "value.usd",
+                "args": {
+                  "usd": "2"
+                },
+                "text_args": {}
+              },
+              "security": "strengthen",
+              "entry": null
+            },
+            {
+              "value": 5.0,
+              "label": {
+                "key": "value.usd",
+                "args": {
+                  "usd": "5"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 10.0,
+              "label": {
+                "key": "value.usd",
+                "args": {
+                  "usd": "10"
+                },
+                "text_args": {}
+              },
+              "security": "weaken",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "credits.api_use_when",
+          "scope": null,
+          "value": "after_subscription",
+          "options": [
+            {
+              "value": "after_subscription",
+              "label": {
+                "key": "value.api_use_when.after_subscription",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "always",
+              "label": {
+                "key": "value.api_use_when.always",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "weaken",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "parser.enabled",
+          "scope": null,
+          "value": true,
+          "options": [
+            {
+              "value": true,
+              "label": {
+                "key": "value.on",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": false,
+              "label": {
+                "key": "value.off",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "parser.pins",
+          "scope": null,
+          "value": null,
+          "options": [
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "plan"
+            },
+            {
+              "value": "claude-plan",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-plan"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "plan"
+            },
+            {
+              "value": "agy-plan",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-plan"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "plan"
+            },
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "test"
+            },
+            {
+              "value": "agy-test",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-test"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "test"
+            },
+            {
+              "value": "claude-test",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-test"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "test"
+            },
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "build"
+            },
+            {
+              "value": "claude-build",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-build"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "build"
+            },
+            {
+              "value": "agy-build",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-build"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "build"
+            },
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "verify"
+            },
+            {
+              "value": "agy-verify",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-verify"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "verify"
+            },
+            {
+              "value": "claude-verify",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-verify"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "verify"
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {
+            "verify": "claude-verify"
+          }
+        },
+        {
+          "key": "approval.default",
+          "scope": null,
+          "value": "review_important",
+          "options": [
+            {
+              "value": "review_important",
+              "label": {
+                "key": "value.approval.review_important",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "auto",
+              "label": {
+                "key": "value.approval.auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "weaken",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "run.mode",
+          "scope": null,
+          "value": "foreground",
+          "options": [
+            {
+              "value": "foreground",
+              "label": {
+                "key": "value.run_mode.foreground",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "unattended",
+              "label": {
+                "key": "value.run_mode.unattended",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "weaken",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "quota.human_reserve_pct",
+          "scope": null,
+          "value": 20,
+          "options": [
+            {
+              "value": 0,
+              "label": {
+                "key": "value.percent",
+                "args": {
+                  "value": 0
+                },
+                "text_args": {}
+              },
+              "security": "weaken",
+              "entry": null
+            },
+            {
+              "value": 10,
+              "label": {
+                "key": "value.percent",
+                "args": {
+                  "value": 10
+                },
+                "text_args": {}
+              },
+              "security": "weaken",
+              "entry": null
+            },
+            {
+              "value": 20,
+              "label": {
+                "key": "value.percent",
+                "args": {
+                  "value": 20
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 30,
+              "label": {
+                "key": "value.percent",
+                "args": {
+                  "value": 30
+                },
+                "text_args": {}
+              },
+              "security": "strengthen",
+              "entry": null
+            },
+            {
+              "value": 50,
+              "label": {
+                "key": "value.percent",
+                "args": {
+                  "value": 50
+                },
+                "text_args": {}
+              },
+              "security": "strengthen",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "quota.save_order",
+          "scope": null,
+          "value": null,
+          "options": [
+            {
+              "value": "anthropic",
+              "label": {
+                "key": "value.vendor.anthropic",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "google",
+              "label": {
+                "key": "value.vendor.google",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "credits.allow_api_fallback",
+          "scope": null,
+          "value": false,
+          "options": [
+            {
+              "value": false,
+              "label": {
+                "key": "value.off",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": true,
+              "label": {
+                "key": "value.on",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "weaken",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "skills.auto_scan",
+          "scope": null,
+          "value": true,
+          "options": [
+            {
+              "value": true,
+              "label": {
+                "key": "value.on",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": false,
+              "label": {
+                "key": "value.off",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "landing.default",
+          "scope": null,
+          "value": "branch",
+          "options": [
+            {
+              "value": "branch",
+              "label": {
+                "key": "value.landing.branch",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "main",
+              "label": {
+                "key": "value.landing.main",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "weaken",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "alerts.desktop",
+          "scope": null,
+          "value": false,
+          "options": [
+            {
+              "value": false,
+              "label": {
+                "key": "value.off",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": true,
+              "label": {
+                "key": "value.on",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "ui.locale",
+          "scope": null,
+          "value": "auto",
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "value.locale.auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "ko",
+              "label": {
+                "key": "value.locale.ko",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "en",
+              "label": {
+                "key": "value.locale.en",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "ui.mouse",
+          "scope": null,
+          "value": true,
+          "options": [
+            {
+              "value": true,
+              "label": {
+                "key": "value.on",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": false,
+              "label": {
+                "key": "value.off",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "seed.guardrails",
+          "scope": null,
+          "value": "strict",
+          "options": [
+            {
+              "value": "strict",
+              "label": {
+                "key": "value.guardrails.strict",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "light",
+              "label": {
+                "key": "value.guardrails.light",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "weaken",
+              "entry": null
+            },
+            {
+              "value": "off",
+              "label": {
+                "key": "value.off",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "weaken",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "quality.premise_review_after",
+          "scope": null,
+          "value": 2,
+          "options": [
+            {
+              "value": 2,
+              "label": {
+                "key": "value.premise_review.after",
+                "args": {
+                  "value": 2
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 0,
+              "label": {
+                "key": "value.off",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "quality.arena",
+          "scope": null,
+          "value": "ask",
+          "options": [
+            {
+              "value": "ask",
+              "label": {
+                "key": "value.arena.ask",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "off",
+              "label": {
+                "key": "value.off",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "quality.verify_share_target",
+          "scope": null,
+          "value": 0.7,
+          "options": [
+            {
+              "value": 0.5,
+              "label": {
+                "key": "value.percent",
+                "args": {
+                  "value": 50
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 0.6,
+              "label": {
+                "key": "value.percent",
+                "args": {
+                  "value": 60
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 0.7,
+              "label": {
+                "key": "value.percent",
+                "args": {
+                  "value": 70
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 0.8,
+              "label": {
+                "key": "value.percent",
+                "args": {
+                  "value": 80
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "memory.max_workers",
+          "scope": null,
+          "value": "auto",
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "value.max_workers.auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 1,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 1
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 2,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 2
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 3,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 3
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 4,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 4
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 5,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 5
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 6,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 6
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 7,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 7
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 8,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 8
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        }
+      ],
+      "clis": [
+        {
+          "harness": "claude",
+          "path_display": "/work/bin/claude",
+          "version": "2.1.0",
+          "tested": true,
+          "adapter": "available",
+          "login": "ok",
+          "credential": "ok",
+          "model_tiers": 2,
+          "quota_source": "passive",
+          "catalog_source": "observed"
+        },
+        {
+          "harness": "agy",
+          "path_display": "/work/bin/agy",
+          "version": "1.5.0",
+          "tested": true,
+          "adapter": "available",
+          "login": "ok",
+          "credential": "ok",
+          "model_tiers": 2,
+          "quota_source": "probe",
+          "catalog_source": "free_list"
+        }
+      ],
+      "promote": [
+        {
+          "step": "daemon",
+          "status": "pending",
+          "detail": null
+        },
+        {
+          "step": "setup_token",
+          "status": "pending",
+          "detail": null
+        },
+        {
+          "step": "remote",
+          "status": "pending",
+          "detail": null
+        },
+        {
+          "step": "webhook",
+          "status": "pending",
+          "detail": null
+        },
+        {
+          "step": "finish",
+          "status": "pending",
+          "detail": null
+        }
+      ]
     }
   }
 }
