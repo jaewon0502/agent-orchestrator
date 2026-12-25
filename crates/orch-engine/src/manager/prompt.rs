@@ -255,13 +255,18 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
         }
     }
     if !spec.proofs.is_empty() {
-        lines.push(
+        let told = if job.review.is_empty() {
+            "end with status blocked and blocked_reason spec_conflict, and say why in remaining"
+        } else {
+            "report that as the broken premise"
+        };
+        lines.push(format!(
             "\nDriving proofs the manager will run on your result. The goal above gives \
              the command of each and what it has to show. They run in a fresh copy without data, \
-             after the commands that come before them in their milestone. Never print or change \
-             something only to make one pass: when a right result cannot pass it, say so"
-                .into(),
-        );
+             after the commands that come before them in their milestone and end by themselves. \
+             Never print or change something only to make one pass: when a right result cannot \
+             pass it, {told}"
+        ));
         lines.extend(spec.proofs.iter().map(bullet));
     }
     if !spec.context_files.is_empty() {
@@ -514,7 +519,8 @@ mod tests {
             .unwrap(),
             &dir.path().join("can.git"),
         );
-        let spec = CardSpec::new("auth", CardKind::Chore, "Auth fix", "Fix auth");
+        let mut spec = CardSpec::new("auth", CardKind::Chore, "Auth fix", "Fix auth");
+        spec.proofs = vec!["m1-cli-1".into()];
         let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Ready);
         let cards = [card];
         let offering = crate::router::Offering {
@@ -594,5 +600,10 @@ mod tests {
         assert!(trusted.contains("which data they start with"));
         let ordinary = rendered(&both[1], &[]);
         assert!(!ordinary.contains("Premise review") && !ordinary.contains("premise_broken"));
+
+        // Each says a proof that no right result can pass in the one way its answer has.
+        assert!(trusted.contains("report that as the broken premise"));
+        assert!(!trusted.contains("blocked_reason spec_conflict"));
+        assert!(ordinary.contains("end with status blocked and blocked_reason spec_conflict"));
     }
 }
