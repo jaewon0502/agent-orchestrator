@@ -19,6 +19,19 @@ fn collect<'a>(prefix: &str, body: &'a [Stmt], out: &mut Vec<(String, &'a Stmt)>
             Stmt::FunctionDef(f) => out.push((format!("{prefix}{}", f.name), stmt)),
             Stmt::ClassDef(c) => collect(&format!("{prefix}{}::", c.name), &c.body, out),
             Stmt::With(w) => collect(prefix, &w.body, out),
+            Stmt::For(f) => {
+                collect(prefix, &f.body, out);
+                collect(prefix, &f.orelse, out);
+            }
+            Stmt::While(w) => {
+                collect(prefix, &w.body, out);
+                collect(prefix, &w.orelse, out);
+            }
+            Stmt::Match(m) => {
+                for case in &m.cases {
+                    collect(prefix, &case.body, out);
+                }
+            }
             Stmt::If(i) => {
                 collect(prefix, &i.body, out);
                 for clause in &i.elif_else_clauses {
