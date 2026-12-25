@@ -4,8 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
+use std::sync::LazyLock;
 
 use orch_contract::BasePolarity;
+use regex::Regex;
 
 use super::added::MAX_SCAN_CHARS;
 use super::checker::{Report, Tests, false_test};
@@ -860,10 +862,11 @@ fn tests_on_base(
     };
     let (mut wrong, mut ids) = (0, Vec::new());
     for (path, Written { stack, tests }) in written_tests(git, laid.base, &tree, stacks, collect)? {
+        let titles = Titles::of(&tests);
         let runs = |t: &str| stack != Stack::Pytest || by_default(t) || collect.own_names;
         let covered = tests
             .iter()
-            .all(|t| !runs(t) || cases_of(laid.ran, &path, t).next().is_some());
+            .all(|t| !runs(t) || titles.cases_of(laid.ran, &path, t).next().is_some());
         let alone;
         let runs = if covered {
             laid.ran
@@ -874,7 +877,7 @@ fn tests_on_base(
             alone = [run];
             &alone
         };
-        let mut off = off_base(runs, (stack, &path), &tests, must_pass, laid.passing);
+        let mut off = off_base(runs, (stack, &path), &titles, must_pass, laid.passing);
         if !must_pass
             && !off.is_empty()
             && let Some(undone) = laid.undone
@@ -883,13 +886,13 @@ fn tests_on_base(
             let undone = git.overlay(undone, job.tree, laid.globs)?;
             let run = run_file(&undone, stack, &path)?;
             let still = run.map_or_else(Vec::new, |run| {
-                off_base(&[run], (stack, &path), &tests, false, laid.passing)
+                off_base(&[run], (stack, &path), &titles, false, laid.passing)
             });
             off.retain(|t| still.contains(t));
         }
         wrong += off.len();
         for test in off {
-            ids.extend(cases_of(runs, &path, test).map(|c| c.id.clone()));
+            ids.extend(titles.cases_of(runs, &path, test).map(|c| c.id.clone()));
         }
     }
     if wrong == 0 {
@@ -946,18 +949,19 @@ fn without_the_work(
     }
 }
 
-/// The tests among `tests` of the file `path` that do not go on the base as they must.
+/// The tests of `titles` in the file `path` that do not go on the base as they must.
 fn off_base<'a>(
     runs: &[Run],
     (stack, path): (Stack, &str),
-    tests: &'a BTreeSet<String>,
+    titles: &Titles<'a>,
     must_pass: bool,
     passing: &HashSet<String>,
 ) -> Vec<&'a String> {
-    tests
+    titles
+        .tests
         .iter()
         .filter(|test| {
-            let mut cases = cases_of(runs, path, test).peekable();
+            let mut cases = titles.cases_of(runs, path, test).peekable();
             if must_pass {
                 return if cases.peek().is_none() {
                     // A file that does not load ran none of its tests. In one that loads, pytest
@@ -980,22 +984,68 @@ fn off_base<'a>(
         .collect()
 }
 
-/// The cases of the test `name` in the file `path`, one for each set of its parameters. A title
-/// with a place for a value (`adds %i`, `adds $a`) is known up to there.
-fn cases_of<'a>(
-    runs: &'a [Run],
-    path: &'a str,
-    name: &'a str,
-) -> impl Iterator<Item = &'a junit::CaseResult> {
-    runs.iter().flat_map(|r| &r.report.cases).filter(move |c| {
-        criteria::strip_params(&c.id)
-            .split_once("::")
-            .is_some_and(|(file, test)| {
-                let title = name.split(['%', '$']).next().unwrap_or(name);
-                let rows = title.len() < name.len() && test.starts_with(title);
-                file == path && (test == name || rows)
-            })
-    })
+/// The tests a card wrote in one file, by their names.
+struct Titles<'a> {
+    tests: &'a BTreeSet<String>,
+    /// Those with places for values (`adds %i`, `adds $a`): how much of each is fixed, and what
+    /// its cases are called.
+    rows: Vec<(&'a str, usize, Regex)>,
+}
+
+impl<'a> Titles<'a> {
+    fn of(tests: &'a BTreeSet<String>) -> Self {
+        static PLACE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"%[A-Za-z#$%]|\$\{[^}]*\}|\$[\w.#]+").expect("places for values")
+        });
+        let rows = tests.iter().filter_map(|name| {
+            let (mut pattern, mut fixed, mut from) = (String::from("(?s)^"), 0, 0);
+            for place in PLACE.find_iter(name) {
+                pattern.push_str(&regex::escape(&name[from..place.start()]));
+                fixed += place.start() - from;
+                pattern.push_str(if place.as_str() == "%%" { "%" } else { ".*" });
+                from = place.end();
+            }
+            if from == 0 {
+                return None;
+            }
+            pattern.push_str(&regex::escape(&name[from..]));
+            pattern.push('$');
+            fixed += name.len() - from;
+            Some((name.as_str(), fixed, Regex::new(&pattern).ok()?))
+        });
+        Self {
+            rows: rows.collect(),
+            tests,
+        }
+    }
+
+    /// The test whose case is called `case`: of several that may be, the one that says most of
+    /// its name.
+    fn owner(&self, case: &str) -> Option<&'a str> {
+        if let Some(name) = self.tests.get(case) {
+            return Some(name);
+        }
+        let rows = self
+            .rows
+            .iter()
+            .filter(|(_, _, named)| named.is_match(case));
+        rows.max_by_key(|(_, fixed, _)| *fixed)
+            .map(|(name, ..)| *name)
+    }
+
+    /// The cases of the test `name` in the file `path`, one for each set of its parameters.
+    fn cases_of<'r>(
+        &self,
+        runs: &'r [Run],
+        path: &str,
+        name: &str,
+    ) -> impl Iterator<Item = &'r junit::CaseResult> {
+        runs.iter().flat_map(|r| &r.report.cases).filter(move |c| {
+            criteria::strip_params(&c.id)
+                .split_once("::")
+                .is_some_and(|(file, test)| file == path && self.owner(test) == Some(name))
+        })
+    }
 }
 
 /// Whether pytest runs a function of this name in a test file when nothing says otherwise.
@@ -2699,6 +2749,21 @@ printf '</testsuite></testsuites>' >> "$out""#;
             let why = check(&format!("{asks}{more}")).unwrap().unwrap_err();
             assert!(why.starts_with("1 of"), "{stack:?}: {why}");
         }
+        // The rows of a test are not taken for another one, whatever its title starts with.
+        let all = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        let tests = all(&["%s", "%s is accepted", "adds", "is 50% off", "says ${x} %%"]);
+        let titles = Titles::of(&tests);
+        for (case, owner) in [
+            ("adds", "adds"),
+            ("a is accepted", "%s is accepted"),
+            ("other", "%s"),
+            ("is 50% off", "is 50% off"),
+            ("says 1 %", "says ${x} %%"),
+        ] {
+            assert_eq!(titles.owner(case), Some(owner), "{case}");
+        }
+        let tests = all(&["%s is accepted"]);
+        assert_eq!(Titles::of(&tests).owner("adds"), None);
         // Tests of a language that no command runs are told, and not taken for shown.
         let base = [TODAY, ("test_old.py", KEPT)];
         let after = [
