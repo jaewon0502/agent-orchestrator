@@ -3693,6 +3693,49 @@ fn a_goal_cancelled_while_its_merge_is_rechecked_stays_off_main() {
     assert!(work::list_queued_merges(&f.conn, "R1").unwrap().is_empty());
 }
 
+/// A verdict that comes back after the person gave the goal up counts against nobody.
+#[test]
+fn a_verdict_on_a_cancelled_goal_is_no_failure() {
+    struct Late<F>(F);
+    impl<F: FnMut() + Send> orch_engine::manager::ports::LiveJudge for Late<F> {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            (self.0)();
+            Ok(Verdict::new(VerdictValue::Fail, None))
+        }
+    }
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    resident.step(&mut Judges::default()).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let answered = Arc::new(AtomicBool::new(false));
+    let told = Arc::clone(&answered);
+    let mut judge = Late(move || {
+        let line = act_params("r-1", "goal_cancel", "null", r#""goal_id":"G1""#);
+        let asked = ask(&socket, &line);
+        let done = ask(&socket, &confirm_line("r-2", &asked));
+        told.store(done["result"]["status"] == "accepted", Ordering::SeqCst);
+    });
+    for _ in 0..6 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert!(answered.load(Ordering::SeqCst), "the judge was never asked");
+    assert_eq!(left_over(&f).0[CARD], "cancelled");
+    let strikes: i64 = f
+        .conn
+        .query_row("SELECT sum(strikes) FROM lineages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(strikes, 0);
+}
+
 /// What `person` hears over the socket while the recheck of the card's merge runs, with `main`
 /// as it was before that step and the one after it.
 fn during_a_recheck(

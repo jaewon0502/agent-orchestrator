@@ -186,17 +186,15 @@ fn a_letter_that_is_typed_on_stays_a_letter() {
 }
 
 #[test]
-fn a_lone_q_leaves_at_once_or_after_a_moment() {
-    let mut r = canvas();
-    r.key('q');
-    assert!(!r.screen.closed());
-    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    assert!(r.event(enter), "nothing is under way");
-
-    let mut r = canvas();
-    r.key('ㅂ');
-    waits(&mut r, 1_100);
-    assert!(r.screen.closed());
+fn a_lone_q_leaves_with_its_enter_and_never_by_itself() {
+    for q in ['q', 'ㅂ'] {
+        let mut r = canvas();
+        r.key(q);
+        waits(&mut r, 60_000);
+        assert!(!r.screen.closed() && on_canvas(&mut r));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(r.event(enter), "nothing is under way");
+    }
 
     let mut r = canvas();
     let chord = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);

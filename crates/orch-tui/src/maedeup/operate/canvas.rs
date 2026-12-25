@@ -78,11 +78,11 @@ fn meaning(key: char) -> Option<T> {
     }
 }
 
-/// Whether this key waits for its Enter. A pause asks the engine for something at once, and a
-/// number can begin a Korean sentence: its next letters come only once the input method has a
-/// whole syllable.
+/// Whether this key waits for its Enter. A pause asks the engine for something at once, leaving
+/// takes the screen from a person who only thinks about the next letter, and a number can begin a
+/// Korean sentence: its next letters come only once the input method has a whole syllable.
 fn needs_enter(key: char) -> bool {
-    key == 'p' || start(key).is_some()
+    matches!(key, 'p' | 'q') || start(key).is_some()
 }
 
 impl Operate {

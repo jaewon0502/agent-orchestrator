@@ -161,6 +161,11 @@ impl Typed<'_> {
         self.types("\r");
     }
 
+    /// Leave a home without a goal, whose line takes `q` for a letter until its Enter.
+    fn quits(&mut self) {
+        self.types("q\r");
+    }
+
     /// Leave with `q` and answer the question of the screen, which comes once the screen shows
     /// what is under way.
     fn leaves(mut self, choice: &str, said: &str) {
@@ -486,7 +491,7 @@ fn a_login_starts_from_the_page_and_a_home_without_one_says_so() {
     orch.starts();
     orch.opens();
     orch.draws("todo.credential_missing.title");
-    orch.types("q");
+    orch.quits();
     assert_eq!(orch.ends().0, 0);
     assert!(!home.0.join("config/control/routes.toml").exists());
 
@@ -497,7 +502,7 @@ fn a_login_starts_from_the_page_and_a_home_without_one_says_so() {
     orch.opens();
     // Nothing is applied until the person confirms it there, which is the one thing to do.
     orch.waits_for("control_apply");
-    orch.types("q");
+    orch.quits();
     assert_eq!(orch.ends().0, 0);
     assert!(home.0.join("config/control/routes.toml").exists());
     let paths = StatePaths::new(home.state());
@@ -534,7 +539,7 @@ fn a_managed_login_is_made_by_its_own_cli_and_can_be_asked_about() {
     orch.draws("ui.operate.first.same_vendor");
     orch.starts();
     orch.opens();
-    orch.types("q");
+    orch.quits();
     assert_eq!(orch.ends().0, 0);
 
     for args in [
@@ -675,7 +680,7 @@ fn control_files_that_were_there_first_wait_for_the_person() {
     orch.types("\r");
     orch.opens();
     orch.waits_for("control_apply");
-    orch.types("q");
+    orch.quits();
     assert_eq!(orch.ends().0, 0);
     let paths = StatePaths::new(home.state());
     assert!(install::offerings(&paths).unwrap().is_empty());
@@ -698,7 +703,7 @@ fn display_settings_that_cannot_be_read_do_not_keep_the_screen_shut() {
     orch.shows("2.1.337");
     orch.starts();
     orch.opens();
-    orch.types("q");
+    orch.quits();
     assert_eq!(orch.ends().0, 0);
 
     fs::remove_file(&config).unwrap();
@@ -707,7 +712,7 @@ fn display_settings_that_cannot_be_read_do_not_keep_the_screen_shut() {
     fs::write(&file, "{\"version\":999}").unwrap();
     let mut orch = home.types(&[]);
     orch.opens();
-    orch.types("q");
+    orch.quits();
     assert_eq!(orch.ends().0, 0);
     assert_eq!(fs::read_to_string(&file).unwrap(), "{\"version\":999}");
 }
@@ -724,7 +729,7 @@ fn a_subfolder_works_with_the_python_of_its_repository() {
     orch.shows("2.1.337");
     orch.starts();
     orch.opens();
-    orch.types("q");
+    orch.quits();
     assert_eq!(orch.ends().0, 0);
 }
 
@@ -818,7 +823,7 @@ fn a_full_stop_is_lifted_by_resume_and_without_a_login() {
     orch.draws("ui.operate.first.no_roles");
     orch.starts();
     orch.opens();
-    orch.types("q");
+    orch.quits();
     assert_eq!(orch.ends().0, 0);
     let resume = "\u{c7ac}\u{ac1c}\u{d574} \u{c918}";
     for args in [&[][..], &["resume"], &[resume]] {
@@ -828,7 +833,7 @@ fn a_full_stop_is_lifted_by_resume_and_without_a_login() {
         orch.types("\r");
         orch.opens();
         orch.draws("todo.credential_missing.title");
-        orch.types("q");
+        orch.quits();
         assert_eq!(orch.ends().0, 0, "{args:?}");
     }
     // Nobody is there to say so.
@@ -849,7 +854,7 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     orch.shows("2.1.337");
     orch.starts();
     orch.opens();
-    orch.types("q");
+    orch.quits();
     let (code, text) = orch.ends();
     assert_eq!(code, 0, "{text}");
 
@@ -1029,7 +1034,7 @@ fn a_terminated_screen_gives_the_terminal_back() {
     for (option, on) in [("--mouse", true), ("--no-mouse", false)] {
         let mut orch = home.types(&[option]);
         orch.opens();
-        orch.types("q");
+        orch.quits();
         let (code, text) = orch.ends();
         assert_eq!(code, 0, "{text}");
         assert_eq!(text.contains("\u{1b}[?1000h"), on, "{option}");

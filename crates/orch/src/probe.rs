@@ -41,6 +41,8 @@ const LIMIT: Duration = Duration::from_secs(3);
 const LOGIN_LIMIT: Duration = Duration::from_secs(10);
 /// A busy machine can take seconds to start a program, and without git nothing goes on.
 const GIT_LIMIT: Duration = Duration::from_secs(10);
+/// How long after the last words of a program that ended more may come.
+const SILENCE: Duration = Duration::from_millis(200);
 /// Bytes of an answer that are read, and of a list of models: Codex sends each one's whole
 /// description.
 const ANSWER: u64 = 4096;
@@ -75,18 +77,29 @@ fn answer(mut cmd: Command, limit: Duration, bytes: u64) -> Option<(bool, String
     let (sent, received) = mpsc::channel();
     // It reads to the end, so that the CLI never waits on a full pipe.
     std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stdout.by_ref().take(bytes).read_to_end(&mut text);
-        let _ = sent.send(text);
+        let (mut start, mut part) = (stdout.by_ref().take(bytes), [0; 4096]);
+        while let Ok(n @ 1..) = start.read(&mut part) {
+            let _ = sent.send(part[..n].to_vec());
+        }
+        drop(sent);
         let _ = std::io::copy(&mut stdout, &mut std::io::sink());
     });
     let deadline = Instant::now() + limit;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                // A process it left behind may hold the pipe open.
-                let text = received.recv_timeout(Duration::from_millis(200));
-                let text = String::from_utf8_lossy(&text.unwrap_or_default()).into_owned();
+                // All it said is in the pipe now, but a busy machine may hand it over late. It ends
+                // with the pipe, or in silence: a process it left behind may hold the pipe open.
+                let mut text = Vec::new();
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let wait = if text.is_empty() { left } else { SILENCE };
+                    match received.recv_timeout(wait.max(SILENCE)) {
+                        Ok(part) => text.extend(part),
+                        Err(_) => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&text).into_owned();
                 return Some((status.success(), text));
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
@@ -529,6 +542,20 @@ mod tests {
         fs::write(&exe, "#!/bin/sh\n/bin/sleep 4\necho 'git version 2.45.0'\n").unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(machine.probe.git_ok());
+    }
+
+    /// Its words count although a process it left behind keeps the pipe open.
+    #[test]
+    fn a_program_that_leaves_a_process_behind_is_heard_at_once() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "echo 'git version 2.45.0'; /bin/sleep 0.1; echo end; /bin/sleep 8 &",
+        ]);
+        let started = Instant::now();
+        let heard = answer(cmd, GIT_LIMIT, ANSWER);
+        assert_eq!(heard, Some((true, "git version 2.45.0\nend\n".to_owned())));
+        assert!(started.elapsed() < Duration::from_secs(6));
     }
 
     fn models(main: &str, second: Option<&str>) -> Option<Models> {

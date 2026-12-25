@@ -373,6 +373,8 @@ fn row_params(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> Option<P> {
             let step = PromoteStep::Daemon;
             (value("step")? == step.as_str()).then_some(P::SettingsPromote { step })?
         }
+        // The engine takes no word on a change that the row cannot describe.
+        (TodoKind::OneWayReview, ActionKind::OneWayApprove) if unread(item) => return None,
         (TodoKind::OneWayReview | TodoKind::Unhold, ActionKind::OneWayApprove) => {
             P::OneWayApprove {
                 card_id: card(s, item)?.card_id.clone(),
@@ -425,11 +427,33 @@ fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
     item.kind == TodoKind::Unhold && card(s, item).is_some_and(|c| c.hold.is_some())
 }
 
+/// The engine found something hard to undo and cannot read what. A held row may only lack it
+/// because an older engine sent none.
+fn unread(item: &TodoItem) -> bool {
+    item.kind == TodoKind::OneWayReview && item.one_way.is_empty()
+}
+
 /// Whether Enter on this row lets a change or a package in, so all of the row has to be read.
 pub(super) fn lets_in(item: &TodoItem) -> bool {
-    use ActionKind::{OneWayApprove, PackageDecide};
+    use ActionKind::{HoldAcceptReplan, OneWayApprove, PackageDecide};
     let enter = item.actions.iter().find(|a| a.key == "enter");
-    enter.is_some_and(|a| matches!(a.action, Some(OneWayApprove | PackageDecide)))
+    // A new plan too: only the row says that it asks for less, the question does not.
+    enter.is_some_and(|a| {
+        matches!(
+            a.action,
+            Some(HoldAcceptReplan | OneWayApprove | PackageDecide)
+        )
+    })
+}
+
+/// The row whose new plan Enter takes on the open diagnosis, so all of that plan has to be read.
+pub(super) fn takes_plan<'a>(v: &View<'a>) -> Option<&'a TodoItem> {
+    if evidence::opened(v).is_some() {
+        return None;
+    }
+    let (row, d) = open_hold(v).zip(report(v))?;
+    let chosen = answers(v, row, d).into_iter().nth(v.row)?;
+    (chosen.action == ActionKind::HoldAcceptReplan).then_some(row)
 }
 
 /// The page a row's lookup opens.
@@ -1157,6 +1181,10 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                 for flag in &row.one_way {
                     one_way(l, flag, None, out);
                 }
+                if unread(row) {
+                    let text = T::OneWayUnread.text(l);
+                    out.push(Line::from(span(format!("  {text}"), GOLD)));
+                }
                 for spec in &row.actions {
                     // Beside a choice it would promise that choice and do something else.
                     let key = if page_key(&spec.key) { " " } else { &spec.key };
@@ -1524,6 +1552,7 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     if let Some(text) = refused_fix(l, row) {
         out.push(Line::from(span(text, GOLD)));
     }
+    let plan = out.len();
     if let Some(report) = &d.premise_report {
         premise(l, report, out);
     }
@@ -1555,7 +1584,10 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
                 }
             }
             let (mark, color) = if n == v.row {
-                focus = Some((out.len(), out.len() + 1));
+                // What the plan asks for belongs to the answer that takes it.
+                let takes = answer.action == ActionKind::HoldAcceptReplan;
+                let first = if takes { plan } else { out.len() };
+                focus = Some((first, out.len() + 1));
                 ("▸", WHITE)
             } else {
                 (" ", TEXT)
