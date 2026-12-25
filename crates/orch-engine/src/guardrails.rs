@@ -385,11 +385,14 @@ pub fn files(bp: &Blueprint) -> Vec<(String, String)> {
         out.push(("ruff.toml".to_owned(), text));
     }
     if uses("mypy") {
-        // A test comes before the code it names, and may not have types of its own.
+        // A test comes before the code it names, and may not have types of its own. What comes
+        // from a package without types is `Any`, which a class may extend and a decorator be.
         out.push((
             "mypy.ini".to_owned(),
             format!(
-                "{head}[mypy]\nstrict = True\nignore_missing_imports = True\nmypy_path = src\n\
+                "{head}[mypy]\nstrict = True\nignore_missing_imports = True\n\
+                 disallow_subclassing_any = False\ndisallow_untyped_decorators = False\n\
+                 mypy_path = src\n\
                  explicit_package_bases = True\n\
                  exclude = (^|/)(tests?/|test_[^/]*\\.py$|[^/]*_test\\.py$|conftest\\.py$)\n"
             ),
@@ -988,6 +991,27 @@ mod tests {
             loosens("web/tsconfig.json", old, &loose).as_deref(),
             Some("strict")
         );
+    }
+
+    #[test]
+    fn a_package_without_types_may_be_extended_and_decorate() {
+        let text = include_str!("../../orch-mock/scenarios/s1_web.json");
+        let doc: Value = serde_json::from_str(text).unwrap();
+        let steps = doc["script"].as_array().unwrap();
+        let stored = steps
+            .iter()
+            .find_map(|s| s["event"]["session"].get("blueprint"));
+        let mut bp: Blueprint = serde_json::from_value(stored.unwrap().clone()).unwrap();
+        set(&mut bp, seeded(Stack::Pytest, Guardrails::Strict, false));
+        let all = super::files(&bp);
+        let (_, mypy) = all.iter().find(|(name, _)| name == "mypy.ini").unwrap();
+        for line in [
+            "strict = True",
+            "disallow_subclassing_any = False",
+            "disallow_untyped_decorators = False",
+        ] {
+            assert!(mypy.lines().any(|l| l == line), "{mypy}");
+        }
     }
 
     #[test]
