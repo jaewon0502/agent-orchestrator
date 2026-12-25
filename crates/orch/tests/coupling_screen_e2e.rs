@@ -1465,7 +1465,13 @@ fn a_persons_own_fix_that_fails_says_why_and_is_taken_once_it_passes() {
 #[test]
 fn a_goal_starts_in_an_empty_folder() {
     let home = Home::empty();
-    let mut orch = home.running_a("a notes demo");
+    let mut orch = home.blueprint("a notes demo");
+    // The person turns the first rule of the list off before they confirm.
+    orch.goes("r", "ui.operate.rules.title");
+    orch.press(" ");
+    orch.until("the rule is off", |page| page.contains("○"));
+    orch.goes("\u{1b}", "ui.operate.keys.blueprint");
+    orch.goes("\r", "ui.operate.run.cards_now");
     orch.briefed();
     assert_eq!(home.calls(), CALLS);
     let status = home.status();
@@ -1477,7 +1483,7 @@ fn a_goal_starts_in_an_empty_folder() {
     assert!(!home.0.join("work/src").exists());
     // The rules of a new project are in that commit, and held each change before its tests.
     let rules = home.git(&["show", "main:ruff.toml"]);
-    assert!(rules.contains("select = [\"F\""), "{rules}");
+    assert!(rules.contains("select = [\"F401\""), "{rules}");
     let db = orch_store::open_read_only(home.0.join("state/orch.db")).unwrap();
     let ran: String = db
         .query_row(
