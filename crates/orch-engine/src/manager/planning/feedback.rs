@@ -24,8 +24,9 @@ use crate::phase0::drive::{self, Drive, Step};
 use crate::phase0::{plan_cards, session};
 use crate::stacks::Stack;
 
-/// Characters of feedback one call takes. What comes after waits for the next call.
-pub(super) const BATCH_MAX: usize = 24_000;
+/// Characters of feedback one call takes, or one longer piece. What comes after waits for the
+/// next call.
+const BATCH_MAX: usize = 24_000;
 
 /// What was stored, or what is wrong with the cards and nothing was.
 type Checked<T> = std::result::Result<std::result::Result<T, Vec<String>>, StoreError>;

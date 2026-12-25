@@ -461,3 +461,34 @@ fn the_brief_puts_feedback_ahead_of_the_design_for_the_cards_it_reaches() -> Tes
     assert!(asked[2].contains(" from=taken-feedback>>"));
     Ok(())
 }
+
+/// The planner sees every word it answers for, and every card it may replace.
+#[test]
+fn feedback_and_the_open_cards_reach_the_planner_uncut() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    // Three bytes a character, as Korean has.
+    let long = "\u{3042}".repeat(19_000);
+    for slug in ["add-test", "add", "whole-test"] {
+        let sql = "UPDATE cards SET spec = json_set(spec, '$.instructions', ?2) WHERE slug = ?1";
+        room.db
+            .execute(sql, [slug, &format!("{long} end of {slug}")])?;
+    }
+    let first = room.says(&format!("{long}{long} and a search"));
+    let second = room.says("Use blue");
+    script.say(&answer(&[], &[(&first, &[])]));
+    script.say(&answer(&[], &[(&second, &[])]));
+    prove(&mut room, &script);
+    let asked = calls(&script);
+    assert_eq!(asked.len(), 2);
+    for part in [
+        "and a search",
+        "end of add-test",
+        "end of add\"",
+        "end of whole-test",
+    ] {
+        assert!(asked[0].contains(part), "{part}");
+    }
+    assert!(!asked[0].contains("Use blue"), "it has a call of its own");
+    Ok(())
+}

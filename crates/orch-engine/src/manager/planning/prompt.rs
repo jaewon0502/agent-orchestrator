@@ -24,8 +24,6 @@ const CARD_MAX: usize = 12_000;
 const HOLD_MAX: usize = 4_000;
 const HANDOFF_MAX: usize = 16_000;
 const DIFF_MAX: usize = 48_000;
-const OPEN_MAX: usize = 48_000;
-const STARTED_MAX: usize = 16_000;
 
 const COMMON: &str = "\
 You plan work for coding agents. Your working directory is a read-only copy of the repository; \
@@ -578,15 +576,16 @@ pub(super) fn feedback(
     goal(&mut out, session, state_root, &marker);
     blueprint(&mut out, "design", bp, &marker);
     taken_in(&mut out, taken, &marker);
-    let mut block = |label, text: &str, limit| {
-        let text = section(text, limit, &marker);
+    // Nothing is cut here: the answer replaces whole cards, and says what became of the whole
+    // text of the person.
+    let mut block = |label, text: &str| {
+        let text = section(text, usize::MAX, &marker);
         wrap(&mut out, label, &marker, text.lines());
     };
-    block("open-cards", &format!("{open:#}"), OPEN_MAX);
-    block("started-cards", &format!("{started:#}"), STARTED_MAX);
+    block("open-cards", &format!("{open:#}"));
+    block("started-cards", &format!("{started:#}"));
     for f in batch {
-        let text = format!("id {}\n{}", f.id, f.text);
-        block("feedback", &text, super::feedback::BATCH_MAX);
+        block("feedback", &format!("id {}\n{}", f.id, f.text));
     }
     let drive = Drive {
         problems: problems.to_vec(),
