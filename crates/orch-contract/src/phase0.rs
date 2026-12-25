@@ -481,8 +481,8 @@ pub struct CommonContracts {
 }
 
 impl CommonContracts {
-    /// Whether a check or a package is in a folder other than the top. A peer of another contract
-    /// version is not sent such a design and may not confirm or start it (§27.1).
+    /// Whether a check or a package is in a folder other than the top. A screen that does not
+    /// show folders is not sent such a design and may not confirm or start it (§27.1).
     #[must_use]
     pub fn in_folders(&self) -> bool {
         let mut checks = self.verification.checks.iter();

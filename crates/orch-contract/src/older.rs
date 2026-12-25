@@ -3,11 +3,11 @@
 //! peer refuses the whole message for one word it does not know, so the engine runs everything it
 //! sends to it through [`trim_for_older`]. A `places` event has nothing to leave out: the peer gets
 //! a `resync_required` instead and reads the places from the next snapshot. Nor is a design with a
-//! folder other than the top sent: without its folders it would still have its hash, and a person
-//! would confirm what the screen does not show.
+//! folder other than the top sent ([`hide_folders`]): without its folders it would still have its
+//! hash, and a person would confirm what the screen does not show.
 
 use crate::{
-    ActionKind, BriefItem, BriefItemKind, DisplayText, MessageKey, MessageRef, QUERIES,
+    ActionKind, BriefItem, BriefItemKind, DisplayText, GoalPhase, MessageKey, MessageRef, QUERIES,
     SuiteLeftOut, TOP_FOLDER, TextOrigin,
 };
 use serde::Deserialize;
@@ -129,6 +129,13 @@ const LATER_FIELDS: &[(&str, &str, &Later)] = &[
     ("ux_act", "", &RESULT),
 ];
 
+/// Whether the screens of this contract version show the folder of every check and package of a
+/// design, and the full tests that the person took out. While they do not, the engine treats a
+/// design in folders for them as for an older screen. The value changes only together with the
+/// screen that shows them. That is a contract change, so it comes with a note, and a screen built
+/// before it is one of an older version.
+pub const SCREENS_SHOW_FOLDERS: bool = false;
+
 /// The places of a design that is a field of its session.
 const DESIGNS: [(&str, &str); 2] = [("snapshot", "phase0/*"), ("phase0_update", "session")];
 /// The places of a briefing.
@@ -200,15 +207,8 @@ const OPTIONAL_LINES: [&str; 10] = [
 /// read. `false`: `v` as a whole cannot be read by that peer, so it is not sent.
 #[must_use]
 pub fn trim_for_older(name: &str, v: &mut Value) -> bool {
-    if name == "blueprint" && in_folders(v) {
+    if !hide_folders(name, v) {
         return false;
-    }
-    for (_, path) in DESIGNS.iter().filter(|(at, _)| *at == name) {
-        each(v, path, &mut |session| {
-            if let Some(design) = session.get_mut("blueprint").filter(|b| in_folders(b)) {
-                *design = Value::Null;
-            }
-        });
     }
     for (_, path) in BRIEFINGS.iter().filter(|(at, _)| *at == name) {
         each(v, path, &mut name_left_out);
@@ -219,6 +219,36 @@ pub fn trim_for_older(name: &str, v: &mut Value) -> bool {
         }
     }
     name != "places" && readable(v)
+}
+
+/// Leaves the designs in folders out of `v`, for a screen that does not show folders. `name` and
+/// the answer are as for [`trim_for_older`]. A session without its design reads as one whose design
+/// is still being made, so the row that asks the person to confirm it says in the snapshot that
+/// the version does not do. The event of such a session makes the screen read that snapshot.
+#[must_use]
+pub fn hide_folders(name: &str, v: &mut Value) -> bool {
+    if name == "blueprint" {
+        return !in_folders(v);
+    }
+    let mut unseen = Vec::new();
+    for (_, path) in DESIGNS.iter().filter(|(at, _)| *at == name) {
+        each(v, path, &mut |session| {
+            if let Some(design) = session.get_mut("blueprint").filter(|b| in_folders(b)) {
+                *design = Value::Null;
+                if session["phase"] == GoalPhase::Blueprint.as_str() {
+                    unseen.push(session["goal_id"].clone());
+                }
+            }
+        });
+    }
+    each(v, "todo/decide_now/*", &mut |row| {
+        if row["title"]["key"] == MessageKey::TodoPhase0WaitingTitle.as_str()
+            && unseen.contains(&row["target"]["id"])
+        {
+            row["title"]["key"] = MessageKey::ErrorBadVersion.as_str().into();
+        }
+    });
+    name != "phase0_update" || unseen.is_empty()
 }
 
 /// Whether a check or a package of the design is in a folder other than the top, which writes no

@@ -56,7 +56,7 @@ pub use views::*;
 
 pub use json::TOP_FOLDER;
 pub use limits::{LimitAccount, derive_limit_row};
-pub use older::trim_for_older;
+pub use older::{SCREENS_SHOW_FOLDERS, hide_folders, trim_for_older};
 pub use reduce::{ReduceError, is_phase0, prune_expired_banners, reduce, reduce_all};
 pub use shared::{CardKind, CardState, Diversity, HoldKind, Level, Outcome, VerdictValue};
 pub use text::{BriefItemKind, DisplayText, Scalar, TargetRef, TextOrigin};

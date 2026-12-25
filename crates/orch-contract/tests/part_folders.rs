@@ -140,6 +140,7 @@ fn an_older_peer_is_not_sent_a_design_in_folders_and_gets_one_at_the_top_as_befo
         let shown = if folders { Value::Null } else { answer };
 
         let mut session = samples::phase0_session();
+        session.phase = GoalPhase::Launching;
         session.blueprint = Some(bp);
         let mut event = serde_json::to_value(UxEventBody::Phase0Update {
             session: session.clone(),
@@ -155,6 +156,52 @@ fn an_older_peer_is_not_sent_a_design_in_folders_and_gets_one_at_the_top_as_befo
         assert!(trim_for_older("snapshot", &mut v));
         assert_eq!(v["phase0"][0]["blueprint"], shown);
         serde_json::from_value::<Snapshot>(v).unwrap();
+    }
+}
+
+/// Without its design such a session reads as one whose design is still being made.
+#[test]
+fn a_screen_without_folders_is_told_why_it_does_not_have_the_design_that_waits_for_it() {
+    let row = |goal: &str| TodoItem {
+        kind: TodoKind::Phase0Waiting,
+        target: Some(TargetRef::new(ids::Kind::Goal, goal).unwrap()),
+        title: MessageRef {
+            key: MessageKey::TodoPhase0WaitingTitle,
+            args: Default::default(),
+            text_args: Default::default(),
+        },
+        ..samples::todo_item()
+    };
+    let titles = |v: Value| {
+        let s: Snapshot = serde_json::from_value(v).unwrap();
+        let rows = s.todo.decide_now.into_iter();
+        rows.map(|r| r.title.key).collect::<Vec<_>>()
+    };
+    for trim in [trim_for_older, hide_folders] {
+        for (bp, folders) in designs() {
+            let session = Phase0Session {
+                goal_id: "G1".into(),
+                phase: GoalPhase::Blueprint,
+                blueprint: Some(bp),
+                ..samples::phase0_session()
+            };
+            let mut snapshot = samples::snapshot();
+            snapshot.phase0 = vec![session.clone()];
+            snapshot.todo.decide_now = vec![row("G1"), row("G2")];
+            let mut v = serde_json::to_value(&snapshot).unwrap();
+            assert!(trim("snapshot", &mut v));
+            assert_eq!(v["phase0"][0]["blueprint"].is_null(), folders);
+            let asks = MessageKey::TodoPhase0WaitingTitle;
+            let first = if folders {
+                MessageKey::ErrorBadVersion
+            } else {
+                asks
+            };
+            assert_eq!(titles(v), [first, asks]);
+            // The event has no row, so the screen reads the snapshot instead of it.
+            let mut event = serde_json::to_value(UxEventBody::Phase0Update { session }).unwrap();
+            assert_eq!(trim("phase0_update", &mut event), !folders);
+        }
     }
 }
 
