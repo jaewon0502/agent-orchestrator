@@ -4,7 +4,7 @@
 mod rig;
 
 use crossterm::event::KeyCode;
-use orch_contract::{ActionParams as P, LandingTarget};
+use orch_contract::{ActionParams as P, LandingTarget, Locale};
 use orch_tui::i18n::ScreenText as T;
 use ratatui::{Terminal, backend::TestBackend};
 use rig::*;
@@ -198,6 +198,36 @@ fn what_differs_from_the_request_is_said_in_words() {
     };
     assert_ne!(color("C00010"), color("C00011"));
     assert_eq!(color("C00011"), color("C00012"));
+}
+
+/// The words of the label alone do not say that a bug can hide behind a lowered bar.
+#[test]
+fn a_lowered_bar_comes_first_with_its_warning_also_in_a_small_window() {
+    let bare = |text: &str| text.replace(|c: char| c.is_whitespace() || c == '│', "");
+    for (locale, l) in [("ko", Locale::Ko), ("en", Locale::En)] {
+        for size in [(140, 120), (48, 200)] {
+            for lowered in [true, false] {
+                let row = |card: &str, kind: &str| {
+                    json!({"card_id": card, "kind": kind, "tests": ["tests/test_a.py::test_a"],
+                        "evidence": [], "decided_by": "human"})
+                };
+                let last = if lowered { "weaken" } else { "neutral" };
+                let mut data = scenario("s5_requirements");
+                data["snapshot"]["modes"]["locale"] = json!(locale);
+                data["queries"]["briefing"]["amendments"] =
+                    json!([row("C00011", "strengthen"), row("C00010", last)]);
+                let mut r = Rig::start(&data, 5.0, OPERATE);
+                r.size = size;
+                r.draw_goal();
+                r.until_shown(T::Amendments.text(l));
+                let shown = bare(&r.draw());
+                let warns = shown.contains(&bare(T::Weakens.text(l)));
+                assert_eq!(warns, lowered, "{locale} {size:?}\n{shown}");
+                let [low, other] = ["C00010·", "C00011·"].map(|card| shown.find(card).unwrap());
+                assert_eq!(low < other, lowered, "{shown}");
+            }
+        }
+    }
 }
 
 /// The engine gives one ref of Git for each test card.
