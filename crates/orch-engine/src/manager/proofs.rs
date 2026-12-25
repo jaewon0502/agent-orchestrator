@@ -136,7 +136,12 @@ impl Job {
                 None => all = Some(bundle),
             }
         }
-        all.ok_or("no proofs to run")
+        let mut all = all.ok_or("no proofs to run")?;
+        // Each stage numbered its own.
+        for (n, artifact) in all.artifacts.iter_mut().enumerate() {
+            artifact.artifact_id = format!("pa-tmp-{}", n + 1);
+        }
+        Ok(all)
     }
 }
 
@@ -760,6 +765,7 @@ mod tests {
             let proofs = proofs.ok_or("no proofs")?;
             let turn = turns.check(&card.id, 2);
             let end = proofs.run(&git, &|| false, &turn)?;
+            proofs.store(&mut db)?;
             let made = proofs.made.get().ok_or("no bundle")?;
             let shown: Vec<_> = made
                 .artifacts
@@ -793,6 +799,11 @@ mod tests {
         assert!(shown, "{said:?}");
         let ids: Vec<_> = said.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["other", "apart"]);
+        // Also with nothing before either of them, so that both are the first of their milestone.
+        let (shown, said, _) = run(&["other", "add"])?;
+        assert!(shown, "{said:?}");
+        let kept = load_bundle(&db, ProofSelector::Card(&row.id))?.ok_or("not stored")?;
+        assert_eq!(kept.artifacts.len(), 2);
         Ok(())
     }
 
