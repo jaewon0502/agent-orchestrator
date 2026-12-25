@@ -25,7 +25,7 @@ use super::premise::{self, Review};
 use super::proofs::CardProofs;
 use super::snapshot::restart_seed;
 use super::stopped::KILLED;
-use super::{integrity, rules};
+use super::{integrity, oneway, rules};
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
 use crate::mergeq::MAIN_REF;
@@ -800,7 +800,14 @@ impl Engine<'_> {
             },
             |(_, own)| own.paths.as_slice(),
         );
-        let size = actual_size(self.git, &a.start_tree, tree, size_globs).ok();
+        // Tests keep nothing that would be hard to undo.
+        let one_way = (c.spec.kind != CardKind::Test)
+            .then(|| oneway::of_change(self.git, &a.start_tree, tree, size_globs))
+            .transpose()?
+            .unwrap_or_default();
+        let size = actual_size(self.git, &a.start_tree, tree, size_globs)
+            .ok()
+            .map(|size| size.with_one_way(&one_way));
         // A raise goes on the verdict record and on the card's row (§8.3).
         let raise = size.as_ref().and_then(|size| {
             sizing::raise_note(c.spec.size_planned, size, c.spec.untrusted_inputs)
@@ -813,6 +820,7 @@ impl Engine<'_> {
         write(self.conn, |tx| {
             work::set_attempt_content_id(tx, &a.id, cid.as_deref())?;
             work::set_attempt_size(tx, &a.id, size.as_ref().map(|s| s.size.as_str()))?;
+            oneway::store(tx, &a.id, one_way)?;
             if raise.is_some() || was_raised {
                 kv_set(tx, &raised, &json!(raise.as_ref().map(|r| r.view())), now)?;
             }

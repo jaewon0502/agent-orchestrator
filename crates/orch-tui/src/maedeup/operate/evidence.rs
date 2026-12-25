@@ -23,23 +23,40 @@ const PROOF: &str = "proof:";
 const WHY: usize = 4;
 pub const DIFF: &str = "diff";
 const DIFF_FILE: &str = "diff:";
+const CARD_DIFF: &str = "card-diff:";
 
 #[derive(Clone, Copy)]
 pub enum Page<'a> {
     /// The full text of one proof.
     Proof(&'a str),
-    /// The goal's changes, or those of one file.
-    Diff(Option<&'a str>),
+    /// The changes of the goal or of one of its cards, or those of one file.
+    Diff(Option<&'a str>, Option<&'a str>),
+}
+
+/// The page with the changes of one card, or those of one file.
+pub fn diff_of(card: Option<&str>, path: Option<&str>) -> String {
+    match (card, path) {
+        (Some(card), Some(path)) => format!("{CARD_DIFF}{card}:{path}"),
+        (Some(card), None) => format!("{CARD_DIFF}{card}"),
+        (None, Some(path)) => format!("{DIFF_FILE}{path}"),
+        (None, None) => DIFF.into(),
+    }
 }
 
 pub fn opened<'a>(v: &View<'a>) -> Option<Page<'a>> {
     let id = v.open?;
     if id == DIFF {
-        return Some(Page::Diff(None));
+        return Some(Page::Diff(None, None));
+    }
+    if let Some(of) = id.strip_prefix(CARD_DIFF) {
+        let (card, path) = of
+            .split_once(':')
+            .map_or((of, None), |(card, path)| (card, Some(path)));
+        return Some(Page::Diff(Some(card), path));
     }
     let file = || {
         id.strip_prefix(DIFF_FILE)
-            .map(|path| Page::Diff(Some(path)))
+            .map(|path| Page::Diff(None, Some(path)))
     };
     id.strip_prefix(PROOF).map(Page::Proof).or_else(file)
 }
@@ -47,8 +64,11 @@ pub fn opened<'a>(v: &View<'a>) -> Option<Page<'a>> {
 pub fn look(v: &View, page: Page) -> Look {
     match page {
         Page::Proof(id) => Look::Query("proof_text", json!({ "artifact_id": id })),
-        Page::Diff(path) => {
-            let mut args = json!({ "goal_id": v.goal.goal_id });
+        Page::Diff(card, path) => {
+            let mut args = match card {
+                Some(card) => json!({ "card_id": card }),
+                None => json!({ "goal_id": v.goal.goal_id }),
+            };
             if let Some(path) = path {
                 args["path"] = json!(path);
             }
@@ -69,21 +89,21 @@ fn proof_text(v: &View) -> Option<DisplayText> {
 
 pub fn rows(v: &View, page: Page) -> usize {
     match page {
-        Page::Diff(None) => diff(v, None).map_or(0, |d| d.files.len()),
+        Page::Diff(_, None) => diff(v, None).map_or(0, |d| d.files.len()),
         _ => 0,
     }
 }
 
 pub fn row_name(v: &View, page: Page, at: usize) -> Option<String> {
     match page {
-        Page::Diff(None) => diff(v, None)?.files.get(at).map(|f| f.path.clone()),
+        Page::Diff(_, None) => diff(v, None)?.files.get(at).map(|f| f.path.clone()),
         _ => None,
     }
 }
 
 pub fn keys(page: Page) -> T {
     match page {
-        Page::Diff(None) => T::KeysDiff,
+        Page::Diff(_, None) => T::KeysDiff,
         _ => T::KeysFullText,
     }
 }
@@ -92,15 +112,15 @@ pub fn key(v: &View, page: Page, code: KeyCode) -> Step {
     let unusable = v.found.is_some()
         && match page {
             Page::Proof(_) => proof_text(v).is_none(),
-            Page::Diff(path) => diff(v, path).is_none(),
+            Page::Diff(_, path) => diff(v, path).is_none(),
         };
     match (page, code) {
         (_, KeyCode::Char('r')) if v.failed || unusable => Step::Reload,
         // It acts on the selected file, which the person may have scrolled past.
-        (Page::Diff(None), KeyCode::Enter) if !v.row_shown => Step::ShowRow,
-        (Page::Diff(None), KeyCode::Enter) => {
+        (Page::Diff(_, None), KeyCode::Enter) if !v.row_shown => Step::ShowRow,
+        (Page::Diff(card, None), KeyCode::Enter) => {
             match diff(v, None).and_then(|d| d.files.into_iter().nth(v.row)) {
-                Some(file) => Step::Open(format!("{DIFF_FILE}{}", file.path)),
+                Some(file) => Step::Open(diff_of(card, Some(&file.path))),
                 None => Step::Nothing,
             }
         }
@@ -145,7 +165,7 @@ pub fn draw(v: &View, page: Page, out: &mut Lines) -> Focus {
     let l = v.locale;
     let title = match page {
         Page::Proof(_) => T::FullText,
-        Page::Diff(_) => T::DiffTitle,
+        Page::Diff(..) => T::DiffTitle,
     };
     out.push(Line::from(span(title.text(l), GEMINI)));
     match page {
@@ -156,7 +176,7 @@ pub fn draw(v: &View, page: Page, out: &mut Lines) -> Focus {
             }
             None
         }
-        Page::Diff(path) => {
+        Page::Diff(_, path) => {
             let Some(d) = diff(v, path) else {
                 out.push(pending(v, T::DiffFailed));
                 return None;

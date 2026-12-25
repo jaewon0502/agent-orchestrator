@@ -1280,6 +1280,7 @@ fn take_cards(
         let safety = limit_safety(conn, cx, bp, specs.len(), now)?;
         note_files(conn, &s.goal_id, &tried, now)?;
         let mut plan = draft::preview(&specs, bp, rounds, violations, safety, &tried);
+        plan.one_way = one_way(cx.git, &specs);
         estimate::plan(conn, &mut plan)?;
         return offer(conn, cx, s, &plan, &specs, now);
     }
@@ -1288,6 +1289,7 @@ fn take_cards(
     }
     let safety = LimitSafety::Unknown;
     let mut plan = draft::preview(&specs, bp, rounds, violations, safety, &tried);
+    plan.one_way = one_way(cx.git, &specs);
     estimate::plan(conn, &mut plan)?;
     session::set_plan_preview_with_specs(
         conn,
@@ -1300,6 +1302,11 @@ fn take_cards(
     )
     .map_err(refused)?;
     forget(conn, &s.goal_id)
+}
+
+/// What the cards will change that is hard to undo (§27.7).
+fn one_way(git: &Canonical, specs: &[CardSpec]) -> Option<Vec<orch_contract::OneWayFlag>> {
+    crate::oneway::of_plan(specs, &main_paths(git).unwrap_or_default())
 }
 
 /// The bundle a [`Step::Fix`] is about.
@@ -1768,6 +1775,7 @@ pub(crate) fn replace_cards(
         .as_ref()
         .map_or(LimitSafety::Unknown, |p| p.limit_safety);
     let mut plan = draft::preview(&specs, bp, rounds, Vec::new(), safety, &tried);
+    plan.one_way = one_way(git, &specs);
     estimate::plan(conn, &mut plan)?;
     // The person is at the screen and starts it (§25.4 `Enter`).
     session::set_plan_preview_with_specs(conn, goal_id, &plan, Some(&specs), None, None, now)

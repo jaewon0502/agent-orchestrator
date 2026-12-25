@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use orch_contract::{CardSize, MessageKey, MessageRef, Scalar, SizeRaise};
+use orch_contract::{CardSize, MessageKey, MessageRef, OneWayFlag, OneWayKind, Scalar, SizeRaise};
 
 use crate::casefold::casefold;
 use crate::protected::{self, parse_toml_v1_0, toml_py_eq};
@@ -81,6 +81,8 @@ pub const BINARY_SIZE: Size = Size::Standard;
 pub const SENSITIVE_SIZE: Size = Size::Large;
 /// §16.7: a card that takes advice from a tainted commander is judged at least standard.
 pub const UNTRUSTED_INPUTS_SIZE: Size = Size::Standard;
+/// A change that is hard to undo is judged at least standard (§25.5 U57).
+pub const ONE_WAY_SIZE: Size = Size::Standard;
 
 /// Dependency manifests and lock files, matched by file name anywhere (casefolded). The
 /// list is a P1a default; `pyproject.toml` counts only when its dependency tables change.
@@ -336,6 +338,8 @@ pub enum SensitiveLabel {
     /// A protected file, with its `protected` reason key.
     Protected(&'static str),
     Class(SensitiveClass),
+    /// Its change is hard to undo.
+    OneWay(OneWayKind),
 }
 
 /// One signal that set or raised the size.
@@ -366,6 +370,26 @@ pub struct SizeAssessment {
     pub public_api_paths: Vec<String>,
     /// In the order found.
     pub sensitive_paths: Vec<(String, SensitiveLabel)>,
+}
+
+impl SizeAssessment {
+    /// With what [`crate::oneway`] found in the same change.
+    #[must_use]
+    pub fn with_one_way(mut self, flags: &[OneWayFlag]) -> Self {
+        if self.size < ONE_WAY_SIZE && !flags.is_empty() {
+            self.size = ONE_WAY_SIZE;
+            let mut paths: Vec<(String, SensitiveLabel)> = Vec::new();
+            for flag in flags {
+                for path in &flag.paths {
+                    if !paths.iter().any(|(known, _)| known == path) {
+                        paths.push((path.clone(), SensitiveLabel::OneWay(flag.kind)));
+                    }
+                }
+            }
+            self.reasons.push(SizeReason::Sensitive(paths));
+        }
+        self
+    }
 }
 
 fn size_by(count: u64, trivial: u64, small: u64, standard: u64) -> Size {

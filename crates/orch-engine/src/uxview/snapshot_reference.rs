@@ -362,6 +362,7 @@ fn reference_snapshot(
         trouble: todo::trouble::rows(conn, None, now)?,
         single_judge: BTreeMap::new(),
         packages: crate::manager::packages::shown(conn)?,
+        one_way: Vec::new(),
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())

@@ -4,7 +4,7 @@
 //! again whenever the goal changes or a menu opens, so a choice names what is true now.
 use super::{
     P, T,
-    draw::{label, labelled, list, one_line},
+    draw::{label, labelled, list, one_line, one_way_changes},
     evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
 };
@@ -324,8 +324,11 @@ fn key(v: &View, code: KeyCode) -> Step {
                 (Some(to), Some(row)) => {
                     let (target, branch) = match to {
                         Landing::Main => (LandingTarget::Main, None),
-                        Landing::Branch | Landing::Again(_) => (LandingTarget::Branch, None),
-                        Landing::Other(name) => (LandingTarget::Branch, Some(name)),
+                        Landing::Branch => (LandingTarget::Branch, None),
+                        // The engine picks another name for a landing that says none.
+                        Landing::Other(name) | Landing::Again(name) => {
+                            (LandingTarget::Branch, Some(name))
+                        }
                     };
                     let mut request = Request::about(
                         &v.goal.goal_id,
@@ -557,21 +560,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         // The engine may not have looked (§25.6), so an empty list is no promise.
         not_given(l, out);
     } else {
-        for flag in &b.one_way {
-            out.push(Line::from(span(
-                format!("  {}", notice(l, &flag.why)),
-                GOLD,
-            )));
-            let paths = list(flag.paths.iter().cloned(), T::None.text(l));
-            out.push(Line::from(span(format!("    {paths}"), TEXT)));
-            out.push(Line::from(span(
-                format!("    {}", notice(l, &flag.undo)),
-                TEXT,
-            )));
-            if let Some(note) = &flag.judge_note {
-                out.push(Line::from(span(format!("    {}", labelled(l, note)), TEXT)));
-            }
-        }
+        one_way_changes(l, b, v.snapshot.at, out);
     }
     results(l, b, &undone(v), out);
     outputs(l, b, out);
@@ -882,6 +871,7 @@ mod tests {
                 locale: Locale::Ko,
                 row: 0,
                 row_shown: true,
+                row_read: true,
                 open: None,
                 found: None,
                 failed: false,

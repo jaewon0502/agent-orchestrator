@@ -29,8 +29,8 @@ use crate::estimate::{self, GoesOn};
 use crate::hold_actions::{premise_report, shared_cause, workspace_refusal};
 use crate::human::wire::MAX_MESSAGE_BYTES;
 use crate::manager::codec::enum_text;
-use crate::manager::previews;
 use crate::manager::stall::{self, Stall, Stalled};
+use crate::manager::{oneway, previews};
 use crate::model::{GoalState, parse_kind};
 use crate::pystr::py_prefix;
 use crate::redact::redact;
@@ -289,6 +289,10 @@ fn with_stalls(
             hold.since = *held_since.get(&c.row.id).unwrap_or(&hold.since);
             card.cause_ask = crate::cause_ask::load(conn, &c.row.id)?.map(|ask| ask.state);
         }
+        if has_v4 {
+            let flags = oneway::of_card(conn, &c.row.id)?;
+            card.one_way = flags.iter().map(|f| f.kind).collect();
+        }
         card.size_raised = read::kv_get(conn, &format!("card:{}:size_raised", c.row.id))?
             .and_then(|raise| serde_json::from_value(raise).ok());
         card_rows.push(card);
@@ -403,6 +407,7 @@ fn with_stalls(
         trouble: todo::trouble::rows(conn, waits_since, now)?,
         single_judge,
         packages: crate::manager::packages::shown(conn)?,
+        one_way: oneway::waiting(conn)?,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())
@@ -821,10 +826,20 @@ fn holds<'a>(
             .and_then(Option::as_ref);
         match hold_kind(c.row, lineage) {
             HoldKind::Strikes => struck.entry(&c.row.lineage_id).or_default().push(c.row),
+            HoldKind::OneWay => rows.push(HoldRow {
+                card: c.row,
+                covers: Vec::new(),
+                blocked: false,
+                one_way: Some(oneway::of_card(conn, &c.row.id)?),
+                strikes: 0,
+                premise_report: None,
+                refused: workspace_refusal(conn, c.row)?,
+            }),
             HoldKind::Blocked | HoldKind::HumanUndo => rows.push(HoldRow {
                 card: c.row,
                 covers: Vec::new(),
                 blocked: true,
+                one_way: None,
                 strikes: 0,
                 premise_report: None,
                 refused: workspace_refusal(conn, c.row)?,
@@ -847,6 +862,7 @@ fn holds<'a>(
                 card: first,
                 covers: held.iter().map(|c| c.id.clone()).collect(),
                 blocked: false,
+                one_way: None,
                 strikes: 0,
                 premise_report: None,
                 refused: None,
@@ -879,6 +895,7 @@ fn holds<'a>(
             card,
             covers: Vec::new(),
             blocked: false,
+            one_way: None,
             strikes,
             premise_report,
             refused: workspace_refusal(conn, card)?,
@@ -979,6 +996,7 @@ pub(super) fn explained_since(
         let step = match (stage::premise(conn, card)?, &stalled.why) {
             (Some(step), _) => Some(step),
             (None, Stall::Next | Stall::WaitingEnv) => stage::step(conn, card, &facts.underway)?,
+            (None, Stall::OneWayReview) => Some(stage::asked()),
             _ => None,
         };
         let verb = match (&stalled.why, &step) {

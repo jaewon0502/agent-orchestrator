@@ -4,10 +4,9 @@
 //! `hold_retry_hint`, `hold_retry_route`, `hold_edit_card`, `hold_accept_replan`,
 //! `hold_skip_card`, and `hold_open_workspace` / `hold_workspace_done`.
 //!
-//! Every action validates that the target card exists and is currently in `held` state (and not a
-//! `one_way` review hold, which uses `one_way_approve`), writes its database effects in one
-//! `BEGIN IMMEDIATE` transaction, resets lineage holds/strikes on retry, and emits an `"unheld"`
-//! event.
+//! Every action validates that the target card exists and is currently in `held` state, writes its
+//! database effects in one `BEGIN IMMEDIATE` transaction, resets lineage holds/strikes on retry,
+//! and emits an `"unheld"` event.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as _;
@@ -1401,7 +1400,7 @@ fn require_actionable_held(
     let Some(card) = read::get_card(tx, card_id)? else {
         return Ok(None);
     };
-    if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
+    if card.state != "held" {
         return Ok(None);
     }
     Ok(Some(card))
@@ -2817,7 +2816,7 @@ mod tests {
             "dependent replacement card must become ready once predecessor is merged"
         );
 
-        // 3. Skip card cancels card and refuses one_way holds.
+        // 3. Skip card cancels card.
         let (_d3, mut c3) = setup_held_db();
         assert_eq!(
             skip_card(&mut c3, "C00014", NOW).unwrap(),

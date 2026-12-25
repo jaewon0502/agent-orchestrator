@@ -71,7 +71,8 @@ jobs:
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # The Rust tests alone take about 33 minutes on macOS, and the Python suite comes after them.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:

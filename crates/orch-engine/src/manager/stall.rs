@@ -14,7 +14,7 @@ use orch_store::{Connection, StoreError, work};
 
 use super::codec::{card_from_row, enum_text};
 use super::judging::single::{self, Judged};
-use super::{applied, backpressure, claim, engine, premise, rules};
+use super::{applied, backpressure, claim, engine, oneway, premise, rules};
 use crate::mergeq;
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::router;
@@ -113,6 +113,8 @@ pub enum Stall {
     MacOff,
     /// Merging waits for the checks of an undo a person asked for.
     UndoChecks,
+    /// A person has to let its hard-to-undo change merge (§25.5).
+    OneWayReview,
     /// It asked for a package and waits for the environment.
     WaitingEnv,
     /// What the manager noted: `environment_check_failed`, `baseline_unusable`,
@@ -162,6 +164,7 @@ impl Stall {
             Self::WorkerLimit => "order:worker_limit".into(),
             Self::MacOff => "person:mac_off".into(),
             Self::UndoChecks => "order:undo_checks".into(),
+            Self::OneWayReview => "person:one_way_review".into(),
             Self::WaitingEnv => "environment:waiting_env".into(),
             Self::Dispatch(why) => format!("environment:{why}"),
             Self::Unreadable => "card:unreadable".into(),
@@ -202,8 +205,9 @@ impl Stall {
             Self::NoCrossVerifier => StallCode::NoCrossVerifier,
             Self::MergeQueueFull => StallCode::MergeQueueFull,
             Self::WorkerLimit => StallCode::WorkerLimit,
-            Self::MacOff => other("mac_off"),
-            Self::UndoChecks => other(UNDO_CHECKS),
+            Self::MacOff => StallCode::MacOff,
+            Self::UndoChecks => StallCode::UndoChecks,
+            Self::OneWayReview => StallCode::OneWayReview,
             Self::WaitingEnv => StallCode::WaitingEnv,
             Self::Dispatch(why) => match why.as_str() {
                 "environment_check_failed" => StallCode::EnvironmentCheckFailed,
@@ -223,13 +227,8 @@ impl Stall {
             | Self::Behind(id) => Some(id.clone()),
             _ => None,
         };
-        // Its own words name what the contract has none for: an undo's checks, the person's
-        // switch for the Mac, or the machine.
-        let class = reason.class().unwrap_or(match self {
-            Self::UndoChecks => StallClass::Order,
-            Self::MacOff => StallClass::Person,
-            _ => StallClass::Environment,
-        });
+        // Its own words name what the contract has none for: the machine.
+        let class = reason.class().unwrap_or(StallClass::Environment);
         Some(StallReason {
             class,
             reason,
@@ -260,6 +259,7 @@ impl Stall {
             | Self::NoCrossVerifier
             | Self::MergeQueueFull
             | Self::WorkerLimit
+            | Self::OneWayReview
             | Self::MacOff
             | Self::WaitingEnv
             | Self::Unreadable => false,
@@ -457,6 +457,9 @@ impl World<'_> {
                 match self.noted(&merge_block_key(&card.repo_id))? {
                     Some(Stall::Dispatch(why)) if why == UNDO_CHECKS => Some(Stall::UndoChecks),
                     Some(why) => Some(why),
+                    None if oneway::asks(self.conn, &card.goal_id, &card.id)?.is_some() => {
+                        Some(Stall::OneWayReview)
+                    }
                     None => match mergeq::merge_blockers(card, &goal).into_iter().next() {
                         Some(id) => Some(Stall::Dependency(id)),
                         None => self.noted(&card_block_key(&card.id))?,

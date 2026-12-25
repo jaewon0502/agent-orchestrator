@@ -34,6 +34,7 @@ pub mod local;
 pub mod logins;
 mod merging;
 pub(crate) mod nonexec;
+pub(crate) mod oneway;
 mod pace;
 pub(crate) mod packages;
 mod peaks;

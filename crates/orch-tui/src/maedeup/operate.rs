@@ -302,6 +302,11 @@ pub struct Operate {
     scroll: Cell<u16>,
     /// Whether the last drawing had the selected row in it.
     row_shown: Cell<bool>,
+    /// Whether all of the selected row was on the screen, if its Enter lets a change in.
+    row_read: Cell<bool>,
+    reading: RefCell<Option<Reading>>,
+    /// The next drawing goes on where the reading of the row stopped.
+    read_on: Cell<bool>,
     /// The questions of each goal as they last came, without their recorded answers.
     last_questions: HashMap<String, Vec<Question>>,
     /// Answers whose number changed its meaning and that have not been on the screen since.
@@ -330,8 +335,8 @@ pub struct Operate {
     asker: Option<String>,
     /// What that request was about, for the person's answer to the engine's question.
     asked: Option<String>,
-    /// The route that the last request turns on or off. The engine's question does not name it.
-    route: Option<String>,
+    /// The route or the held change of the last request. The engine's question does not name it.
+    named: Option<String>,
     draft: RefCell<Option<Draft>>,
     dialog: Option<Dialog>,
     leaving: Option<leave::Leaving>,
@@ -375,6 +380,16 @@ fn request_id() -> String {
     format!("{:016x}{:016x}", half(), half())
 }
 
+/// How far a row whose Enter lets a change in was on the screen, from its first line on.
+struct Reading {
+    /// The row and its version, its text and the width it is folded to. Another one is unread.
+    of: (String, i64),
+    text: String,
+    width: u16,
+    /// The folded lines seen without a gap.
+    upto: usize,
+}
+
 /// A key that did not open its input line, while the person may be typing the text already.
 struct Ahead {
     opens: KeyCode,
@@ -382,6 +397,34 @@ struct Ahead {
     at: Instant,
     /// Whether a part of the text was dropped. The line must not open for the rest of it.
     typed: bool,
+    /// The text was pasted or its line closed. People read such a text before its Enter, so that
+    /// Enter belongs to it however late it comes.
+    enter: bool,
+    /// The text was pasted, which can happen over a question too.
+    pasted: bool,
+    /// The last letter and how often it came in a row without haste.
+    row: (KeyCode, u8),
+}
+
+impl Ahead {
+    fn new(opens: KeyCode, now: Instant) -> Self {
+        Self {
+            opens,
+            at: now,
+            typed: false,
+            enter: false,
+            pasted: false,
+            row: (opens, 0),
+        }
+    }
+
+    /// Whether the person means the key: no word has the same letter three times in a row.
+    fn insists(&mut self, code: KeyCode, passed: Duration) -> bool {
+        let (last, times) = self.row;
+        let on = matches!(code, KeyCode::Char(_)) && last == code && passed >= SETTLE;
+        self.row = (code, if on { times + 1 } else { 1 });
+        self.row.1 >= 3
+    }
 }
 
 /// What the person decides about. Progress, clocks and recorded answers do not change it.
@@ -506,6 +549,9 @@ impl Operate {
             cards: cards::Cards::default(),
             scroll: Cell::new(0),
             row_shown: Cell::new(true),
+            row_read: Cell::new(true),
+            reading: RefCell::default(),
+            read_on: Cell::new(false),
             last_questions: HashMap::new(),
             unseen: RefCell::default(),
             wanted: Cell::new(None),
@@ -523,7 +569,7 @@ impl Operate {
             held: false,
             asker: None,
             asked: None,
-            route: None,
+            named: None,
             draft: RefCell::new(None),
             dialog: None,
             leaving: None,
@@ -632,6 +678,7 @@ impl Operate {
             locale: s.modes.locale,
             row: self.row,
             row_shown: self.row_shown.get(),
+            row_read: self.row_read.get(),
             open: self
                 .open
                 .last()
@@ -946,7 +993,7 @@ impl Operate {
         if changed {
             self.dialog = None;
             self.repaint(now);
-            self.keep_draft();
+            self.keep_draft(now);
             self.keep_row(name, now);
         }
     }
@@ -1168,7 +1215,7 @@ impl Operate {
                     .unwrap_or(0);
             }
             self.keep_row(name, now);
-            self.keep_draft();
+            self.keep_draft(now);
         } else if name.is_some() && self.row_name() != name {
             // Rows that no request depends on came or went above it.
             self.keep_row(name, now);
@@ -1202,7 +1249,7 @@ impl Operate {
     }
 
     /// Text typed for one question or stage never goes to another.
-    fn keep_draft(&mut self) {
+    fn keep_draft(&mut self, now: Instant) {
         let keep = self.draft.borrow().as_ref().is_none_or(|draft| {
             if draft.purpose == Purpose::Goal {
                 return self.compose.is_some();
@@ -1237,6 +1284,12 @@ impl Operate {
         });
         if !keep {
             self.draft.replace(None);
+            // The person may be in the middle of the text.
+            self.ahead = Some(Ahead {
+                typed: true,
+                enter: true,
+                ..Ahead::new(KeyCode::Null, now)
+            });
             self.tell(T::DraftDropped);
         }
     }
@@ -1450,7 +1503,13 @@ impl Operate {
             return self.paste_in_palette(text);
         }
         let choosing = self.compose.as_ref().is_some_and(|c| c.choosing);
-        if self.busy() || choosing || self.dialog.is_some() || self.asking() {
+        if choosing {
+            return;
+        }
+        if self.dialog.is_some() || self.asking() || self.draft.get_mut().is_none() {
+            return self.drop_paste(text, now);
+        }
+        if self.busy() {
             return;
         }
         let mut result = None;
@@ -1469,6 +1528,26 @@ impl Operate {
         }
         if self.find_files(false) {
             self.repaint(now);
+        }
+    }
+
+    /// A paste that no line takes is told, and the Enter after it runs nothing.
+    fn drop_paste(&mut self, text: &str, now: Instant) {
+        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
+        if !writable || paste::plain(text).trim().is_empty() {
+            return;
+        }
+        let waited = self.ahead.is_some();
+        let asks = self.dialog.is_some() || self.asking();
+        let ahead = self
+            .ahead
+            .get_or_insert_with(|| Ahead::new(KeyCode::Null, now));
+        (ahead.typed, ahead.enter, ahead.at) = (true, true, now);
+        ahead.pasted = true;
+        if waited && !asks {
+            self.drop_typed();
+        } else {
+            self.tell(T::PasteDropped);
         }
     }
 
@@ -1516,6 +1595,15 @@ impl Operate {
         }
         if key.code == Esc && self.mouse.get_mut().clear_selection() {
             self.notice = None;
+            return false;
+        }
+        if (self.asking() || self.dialog.is_some())
+            && matches!(key.code, Enter | Esc)
+            && self.ahead.take_if(|a| a.pasted).is_some()
+            && key.code == Enter
+        {
+            // It ends a text that was pasted, and does not answer the question.
+            self.tell(T::PasteDropped);
             return false;
         }
         if self.asking() {
@@ -1604,7 +1692,12 @@ impl Operate {
                 && matches!(self.home.page(), HomePage::Home | HomePage::Welcome)
             {
                 if code == Char('/') || self.pages().is_empty() {
-                    self.open_compose(now);
+                    if self.busy() {
+                        self.tell(T::LineWaits);
+                        self.ahead = Some(Ahead::new(code, now));
+                    } else {
+                        self.open_compose(now);
+                    }
                 } else {
                     self.open_page(now);
                 }
@@ -1908,10 +2001,16 @@ impl Operate {
             (Some(target), Some(s)) if self.at_home() => home::goal_of(s, target),
             _ => self.goal.clone().filter(|_| target.is_some()),
         };
-        let route = match &params {
+        let named = match &params {
             P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
                 Some(mapping::plain(offering_id))
             }
+            // Only the release of a hold is asked about, and another row may be selected by then.
+            P::OneWayApprove { .. } => self.snapshot().and_then(|s| {
+                let mut rows = s.todo.decide_now.iter();
+                let row = rows.find(|row| Some(&row.item_id) == item_id.as_ref())?;
+                Some(mapping::notice(s.modes.locale, &row.title))
+            }),
             _ => None,
         };
         let request = ActionRequest::new(request_id(), params, item_id, target, expect);
@@ -1928,7 +2027,7 @@ impl Operate {
             Ok(reply) => {
                 self.asker = self.goal.clone().filter(|_| !self.at_home());
                 self.asked = about.clone();
-                self.route = route;
+                self.named = named;
                 self.sent = Some(Sent {
                     reply,
                     goal,
@@ -2042,11 +2141,7 @@ impl Operate {
     fn expect_text(&mut self, now: Instant) {
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         let opens = self.last_act.filter(|_| writable).map(|(code, ..)| code);
-        self.ahead = opens.map(|opens| Ahead {
-            opens,
-            at: now,
-            typed: false,
-        });
+        self.ahead = opens.map(|opens| Ahead::new(opens, now));
     }
 
     /// Whether this key belongs to a text that the person began to type before its input line
@@ -2057,23 +2152,40 @@ impl Operate {
             return false;
         };
         let passed = now.saturating_duration_since(ahead.at);
+        let settled = passed >= SETTLE;
         // The same key asks for the line again, unless it is held or a letter of the text.
         let again = code == ahead.opens && !ahead.typed;
+        // `4` brought a question back into view, and this is another answer to it.
+        let answers = ahead.opens == Char('4') && matches!(code, Char('1'..='3' | 's'));
         let text = matches!(code, Char(_) | Enter | Backspace);
-        if !text || passed > 2 * SETTLE || again && passed >= SETTLE {
+        let meant = passed > 2 * SETTLE
+            || settled && (again || answers && !ahead.typed)
+            || ahead.insists(code, passed);
+        if !text || meant && !(ahead.enter && code == Enter) {
+            // The Enter of the text is still to come, unless the person leaves the page.
+            let stays = !matches!(code, KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab);
+            self.ahead = (ahead.enter && stays).then_some(ahead);
             return false;
         }
         ahead.at = now;
         if !again {
             ahead.typed = true;
-            self.hand.stay();
-            self.tell(T::TypedAhead);
+            self.drop_typed();
         }
         // Enter ends the text, and with Shift it is a new line in it.
         if code != Enter || !plain {
             self.ahead = Some(ahead);
         }
         true
+    }
+
+    /// A part of a text without a line is dropped, so no line opens for the rest of it.
+    fn drop_typed(&mut self) {
+        self.hand.stay();
+        // That its line closed says more, and it is about this text too.
+        if self.notice() != Some(T::DraftDropped) {
+            self.tell(T::TypedAhead);
+        }
     }
 
     fn open_line(&mut self, goal: String, purpose: Purpose) {
@@ -2319,6 +2431,20 @@ impl Operate {
         self.tell(T::RowHidden);
     }
 
+    /// Show the next part of a row that is longer than the page. A key that is held, or that came
+    /// before this part could be read, does not go on.
+    fn read_on(&mut self, now: Instant) {
+        if self.busy() || self.held {
+            return;
+        }
+        if !self.painted.get() || !self.read(now) {
+            return self.tell(T::Changed);
+        }
+        self.read_on.set(true);
+        self.repaint(now);
+        self.tell(T::RowUnread);
+    }
+
     /// A page module names what a key asks for. Sending it follows the same rules everywhere.
     fn act_on_page(&mut self, code: KeyCode, now: Instant) {
         let Some(step) = self.page().map(|(m, view)| (m.key)(&view, code)) else {
@@ -2355,6 +2481,7 @@ impl Operate {
                 self.notice = None;
             }
             Step::ShowRow => self.show_row(now),
+            Step::ReadOn => self.read_on(now),
             Step::Over(page) => self.open_over(page, now),
             Step::Open(id) => {
                 let name = self.row_name();
@@ -2474,11 +2601,7 @@ impl Operate {
         }
         self.send(P::BlueprintHold { goal_id }, None, false, now);
         if code == KeyCode::Char('e') {
-            self.ahead = Some(Ahead {
-                opens: code,
-                at: now,
-                typed: false,
-            });
+            self.ahead = Some(Ahead::new(code, now));
         }
         asks
     }
@@ -2546,6 +2669,10 @@ impl Operate {
 
     fn submit(&mut self, now: Instant) {
         if !self.ready(now) {
+            // If this Enter found the line closed, it was the one that ends the text.
+            if self.draft.get_mut().is_none() {
+                self.ahead = None;
+            }
             return;
         }
         let again = self.session().is_some_and(|s| self.design_failed(s));
@@ -2614,6 +2741,7 @@ pub fn open(
         move || ForegroundWatch::connect_beside(&socket),
         options,
         Some(observer),
+        |_| {},
     )
 }
 
@@ -2624,14 +2752,16 @@ pub fn run(
     options: Options,
     observer: Option<super::live::Observer>,
 ) -> io::Result<Option<ExitChoice>> {
-    run_in(None, connect, options, observer)
+    run_in(None, connect, options, observer, |_| {})
 }
 
+/// `turn` runs before each frame. Tests take the terminal away there.
 fn run_in(
     state_dir: Option<PathBuf>,
     connect: impl Fn() -> Result<ForegroundWatch, LinkError> + Send + Sync + 'static,
     options: Options,
     observer: Option<super::live::Observer>,
+    mut turn: impl FnMut(&mut Operate),
 ) -> io::Result<Option<ExitChoice>> {
     use super::terminal::{Saved, blank};
     use crate::interaction::terminal::Terminal as Modes;
@@ -2660,6 +2790,7 @@ fn run_in(
     loop {
         let now = Instant::now();
         screen.update(now);
+        turn(&mut screen);
         if screen.left().is_some() {
             break;
         }
@@ -2716,7 +2847,8 @@ fn run_in(
         }
         still &= animated == screen.home.preferences().animate;
     }
-    modes.restore()?;
+    // The terminal may be gone. The settings and the way the person left hold all the same.
+    let _ = modes.restore();
     let mut prefs = screen.home.preferences();
     if still {
         prefs.animate = saved.initial.animate;

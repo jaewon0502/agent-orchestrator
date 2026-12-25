@@ -29,7 +29,7 @@ const CARD: Later = later(&[
     "cause_ask",
 ]);
 const PLACE: Later = later(&["free_disk_gib"]);
-const ONE_WAY: Later = later(&["approval"]);
+const ONE_WAY: Later = later(&["approval", "paths_left_out"]);
 const VIOLATION: Later = later(&["reason"]);
 const LANDING: Later = later(&["remote_public"]);
 const PREPARE: Later = later(&["skipped_detail"]);
@@ -74,7 +74,7 @@ const TODO: Later = Later {
 const STATS: Later = later(&["check_counts", "change_size", "pairs"]);
 const TRUSTED_BASE: Later = later(&["protected_changes", "false_tests_blocked"]);
 const BRIEFING: Later = Later {
-    keys: &["requirements", "judge_notes"],
+    keys: &["requirements", "judge_notes", "one_way_left_out"],
     inside: &[
         ("stats", &STATS),
         ("trusted_base", &TRUSTED_BASE),
@@ -133,7 +133,8 @@ const LATER_SETTINGS: [&str; 1] = ["memory.max_workers"];
 /// Titles that say more than an older key of the same row or question did. The row matters more
 /// than what the new title adds, so an older peer gets it under the older key, none of which takes
 /// arguments.
-const FORMER_KEYS: [(MessageKey, MessageKey); 6] = [
+const FORMER_KEYS: [(MessageKey, MessageKey); 7] = [
+    (MessageKey::OneWayHeld, MessageKey::OneWayWaiting),
     (
         MessageKey::TodoCredentialMissingCliTitle,
         MessageKey::TodoCredentialMissingTitle,

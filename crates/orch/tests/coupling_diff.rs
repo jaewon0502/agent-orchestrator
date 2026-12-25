@@ -168,6 +168,12 @@ impl LiveEngine {
             &canonical,
             &["update-ref", &format!("{WIP_PREFIX}A00005"), &c5_wip],
         );
+        // Card 6: the worker's attempt has a WIP ref, the person's own fix after it is a tree.
+        run_git(
+            &canonical,
+            &["update-ref", &format!("{WIP_PREFIX}A00006"), &c3_wip],
+        );
+        let own_fix = run_git(&canonical, &["rev-parse", &format!("{c5_wip}^{{tree}}")]);
 
         let db_path = root.join("orch.db");
         let socket = root.join("engine.sock");
@@ -199,13 +205,13 @@ impl LiveEngine {
                 },
                 NOW - 400.0,
             )?;
-            for lid in ["L1", "L2", "L3", "L4", "L5"] {
+            for lid in ["L1", "L2", "L3", "L4", "L5", "L6", "L7"] {
                 orch_store::work::insert_lineage(tx, lid, "R1", &[], &[], NOW - 400.0)?;
             }
             let spec = serde_json::json!({});
             // The tests of this pinned card reach main with the build that names them.
             let tests = serde_json::json!({"acceptance": {
-                "card": "C00006", "paths": ["src/lib.rs"], "test_ids": [],
+                "card": "C00007", "paths": ["src/lib.rs"], "test_ids": [],
             }});
             let cards = [
                 orch_store::work::NewCard {
@@ -292,7 +298,23 @@ impl LiveEngine {
                     id: "C00006",
                     goal_id: "G1",
                     repo_id: "R1",
-                    lineage_id: "L5",
+                    lineage_id: "L6",
+                    slug: "fixed-by-hand",
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "queued",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 70.0),
+                },
+                orch_store::work::NewCard {
+                    id: "C00007",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L7",
                     slug: "lib-tests",
                     kind: "test",
                     spec: &spec,
@@ -349,6 +371,13 @@ impl LiveEngine {
                  base_sha, start_tree, started_at, outcome) \
                  VALUES ('A00005', 'C00005', 'L5', 'build', 'offering-a', 'host-1', ?1, '', ?2, 'succeeded')",
                 (&c2, NOW - 40.0),
+            )?;
+            tx.execute(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
+                 base_sha, start_tree, started_at, outcome, result_tree) \
+                 VALUES ('A00006', 'C00006', 'L6', 'build', 'offering-a', 'host-1', ?1, '', ?2, 'task_fail', NULL), \
+                        ('A00007', 'C00006', 'L6', 'build', 'human', 'human', ?1, '', ?3, 'succeeded', ?4)",
+                (&c2, NOW - 40.0, NOW - 30.0, &own_fix),
             )?;
             Ok(())
         })
@@ -447,7 +476,7 @@ fn diff_queries_for_goal_card_rename_filter_and_wip_couple_over_real_socket() {
     };
     let one = |id: &str, kind| (vec![id.to_owned()], Some(vec![kind]));
     assert_eq!(by("src/renamed.rs"), one("C00001", CardKind::Build));
-    assert_eq!(by("src/lib.rs"), one("C00006", CardKind::Test));
+    assert_eq!(by("src/lib.rs"), one("C00007", CardKind::Test));
 
     // 2. Single-path filter preserves rename detection over the full commit pair.
     let filtered = link
@@ -482,7 +511,12 @@ fn diff_queries_for_goal_card_rename_filter_and_wip_couple_over_real_socket() {
     assert_eq!(card5.files[0].path, "src/fresh_wip.rs");
     assert_eq!(card5.files[0].status, "added");
 
-    // 7. Missing goal returns UnknownQuery without disconnecting the live link.
+    // 7. A person's own fix is the change that merges, not the worker's attempt before it.
+    let card6 = link.diff(DiffTarget::Card("C00006"), None).unwrap();
+    assert_eq!(card6.files.len(), 1);
+    assert_eq!(card6.files[0].path, "src/fresh_wip.rs");
+
+    // 8. Missing goal returns UnknownQuery without disconnecting the live link.
     assert_eq!(
         link.diff(DiffTarget::Goal("G999"), None),
         Err(LinkError::UnknownQuery)
