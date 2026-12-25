@@ -303,6 +303,8 @@ pub struct Operate {
     body: Cell<(usize, u16, u16)>,
     /// The list of playbooks is open over the blueprint.
     picking: bool,
+    /// The list of guardrails is open over the blueprint, on this one.
+    rules: Option<usize>,
     /// The design and the plan show more than their summary.
     details: bool,
     /// The version whose countdown a key has asked the engine to stop, and the last such key.
@@ -562,6 +564,7 @@ impl Operate {
             at_input: false,
             body: Cell::new((0, 0, 0)),
             picking: false,
+            rules: None,
             details: false,
             hold_asked: None,
             history: design::History::default(),
@@ -1242,6 +1245,8 @@ impl Operate {
         if before != after {
             self.dialog = None;
             self.picking = false;
+            // The version that one of its own keys made leaves the list open.
+            self.rules = self.rules.filter(|_| self.rules_open());
             self.at_input = false;
             self.refusals.clear();
             self.scroll.set(0);
@@ -1717,6 +1722,10 @@ impl Operate {
             self.choose_playbook(latin, now);
             return false;
         }
+        if let Some(at) = self.rules {
+            self.rule_key(latin, at, now);
+            return false;
+        }
         if self.started.is_some() {
             if key.code == Esc {
                 self.close_compose(now);
@@ -1885,6 +1894,7 @@ impl Operate {
         self.picked = None;
         self.at_input = false;
         self.picking = false;
+        self.rules = None;
         self.details = false;
         self.open.clear();
         self.result = None;
@@ -2381,6 +2391,7 @@ impl Operate {
                     self.repaint(now);
                 }
             }
+            (Phase::Blueprint, Char('r')) => self.open_rules(now),
             (Phase::Blueprint | Phase::Launching, Char('s')) => {
                 self.details = !self.details;
                 self.scroll.set(0);
@@ -2688,7 +2699,7 @@ impl Operate {
         }
         let asks = matches!(
             code,
-            KeyCode::Enter | KeyCode::Char('b' | 'c' | 'e' | 'k' | 'l' | 'm')
+            KeyCode::Enter | KeyCode::Char('b' | 'c' | 'e' | 'k' | 'l' | 'm' | 'r')
         );
         let last = self.hold_asked.take().filter(|(old, _)| *old == shown);
         let goal_id = shown.goal_id.clone();
