@@ -81,6 +81,7 @@ const ACTED: &[&str] = &[
     "s4_proof_failed",
     "s4_recommend_unseen_vendor",
     "s5_landing_branch",
+    "s5_landing_draft_pr",
     "s5_landing_main_refused_dirty",
     "s5_lesson_suggest",
     "s5_proof_web",
@@ -3479,7 +3480,7 @@ mod screen5 {
             .into_iter()
             .filter(|n| n.starts_with("s5_") || n.starts_with("brief_"))
             .collect();
-        assert_eq!(names.len(), 16, "{names:?}");
+        assert_eq!(names.len(), 17, "{names:?}");
         for name in names {
             let path = orch_mock::scenario_dir().join(format!("{name}.json"));
             let sc: orch_mock::Scenario =
@@ -9842,6 +9843,8 @@ mod message_refs {
                     ActionKind::LandingApply => {
                         label == format!("confirm.landing.{}", param_str("target"))
                     }
+                    // The one external action so far: a push that everyone can read (§25.6).
+                    ActionKind::Se4Decide if c.human_only => label == "confirm.landing.draft_pr",
                     ActionKind::UndoLastMerge => label == "confirm.undo_last_merge",
                     ActionKind::UndoGoal => label == "confirm.undo_goal",
                     ActionKind::Resume
@@ -12509,6 +12512,53 @@ mod final_contract {
             );
         }
         assert_eq!(mock.state(), &st);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s5_landing_draft_pr_waits_for_the_human_only_approval_of_a_public_push() {
+        let mut mock = MockEngine::load("s5_landing_draft_pr").unwrap();
+        let landed = |mock: &MockEngine| -> Vec<(LandingTarget, LandingStateKind)> {
+            let sent = mock.sent().iter().map(|e| &e.body);
+            sent.filter_map(|body| match body {
+                UxEventBody::Landing { target, state, .. } => Some((*target, *state)),
+                _ => None,
+            })
+            .collect()
+        };
+        let place = Scalar::Str("origin (github.com/me/places) orch/G3".into());
+        let choose = ActionParams::LandingApply {
+            goal_id: "G3".into(),
+            target: LandingTarget::DraftPr,
+            branch: None,
+        };
+        let ch = challenge_of(act(&mut mock, "l", choose));
+        assert!(!ch.human_only, "an ordinary Enter modal");
+        assert_eq!(ch.op_label.args.get("ref"), Some(&place));
+        let asked = confirm_with(&mut mock, "c", &ch);
+        assert_eq!(asked.status, ActionStatus::Accepted);
+        // Nothing is pushed yet: only the approval came.
+        assert!(landed(&mock).is_empty());
+        let row = mock.state().todo.decide_now[0].clone();
+        assert_eq!(row.kind, TodoKind::Se4Approval);
+
+        let approve = ActionParams::Se4Decide {
+            item_id: row.item_id.clone(),
+            decision: "approve".into(),
+        };
+        let ch = challenge_of(act_item(&mut mock, "approve", &row, approve));
+        assert!(ch.human_only);
+        assert_eq!(ch.op_label.args.get("ref"), Some(&place));
+        confirm_with(&mut mock, "yes", &ch);
+        assert!(mock.state().todo.decide_now.is_empty());
+        let through = [LandingStateKind::Landing, LandingStateKind::Landed];
+        assert_eq!(
+            landed(&mock),
+            through.map(|s| (LandingTarget::DraftPr, s)).to_vec()
+        );
+        assert_eq!(mock.state().goals[0].phase, GoalPhase::Landed);
+        let told = &mock.state().banners.last().unwrap().message;
+        assert_eq!(told.key, MessageKey::BriefLandingDoneDraftPr);
         all_used(&mock);
     }
 
