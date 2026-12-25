@@ -60,6 +60,18 @@ fn starts(sent: &[ActionParams], text: &str, choice: &str) -> bool {
         if went == text && folder_choice == choice)
 }
 
+/// Open the page of this goal, and go back to the home.
+fn view(r: &mut Rig, goal: &str) {
+    r.key('g');
+    while r.screen.open_goal() != Some(goal) {
+        r.settle();
+        r.press(KeyCode::Tab);
+    }
+    r.settle();
+    r.press(KeyCode::Esc);
+    r.settle();
+}
+
 /// The answers that are listed, in their order, and the marked one.
 fn answers(r: &mut Rig) -> (Vec<String>, usize) {
     let shown = r.draw();
@@ -164,15 +176,25 @@ fn the_goal_that_is_most_likely_meant_comes_first() {
     let mut r = home("recovery_restart");
     assert_eq!(order(&mut r, "더 크게"), ["G3", "G5"]);
     assert_eq!(order(&mut r, "G5는 더 크게"), ["G5", "G3"]);
-    r.key('g');
-    while r.screen.open_goal() != Some("G5") {
-        r.settle();
-        r.press(KeyCode::Tab);
-    }
-    r.settle();
-    r.press(KeyCode::Esc);
-    r.settle();
+    view(&mut r, "G5");
     assert_eq!(order(&mut r, "더 크게"), ["G5", "G3"]);
+    // A line that was closed without an answer has not changed which one that is.
+    assert_eq!(order(&mut r, "더 크게"), ["G5", "G3"]);
+}
+
+#[test]
+fn a_second_remark_goes_to_the_goal_that_was_open_last_too() {
+    let mut r = home("recovery_restart");
+    view(&mut r, "G5");
+    for text in ["더 크게", "더 밝게"] {
+        say(&mut r, text);
+        r.settle();
+        r.enter();
+        r.idle();
+        r.settle();
+    }
+    let want = [feedback("G5", "더 크게"), feedback("G5", "더 밝게")];
+    assert_eq!(sent(&mut r), want);
 }
 
 /// §18.1: what may have been meant as an action says that it was not read as one.

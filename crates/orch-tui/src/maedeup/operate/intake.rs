@@ -140,7 +140,9 @@ impl Operate {
     }
 
     pub(super) fn close_compose(&mut self, now: Instant) {
-        self.compose = None;
+        if let Some(compose) = self.compose.take() {
+            self.goal = compose.open;
+        }
         self.started = None;
         self.draft.replace(None);
         self.fetch = None;
