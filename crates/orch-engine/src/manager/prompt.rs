@@ -360,7 +360,9 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
          blocked_reason missing_dependency and one missing_dependency object. ecosystem is one \
          of pypi, npm, crates, go and system, change is one of add, upgrade and remove, and \
          version_spec can be empty. Name a package of the public registry, not an address or a \
-         path. The next attempt goes on from your files with the package installed."
+         path. For system name the Homebrew formula or the apt package of this machine, without \
+         a version unless only that one works. The next attempt goes on from your files with the \
+         package installed."
             .into(),
         MISSING.into(),
     ]);

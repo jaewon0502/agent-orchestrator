@@ -49,6 +49,7 @@ const ACTED: &[&str] = &[
     "onboard_no_cli",
     "orch_route_skipped_login",
     "package_auto_logged",
+    "package_by_hand",
     "package_request_review",
     "promote_linux",
     "promote_macos",
@@ -2699,6 +2700,26 @@ mod m1_preview_feedback_packages {
         );
     }
 
+    /// A package of the machine asks for `y` or `n` alone, and the word for the yes says who runs
+    /// the command (§25.5 package step 4).
+    #[track_caller]
+    fn assert_yes_or_no(item: &TodoItem, yes: MessageKey) {
+        assert_eq!(
+            package_keys(item)[..2],
+            [
+                ("y", Some(ActionKind::PackageDecide), vec!["approve"]),
+                ("n", Some(ActionKind::PackageDecide), vec!["reject"]),
+            ]
+        );
+        assert_eq!(item.actions[0].params[0].choices[0].label.key, yes);
+        assert!(
+            item.actions
+                .iter()
+                .all(|a| !a.needs_confirm && !a.human_only && !a.destructive),
+            "one key, no modal"
+        );
+    }
+
     /// The title says the change in its key and the worker's requirement as worker text, so a
     /// removal never reads as an addition (§27.12).
     #[track_caller]
@@ -2884,7 +2905,8 @@ mod m1_preview_feedback_packages {
             UxEventBody::CardUpsert { card }
                 if card.card_id == p.card_id && card.state == CardState::WaitingEnv
         )));
-        // A system package is never automatic (§27.9): one-key approval even in Auto, no modal.
+        // A system package is never automatic (§27.9): y or n even in Auto, no modal, and the
+        // row shows the command.
         let ask = &st.todo.decide_now[0];
         let sys = ask.package.as_ref().unwrap();
         assert_eq!(
@@ -2892,9 +2914,23 @@ mod m1_preview_feedback_packages {
             (TodoKind::PackageRequest, Ecosystem::System, "pending")
         );
         assert_waits_for_its_request(&st, sys);
-        assert_one_key_package_decision(ask);
+        assert_yes_or_no(ask, MessageKey::ValuePackageInstall);
         assert_title_says_the_request(ask, sys);
+        let on = |item: &TodoItem| item.package.clone().unwrap().system.unwrap();
+        assert_eq!((on(ask).by_hand, on(ask).failed), (None, None));
+        // A yes that did not work is told, and asked again.
         let r = mock.act(&decide("a", &sys.request_id, "approve")).unwrap();
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let again = &mock.state().todo.decide_now[0];
+        assert_yes_or_no(again, MessageKey::ValuePackageInstall);
+        assert_waits_for_its_request(mock.state(), again.package.as_ref().unwrap());
+        assert_eq!(on(again).command, on(ask).command);
+        assert_eq!(
+            on(again).failed.unwrap().key,
+            MessageKey::PackageFailedError
+        );
+        assert_eq!(on(again).said.unwrap().origin, TextOrigin::Worker);
+        let r = mock.act(&decide("b", &sys.request_id, "approve")).unwrap();
         assert_eq!(r.status, ActionStatus::Accepted);
         assert_eq!(card_in(mock.state(), &sys.card_id).state, CardState::Ready);
         assert!(mock.state().todo.decide_now.is_empty());
@@ -2911,6 +2947,40 @@ mod m1_preview_feedback_packages {
             .unwrap();
         assert_eq!(r.status, ActionStatus::Done);
         assert!(mock.state().todo.fyi.is_empty());
+        all_used(&mock);
+    }
+
+    #[test]
+    fn package_by_hand_shows_the_command_and_a_yes_without_the_package_asks_again() {
+        let mut mock = MockEngine::load("package_by_hand").unwrap();
+        mock.play_to_end().unwrap();
+        let ask = mock.state().todo.decide_now[0].clone();
+        let sys = ask.package.as_ref().unwrap();
+        assert_waits_for_its_request(mock.state(), sys);
+        assert_yes_or_no(&ask, MessageKey::ValuePackageRan);
+        assert_title_says_the_request(&ask, sys);
+        let on = sys.system.as_ref().unwrap();
+        assert_eq!(
+            on.by_hand.as_ref().map(|m| m.key),
+            Some(MessageKey::PackageByHandNotRoot)
+        );
+        let copied = ask.actions[2].copy.as_ref().unwrap();
+        assert_eq!(on.command.as_ref(), Some(&copied.display));
+        assert_eq!(copied.argv.join(" "), copied.display);
+
+        let id = &sys.request_id;
+        assert_eq!(
+            mock.act(&decide("a", id, "approve")).unwrap().status,
+            ActionStatus::Accepted
+        );
+        let again = mock.state().todo.decide_now[0].package.clone().unwrap();
+        assert_eq!(
+            again.system.unwrap().failed.map(|m| m.key),
+            Some(MessageKey::PackageFailedNotFound)
+        );
+        mock.act(&decide("b", id, "approve")).unwrap();
+        assert_eq!(card_in(mock.state(), &sys.card_id).state, CardState::Ready);
+        assert!(mock.state().todo.decide_now.is_empty());
         all_used(&mock);
     }
 
@@ -3160,6 +3230,7 @@ mod m1_preview_feedback_packages {
             "feedback_archived",
             "package_request_review",
             "package_auto_logged",
+            "package_by_hand",
             "skills_confirm_batch",
         ] {
             for (i, st) in settled_states(name).iter().enumerate() {
@@ -9255,6 +9326,16 @@ mod message_refs {
             &["route_off", "reason"],
             "TodoItem.route_off",
             &["route.off.*", "route.skip.login_needed"],
+        ),
+        field(
+            &["system", "by_hand"],
+            "SystemPackage.by_hand",
+            &["package.by_hand.*"],
+        ),
+        field(
+            &["system", "failed"],
+            "SystemPackage.failed",
+            &["package.failed.*"],
         ),
         field(&["notes", "#"], "PlanCard.notes", &["plan.note.*"]),
         field(

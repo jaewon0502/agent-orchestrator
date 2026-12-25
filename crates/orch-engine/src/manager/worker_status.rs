@@ -156,7 +156,8 @@ fn valid_name(ecosystem: Ecosystem, name: &str) -> bool {
             name.split('/').all(|p| part(p, "-_.~"))
                 && name.split('/').next().is_some_and(|h| h.contains('.'))
         }
-        Ecosystem::System => part(name, "-_.+@"),
+        // apt reads `name-` as the removal of `name`.
+        Ecosystem::System => part(name, "-_.+@") && !name.ends_with('-'),
         _ => false,
     };
     known && name.len() <= 200
@@ -299,6 +300,8 @@ mod tests {
                 "golang.org/x/text@v0.20.0",
             ),
             ("system", "ffmpeg", "", "ffmpeg"),
+            ("system", "g++", "", "g++"),
+            ("system", "python@3.12", "", "python@3.12"),
         ] {
             assert_eq!(asked(ecosystem, name, spec).expect(name).spec(), shown);
         }
@@ -320,6 +323,13 @@ mod tests {
             ("crates", "a/b", "1"),
             ("go", "text", ""),
             ("go", "example.com/../a", ""),
+            ("system", "openssl-", ""),
+            ("system", "--cask", ""),
+            ("system", "user/tap/a", ""),
+            ("system", "./a.rb", ""),
+            ("system", "https://example.com/a.rb", ""),
+            ("system", "a b", ""),
+            ("system", "a;b", ""),
             ("conda", "a", ""),
         ] {
             assert_eq!(asked(ecosystem, name, spec), None, "{name} {spec}");

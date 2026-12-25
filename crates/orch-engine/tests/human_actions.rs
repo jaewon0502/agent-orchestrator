@@ -1186,6 +1186,37 @@ fn a_package_request_is_a_row_with_two_keys_that_counts_once() {
     assert!(db.snapshot().todo.decide_now.is_empty());
 }
 
+/// What the yes does depends on this machine, but not that it is asked with `y` and `n`.
+#[test]
+fn a_package_of_the_machine_asks_y_or_n() {
+    let mut db = Db::new("running");
+    package_request(&mut db, "D1", "C00001", "pending", None);
+    db.conn
+        .execute(
+            "UPDATE package_requests SET ecosystem = 'system', name = 'ffmpeg', \
+             version_spec = NULL",
+            [],
+        )
+        .unwrap();
+    let row = db.snapshot().todo.decide_now.remove(0);
+    let system = row.package.unwrap().system.expect("what a yes does");
+    let keys: Vec<_> = row.actions.iter().map(|a| a.key.as_str()).collect();
+    assert_eq!(keys[..2], ["y", "n"]);
+    let yes = &row.actions[0].params[0].choices[0];
+    assert_eq!(yes.value, "approve");
+    match system.by_hand {
+        None => assert_eq!(yes.label.key, MessageKey::ValuePackageInstall),
+        Some(_) => {
+            assert_eq!(yes.label.key, MessageKey::ValuePackageRan);
+            let copied = row.actions.get(2).and_then(|a| a.copy.as_ref());
+            assert_eq!(copied.map(|c| &c.display), system.command.as_ref());
+        }
+    }
+    let taken = db.act("r-1", decide("D1", "approve"), None);
+    assert_eq!(taken.status, ActionStatus::Accepted);
+    assert!(db.snapshot().todo.decide_now.is_empty());
+}
+
 #[test]
 fn a_package_the_rule_of_auto_took_is_news_once_the_project_has_it() {
     let mut db = Db::new("running");
