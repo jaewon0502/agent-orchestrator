@@ -107,6 +107,12 @@ impl Rig {
 
     fn settle(&mut self) {
         self.draw(200);
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.screen.connected() && self.screen.looking() {
+            assert!(Instant::now() < end, "no lookup");
+            thread::sleep(Duration::from_millis(2));
+            self.draw(200);
+        }
         self.now += Duration::from_secs(1);
         self.draw(200);
     }
@@ -611,6 +617,12 @@ fn a_hold_for_a_skipped_card_is_still_a_decision_with_the_same_answers() {
         assert!(rig.mock.lock().unwrap().requests().is_empty());
         let page = rig.draw(200);
         rig.press(KeyCode::Char('3'));
+        let end = Instant::now() + Duration::from_secs(20);
+        while rig.screen.busy() {
+            assert!(Instant::now() < end, "no answer");
+            rig.draw(200);
+            thread::sleep(Duration::from_millis(2));
+        }
         rig.settle();
         let sent = rig.mock.lock().unwrap().requests().to_vec();
         assert_eq!(sent.len(), 1);

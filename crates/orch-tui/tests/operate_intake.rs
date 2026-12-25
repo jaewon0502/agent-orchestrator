@@ -10,7 +10,7 @@ use orch_contract::{
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering::SeqCst;
+use std::{sync::atomic::Ordering::SeqCst, time::Duration};
 
 /// The home of a folder without goals.
 fn empty_home(kind: &str) -> Rig {
@@ -359,7 +359,7 @@ fn a_lost_start_is_unknown_and_the_goal_is_not_started_twice() {
     write(&mut r, "once");
     r.wire.lose_answer.store(true, SeqCst);
     r.enter();
-    r.until("loss", |r| !r.screen.connected());
+    r.until_still("loss", |r| !r.screen.connected());
     assert_eq!(r.screen.notice(), Some(T::Unknown));
     r.enter();
     r.wire.down.store(false, SeqCst);
@@ -368,6 +368,34 @@ fn a_lost_start_is_unknown_and_the_goal_is_not_started_twice() {
     assert_eq!(started(&r).len(), 1);
     // The sentence stays, next to the notice that the first try may have worked.
     assert!(r.draw().contains("once") && r.draw().contains(ko(T::NewState)));
+}
+
+/// Enter runs into the lost connection, and its refusal goes with that. The warning stays.
+#[test]
+fn an_enter_while_away_does_not_hide_that_the_start_may_have_worked() {
+    // The engine took the first try, or never got it.
+    for (took, says) in [(true, T::NewState), (false, T::Unknown)] {
+        let mut r = empty_home("git");
+        write(&mut r, "once");
+        if took {
+            r.wire.lose_answer.store(true, SeqCst);
+        } else {
+            r.wire.down.store(true, SeqCst);
+        }
+        r.enter();
+        r.until("loss", |r| !r.screen.connected());
+        assert_eq!(r.screen.notice(), Some(T::Unknown));
+        r.now += Duration::from_secs(2);
+        r.draw();
+        r.enter();
+        assert_eq!(r.screen.notice(), Some(T::Offline));
+        r.wire.down.store(false, SeqCst);
+        r.until("reconnection", |r| r.screen.connected());
+        r.settle();
+        assert_eq!(r.screen.notice(), Some(says), "{}", r.draw());
+        assert!(r.draw().contains("once"));
+        assert_eq!(started(&r).len(), usize::from(took));
+    }
 }
 
 #[test]

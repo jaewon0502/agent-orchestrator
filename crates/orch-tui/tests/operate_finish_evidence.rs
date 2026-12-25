@@ -118,6 +118,12 @@ impl Rig {
 
     fn settle(&mut self) {
         self.draw();
+        let end = Instant::now() + LIMIT;
+        while self.screen.connected() && self.screen.looking() {
+            assert!(Instant::now() < end, "no lookup");
+            thread::sleep(Duration::from_millis(2));
+            self.draw();
+        }
         self.now += Duration::from_secs(1);
         self.draw();
     }

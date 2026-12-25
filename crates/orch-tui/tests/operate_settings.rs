@@ -154,7 +154,9 @@ fn the_save_order_and_a_pin_are_sent_as_the_engine_takes_them() {
         P::SettingsSetList { key: K::QuotaSaveOrder, values } if values == &["google", "anthropic"]
     ));
     r.idle();
+    r.until_shown(ko(T::KeysDialog));
     r.press(KeyCode::Esc);
+    r.question_gone();
     r.settle();
     r.press(KeyCode::Esc);
     r.settle();

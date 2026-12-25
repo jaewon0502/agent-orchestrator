@@ -233,7 +233,8 @@ fn a_new_goal_typed_while_an_answer_is_out_runs_no_key_of_the_home() {
     assert_eq!(r.screen.notice(), Some(T::LineWaits));
     assert!(r.draw().contains(ko(T::LineWaits)));
     r.wire.hold_answer.store(false, SeqCst);
-    r.until("the answer", |r| !r.screen.busy());
+    // The person types on without a pause.
+    r.until_still("the answer", |r| !r.screen.busy());
     type_text(&mut r, "add x to it");
     r.enter();
     r.idle();
