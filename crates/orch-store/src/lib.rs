@@ -11,6 +11,7 @@ pub mod db;
 pub mod error;
 pub mod notices;
 pub mod policy;
+pub mod quota;
 pub mod read;
 pub mod routes;
 pub mod slop;

@@ -707,6 +707,7 @@ fn orchestration(facts: &EngineFacts) -> OrchestrationView {
             target: facts.verify_share_target,
             actual: None,
         },
+        effective_width: None,
     }
 }
 

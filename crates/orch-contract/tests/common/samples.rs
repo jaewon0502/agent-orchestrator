@@ -290,6 +290,7 @@ pub fn orchestration_view() -> OrchestrationView {
         roles: vec![role_route_view()],
         workers_by_model: vec![model_count()],
         verify_share: verify_share(),
+        effective_width: Some(1.5),
     }
 }
 
@@ -2449,6 +2450,11 @@ pub fn check_every_number_field() {
         v.free_disk_gib = Some(f64::INFINITY);
         v
     });
+    super::checks::refuses_to_encode("OrchestrationView.effective_width", &{
+        let mut v = orchestration_view();
+        v.effective_width = Some(f64::INFINITY);
+        v
+    });
     super::checks::refuses_to_encode("CommanderView.context_pct", &{
         let mut v = commander_view();
         v.context_pct = Some(f64::INFINITY);
@@ -2712,7 +2718,7 @@ pub fn check_every_type() {
     super::checks::check_struct::<CommanderView>(&commander_view(), &[]);
     super::checks::check_struct::<ModelCount>(&model_count(), &[]);
     super::checks::check_struct::<VerifyShare>(&verify_share(), &[]);
-    super::checks::check_struct::<OrchestrationView>(&orchestration_view(), &[]);
+    super::checks::check_struct::<OrchestrationView>(&orchestration_view(), &["effective_width"]);
     super::checks::check_struct::<RecoveryBanner>(&recovery_banner(), &[]);
     super::checks::check_struct::<Banner>(&banner(), &[]);
     super::checks::check_struct::<Snapshot>(&snapshot(), &[]);

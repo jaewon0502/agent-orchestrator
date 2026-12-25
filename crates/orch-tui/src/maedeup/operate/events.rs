@@ -88,6 +88,7 @@ fn name(kind: &str) -> Option<T> {
         "offering_exhausted" => T::EventRouteSpent,
         "admission_blocked" => T::EventNoRoom,
         "shed" => T::EventShed,
+        "card_cost" => T::EventCardCost,
         "policy_applied" => T::EventPolicy,
         "manager_started" => T::EventManager,
         _ => return None,

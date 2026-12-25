@@ -839,6 +839,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - 시간당 지출이 최근 6시간 평균의 3배를 넘음, 또는 사용자가 정한 금액에 닿음(§4.5)
 - 고비용 원격 작업 제출
 - 폭주 정지
+- 카드 하나의 비용이 같은 size 카드의 중앙값의 10배를 넘음(§12)
 - 인프라 차단기 작동
 - 판정 다양성이 떨어진 병합
 - 자동 revert
@@ -861,7 +862,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
   - OpenCode: `export`
   - Gemini CLI(API 키 경로, 선택): stats
   - API 경로: 게이트웨이 로그를 정본으로 삼고, 비용 집계 시 message id로 중복을 제거한다(ECC 주석에 따르면 빼면 2.5~3배 과다 집계).
-  - 구독: 달러가 아니라 토큰과 %로 기록한다.
+  - 구독: 달러가 아니라 토큰과 %로 기록한다. (코드로 강제, 2026-12-26) %는 그 호출이 한도 창마다 몇 퍼센트포인트 움직였는지다(`ledger.quota_pct`). 턴이 끝날 때 사용률을 알리는 Codex 작업자만 적는다. 앞 호출이 끝나며 알린 값(이 호출 전 30분 안)과 이 호출이 끝나며 알린 값의 차이이고, 다음 인계의 `spent.quota_pct`에도 싣는다. 앞뒤 가운데 하나라도 없거나, 그사이 창이 리셋됐거나, 같은 계정의 다른 호출이 겹치거나 끼어 있으면 비워 둔다. 그사이 관리 프로그램이 다시 시작됐어도 비워 둔다. 그때 끊긴 호출이 쓴 양은 원장에 남지 않기 때문이다. Claude는 첫 응답 뒤에 한 번, agy는 턴을 시작하기 전에만 알려서 호출이 끝났을 때의 값을 알 수 없으므로 비어 있다. CLI가 알리는 것은 계정 전체의 사용률이라, 같은 때 사람이 쓴 몫은 가려내지 못한다.
 - **주요 지표:** 병합된(되돌려지지 않은) 작업당 비용. 판정 PASS 기준이 아니라서 관대한 판정자가 유리해지지 않는다.
 - **비용 절감:**
   - 싼 것부터 쓰고(§4.3 4번), 검증 비용은 size에 비례시킨다(§8.3).
@@ -884,9 +885,11 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - **병합 대기열 압력 (v2):**
   - 병합은 하나씩 하므로, 시간당 병합 수는 1/병합 시간을 넘지 못한다.
   - 병합 대기 수 × 병합 시간이 1시간을 넘으면 새 build 시도를 잠시 받지 않는다. 작업자 수 설정(§7.4)과 별개로, 버려질 일을 줄이는 신호이고, 설정 한 줄로 끈다.
-  - `orch top`에 '유효 폭'(병합 속도 × 시도 시간)을 띄운다.
+  - `orch top`에 '유효 폭'(병합 속도 × 시도 시간)을 띄운다. (코드로 강제, 2026-12-26) 병합 속도는 최근 병합 10건이 차례가 온 뒤 걸린 시간의 중앙값으로, 시도 시간은 그 카드들에서 작업자가 성공한 시도의 시간 중앙값으로 잰다(사람이 직접 고친 시도는 뺀다). 곧 병합이 따라갈 수 있는 작업자 수다. 어느 쪽이든 3건이 안 되면 보이지 않는다. 화면은 `w` 실행 구성이다(§26.12).
 - **원격 장소 비용 (v2):** 클라우드 VM처럼 시간당 비용이 있는 장소는 그 비용도 원장에 넣어 병합당 비용에 포함한다.
 - **폭주 감지 (상한이 아니라 버그 감지):** 시간 제한, 정체·결과 없는 도구 호출·같은 호출 반복(§7.3), 같은 오류 반복이면 해당 작업만 멈추고 다음 단계로 재시도한다(§5 task_fail). 이력이 쌓이면(같은 size 작업 30건 이상) 비용이 중앙값의 10배를 넘을 때 알림을 보낸다.
+  - (코드로 강제, 2026-12-26) 여기서 비용은 토큰이다. 구독은 낸 돈이 없고 카드 하나가 구독과 유료 경로를 섞어 쓸 수도 있어서, 돈을 냈든 안 냈든 카드의 작업자와 판정자 호출이 쓴 입력·출력·캐시 쓰기 토큰을 더한다(캐시 읽기는 뺀다). 돈이 갑자기 느는 것은 시간당 지출 알림(§11.3)이 따로 본다.
+  - 견주는 것은 계획 때 정한 size가 같은, 끝난(병합했거나 고정한) 카드다. 토큰을 재지 못한 카드는 30건에 넣지 않는다. 호출이 끝날 때마다 보고, 넘으면 `card_cost` 이벤트를 카드마다 한 번만 남긴다. 알림을 켜 두었으면 그 이벤트로 한 번 알린다.
 
 ## 13. ECC에서 가져오는 것
 
@@ -3103,6 +3106,7 @@ ML 목표의 구동 증거 블록 예:
 │ 플레이북        G3 프로토타입(자동 · 입력에 '해커톤'·'데모') · G4 버그 고치기(자동 · 스택 트레이스) │
 │ 새 모델 확인    agy 목록 12:00 읽음(바뀜 없음) · Claude 구독은 실행 중 서빙 모델 관측       │
 │ 검증 몫         목표 70% · 지금 64% (도는 목표 합계 · 목표값이지 상한 아님)                │
+│ 작업자 수       지금 3명 · 6명까지는 병합이 따라감 · 더 늘리면 빨라질 수 있음             │
 │ 역할      태그     순서(실행 경로)              지금 고름      모델(신뢰)                         도는 수 │
 │ 작업 계획 plan     claude-plan → agy-plan       claude-plan    Claude Opus(최신) · 요청               0 │
 │ 작업      build    claude-build → agy-build     claude-build   Claude Sonnet(최신) · 확인 ✓           2 │
@@ -3119,6 +3123,7 @@ ML 목표의 구동 증거 블록 예:
   - 화면은 엔진이 계산한 `VerifyShare{target, actual}`(§27.3)만 그린다: `검증 몫 목표 70% · 지금 64%`, 기록이 없으면 `지금 -`. 목표값이지 상한이 아니라 색을 바꾸거나 작업을 막지 않는다(결정 4, §12 "검증 비용은 size에 비례"). 카드별 판정 등급(v4 §8.3)은 그대로이고 남는 몫은 마일스톤 증거, M3 회귀 스윕, 2안 비교, 전제 재점검에 먼저 쓴다.
   - 약 70%는 발표자 본인의 수치가 아니라 이 설계의 목표값이다(출처는 §30 X32). 설정은 `[quality] verify_share_target`(기본 0.7, §32.2).
 - **검증 역할은 회사마다 가장 강한 모델 먼저(`U56`, §23.1):** 판정·breaker 반례·교차 반박(원전 명령 `/interrogate`처럼 실제로 돌려 재현된 지적만 남김, v4 §8.3)에 쓰고, 다른 회사 판정 순서(§8.4)와 trivial 카드의 가장 싼 판정 경로(§8.3)는 그대로다. 한도 소진이거나 사용률을 아는(정확·하한) 상태에서 본인 몫 예약에 닿으면 한 단계 낮추고 `↓ 한도 때문에 한 단계 아래`를 붙인다(사용률 모름은 이유가 아님). "가장 강한"은 등급 별칭(`aliases.toml`)과 공식 무료 목록으로 엔진이 정한 등급이고(모델 id 표 없음) 화면에는 `가장 강함`으로만 적는다.
+- **작업자 수(유효 폭, §12):** 지금 도는 카드 수(`Counters.running`)와 병합이 따라갈 수 있는 작업자 수(`OrchestrationView.effective_width`, 소수점 아래는 버리고 적어도 1)를 나란히 적는다. 앞이 작으면 더 늘리면 빨라질 수 있다고, 아니면 더 늘려도 빨라지지 않는다고 적는다. 기록이 모자라 값이 없으면 줄을 두지 않는다.
 - **지휘관:** P1b 전에는 "P1b부터", 뒤에는 상태(꺼짐, 켜는 중, 돎, 교체 중, 쓸 수 없음), 세대, 실행 경로, 모델, 문맥 %, 마지막 턴, 대기 중 조치 수(§16.7).
 - **건너뛴 경로와 이유**를 엔진 문구 키로 보인다: 한도 소진, 본인 몫 예약에 닿음(한도 지식이 정확·하한일 때만), 사람이 끔, 로그인 필요, 선택 어댑터 꺼짐(Codex). 사용률 모름은 건너뛸 이유가 아니고 동시 작업 수만 줄인다(§26.1, `U44`).
 - 이 화면은 보여 주기만 한다. 실행 경로 켜기·끄기는 설정 `[o]` 1번이고, 역할별 순서 바꾸기는 제어 파일 변경이라 사람 전용 확인을 거친다(0-B 이후 설정 화면에 넣을지는 다음 검토에서 정함).
@@ -3396,6 +3401,7 @@ class OrchestrationView:
     roles: tuple[RoleRouteView, ...]
     workers_by_model: tuple[ModelCount, ...]
     verify_share: VerifyShare          # 열린 목표 전체 합산. "실행 구성" 줄과 `w` 화면(§26.12)
+    effective_width: float | None = None   # 병합이 따라갈 수 있는 작업자 수(§12). None이면 기록이 모자람. 판 고정 뒤
 
 class RecoveryBanner: goal_ids: tuple[str, ...]; cards_left: int; cause: str   # "restart" | "lease_lost"
 class Banner: banner_id: str; kind: str; message: MessageRef; expires_at: float | None   # 영수증, 자리 비움 요약 등. expires_at이 지나면 스냅숏에서 빠진다(§27.6)
@@ -4478,7 +4484,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 패키지 요청 | `TodoItem(package_request)`, `PackageRequest`(`change` 포함), `package_decide` | `package_request_review`(추가와 올림. 올림 제목은 `todo.package_request.upgrade.title`), `package_auto_logged` |
 | 개인 스킬 확인·자동 매칭(`U35`, `U42`) | `PersonalSkill`(`host_only_hint`), `SkillState`, `skills_confirm`, `Blueprint.applied_skills` | `skills_confirm_batch`, `skills_auto_matched`(지금 내용을 확인한 스킬만 자동 적용), `skills_host_only`(호스트 도구가 필요한 스킬은 확인했어도 "이 환경에서 못 씀"으로 자동 매칭에서 빠짐) |
 | Live Peek | `PeekView`, `RawLogPage` | `peek_testing` |
-| 실행 구성 줄, `w` 화면 | `OrchestrationView`(`verify_share` 포함), `ModelInfo`, `orchestration` 이벤트 | `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet` |
+| 실행 구성 줄, `w` 화면 | `OrchestrationView`(`verify_share` 포함, `effective_width`는 `home_notices`), `ModelInfo`, `orchestration` 이벤트 | `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet` |
 | 3탭 진단 | `FailureDiagnosis`(`recommended_route`·`recommended_reason`), `hold_*`, `WorkspacePath`, `CauseExplain` | `hold_three_strikes`, `hold_blocked`, `s4_ask_ai_explain`(`5`를 누를 때만 묻고 답은 보기 전용, 사람이 고친 힌트도 사람 전용 확인), `s4_recommend_unseen_vendor`(카드 작업자가 아직 안 써 본 회사를 추천), `hold_same_cause`(같은 이유로 보류된 카드 셋을 한 행의 `covers`로 묶어 `hold_retry_group` 한 번으로 다시 시도, 카드마다 `cause_ask`. 직접 고치는 폴더의 `put_back`·`moved_to`, 메모를 붙인 반납, 고친 것이 없을 때의 `hold.workspace.no_changes`, 카드 밖의 파일을 고쳤을 때의 `hold.workspace.broken_rule`) |
 | 게이트 약화 감지(3탭 진단, `U55`) | `FailureDiagnosis`, `AttemptBrief.check_stage`(검사 코드 `gate_weakening`·`ratchet_regressed`, 파일·줄 사실) | `s4_gate_weakening` |
 | 전제 재점검(홈, 3탭 진단, `U54`) | `AttemptMode.PREMISE_REVIEW`, `CardRow.attempt_mode`, `premise_review_started`, `PremiseReport`, `PremiseBroken`(`Counterexample`·`weakens_acceptance`), `SpecAmendment`, `FailureDiagnosis.premise_report`, `hold_accept_replan` | `s4_premise_review`, `s4_premise_amendment_weaken`(기준 약화 재계획안이 Auto에서도 자동 적용되지 않고 사람 전용 확인을 기다림) |

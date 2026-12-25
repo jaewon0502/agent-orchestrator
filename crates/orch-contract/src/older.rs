@@ -29,6 +29,7 @@ const CARD: Later = later(&[
     "cause_ask",
 ]);
 const PLACE: Later = later(&["free_disk_gib"]);
+const ORCHESTRATION: Later = later(&["effective_width"]);
 const ONE_WAY: Later = later(&["approval", "paths_left_out"]);
 const VIOLATION: Later = later(&["reason"]);
 const LANDING: Later = later(&["remote_public"]);
@@ -102,10 +103,14 @@ const LATER_FIELDS: &[(&str, &str, &Later)] = &[
     ("snapshot", "todo/fyi/*", &TODO),
     ("snapshot", "phase0/*", &SESSION),
     ("snapshot", "places/*", &PLACE),
+    ("snapshot", "orchestration", &ORCHESTRATION),
     ("goal_upsert", "goal", &GOAL),
     ("card_upsert", "card", &CARD),
     ("todo_upsert", "item", &TODO),
     ("phase0_update", "session", &SESSION),
+    // The event and the query have one name: its body and its answer.
+    ("orchestration", "orchestration", &ORCHESTRATION),
+    ("orchestration", "", &ORCHESTRATION),
     ("blueprint", "", &BLUEPRINT),
     ("plan", "", &PLAN),
     ("briefing", "", &BRIEFING),

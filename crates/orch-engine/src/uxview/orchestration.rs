@@ -17,8 +17,8 @@ use super::diagnosis::{OfferingMeta, load_offerings_map, model_info_for_attempt}
 use super::settings::message;
 use super::snapshot::SnapshotError;
 use super::{DEFAULT_VERIFY_SHARE_TARGET, EngineFacts, verify_share_actual};
-use crate::manager::applied;
 use crate::manager::logins::waits_for_login;
+use crate::manager::{applied, backpressure};
 
 /// The routes the store knows and the attempts that run on them, read once for the card rows
 /// and the orchestration view of one snapshot.
@@ -200,6 +200,10 @@ pub(super) fn build_orchestration_view(
         DEFAULT_VERIFY_SHARE_TARGET
     };
     let actual = compute_verify_share_actual(conn)?;
+    let effective_width = match &facts.repo {
+        Some(repo) => backpressure::effective_width(conn, repo)?,
+        None => None,
+    };
 
     Ok(OrchestrationView {
         engine_version: facts.engine_version.clone(),
@@ -216,6 +220,7 @@ pub(super) fn build_orchestration_view(
         roles,
         workers_by_model,
         verify_share: VerifyShare { target, actual },
+        effective_width,
     })
 }
 

@@ -162,7 +162,7 @@ fn contract_sources() -> Vec<(String, String)> {
 
 /// The fields added after the contract was fixed (§27.1), by source file and line: two of one
 /// name in one file are two entries.
-const ADDED_LATER: [(&str, &str); 55] = [
+const ADDED_LATER: [(&str, &str); 56] = [
     ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
     ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
     ("src/todo.rs", "pub covers: Option<Vec<String>>,"),
@@ -210,6 +210,7 @@ const ADDED_LATER: [(&str, &str); 55] = [
     ("src/views.rs", "pub one_way_left_out: Option<i64>,"),
     ("src/snapshot.rs", "pub origin: Option<GoalOrigin>,"),
     ("src/snapshot.rs", "pub free_disk_gib: Option<f64>,"),
+    ("src/snapshot.rs", "pub effective_width: Option<f64>,"),
     ("src/todo.rs", "pub route_off: Option<RouteSkip>,"),
     ("src/todo.rs", "pub violations: Option<Vec<Violation>>,"),
     ("src/phase0.rs", "pub remote_public: Option<bool>,"),
@@ -288,7 +289,7 @@ fn an_older_peer_gets_everything_but_the_fields_added_later() {
             workspace_path.as_object_mut().unwrap().extend(m);
         }
     }
-    let types: [(&str, Value, Sent); 19] = [
+    let types: [(&str, Value, Sent); 20] = [
         (
             "GoalRow",
             json(serde_json::to_value(samples::goal_row())),
@@ -405,6 +406,14 @@ fn an_older_peer_gets_everything_but_the_fields_added_later() {
             &[("snapshot", "/places/*")],
         ),
         (
+            "OrchestrationView",
+            json(serde_json::to_value(samples::orchestration_view())),
+            &[
+                ("snapshot", "/orchestration"),
+                ("orchestration", "/orchestration"),
+            ],
+        ),
+        (
             "TrustedBase",
             json(serde_json::to_value(samples::trusted_base())),
             &[
@@ -502,6 +511,10 @@ fn an_older_peer_gets_everything_but_the_fields_added_later() {
             .collect();
         assert_eq!(gone, want, "{name}");
     }
+    // The query of the event's name answers with the view alone.
+    let view = json(serde_json::to_value(samples::orchestration_view()));
+    let (_, gone) = trimmed("orchestration", &view);
+    assert_eq!(gone, BTreeSet::from(["/effective_width".to_owned()]));
 }
 
 #[test]
