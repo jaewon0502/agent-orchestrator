@@ -1503,6 +1503,25 @@ fn two_unreadable_lists_of_questions_are_told_to_the_person_until_the_goal_runs(
     room.db.execute("UPDATE goals SET phase = 'running'", [])?;
     assert!(room.seen().banners.is_empty());
 
+    // A manager that ended before the goal went on asks again, and this time gets some.
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    room.db.execute_batch(
+        "CREATE TRIGGER ends BEFORE UPDATE OF phase ON goals
+         BEGIN SELECT RAISE(ABORT, 'the manager ended'); END;",
+    )?;
+    let mut measure = || None;
+    let script = Script::new(&["nonsense", "{}"]);
+    let mut resident = open(&room, &mut measure, &script);
+    let end = Instant::now() + Duration::from_secs(60);
+    while resident.step(&mut Nothing::default()).is_ok() {
+        assert!(Instant::now() < end, "it never ended");
+    }
+    drop(resident);
+    room.db.execute_batch("DROP TRIGGER ends")?;
+    run_until_settled(&room, &Script::new(&[QUESTIONS]));
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    assert!(room.seen().banners.is_empty());
+
     // A model that has nothing to ask is no news.
     let room = Room::new(ApprovalMode::ReviewImportant)?;
     run_until_settled(&room, &Script::new(&[NO_QUESTIONS, &design("Notes")]));
