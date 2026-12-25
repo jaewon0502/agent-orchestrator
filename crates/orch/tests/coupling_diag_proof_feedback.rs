@@ -3,6 +3,7 @@
 //! (`HumanServer` + `EngineHandler` + `Board`) over a Unix domain socket for:
 //! - `ux_query("diagnosis", {card_id})` on a held card surfaced via `TodoKind::Unhold`,
 //! - `ux_query("proof", ...)` and redacted `ux_query("proof_text", {artifact_id})`,
+//! - `ux_query("autocomplete", {prefix})`, whose sentences the input line reads as they are,
 //! - `ActionParams::FeedbackSubmit` returning a `Receipt` and emitting live `Receipt` +
 //!   `Banner` events over `ux_subscribe`, followed by live `applied` receipt updates.
 #![cfg(unix)]
@@ -18,10 +19,11 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use orch_client::intent::{Intent, read};
 use orch_client::{SocketAccess, SocketClient};
 use orch_contract::{
-    ActionStatus, DisplayText, MessageKey, MessageRef, Milestone, PlaybookKind, ProofArtifact,
-    ProofBundle, ProofKind, ProofPath, TextOrigin, TodoKind,
+    ActionParams, ActionStatus, DisplayText, MessageKey, MessageRef, Milestone, PlaybookKind,
+    ProofArtifact, ProofBundle, ProofKind, ProofPath, TextOrigin, TodoKind,
 };
 use orch_engine::feedback::{TransitionOutcome, apply_feedback};
 use orch_engine::human::handler::{Board, Desk};
@@ -482,4 +484,39 @@ fn real_socket_diagnosis_proof_and_feedback_end_to_end() {
         thread::sleep(Duration::from_millis(15));
     }
     assert_eq!(screen.feedback()[0].affected_cards, vec!["C00001"]);
+}
+
+/// What the engine offers passes the link, and `intent` reads it as the action it stands for
+/// (DESIGN.md §18.1, §26.8). A goal alone is no action: the person goes on writing.
+#[test]
+fn the_sentences_that_the_engine_offers_are_the_ones_the_line_reads() {
+    let engine = LiveEngine::start();
+    let mut screen = engine.connect();
+    let mut offered = |prefix: &str| -> Vec<(String, String)> {
+        let list = screen.autocomplete(prefix).unwrap();
+        let found = screen.candidates(&list, prefix).iter();
+        found.map(|c| (c.source.clone(), c.text.clone())).collect()
+    };
+    let held = offered("C");
+    assert_eq!(held, [("hold".into(), "C00001 보류 해제".into())]);
+    assert_eq!(read(&held[0].1), Some(Intent::Release("C00001".into())));
+    assert_eq!(offered("G"), [("goal".into(), "G1".into())]);
+    let mut seen = 0;
+    for prefix in ["멈", "전", "모두", "일"] {
+        for (source, text) in offered(prefix) {
+            assert_eq!(source, "wordtable");
+            let all = |scope: &str, target: &Option<_>| scope == "all" && target.is_none();
+            assert!(
+                matches!(
+                    read(&text),
+                    Some(Intent::Act(
+                        ActionParams::Stop { scope, target } | ActionParams::Pause { scope, target }
+                    )) if all(&scope, &target)
+                ),
+                "{text}"
+            );
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 4);
 }
