@@ -420,6 +420,7 @@ screen_text! {
     DraftNoAccess = "finish.draft_pr.no_access",
     DraftNoPush = "finish.draft_pr.no_push",
     DraftOneJudge = "finish.draft_pr.one_judge",
+    DraftNotReady = "finish.draft_pr.not_ready",
     DraftChanged = "finish.draft_pr.changed",
     DraftNoBase = "finish.draft_pr.no_base",
     DraftBranchTaken = "finish.draft_pr.branch_taken",
