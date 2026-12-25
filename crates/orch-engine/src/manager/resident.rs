@@ -29,7 +29,7 @@ use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure, aside};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::{backpressure, clis, holds, integrity, kept, peaks, rules, stall};
+use super::{backpressure, clis, holds, integrity, kept, oneway, peaks, rules, stall};
 use crate::admission::{
     Mode, PRIOR_TEST_EXTRA, Point, Reservation, ShedCandidate, ShedState, pick_victim, prior_peak,
 };
@@ -2565,8 +2565,8 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     /// The turn [`Self::resume`] gives this card now. None for a card that is not in review,
-    /// waits out a delay, a backoff, the check of its merge queue or those of an undo before
-    /// its merge, is stopped, or is paused before its judge or merge.
+    /// waits out a delay, a backoff, the check of its merge queue, those of an undo or a
+    /// person's word before its merge, is stopped, or is paused before its judge or merge.
     fn due(&self, card: &Card, paused: bool) -> Result<Option<Turn>> {
         let turn = match card.state {
             CardState::Checking | CardState::RedCheck => Turn::Checking,
@@ -2581,7 +2581,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                         .delays
                         .probe_after
                         .is_some_and(|at| self.clock.now() < at)));
-        Ok((!waits && self.eligible(card)?).then_some(turn))
+        let asked =
+            turn == Turn::Queued && oneway::asks(&self.conn, &card.goal_id, &card.id)?.is_some();
+        Ok((!waits && !asked && self.eligible(card)?).then_some(turn))
     }
 
     fn eligible(&self, c: &Card) -> Result<bool> {
@@ -2799,6 +2801,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 continue;
             }
             let mut config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            super::premise::add_reviewers(&self.conn, card, &mut config)?;
             // The policy's memory mode and number of workers reach the shed controller even
             // while this card waits: the next step's measurement uses them.
             self.places.follow(&config);
@@ -3034,7 +3037,8 @@ impl<'a, P: Pool> Resident<'a, P> {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .start_attempt(&id, &card.id, None);
-                        self.live.start(&card.id, &id, self.clock.now());
+                        let stage = crate::uxview::reviewing(&self.conn, &id)?;
+                        self.live.start(&card.id, &id, stage, self.clock.now());
                     }
                     self.running.insert(id, running);
                 }

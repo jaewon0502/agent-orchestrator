@@ -137,9 +137,9 @@ fn an_unknown_reason_is_told_by_its_class_and_an_unknown_class_not_at_all() {
         ("order", T::StallOrder),
         ("person", T::StallPerson),
     ] {
-        let said = said(&with("ready", stall(class, "undo_checks", None)), CARD, 100);
+        let said = said(&with("ready", stall(class, "low_tide", None)), CARD, 100);
         assert!(said.contains(&because(ko(text))), "{class}: {said}");
-        assert!(!said.contains("undo_checks"), "{said}");
+        assert!(!said.contains("low_tide"), "{said}");
     }
     let mut data = with("ready", stall("weather", "rain", None));
     for card in data["snapshot"]["cards"].as_array_mut().unwrap() {

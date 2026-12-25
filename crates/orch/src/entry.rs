@@ -143,16 +143,19 @@ fn cancelled() -> Reply {
 /// person leaves agy.
 fn at_the_keyboard(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
     extern "C" fn nothing(_: libc::c_int) {}
+    // `signal` would put a handler back without its flags, and the screen's needs `SA_SIGINFO`.
+    // SAFETY: zeros are a valid `sigaction`: no flag, no blocked signal, the default handler.
+    let (mut quiet, mut before): (libc::sigaction, libc::sigaction) =
+        unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    quiet.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    quiet.sa_flags = libc::SA_RESTART;
     // SAFETY: the handler does nothing, and a program started meanwhile gets the default back.
-    let before = unsafe {
-        libc::signal(
-            libc::SIGINT,
-            nothing as extern "C" fn(libc::c_int) as libc::sighandler_t,
-        )
-    };
+    let set = unsafe { libc::sigaction(libc::SIGINT, &raw const quiet, &raw mut before) } == 0;
     let status = command.status();
-    // SAFETY: `before` is what was there.
-    unsafe { libc::signal(libc::SIGINT, before) };
+    if set {
+        // SAFETY: `before` is what was there.
+        unsafe { libc::sigaction(libc::SIGINT, &raw const before, std::ptr::null_mut()) };
+    }
     status
 }
 

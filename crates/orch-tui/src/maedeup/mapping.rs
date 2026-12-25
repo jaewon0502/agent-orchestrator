@@ -193,6 +193,12 @@ pub(super) fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
     }
 }
 
+/// The engine names only the first files of a change, which would look like all of them.
+pub(super) fn files_left_out(flag: &orch_contract::OneWayFlag) -> String {
+    let more = flag.paths_left_out.filter(|n| *n > 0);
+    more.map_or_else(String::new, |n| format!(" · … +{n}"))
+}
+
 fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     use TodoKind::*;
     let l = snapshot.modes.locale;
@@ -283,7 +289,8 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
                 .iter()
                 .map(|v| plain(v))
                 .collect::<Vec<_>>()
-                .join(" · "),
+                .join(" · ")
+                + &files_left_out(flag),
         ));
         fields.push((T::FieldRisk.text(l), notice(l, &flag.why)));
         fields.push((T::FieldUndo.text(l), notice(l, &flag.undo)));
@@ -537,6 +544,13 @@ fn told<'a>(
         // Nothing is in its way, which explains nothing.
         ("order", "next_step") => return None,
         ("environment", "waiting_env") if card.state == CardState::WaitingEnv => return None,
+        // Where the card has a stage, that says it.
+        ("person", "one_way_review") => {
+            if card.activity.as_ref().is_some_and(|a| a.stage.is_some()) {
+                return None;
+            }
+            T::StallOneWay
+        }
         ("implementation", "held_strikes") => T::HeldStrikes,
         ("environment", "held_infra") => T::HeldInfra,
         ("order", "held_overlap") => T::HeldOverlap,
@@ -550,6 +564,8 @@ fn told<'a>(
         ("order", "lineage_held") => T::StallLineage,
         ("order", "merge_queue_full") => T::StallQueueFull,
         ("person" | "order", "worker_limit") => T::StallWorkerLimit,
+        ("person", "mac_off") => T::StallMacOff,
+        ("order", "undo_checks") => T::StallUndoChecks,
         ("card", "no_build") => T::StallNoBuild,
         ("card", "unreadable") => T::StallUnreadable,
         ("environment", "no_route") => T::StallNoRoute,
@@ -1580,6 +1596,7 @@ mod tests {
             },
             judge_note: None,
             approval: None,
+            paths_left_out: Some(3),
         }];
         snap.places[0].blocked_reason = Some(MessageRef {
             key: MessageKey::PlaceBlockedLimit,
@@ -1592,6 +1609,7 @@ mod tests {
         ] {
             snap.modes.locale = locale;
             let d = decision(&snap.todo.decide_now[0], &snap);
+            assert_eq!(d.fields[0].1, "file · … +3");
             let risk = &d.fields[1].1;
             assert!(
                 risk.contains(why) && risk.contains("{field_to}") && risk.contains("next"),

@@ -394,6 +394,34 @@ fn a_running_card_carries_the_model_its_cli_reports() {
 }
 
 #[test]
+fn a_premise_review_is_told_once_after_the_row_of_its_card() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "ready", None, 50.0);
+    let mut feed = start(&db);
+    db.attempt("A00001", "C00001", 60.0, None);
+    set(&db, "UPDATE attempts SET mode = 'premise_review'");
+    set(
+        &db,
+        "INSERT INTO kv (key, value, updated_at) VALUES ('attempt:A00001:builder', \
+         '{\"review\":\"cross_vendor\"}', 60)",
+    );
+    state(&db, "C00001", "running");
+    let events = step(&db, &mut feed, NOW + 1.0);
+    let told = kinds(&events);
+    let at = |kind: &str| told.iter().position(|k| k == kind).expect("told");
+    assert!(at("card_upsert") < at("premise_review_started"), "{told:?}");
+    let line = feed.snapshot().cards[0].activity.clone().expect("a line");
+    assert_eq!(line.verb, ActivityVerb::PremiseReview);
+    let stage = line.stage.expect("a stage").key;
+    assert_eq!(stage, MessageKey::PremiseReviewingOtherVendor);
+
+    set(&db, "UPDATE attempts SET reported_model = 'model-a'");
+    let told = kinds(&step(&db, &mut feed, NOW + 2.0));
+    assert!(told.iter().all(|k| k != "premise_review_started"));
+}
+
+#[test]
 fn a_write_on_another_connection_is_seen() {
     let db = db();
     db.goal("G00001", "active", "Goal");

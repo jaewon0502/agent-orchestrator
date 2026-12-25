@@ -1,29 +1,31 @@
 //! Drawing for the operating screen. Every text from outside keeps its source label and loses
 //! its control characters; keys and targets never come from what is drawn here.
 use super::{
-    Numbered, Operate, Purpose, T,
+    Numbered, Operate, Purpose, Reading, T,
     attach::Body,
     cards::About,
     chip::Folded,
     design::{self, Fold},
-    estimate, find, finish, first_page,
+    estimate, find, first_page,
     intake::{Compose, PLAYBOOKS, draft},
     mouse::cells,
     running,
+    summaries::ago,
 };
 use crate::{
     i18n::{self, Part, source_label},
     input::Focus,
     interaction::editor::Editor,
     maedeup::{
-        mapping::{marked, notice, plain, playbook},
+        mapping::{files_left_out, marked, notice, plain, playbook},
         theme::*,
     },
 };
 use orch_contract::{
-    ActionKind, AnswerChoice, ApprovalMode, DisplayText, EngineState, FolderKind,
-    GoalPhase as Phase, LeaseState, LimitRow, Locale, MessageKey, MessageRef, Phase0Session,
-    PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode, Scalar, StepStatus, Violation,
+    ActionKind, AnswerChoice, ApprovalMode, Briefing, DisplayText, EngineState, FolderKind,
+    GoalPhase as Phase, LeaseState, LimitRow, Locale, MessageKey, MessageRef, OneWayFlag,
+    OneWayKind, Phase0Session, PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode,
+    Scalar, StepStatus, Violation,
 };
 use ratatui::{
     buffer::Buffer,
@@ -40,10 +42,13 @@ const MIN: (u16, u16) = (48, 15);
 /// From this width on, the work of a card stands beside the home (§26, §26.3).
 const BESIDE: u16 = 120;
 
+/// A text on one line: `plain` takes line breaks out, which would join the words around them.
 pub(super) fn labelled(locale: Locale, text: &DisplayText) -> String {
     let more = if text.truncated { "…" } else { "" };
     let source = source_label(locale, text.origin);
-    format!("[{source}] {}{more}", plain(&text.text))
+    let rows = text.text.lines().filter(|row| !row.trim().is_empty());
+    let text = rows.map(plain).collect::<Vec<_>>().join(" ");
+    format!("[{source}] {text}{more}")
 }
 
 /// Keep the author's line breaks, each line cleaned on its own.
@@ -253,7 +258,7 @@ fn progress(
             out.push(Line::default());
         }
         violations(l, &plan.violations, out);
-        finish::one_way(l, plan.one_way.iter().flatten(), out);
+        one_ways(l, plan.one_way.as_deref(), out);
         let mut fold = Fold {
             out,
             open: details || !starts,
@@ -300,6 +305,72 @@ fn progress(
             text,
             if supported { WHITE } else { MUTED },
         )));
+    }
+}
+
+/// What a hard-to-undo change is about. `None` for a kind that this version does not know.
+fn kind_name(kind: OneWayKind) -> Option<T> {
+    Some(match kind {
+        OneWayKind::DbMigration => T::OneWayDb,
+        OneWayKind::PublicApi => T::OneWayApi,
+        OneWayKind::DependencyMajor => T::OneWayDependency,
+        OneWayKind::DataFormat => T::OneWayFormat,
+        OneWayKind::AuthPermission => T::OneWayAccess,
+        OneWayKind::DestructiveData => T::OneWayDestroys,
+        OneWayKind::License => T::OneWayLicense,
+        OneWayKind::CiRelease => T::OneWayRelease,
+        _ => return None,
+    })
+}
+
+/// One change that is hard to undo: why it is, the files it is in and the way back, and with
+/// `now` when the person let it in. An approval that is not there is not known (§27.3).
+pub(super) fn one_way(
+    l: Locale,
+    flag: &OneWayFlag,
+    now: Option<f64>,
+    out: &mut Vec<Line<'static>>,
+) {
+    let why = notice(l, &flag.why);
+    let why = match kind_name(flag.kind) {
+        Some(kind) => format!("  {} · {why}", kind.text(l)),
+        None => format!("  {why}"),
+    };
+    out.push(Line::from(span(why, GOLD)));
+    let mut say = |text: String| out.push(Line::from(span(format!("    {text}"), TEXT)));
+    if !flag.paths.is_empty() {
+        say(plain(&flag.paths.join(", ")) + &files_left_out(flag));
+    }
+    say(notice(l, &flag.undo));
+    if let Some(note) = &flag.judge_note {
+        say(labelled(l, note));
+    }
+    let approval = flag.approval.as_ref().filter(|a| a.by == "human");
+    if let (Some(now), Some(approval)) = (now, approval) {
+        let ago = ago(l, now - approval.at);
+        say(T::OneWayApproved.fill(l, &[("ago", &ago)]));
+    }
+}
+
+/// The hard-to-undo changes of a briefing, and how many more there are than it names.
+pub(super) fn one_way_changes(l: Locale, b: &Briefing, now: f64, out: &mut Vec<Line<'static>>) {
+    for flag in &b.one_way {
+        one_way(l, flag, Some(now), out);
+    }
+    if let Some(more) = b.one_way_left_out.filter(|n| *n > 0) {
+        out.push(Line::from(span(format!("  … +{more}"), GOLD)));
+    }
+}
+
+/// The hard-to-undo parts of a design or a plan, before all that is easy to change (§25.2). The
+/// engine says nothing where it did not look, and so does this.
+pub(super) fn one_ways(l: Locale, flags: Option<&[OneWayFlag]>, out: &mut Vec<Line<'static>>) {
+    let Some(flags) = flags.filter(|f| !f.is_empty()) else {
+        return;
+    };
+    out.push(Line::from(span(T::OneWayChanges.text(l), GEMINI)));
+    for flag in flags {
+        one_way(l, flag, None, out);
     }
 }
 
@@ -1022,6 +1093,14 @@ impl Operate {
                 .min(top)
                 .clamp(base, end.max(base));
         }
+        self.row_read.set(true);
+        if let Some(focus) = focus {
+            let text = || {
+                let spans = lines[focus.0..focus.1].iter().flat_map(|line| &line.spans);
+                spans.map(|s| s.content.as_ref()).collect()
+            };
+            offset = self.follow_reading(rows(focus), text, body.width, height, offset);
+        }
         self.unseen.borrow_mut().retain(|answer| {
             !answers.iter().any(|(shown, at)| {
                 let (top, bottom) = rows(*at);
@@ -1074,6 +1153,60 @@ impl Operate {
         self.draw_modal(l, body, area(inner, 0, 1, inner.width, most), b);
         self.draw_palette(l, body, b);
         self.painted.set(self.frame.is_some());
+    }
+
+    /// The selected row and its version, if its Enter lets a change in.
+    fn lets_in(&self) -> Option<(String, i64)> {
+        if self.at_home() || !self.over.is_empty() || !self.open.is_empty() {
+            return None;
+        }
+        let id = self.row_name()?;
+        let row = (self.snapshot()?.todo.decide_now.iter()).find(|row| row.item_id == id)?;
+        running::lets_in(row).then_some((id, row.version))
+    }
+
+    /// Note how much of the selected row this drawing shows, and go on in it when Enter asked for
+    /// the rest. Returns the first line of the page to show.
+    fn follow_reading(
+        &self,
+        (top, bottom): (usize, usize),
+        text: impl Fn() -> String,
+        width: u16,
+        height: usize,
+        mut offset: usize,
+    ) -> usize {
+        let on = self.read_on.take();
+        let Some(of) = self.lets_in() else {
+            return offset;
+        };
+        let text = text();
+        let mut reading = self.reading.borrow_mut();
+        let known = reading
+            .take()
+            .filter(|r| r.of == of && r.text == text && r.width == width);
+        let upto = known.map_or(0, |r| r.upto);
+        if on {
+            // One line of the last part stays, so that the reader finds the place.
+            let next = top + upto.saturating_sub(usize::from(height > 2));
+            offset = next.min(bottom.saturating_sub(height)).max(top);
+        }
+        let hidden = self.asking()
+            || self.dialog.is_some()
+            || self.leaving.is_some()
+            || self.palette.is_some();
+        let upto = if hidden || offset > top + upto {
+            upto
+        } else {
+            upto.max((offset + height).min(bottom).saturating_sub(top))
+        };
+        self.row_read.set(upto >= bottom - top);
+        *reading = Some(Reading {
+            of,
+            text,
+            width,
+            upto,
+        });
+        offset
     }
 
     /// Whether the next key is a command or a letter (§26.8).
@@ -1131,8 +1264,8 @@ impl Operate {
         let challenge = self.frame.as_ref().and_then(|f| f.challenge());
         if let Some(c) = challenge {
             lines.push(Line::from(span(notice(l, &c.op_label), WHITE)));
-            if let Some(route) = &self.route {
-                lines.push(Line::from(span(route.clone(), TEXT)));
+            if let Some(named) = &self.named {
+                lines.push(Line::from(span(named.clone(), TEXT)));
             }
             if c.human_only {
                 lines.push(Line::from(badge(T::HumanOnly.text(l), GOLD)));

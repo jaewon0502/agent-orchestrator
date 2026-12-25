@@ -162,7 +162,7 @@ fn contract_sources() -> Vec<(String, String)> {
 
 /// The fields added after the contract was fixed (§27.1), by source file and line: two of one
 /// name in one file are two entries.
-const ADDED_LATER: [(&str, &str); 53] = [
+const ADDED_LATER: [(&str, &str); 55] = [
     ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
     ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
     ("src/todo.rs", "pub covers: Option<Vec<String>>,"),
@@ -206,6 +206,8 @@ const ADDED_LATER: [(&str, &str); 53] = [
     ("src/action.rs", "base_hash: Option<String>,"),
     ("src/action.rs", "branch: Option<String>,"),
     ("src/snapshot.rs", "pub approval: Option<ConfirmInfo>,"),
+    ("src/snapshot.rs", "pub paths_left_out: Option<i64>,"),
+    ("src/views.rs", "pub one_way_left_out: Option<i64>,"),
     ("src/snapshot.rs", "pub origin: Option<GoalOrigin>,"),
     ("src/snapshot.rs", "pub free_disk_gib: Option<f64>,"),
     ("src/todo.rs", "pub route_off: Option<RouteSkip>,"),

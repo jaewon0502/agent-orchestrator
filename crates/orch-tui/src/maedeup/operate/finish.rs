@@ -4,7 +4,7 @@
 //! again whenever the goal changes or a menu opens, so a choice names what is true now.
 use super::{
     P, T,
-    draw::{labelled, list, one_line},
+    draw::{labelled, list, one_line, one_way_changes},
     evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
 };
@@ -18,7 +18,7 @@ use crate::{
 use orch_contract::{
     ActionKind, ActionSpec, Banner, Briefing, CardRow, CardState, GoalPhase as Phase, HoldKind,
     LandingStateKind, LandingTarget, Locale, MessageKey, MessageRef, ModelInfo, NoteSeverity,
-    OneWayFlag, OutputBlock, ProofArtifact, Scalar, TargetRef, TodoItem, TodoKind, ids::Kind,
+    OutputBlock, ProofArtifact, Scalar, TargetRef, TodoItem, TodoKind, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -315,8 +315,11 @@ fn key(v: &View, code: KeyCode) -> Step {
                 (Some(to), Some(row)) => {
                     let (target, branch) = match to {
                         Landing::Main => (LandingTarget::Main, None),
-                        Landing::Branch | Landing::Again(_) => (LandingTarget::Branch, None),
-                        Landing::Other(name) => (LandingTarget::Branch, Some(name)),
+                        Landing::Branch => (LandingTarget::Branch, None),
+                        // The engine picks another name for a landing that says none.
+                        Landing::Other(name) | Landing::Again(name) => {
+                            (LandingTarget::Branch, Some(name))
+                        }
                     };
                     let mut request = Request::about(
                         &v.goal.goal_id,
@@ -536,7 +539,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         // The engine may not have looked (§25.6), so an empty list is no promise.
         not_given(l, out);
     } else {
-        one_way(l, &b.one_way, out);
+        one_way_changes(l, b, v.snapshot.at, out);
     }
     results(l, b, &undone(v), out);
     outputs(l, b, out);
@@ -650,25 +653,6 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         )));
     }
     focus
-}
-
-/// Each change that is hard to undo: why, where and how it could be undone.
-pub(super) fn one_way<'a>(
-    l: Locale,
-    flags: impl IntoIterator<Item = &'a OneWayFlag>,
-    out: &mut Lines,
-) {
-    for flag in flags {
-        let why = format!("  {}", notice(l, &flag.why));
-        out.push(Line::from(span(why, GOLD)));
-        let paths = list(flag.paths.iter().cloned(), T::None.text(l));
-        out.push(Line::from(span(format!("    {paths}"), TEXT)));
-        let undo = format!("    {}", notice(l, &flag.undo));
-        out.push(Line::from(span(undo, TEXT)));
-        if let Some(note) = &flag.judge_note {
-            out.push(Line::from(span(format!("    {}", labelled(l, note)), TEXT)));
-        }
-    }
 }
 
 pub(super) fn heading(l: Locale, title: T, out: &mut Lines) {
@@ -866,6 +850,7 @@ mod tests {
                 locale: Locale::Ko,
                 row: 0,
                 row_shown: true,
+                row_read: true,
                 open: None,
                 found: None,
                 failed: false,

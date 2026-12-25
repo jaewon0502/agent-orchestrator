@@ -2,16 +2,16 @@
 pub use super::live::Observer;
 use super::{Maedeup, Preferences, metrics::LocalAgents};
 use crate::i18n::ScreenText as T;
-use crate::interaction::terminal::restore_before_signals;
+use crate::interaction::terminal::{restore_before_panics, restore_before_signals};
 use orch_contract::Locale;
 use ratatui::{
-    Terminal,
-    backend::{Backend, TestBackend},
+    DefaultTerminal, Terminal,
+    backend::{Backend, CrosstermBackend, TestBackend},
     crossterm::{
         cursor::Show,
         event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
         execute,
-        terminal::{LeaveAlternateScreen, disable_raw_mode},
+        terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     },
     layout::Size,
     text::Span,
@@ -19,7 +19,12 @@ use ratatui::{
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
+    mem::ManuallyDrop,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -89,15 +94,19 @@ fn dump(mut ui: Maedeup, (width, height): (u16, u16)) -> io::Result<()> {
     Ok(())
 }
 
-/// Said before any screen, so in the system's language.
-fn said(text: T) -> String {
+/// Said before any screen, so in the system's language, about the entry `key` where it names one.
+fn said(text: T, key: &str) -> String {
     let lang = env::var("LANG").ok();
-    text.text(Locale::of_system(lang.as_deref())).to_owned()
+    text.fill(Locale::of_system(lang.as_deref()), &[("key", key)])
 }
 
 /// What is wrong with the display settings, and how to go on without them.
 fn unusable(why: T) -> io::Error {
-    io::Error::other(format!("{} {}", said(why), said(T::LookNoSave)))
+    unusable_entry((why, ""))
+}
+
+fn unusable_entry((why, key): (T, &str)) -> io::Error {
+    io::Error::other(format!("{} {}", said(why, key), said(T::LookNoSave, "")))
 }
 
 /// Keep display preferences separate from engine data and project files.
@@ -163,7 +172,7 @@ fn save_config(home: &Path, original: Option<&str>, prefs: Preferences) -> io::R
         drop(file);
         // A second session or editor may have changed this file since launch.
         if read_config(&path)?.as_deref() != original {
-            return Err(io::Error::other(said(T::LookChanged)));
+            return Err(io::Error::other(said(T::LookChanged, "")));
         }
         fs::rename(&temp, &path)
     })();
@@ -195,7 +204,7 @@ impl Saved {
             .as_deref()
             .map(Preferences::from_json)
             .transpose()
-            .map_err(unusable)?
+            .map_err(unusable_entry)?
             .unwrap_or_default();
         Ok(Self {
             home,
@@ -229,19 +238,45 @@ impl Saved {
 
 /// A cleared full screen to draw on. `Terminal::clear` would first ask the terminal where its
 /// cursor is and wait for the answer; the first frame places the cursor anyway.
-pub(super) fn blank<B: Backend>(backend: B) -> Result<Terminal<B>, B::Error> {
-    let mut terminal = Terminal::new(backend)?;
+///
+/// It is never dropped: its drop reports a cursor that it cannot show, which panics once the
+/// terminal is gone. Whoever leaves the screen shows the cursor.
+pub(super) fn blank<B: Backend>(backend: B) -> Result<ManuallyDrop<Terminal<B>>, B::Error> {
+    let mut terminal = ManuallyDrop::new(Terminal::new(backend)?);
     terminal.backend_mut().clear()?;
     Ok(terminal)
 }
 
-/// Give the terminal back when a signal ends the read-only view. Unlike `ratatui::restore` it shows
-/// the cursor, and it says nothing of a failure: the terminal may be gone, and a report that cannot
-/// be written would panic before the signal ends the program.
+/// Give the terminal back after the read-only view. Unlike `ratatui::restore` it shows the cursor,
+/// and it says nothing of a failure: the terminal may be gone, and a report that cannot be written
+/// would panic.
 fn leave() {
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen);
     let _ = execute!(io::stdout(), Show);
+}
+
+/// Show the read-only view, and give the terminal back once however that ends: by itself, with an
+/// error, a panic or a signal. `ratatui::run` would abort when the terminal is gone (see `leave`).
+fn on_screen(show: impl FnOnce(&mut DefaultTerminal) -> io::Result<()>) -> io::Result<()> {
+    let up = Arc::new(AtomicBool::new(true));
+    let leave = move || {
+        if up.swap(false, Ordering::Relaxed) {
+            leave();
+        }
+    };
+    restore_before_panics(leave.clone());
+    restore_before_signals(Some(Box::new(leave.clone())));
+    let ended = (|| {
+        enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        // Its drop reports a cursor that it cannot show, and `leave` shows the cursor anyway.
+        let mut terminal = ManuallyDrop::new(Terminal::new(CrosstermBackend::new(io::stdout()))?);
+        show(&mut terminal)
+    })();
+    leave();
+    restore_before_signals(None);
+    ended
 }
 
 pub fn run(
@@ -269,7 +304,7 @@ pub fn run(
         return dump(ui, size);
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other(said(T::LookNoTerminal)));
+        return Err(io::Error::other(said(T::LookNoTerminal, "")));
     }
     let saved = Saved::load(no_save)?;
     let initial = saved.initial;
@@ -286,8 +321,7 @@ pub fn run(
     let tick = || (start.elapsed().as_millis() / 100) as u64;
     let mut next = (!agents.is_empty()).then_some(start);
     let mut elapsed = 0;
-    restore_before_signals(Some(Box::new(leave)));
-    let ended = ratatui::run(|terminal| -> io::Result<()> {
+    on_screen(|terminal| {
         loop {
             if let Some(feed) = feed.as_mut() {
                 feed.poll(&mut ui);
@@ -345,9 +379,7 @@ pub fn run(
                 temporary_still &= animated == ui.preferences().animate;
             }
         }
-    });
-    restore_before_signals(None);
-    ended?;
+    })?;
     let mut prefs = ui.preferences();
     if temporary_still {
         prefs.animate = initial.animate;
@@ -356,7 +388,7 @@ pub fn run(
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
     use std::{
@@ -370,29 +402,81 @@ mod tests {
         process::{Child, Command, ExitStatus, Stdio},
     };
 
+    const CHILD: &str = "ORCH_TEST_READ_ONLY_VIEW";
+    /// How the process below ends when the view returns to it.
+    pub(in crate::maedeup) const DONE: i32 = 20;
+    pub(in crate::maedeup) const FAILED: i32 = 21;
+    /// A test may close the terminal now.
+    pub(in crate::maedeup) const READY: &[u8] = b"ready to close";
+
+    /// Return once the terminal of this process is gone, so that nothing depends on the timing.
+    pub(in crate::maedeup) fn gone() {
+        let mut out = io::stdout();
+        out.write_all(READY).and_then(|()| out.flush()).unwrap();
+        while out.write_all(b" ").and_then(|()| out.flush()).is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// The read-only view of the tests below, in a process that a signal can end.
     #[test]
     fn child_with_the_read_only_view() {
-        if env::var_os("ORCH_TEST_READ_ONLY_VIEW").is_none() {
+        let Ok(what) = env::var(CHILD) else {
             return;
-        }
-        let options = Options {
-            no_save: true,
-            still: true,
-            ..Options::default()
         };
-        run(
-            Maedeup::from_snapshot(None),
-            &LocalAgents::default(),
-            options,
-            None,
-            None,
-        )
-        .unwrap();
+        let view = |replay: Option<Replay>| {
+            let options = Options {
+                no_save: true,
+                still: true,
+                ..Options::default()
+            };
+            let ui = Maedeup::from_snapshot(None);
+            run(ui, &LocalAgents::default(), options, replay, None)
+        };
+        let ended = match what.as_str() {
+            "view" => view(None),
+            // After the first frame and before anything asks for input, which `run` does at once.
+            "input" => on_screen(|terminal| {
+                terminal.draw(|f| f.render_widget("view", f.area()))?;
+                gone();
+                // Linux finds no terminal to read from here. macOS still opens it and would then
+                // read for ever, so there the error is made.
+                if cfg!(target_os = "linux") {
+                    event::poll(Duration::ZERO)?;
+                }
+                Err(io::Error::other("no input"))
+            }),
+            "close" => on_screen(|terminal| {
+                terminal.draw(|f| f.render_widget("view", f.area()))?;
+                gone();
+                Ok(())
+            }),
+            "draw" => view(Some(Box::new(|_, _| {
+                gone();
+                Ok(false)
+            }))),
+            "panic" => view(Some(Box::new(|_, _| {
+                gone();
+                panic!("simulated panic");
+            }))),
+            "report" => view(Some(Box::new(|_, _| panic!("simulated panic")))),
+            _ => unreachable!("{what}"),
+        };
+        std::process::exit(if ended.is_ok() { DONE } else { FAILED });
     }
 
-    /// The view at a terminal of its own, once its first frame is up, and that terminal.
-    fn view() -> (Child, File) {
+    fn view(what: &str) -> (Child, File) {
+        let test = "maedeup::terminal::tests::child_with_the_read_only_view";
+        // The cursor is hidden after the first frame.
+        at_a_terminal(test, &[(CHILD, what)], HIDE)
+    }
+
+    /// This test with a screen at a terminal of its own, once it wrote `mark`, and that terminal.
+    pub(in crate::maedeup) fn at_a_terminal(
+        test: &str,
+        vars: &[(&str, &str)],
+        mark: &[u8],
+    ) -> (Child, File) {
         let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         // Another test may start a program meanwhile, which must not keep this terminal open.
         rustix::io::fcntl_setfd(&terminal, rustix::io::FdFlags::CLOEXEC).unwrap();
@@ -407,38 +491,38 @@ mod tests {
             .unwrap();
         let end = || Stdio::from(end.try_clone().unwrap());
         let child = Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "maedeup::terminal::tests::child_with_the_read_only_view",
-                "--nocapture",
-            ])
-            .env("ORCH_TEST_READ_ONLY_VIEW", "1")
+            .args(["--exact", test, "--nocapture"])
+            .envs(vars.iter().copied())
             .stdin(end())
             .stdout(end())
             .stderr(end())
             .spawn()
             .unwrap();
         let mut terminal = File::from(terminal);
-        let (mut seen, mut byte) = (Vec::new(), [0]);
-        // The cursor is hidden after the first frame.
-        while !seen.ends_with(HIDE) {
-            terminal.read_exact(&mut byte).unwrap();
-            seen.push(byte[0]);
-        }
+        let seen = read_to(&mut terminal, mark);
         assert!(seen.windows(UP.len()).any(|w| w == UP));
         (child, terminal)
     }
 
-    const UP: &[u8] = b"\x1b[?1049h";
-    const HIDE: &[u8] = b"\x1b[?25l";
+    pub(in crate::maedeup) fn read_to(terminal: &mut File, mark: &[u8]) -> Vec<u8> {
+        let (mut seen, mut byte) = (Vec::new(), [0]);
+        while !seen.ends_with(mark) {
+            terminal.read_exact(&mut byte).unwrap();
+            seen.push(byte[0]);
+        }
+        seen
+    }
 
-    fn signal(child: &Child, name: &str) {
+    const UP: &[u8] = b"\x1b[?1049h";
+    pub(in crate::maedeup) const HIDE: &[u8] = b"\x1b[?25l";
+
+    pub(in crate::maedeup) fn signal(child: &Child, name: &str) {
         let kill = [format!("-{name}"), child.id().to_string()];
         assert!(Command::new("kill").args(kill).status().unwrap().success());
     }
 
     /// Wait for the end without waiting for ever.
-    fn end(mut child: Child) -> Option<ExitStatus> {
+    pub(in crate::maedeup) fn end(mut child: Child) -> Option<ExitStatus> {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait().unwrap() {
@@ -454,7 +538,7 @@ mod tests {
     #[test]
     fn a_signal_ends_the_read_only_view_with_the_cursor_shown() {
         for (name, number) in [("HUP", 1), ("INT", 2), ("TERM", 15)] {
-            let (child, mut terminal) = view();
+            let (child, mut terminal) = view("view");
             signal(&child, name);
             let mut after = Vec::new();
             // Linux reports the end of the other side as an error.
@@ -471,11 +555,49 @@ mod tests {
     /// Closing the window takes the terminal away first, so nothing can be written any more.
     #[test]
     fn a_closed_terminal_ends_the_read_only_view_by_its_signal() {
-        let (child, terminal) = view();
+        let (child, mut terminal) = view("view");
+        // The frame that answers a key says that the view reads its input by now.
+        terminal.write_all(b"z").unwrap();
+        read_to(&mut terminal, HIDE);
         drop(terminal);
         signal(&child, "HUP");
         let ended = end(child).expect("still open");
         assert_eq!(ended.signal(), Some(1), "{ended}");
+    }
+
+    /// Whatever the view does when its terminal goes away, it ends as it would have otherwise.
+    #[test]
+    fn a_lost_terminal_does_not_abort_the_read_only_view() {
+        // A test program ends with 101 after a panic, as `main` does.
+        let ends = [
+            ("input", FAILED),
+            ("draw", FAILED),
+            ("close", DONE),
+            ("panic", 101),
+        ];
+        let ended = ends.map(|(what, _)| {
+            let (child, mut terminal) = view(what);
+            read_to(&mut terminal, READY);
+            drop(terminal);
+            let ended = end(child).expect(what);
+            (what, ended.code(), ended.signal())
+        });
+        assert_eq!(ended, ends.map(|(what, code)| (what, Some(code), None)));
+    }
+
+    #[test]
+    fn a_panic_of_the_read_only_view_is_reported_on_the_normal_screen() {
+        let (child, mut terminal) = view("report");
+        let mut after = Vec::new();
+        let _ = terminal.read_to_end(&mut after);
+        let after = String::from_utf8_lossy(&after);
+        assert_eq!(end(child).expect("still open").code(), Some(101));
+        let left = after.find("\x1b[?1049l").expect("the view is left");
+        let shown = after.rfind("\x1b[?25h");
+        let said = after.find("simulated panic").expect("the reason is there");
+        assert!(left < said && shown < Some(said), "{after:?}");
+        assert!(shown > after.rfind("\x1b[?25l"), "{after:?}");
+        assert!(!after[said..].contains("\x1b["), "{after:?}");
     }
 
     #[test]

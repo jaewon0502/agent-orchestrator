@@ -27,6 +27,7 @@ pub mod loopback;
 pub mod manager;
 pub mod mergeq;
 pub mod model;
+pub mod oneway;
 mod pasted;
 pub mod peercheck;
 pub mod phase0;

@@ -139,6 +139,8 @@ open_list! {
         Behind = "behind",
         /// Too many changes wait to be merged.
         MergeQueueFull = "merge_queue_full",
+        /// Merging waits for the checks of an undo a person asked for.
+        UndoChecks = "undo_checks",
         HeldHumanUndo = "held_human_undo",
         HeldOneWay = "held_one_way",
         /// A full stop or a stop of this card.
@@ -147,6 +149,10 @@ open_list! {
         Paused = "paused",
         /// As many workers run as the person allowed (`memory.max_workers`, §27.10).
         WorkerLimit = "worker_limit",
+        /// A person has to let its hard-to-undo change merge (`TodoKind::OneWayReview`).
+        OneWayReview = "one_way_review",
+        /// The person switched the Mac off for workers (`hosts.toml`).
+        MacOff = "mac_off",
         HeldCardProblem = "held_card_problem",
         HeldBlocked = "held_blocked",
         /// Held because the card in `blocked_by`, which it waited for, was skipped.
@@ -183,12 +189,15 @@ impl StallCode {
             | Self::AwaitsBuild
             | Self::LineageHeld
             | Self::Behind
-            | Self::MergeQueueFull => StallClass::Order,
+            | Self::MergeQueueFull
+            | Self::UndoChecks => StallClass::Order,
             Self::HeldHumanUndo
             | Self::HeldOneWay
             | Self::Stopped
             | Self::Paused
-            | Self::WorkerLimit => StallClass::Person,
+            | Self::WorkerLimit
+            | Self::OneWayReview
+            | Self::MacOff => StallClass::Person,
             Self::HeldCardProblem
             | Self::HeldBlocked
             | Self::DependencySkipped

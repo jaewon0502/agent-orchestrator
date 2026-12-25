@@ -442,6 +442,33 @@ pub fn set_attempt_v4_fields(
     Ok(n > 0)
 }
 
+/// What the attempt is there for: `normal`, `premise_review` or `arena`.
+pub fn set_attempt_mode(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    mode: &str,
+) -> Result<bool, StoreError> {
+    non_empty(mode, "attempt mode must not be empty")?;
+    let n = tx.execute(
+        "UPDATE attempts SET mode = ? WHERE id = ?",
+        params![mode, attempt_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// Record the report of a premise review (DESIGN.md §27.4 `PremiseReport`).
+pub fn set_attempt_premise(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    premise: &Value,
+) -> Result<bool, StoreError> {
+    let n = tx.execute(
+        "UPDATE attempts SET premise_json = ? WHERE id = ?",
+        params![to_json_text(premise)?, attempt_id],
+    )?;
+    Ok(n > 0)
+}
+
 /// Record `attempts.reported_model` when the CLI reports its model id at start (proposal 14).
 pub fn set_attempt_reported_model(
     tx: &Transaction<'_>,
@@ -454,6 +481,45 @@ pub fn set_attempt_reported_model(
         params![reported_model, attempt_id],
     )?;
     Ok(n > 0)
+}
+
+/// Record what of an attempt's change is hard to undo: a list of `OneWayFlag` (§25.5).
+///
+/// # Errors
+/// A database failure.
+pub fn set_attempt_one_way(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    one_way: &Value,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE attempts SET one_way_json = ? WHERE id = ?",
+        params![to_json_text(one_way)?, attempt_id],
+    )?;
+    Ok(())
+}
+
+/// The last attempt of a card that has a result, with its `one_way_json`: the change the card
+/// has now.
+///
+/// # Errors
+/// A database failure or a column that is not JSON.
+pub fn last_one_way(
+    conn: &Connection,
+    card_id: &str,
+) -> Result<Option<(String, Option<Value>)>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, one_way_json FROM attempts \
+         WHERE card_id = ? AND outcome = 'succeeded' AND result_tree != '' \
+         ORDER BY started_at DESC, rowid DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([card_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let id: String = row.get(0)?;
+    let flags = from_opt_json(row.get(1)?, "attempts", "one_way_json", &id)?;
+    Ok(Some((id, flags)))
 }
 
 /// Read the V4 columns of an `attempts` row.

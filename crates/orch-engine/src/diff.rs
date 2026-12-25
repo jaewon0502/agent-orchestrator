@@ -118,12 +118,12 @@ pub fn valid_relative_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-/// Build a [`DiffView`] between commits `base` and `head` inside `repo`, optionally restricted
+/// Build a [`DiffView`] between commits or trees `base` and `head` inside `repo`, optionally restricted
 /// to one exact repo-relative file `path`, using the default budgets.
 ///
 /// # Errors
 /// Returns [`DiffError`] when `path` is invalid, `base` or `head` does not resolve to a
-/// commit in `repo`, or git fails.
+/// commit or a tree in `repo`, or git fails.
 pub fn diff_view(
     repo: &Path,
     base: &str,
@@ -137,7 +137,7 @@ pub fn diff_view(
 ///
 /// # Errors
 /// Returns [`DiffError`] when `path` is invalid, `base` or `head` does not resolve to a
-/// commit in `repo`, or git fails.
+/// commit or a tree in `repo`, or git fails.
 pub fn diff_view_with_limits(
     repo: &Path,
     base: &str,
@@ -150,8 +150,8 @@ pub fn diff_view_with_limits(
     {
         return Err(DiffError::InvalidPath);
     }
-    let base_rev = resolve_commit(repo, base)?;
-    let head_rev = resolve_commit(repo, head)?;
+    let base_rev = resolve(repo, base)?;
+    let head_rev = resolve(repo, head)?;
 
     // Always run rename detection (-M) over the full commit pair before filtering to `path`
     // so a single-path query preserves rename status, stats and hunks.
@@ -387,8 +387,8 @@ fn changed_paths(
 /// # Errors
 /// Returns [`DiffError`] if `base` or `head` cannot be resolved or git fails.
 pub fn diff_stats(repo: &Path, base: &str, head: &str) -> Result<DiffStat, DiffError> {
-    let base_rev = resolve_commit(repo, base)?;
-    let head_rev = resolve_commit(repo, head)?;
+    let base_rev = resolve(repo, base)?;
+    let head_rev = resolve(repo, head)?;
     let raw = run_git_bytes(
         repo,
         "diff --numstat",
@@ -412,7 +412,7 @@ pub fn diff_stats(repo: &Path, base: &str, head: &str) -> Result<DiffStat, DiffE
 /// # Errors
 /// Returns [`DiffError`] if `base` cannot be resolved or git fails.
 pub fn worktree_diff_stats(repo: &Path, base: &str) -> Result<DiffStat, DiffError> {
-    let base_rev = resolve_commit(repo, base)?;
+    let base_rev = resolve(repo, base)?;
     let raw = run_git_bytes(
         repo,
         "diff --numstat",
@@ -430,24 +430,27 @@ pub fn worktree_diff_stats(repo: &Path, base: &str) -> Result<DiffStat, DiffErro
     Ok(summarize_numstat(&raw))
 }
 
-struct ResolvedCommit {
+struct Resolved {
     full: String,
     short: String,
 }
 
-fn resolve_commit(repo: &Path, rev: &str) -> Result<ResolvedCommit, DiffError> {
+fn resolve(repo: &Path, rev: &str) -> Result<Resolved, DiffError> {
     if rev.is_empty() || rev.chars().any(char::is_control) {
         return Err(DiffError::InvalidRevision(
             "revision must be non-empty and contain no control characters",
         ));
     }
-    let commit_spec = format!("{rev}^{{commit}}");
-    let full_raw = run_git_bytes(
-        repo,
-        "rev-parse",
-        &["rev-parse", "--verify", "--end-of-options", &commit_spec],
-    )
-    .map_err(|_| DiffError::InvalidRevision("revision does not name a commit"))?;
+    let full_raw = ["commit", "tree"]
+        .into_iter()
+        .find_map(|kind| {
+            let spec = format!("{rev}^{{{kind}}}");
+            let args = ["rev-parse", "--verify", "--end-of-options", &spec];
+            run_git_bytes(repo, "rev-parse", &args).ok()
+        })
+        .ok_or(DiffError::InvalidRevision(
+            "revision names no commit and no tree",
+        ))?;
     let full = String::from_utf8(full_raw)
         .map_err(|_| DiffError::InvalidRevision("non-utf8 commit oid"))?
         .trim()
@@ -473,7 +476,7 @@ fn resolve_commit(repo: &Path, rev: &str) -> Result<ResolvedCommit, DiffError> {
     if short.is_empty() {
         return Err(DiffError::InvalidRevision("empty short commit oid"));
     }
-    Ok(ResolvedCommit { full, short })
+    Ok(Resolved { full, short })
 }
 
 struct NameStatusEntry {
@@ -1138,7 +1141,7 @@ mod tests {
             let l = bare(lure);
             l.check_site(
                 || {
-                    let head = resolve_commit(&l.repo, "refs/remotes/origin/HEAD");
+                    let head = resolve(&l.repo, "refs/remotes/origin/HEAD");
                     assert!(head.is_err(), "{lure:?}");
                 },
                 || {

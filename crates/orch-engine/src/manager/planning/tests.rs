@@ -1,3 +1,5 @@
+mod replan;
+
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,7 +9,8 @@ use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
     AnswerChoice, CauseAsk, CauseAskState, Expect, FolderInfo, LandingTarget, MessageKey,
-    Milestone, PrepareStep, Scalar, StepStatus, TargetRef, TodoKind, UxEventBody, VerdictValue,
+    Milestone, OneWayFlag, OneWayKind, PrepareStep, Scalar, StepStatus, TargetRef, TodoKind,
+    UxEventBody, VerdictValue,
 };
 use orch_store::write::kv_set;
 
@@ -747,6 +750,39 @@ fn a_planning_call_on_bought_credits_is_marked_as_paid() -> Test {
         |r| r.get(0),
     )?;
     assert_eq!(paid, 1);
+    Ok(())
+}
+
+#[test]
+fn a_design_and_a_plan_name_the_schema_they_change_and_nothing_where_nobody_looked() -> Test {
+    let steps = |text: String| {
+        let zone = text.replace("\"src/notes/**\"", "\"src/notes/**\",\"migrations/**\"");
+        zone.replace(
+            "\"src/notes/add.py\"",
+            "\"src/notes/add.py\",\"migrations/0001_a.sql\"",
+        )
+    };
+    for (design, cards, named) in [
+        (design("Notes"), cards(), None),
+        (steps(design("Notes")), steps(cards()), Some(())),
+    ] {
+        let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+        let script = Script::new(&[NO_QUESTIONS, &design, &cards]);
+        run_until_settled(&room, &script);
+        let found = |flags: Option<Vec<OneWayFlag>>| flags.map(|f| (f[0].kind, f[0].paths.clone()));
+        let kind = OneWayKind::DbMigration;
+        let bp = room.goal().blueprint.ok_or("no design")?;
+        let zone = named.map(|()| (kind, vec!["migrations/**".to_owned()]));
+        assert_eq!(found(bp.one_way), zone);
+        room.confirm();
+        run_until_settled(&room, &script);
+        let bp = room.goal().blueprint.ok_or("no design")?;
+        let by = bp.one_way.and_then(|f| f[0].approval.clone());
+        assert_eq!(by.map(|a| a.by), named.map(|()| "human".to_owned()));
+        let plan = room.goal().session.plan.ok_or("no plan")?;
+        let step = named.map(|()| (kind, vec!["migrations/0001_a.sql".to_owned()]));
+        assert_eq!(found(plan.one_way), step);
+    }
     Ok(())
 }
 

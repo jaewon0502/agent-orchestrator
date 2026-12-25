@@ -55,12 +55,18 @@ design) answer='@DESIGN@'
   if [ -f '@ROOT@/ran/overlaps' ]; then
     case "$prompt" in *'one zone is enough'*) ;; *) answer='@OVERLAP@';; esac
   fi;;
-cards) answer='@CARDS@';;
+cards) answer='@CARDS@'
+  case "$prompt" in *replaced-card*) kind=replan; answer='@REPLAN@';; esac;;
 judge)
   if [ -f '@ROOT@/ran/judge-fails' ]; then
     answer='{"verdict":"FAIL","findings":[{"text":"Missing edge case","path":"README.md","severity":"high"}],"repro_tests":[]}'
   else
     answer='{"verdict":"PASS","findings":[],"repro_tests":[]}'
+  fi
+  if [ -f '@ROOT@/ran/judge-fails-build' ]; then
+    case "$prompt" in *at-the-root*) ;; *BUILD-ADD*)
+      answer='{"verdict":"FAIL","findings":[{"text":"The note is lost","kind":"edge_case","severity":"high"}],"repro_tests":[]}';;
+    esac
   fi
   printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"README.md"}}]}}\n';;
 worker)
@@ -70,9 +76,18 @@ worker)
   *'WRITE-WHOLE-TEST'*) kind=whole-test; mkdir -p tests; echo '# needs src/notes/add.py' > tests/test_whole_test.py;;
   *'WRITE-SIDE-TEST'*) kind=side-test; mkdir -p tests; echo '# needs src/notes/side.py' > tests/test_side_test.py;;
   *'BUILD-SIDE'*) kind=side; mkdir -p src/notes; echo 'print("side")' > src/notes/side.py;;
-  *'BUILD-ADD'*) kind=build; mkdir -p src/notes; echo 'print("added")' > src/notes/add.py;;
+  *'BUILD-AGAIN'*) kind=again; mkdir -p src/notes; echo 'print("added")  # once more' > src/notes/add.py;;
+  *'BUILD-ADD'*) kind=build; mkdir -p src/notes; echo 'print("added")' > src/notes/add.py
+    [ ! -f '@ROOT@/ran/drops-table' ] || echo 'db.execute("DROP TABLE notes")' >> src/notes/add.py;;
   esac
   answer='{"status":"done","claims":{"done":"wrote it","remaining":"","caution":"","ruled_out":[]}}'
+  case "$prompt" in *'Premise review'*) kind=review; echo 'print("added")  # at-the-root' > src/notes/add.py;; esac
+  if [ -f '@ROOT@/ran/premise-breaks' ]; then
+    case "$prompt" in *'Premise review'*)
+      rm -rf src
+      answer='{"status":"premise_broken","premise_broken":{"premise":"One file holds every note","evidence":"read the design","proposal":"write it once more","weakens_acceptance":false},"claims":{"done":"","remaining":"","caution":"","ruled_out":[]}}';;
+    esac
+  fi
   if [ -f "@ROOT@/ran/blocks-$kind" ]; then
     rm -rf src
     answer='{"status":"blocked","blocked_reason":"missing_env","claims":{"done":"","remaining":"needs a key","caution":"","ruled_out":[]}}'
@@ -162,21 +177,43 @@ fn design(overlaps: bool) -> String {
     .to_string()
 }
 
-fn cards(side: bool) -> String {
-    let card = |slug: &str, kind: &str, milestone: &str, test: &str, does: &str, after: &[&str]| {
-        let file = format!("tests/test_{}.py", test.replace('-', "_"));
-        let owns = if kind == "build" {
-            format!("src/notes/{slug}.py")
-        } else {
-            file.clone()
-        };
-        serde_json::json!({
-            "slug": slug, "kind": kind, "title": slug, "instructions": does,
-            "milestone": milestone, "depends_on": after, "owns_paths": [owns],
-            "tests": {"card": test, "paths": [file], "test_ids": [format!("{file}::test_it")]},
-            "end_to_end": slug == "whole-test", "size": "small", "context_files": [], "untrusted_inputs": false,
-        })
+fn card(
+    slug: &str,
+    kind: &str,
+    milestone: &str,
+    test: &str,
+    does: &str,
+    after: &[&str],
+) -> serde_json::Value {
+    let file = format!("tests/test_{}.py", test.replace('-', "_"));
+    let owns = if kind == "build" {
+        format!("src/notes/{slug}.py")
+    } else {
+        file.clone()
     };
+    serde_json::json!({
+        "slug": slug, "kind": kind, "title": slug, "instructions": does,
+        "milestone": milestone, "depends_on": after, "owns_paths": [owns],
+        "tests": {"card": test, "paths": [file], "test_ids": [format!("{file}::test_it")]},
+        "end_to_end": slug == "whole-test", "size": "small", "context_files": [], "untrusted_inputs": false,
+    })
+}
+
+/// The plan that takes the place of the card `add`, with its tests as they are.
+fn replan() -> String {
+    let mut again = card(
+        "add-again",
+        "build",
+        "M1",
+        "add-test",
+        "BUILD-AGAIN",
+        &["add-test"],
+    );
+    again["owns_paths"] = serde_json::json!(["src/notes/add.py"]);
+    serde_json::json!({ "cards": [again] }).to_string()
+}
+
+fn cards(side: bool) -> String {
     let mut cards = vec![
         card("add-test", "test", "M1", "add-test", "WRITE-ADD-TEST", &[]),
         card("add", "build", "M1", "add-test", "BUILD-ADD", &["add-test"]),
@@ -324,6 +361,7 @@ impl Home {
             .replace("@DESIGN@", &design(false))
             .replace("@OVERLAP@", &design(true))
             .replace("@CARDS@", cards)
+            .replace("@REPLAN@", &replan())
             .replace("@ROOT@", at);
         script(&home.0.join("bin/claude"), &claude);
         let python = home.0.join("work/.venv/bin/python");
@@ -562,6 +600,9 @@ impl Screen<'_> {
                 "ui.operate.result.changed",
                 "ui.operate.offline",
                 "ui.operate.loading",
+                "ui.operate.result.late",
+                // A key pressed again before its input line opened counts as text.
+                "ui.operate.result.typed_ahead",
             ];
             if refused.iter().any(|key| has(&page, key)) {
                 self.press(key);
@@ -1128,6 +1169,48 @@ fn a_card_held_after_three_strikes_goes_on_with_a_hint() {
     assert_eq!((count("add-test"), count("judge")), (4, 4), "{calls:?}");
 }
 
+/// Two failures at one gate, then a model that questions the card instead of trying again: the
+/// person takes the new plan with two keys, and never looks for a cause.
+#[test]
+fn a_card_with_a_broken_premise_is_planned_again_once_the_person_takes_the_plan() {
+    let home = Home::new();
+    home.mark("judge-fails-build");
+    home.mark("premise-breaks");
+    let mut orch = home.running();
+    let page = orch.until("the new plan", |page| page.contains("add-again"));
+    assert!(has(&page, "todo.unhold.premise.title"), "{page}");
+    for said in ["One file holds every note", "read the design"] {
+        assert!(page.contains(said), "{said}:\n{page}");
+    }
+    let asked = home.prompt("review");
+    let (_, failed) = asked.split_once("from=first_failure>>").unwrap();
+    assert!(failed.contains("from=second_failure>>") && failed.contains("The note is lost"));
+    assert!(home.prompt("replan").contains("One file holds every note"));
+
+    orch.goes("\r", "ui.operate.keys.dialog");
+    orch.press("\r");
+    orch.briefed();
+    let trouble = ["build", "judge", "build", "review", "replan", "again"];
+    assert_eq!(home.calls()[5..11], trouble);
+    assert_eq!(home.status()["goals"][0]["cards_merged"], 3);
+    let db = orch_store::open_read_only(home.0.join("state/orch.db")).unwrap();
+    let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    let reviews = "SELECT COUNT(*) FROM ledger WHERE role_tag = 'premise'";
+    assert_eq!(count(reviews), 1);
+    let modes = "SELECT COUNT(*) FROM attempts WHERE mode = 'premise_review'";
+    assert_eq!(count(modes), 1);
+}
+
+#[test]
+fn a_review_that_finds_the_cause_is_judged_and_merged_like_any_other_attempt() {
+    let home = Home::new();
+    home.mark("judge-fails-build");
+    let mut orch = home.running();
+    orch.briefed();
+    let trouble = ["build", "judge", "build", "review", "judge", "whole-test"];
+    assert_eq!(home.calls()[5..11], trouble);
+}
+
 #[test]
 fn a_cancelled_goal_makes_no_card() {
     let home = Home::new();
@@ -1185,6 +1268,70 @@ fn a_blocked_card_is_held_alone_and_goes_on_once_a_person_says_so() {
         ["build", "judge", "whole-test", "judge"]
     );
     assert_eq!(home.status()["goals"][0]["cards_merged"], 5);
+}
+
+/// A change that throws stored data away waits after its judge, over a manager that dies, for
+/// the person: put aside, let out again and merged, and the briefing says who did that (§25.5).
+#[test]
+fn a_change_that_is_hard_to_undo_waits_for_the_person_before_its_merge() {
+    let home = Home::new();
+    home.mark("drops-table");
+    let orch = home.running();
+    let asked = |s: &serde_json::Value| {
+        let rows = s["todo"].as_array().unwrap();
+        rows.iter().any(|row| row["kind"] == "one_way_review")
+    };
+    home.until("the question", asked);
+    home.kill_manager();
+    drop(orch);
+
+    let mut orch = home.orch();
+    orch.opens();
+    let why = |p: &str| has(p, "one_way.destructive_data.why");
+    orch.until("the question on the goal's page", why);
+    orch.goes("d", "DROP TABLE notes");
+    orch.goes("\u{1b}", "action.one_way_hold.label");
+    orch.goes("x", "ui.operate.run.hold.one_way");
+    assert_eq!(home.calls().len(), 7, "nothing goes on without it");
+    orch.goes("\r", "ui.operate.keys.dialog");
+    orch.press("\r");
+    orch.briefed();
+    let page = orch.page();
+    for told in [
+        "one_way.destructive_data.undo",
+        "ui.operate.finish.one_way_approved",
+    ] {
+        assert!(has(&page, told), "{told}:\n{page}");
+    }
+    assert_eq!(home.calls(), CALLS);
+}
+
+/// A change the person put aside can be made by hand instead. What they made is asked about
+/// again, and the page shows that change and not the worker's.
+#[test]
+fn a_hard_to_undo_change_put_aside_is_fixed_by_hand_and_asked_about_as_it_is_now() {
+    let home = Home::new();
+    home.mark("drops-table");
+    let mut orch = home.running();
+    orch.until("the question", |p| has(p, "action.one_way_hold.label"));
+    orch.goes("x", "ui.operate.run.hold.one_way");
+    orch.goes("d", "action.hold_open_workspace.label");
+    let back = |p: &str| has(p, "ui.operate.edit.folder_closed");
+    orch.picks("action.hold_open_workspace.label", back);
+    let folder = fs::read_to_string(home.0.join("ran/edited")).unwrap();
+    let own = "db.execute(\"DELETE FROM notes\")\n";
+    fs::write(Path::new(folder.trim()).join("src/notes/add.py"), own).unwrap();
+    let asks = |p: &str| has(p, "ui.operate.keys.dialog");
+    orch.picks("action.hold_workspace_done.label", asks);
+    orch.press("\r");
+    home.until("the end of the hold", |s| s["goals"][0]["held"] == 0);
+    orch.until("the end of the checks", |p| has(p, "one_way.waiting"));
+    // The mark stayed with a card while the hold's row was gone.
+    orch.press("\u{1b}[A");
+    orch.press("\u{1b}[A");
+    orch.until("the question", |p| has(p, "action.one_way_hold.label"));
+    let page = orch.goes("d", "DELETE FROM notes");
+    assert!(!page.contains("DROP TABLE"), "{page}");
 }
 
 /// A person's own fix is checked while the screen waits. One that fails says why on the card's

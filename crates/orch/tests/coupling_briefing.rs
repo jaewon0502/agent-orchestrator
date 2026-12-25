@@ -102,6 +102,7 @@ fn goal_done_briefing() -> Briefing {
         trusted_base: None,
         amendments: Vec::new(),
         one_way: Vec::new(),
+        one_way_left_out: None,
         lessons: vec![LessonCandidate {
             lesson_id: "N1".into(),
             source: "recurrence".into(),
@@ -153,6 +154,7 @@ fn morning_briefing() -> Briefing {
         trusted_base: None,
         amendments: Vec::new(),
         one_way: Vec::new(),
+        one_way_left_out: None,
         lessons: Vec::new(),
         idle_rules: Vec::new(),
         verify_share: VerifyShare {
@@ -194,6 +196,7 @@ fn read_away_briefing() -> Briefing {
         trusted_base: None,
         amendments: Vec::new(),
         one_way: Vec::new(),
+        one_way_left_out: None,
         lessons: Vec::new(),
         idle_rules: Vec::new(),
         verify_share: VerifyShare {

@@ -8967,11 +8967,28 @@ mod hold_diagnosis_quality {
         assert_eq!((hold.hold_kind, hold.strikes), (HoldKind::OneWay, 0));
         let unhold = &held.todo.decide_now[0];
         assert_eq!(unhold.kind, TodoKind::Unhold);
+        // The person who takes it out of the hold sees what they decided about.
+        assert_eq!(unhold.one_way, api.one_way);
+        assert_eq!(unhold.one_way[0].paths_left_out, Some(3));
         assert_eq!(
             keys_of(unhold),
-            [("enter", Some(ActionKind::OneWayApprove), None)]
+            [
+                ("enter", Some(ActionKind::OneWayApprove), None),
+                ("d", None, Some("diagnosis")),
+            ]
         );
         assert!(unhold.actions[0].needs_confirm && !unhold.actions[0].human_only);
+
+        // d: the answers of any hold, for a change the person does not want as it is.
+        let d: FailureDiagnosis = serde_json::from_value(
+            mock.query("diagnosis", &serde_json::json!({"card_id": "C00017"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!((d.hold_kind, d.strikes), (hold.hold_kind, hold.strikes));
+        let answers: Vec<_> = d.actions.iter().filter_map(|a| a.action).collect();
+        assert!(answers.contains(&ActionKind::HoldSkipCard));
+        assert!(answers.contains(&ActionKind::HoldRetryHint));
 
         // Releasing it asks the normal confirm, not the human-only one.
         let c = challenge_of(act_item(
@@ -9060,7 +9077,9 @@ mod message_refs {
     ];
 
     /// `FailureDiagnosis.summary`: last check, last verdict or premise report, diff size (§25.5).
+    /// A hard-to-undo change that was put aside passed them: a person holds its merge.
     const SUMMARY: &[&str] = &[
+        "one_way.held",
         "diagnosis.test_failed.*",
         "diagnosis.check.*",
         "diagnosis.blocked.*",

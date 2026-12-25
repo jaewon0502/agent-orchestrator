@@ -2,7 +2,7 @@
 //! §26.6). The engine writes it from its records, without a model.
 use super::{
     Link, Operate, T,
-    draw::{Sheet, labelled},
+    draw::{Sheet, one_way_changes},
     evidence::artifact,
     finish::{heading, results},
     over::{Move, Page, Side},
@@ -167,16 +167,7 @@ fn body(v: &Side, b: &Briefing, out: &mut Lines) {
     }
     if !b.one_way.is_empty() {
         heading(l, T::OneWayChanges, out);
-        for flag in &b.one_way {
-            let why = format!("  {}", notice(l, &flag.why));
-            out.push(Line::from(span(why, GOLD)));
-            let undo = format!("    {}", notice(l, &flag.undo));
-            out.push(Line::from(span(undo, TEXT)));
-            if let Some(note) = &flag.judge_note {
-                let note = format!("    {}", labelled(l, note));
-                out.push(Line::from(span(note, TEXT)));
-            }
-        }
+        one_way_changes(l, b, v.s.at, out);
     }
     if !b.lessons.is_empty() {
         heading(l, T::Lessons, out);

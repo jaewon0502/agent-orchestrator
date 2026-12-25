@@ -5,7 +5,7 @@
 //! and fields alone, never from the text beside them.
 use super::{
     P, T,
-    draw::{block, label, labelled},
+    draw::{block, label, labelled, one_way},
     events::{self, Part},
     evidence,
     finish::choice as numbered,
@@ -88,6 +88,7 @@ pub(super) static PAGE: Module = Module {
     key: |v, code| match key(v, code) {
         Step::Nothing => Step::Nothing,
         _ if !v.row_shown && by_row(v, code) => Step::ShowRow,
+        Step::Send(_) if !v.row_read && code == KeyCode::Enter => Step::ReadOn,
         step => step,
     },
     write,
@@ -372,6 +373,14 @@ fn row_params(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> Option<P> {
             let step = PromoteStep::Daemon;
             (value("step")? == step.as_str()).then_some(P::SettingsPromote { step })?
         }
+        (TodoKind::OneWayReview | TodoKind::Unhold, ActionKind::OneWayApprove) => {
+            P::OneWayApprove {
+                card_id: card(s, item)?.card_id.clone(),
+            }
+        }
+        (TodoKind::OneWayReview, ActionKind::OneWayHold) => P::OneWayHold {
+            card_id: card(s, item)?.card_id.clone(),
+        },
         (TodoKind::Unhold, ActionKind::HoldAcceptReplan) => P::HoldAcceptReplan {
             card_id: item
                 .premise_report
@@ -379,6 +388,12 @@ fn row_params(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> Option<P> {
                 .filter(|p| p.replan.is_some())?
                 .card_id
                 .clone(),
+        },
+        (TodoKind::Unhold, ActionKind::HoldRetryGroup) => P::HoldRetryGroup {
+            card_ids: item.covers.clone()?,
+        },
+        (TodoKind::OfferingOff, ActionKind::OfferingEnable) => P::OfferingEnable {
+            offering_id: item.route_off.as_ref()?.offering_id.clone(),
         },
         (TodoKind::PackageRequest, ActionKind::PackageDecide) => P::PackageDecide {
             request_id: item.package.as_ref()?.request_id.clone(),
@@ -399,27 +414,35 @@ pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> 
     }
     let params = row_params(s, row, spec)?;
     Some(Step::Send(match params {
-        // It looks at the CLI, whatever has become of the row (§27.5).
-        P::CliRecheck { .. } => Box::new(Request::alone(params)),
+        // These are about the CLI or the route, whatever has become of the row (§27.5).
+        P::CliRecheck { .. } | P::OfferingEnable { .. } => Box::new(Request::alone(params)),
         _ => on_row(row, params),
     }))
 }
 
-/// A diagnosis exists for a held card, except for a hard-to-undo change a person held back.
+/// A diagnosis exists for a held card.
 fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
-    item.kind == TodoKind::Unhold
-        && card(s, item)
-            .and_then(|c| c.hold.as_ref())
-            .is_some_and(|h| h.hold_kind != HoldKind::OneWay)
+    item.kind == TodoKind::Unhold && card(s, item).is_some_and(|c| c.hold.is_some())
+}
+
+/// Whether Enter on this row lets a change or a package in, so all of the row has to be read.
+pub(super) fn lets_in(item: &TodoItem) -> bool {
+    use ActionKind::{OneWayApprove, PackageDecide};
+    let enter = item.actions.iter().find(|a| a.key == "enter");
+    enter.is_some_and(|a| matches!(a.action, Some(OneWayApprove | PackageDecide)))
 }
 
 /// The page a row's lookup opens.
-fn row_page<'a>(v: &View, item: &'a TodoItem, spec: &ActionSpec) -> Option<&'a str> {
+fn row_page(v: &View, item: &TodoItem, spec: &ActionSpec) -> Option<String> {
     match (spec.query.as_deref()?, item.kind) {
-        ("diagnosis", _) if diagnosable(v.snapshot, item) => Some(&item.item_id),
-        ("proof", TodoKind::M1Preview) if v.goal.preview_ready => Some(PREVIEW),
-        ("proof", TodoKind::ProofFailed) if item.proof.is_some() => Some(&item.item_id),
-        ("diff", TodoKind::M1Preview) if v.goal.preview_ready => Some(evidence::DIFF),
+        ("diagnosis", _) if diagnosable(v.snapshot, item) => Some(item.item_id.clone()),
+        ("proof", TodoKind::M1Preview) if v.goal.preview_ready => Some(PREVIEW.into()),
+        ("proof", TodoKind::ProofFailed) if item.proof.is_some() => Some(item.item_id.clone()),
+        ("diff", TodoKind::M1Preview) if v.goal.preview_ready => Some(evidence::DIFF.into()),
+        ("diff", TodoKind::OneWayReview) => {
+            let card = &card(v.snapshot, item)?.card_id;
+            Some(evidence::diff_of(Some(card), None))
+        }
         _ => None,
     }
 }
@@ -763,7 +786,7 @@ fn list_key(v: &View, code: KeyCode) -> Step {
         return Step::Tell(T::Unsupported);
     }
     if let Some(page) = row_page(v, row, spec) {
-        return Step::Open(page.into());
+        return Step::Open(page);
     }
     if let Some(text) = command(spec) {
         return Step::Copy(text.into());
@@ -777,7 +800,9 @@ fn list_key(v: &View, code: KeyCode) -> Step {
 fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> Step {
     if code == KeyCode::Char('r') {
         let last = d.attempts.last();
-        return last.map_or(Step::Nothing, |a| Step::Over(events::log_of(&a.attempt_id)));
+        return last.map_or(Step::Tell(T::LogNone), |a| {
+            Step::Over(events::log_of(&a.attempt_id))
+        });
     }
     let mut all = answers(v, row, d);
     let chosen = if code == KeyCode::Enter {
@@ -1128,6 +1153,9 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                 }
                 if let Some(report) = &row.premise_report {
                     premise(l, report, out);
+                }
+                for flag in &row.one_way {
+                    one_way(l, flag, None, out);
                 }
                 for spec in &row.actions {
                     // Beside a choice it would promise that choice and do something else.
@@ -1580,7 +1608,10 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     }
     out.push(Line::default());
     let (first, second, third) = &d.summary;
-    for (n, text) in [first, second, third].into_iter().enumerate() {
+    // The engine repeats a line where it has nothing else to say of the hold.
+    let mut summary = vec![first, second, third];
+    summary.dedup();
+    for (n, text) in summary.into_iter().enumerate() {
         let text = format!("{}. {}", n + 1, notice(l, text));
         out.push(Line::from(span(text, TEXT)));
     }

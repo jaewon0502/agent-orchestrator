@@ -403,7 +403,7 @@
       "type": "string"
     },
     "StallCode": {
-      "description": "Today one of: held_strikes, held_infra, lease_lost, retry_at, no_route, waiting_env, environment_check_failed, baseline_unusable, worker_unavailable, admission, merge_queue_stopped, repo_changed, no_cross_verifier, held_overlap, goal_not_active, dependency, awaits_build, lineage_held, behind, merge_queue_full, held_human_undo, held_one_way, stopped, paused, worker_limit, held_card_problem, held_blocked, dependency_skipped, no_build, unreadable. A later version may add words.",
+      "description": "Today one of: held_strikes, held_infra, lease_lost, retry_at, no_route, waiting_env, environment_check_failed, baseline_unusable, worker_unavailable, admission, merge_queue_stopped, repo_changed, no_cross_verifier, held_overlap, goal_not_active, dependency, awaits_build, lineage_held, behind, merge_queue_full, undo_checks, held_human_undo, held_one_way, stopped, paused, worker_limit, one_way_review, mac_off, held_card_problem, held_blocked, dependency_skipped, no_build, unreadable. A later version may add words.",
       "pattern": "^[a-z0-9_]{1,64}$",
       "type": "string"
     },

@@ -694,4 +694,88 @@ mod tests {
         page.starting = true;
         assert!(says(&page, T::FirstStarting));
     }
+
+    /// How the page ends once its terminal is gone, in a process of its own.
+    #[cfg(unix)]
+    mod lost_terminal {
+        use super::*;
+        use crate::maedeup::terminal::tests::{
+            DONE, FAILED, HIDE, READY, at_a_terminal, end, gone, read_to, signal,
+        };
+        use std::{env, io::Write, os::unix::process::ExitStatusExt, process::exit};
+
+        const CHILD: &str = "ORCH_TEST_FIRST";
+        const REPORT: &[u8] = b"a report";
+
+        struct Machine {
+            what: String,
+            looks: Cell<usize>,
+        }
+
+        impl Setup for Machine {
+            type Found = ();
+            type Done = ();
+
+            /// Runs on the thread of the page. The second look answers a key, after a frame.
+            fn look(&self) -> impl FnOnce() + Send + 'static {
+                self.looks.set(self.looks.get() + 1);
+                if self.looks.get() == 2 {
+                    gone();
+                    assert!(self.what != "panic", "simulated panic");
+                }
+                || {}
+            }
+            /// The page has a report when it next asks for a key.
+            fn report(&self, (): &(), _: &[String]) -> DetectReport {
+                // The terminal may be gone by the second one.
+                let mut out = io::stdout();
+                let _ = out.write_all(REPORT).and_then(|()| out.flush());
+                page("onboard_two_clis", |_| {}).report.unwrap()
+            }
+            fn login(&self, _: &str) {}
+            fn start(&self, (): &(), _: &[String]) {}
+        }
+
+        #[test]
+        fn child_with_the_page() {
+            let Ok(what) = env::var(CHILD) else {
+                return;
+            };
+            let places = page("onboard_two_clis", |_| {}).places;
+            let looks = Cell::new(0);
+            let ended = open(&Machine { what, looks }, Locale::Ko, places);
+            exit(if ended.is_ok() { DONE } else { FAILED });
+        }
+
+        fn start(what: &str) -> (std::process::Child, std::fs::File) {
+            let test = "maedeup::first::tests::lost_terminal::child_with_the_page";
+            let (child, mut terminal) = at_a_terminal(test, &[(CHILD, what)], REPORT);
+            // The frame after the report. The first one may be from before it.
+            read_to(&mut terminal, HIDE);
+            (child, terminal)
+        }
+
+        #[test]
+        fn a_lost_terminal_does_not_abort_the_page() {
+            // A test program ends with 101 after a panic, as `main` does.
+            for (what, code) in [("draw", FAILED), ("panic", 101)] {
+                let (child, mut terminal) = start(what);
+                terminal.write_all(b"r").unwrap();
+                read_to(&mut terminal, READY);
+                drop(terminal);
+                let ended = end(child).expect(what);
+                assert_eq!(ended.code(), Some(code), "{what} {ended}");
+            }
+        }
+
+        #[test]
+        fn a_closed_terminal_ends_the_page_by_its_signal() {
+            let (child, mut terminal) = start("view");
+            // It asked for input since the last frame.
+            read_to(&mut terminal, HIDE);
+            drop(terminal);
+            signal(&child, "HUP");
+            assert_eq!(end(child).expect("still open").signal(), Some(1));
+        }
+    }
 }

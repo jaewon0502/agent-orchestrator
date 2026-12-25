@@ -86,7 +86,8 @@ impl Terminal {
             return Err(io::Error::other("expected an idle interactive terminal"));
         }
         let guard = Self::start(mouse, apply)?;
-        restore_before_panics(Arc::clone(&guard.active), Arc::clone(&guard.badge), apply);
+        let (active, badge) = (Arc::clone(&guard.active), Arc::clone(&guard.badge));
+        restore_before_panics(move || take_down(&active, &badge, apply));
         let (active, badge) = (Arc::clone(&guard.active), Arc::clone(&guard.badge));
         restore_before_signals(Some(Box::new(move || take_down(&active, &badge, apply))));
         Ok(guard)
@@ -199,16 +200,13 @@ impl Drop for Terminal {
 }
 
 /// A panic is reported before the guard is dropped. Leaving the alternate screen only then would
-/// take the report with it, so the modes of this thread's screen go first.
-fn restore_before_panics(
-    active: Arc<AtomicBool>,
-    badge: Arc<AtomicUsize>,
-    apply: impl Fn(Mode) -> io::Result<()> + Send + Sync + 'static,
-) {
+/// take the report with it, so `restore` runs first for a panic of this thread. It must not panic
+/// itself, or the program aborts without a report.
+pub(crate) fn restore_before_panics(restore: impl Fn() + Send + Sync + 'static) {
     let (owner, report) = (thread::current().id(), panic::take_hook());
     panic::set_hook(Box::new(move |info| {
         if thread::current().id() == owner {
-            take_down(&active, &badge, &apply);
+            restore();
         }
         report(info);
     }));
@@ -578,10 +576,12 @@ mod tests {
             }
         }));
         let terminal = fake(&trace, 0).unwrap();
-        let events = trace.clone();
-        restore_before_panics(Arc::clone(&terminal.active), Arc::default(), move |mode| {
-            events.lock().unwrap().push(mode);
-            Ok(())
+        let (events, active) = (trace.clone(), Arc::clone(&terminal.active));
+        restore_before_panics(move || {
+            take_down(&active, &AtomicUsize::new(0), |mode| {
+                events.lock().unwrap().push(mode);
+                Ok(())
+            });
         });
         // The screen goes on after a panic of a helper.
         let helper = thread::spawn(|| panic!("simulated helper panic"));

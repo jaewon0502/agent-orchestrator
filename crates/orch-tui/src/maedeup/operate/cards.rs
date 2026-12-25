@@ -137,6 +137,16 @@ impl Operate {
         }
     }
 
+    /// Whether the person writes a line, answers a question or waits for another answer.
+    fn does_other(&self) -> bool {
+        self.busy()
+            || self.asking()
+            || self.dialog.is_some()
+            || self.leaving.is_some()
+            || self.palette.is_some()
+            || self.draft.borrow().is_some()
+    }
+
     /// Ask for the cards as text. The editor opens once they are there.
     pub(super) fn ask_cards(&mut self, about: About) {
         let Link::Live(watch) = &self.link else {
@@ -168,7 +178,8 @@ impl Operate {
         let Some((about, _)) = self.cards.asked.take() else {
             return;
         };
-        if !self.shows_cards(&about) {
+        // Whoever began something else meanwhile would type into an editor that came by itself.
+        if !self.shows_cards(&about) || self.does_other() {
             return;
         }
         match answer.and_then(|reply| decode(reply, &about)) {
@@ -192,6 +203,11 @@ impl Operate {
         for (old, new) in text.earlier.iter_mut().zip(files) {
             // The person can go on writing in these too.
             *old = new;
+        }
+        if new.trim().is_empty() {
+            // Nothing to go on with, so the next time starts from the engine's text.
+            text.written = false;
+            return self.tell(T::Empty);
         }
         if new != text.text {
             (text.text, text.written) = (new, true);

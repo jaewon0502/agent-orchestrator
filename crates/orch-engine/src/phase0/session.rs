@@ -1208,6 +1208,7 @@ pub fn launch_goal(
             None => launch_preview(tx, &goal, &plan, &zone_owns, now)?,
         };
         plan_cards::mark(tx, &plan.cards, &issued_cards)?;
+        crate::manager::premise::fix_setting(tx, goal_id, now)?;
 
         let promoted_pins = v4::promote_phase0_pins_to_cards(tx, goal_id, now)?;
         row.countdown_purpose = None;
@@ -1266,7 +1267,7 @@ fn launch_specs(
     if !same_cards(plan, specs) {
         return Err(StoreError::Invalid("card file does not match the plan"));
     }
-    let result = take_in(tx, goal, specs, now)?;
+    let result = take_in(tx, goal, specs, None, now)?;
     let by_slug: HashMap<&str, &str> = result
         .cards
         .iter()
@@ -1281,17 +1282,35 @@ fn launch_specs(
     Ok(ids)
 }
 
-/// Store `specs` as cards of `goal`, all or none.
+/// Store the cards of `plan`, which take the place of a card of `lineage`, and return their ids
+/// in its order. They stay in that lineage, so that its failures go on counting (§5).
+pub(crate) fn take_replan(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    plan: &PlanPreview,
+    specs: &[CardSpec],
+    lineage: &str,
+    now: f64,
+) -> Result<Vec<String>, StoreError> {
+    let goal = read::get_goal(tx, goal_id)?.ok_or(StoreError::Invalid("missing_goal"))?;
+    let result = take_in(tx, &goal, specs, Some(lineage), now)?;
+    let ids: Vec<String> = result.cards.into_iter().map(|a| a.card.id).collect();
+    plan_cards::mark(tx, &plan.cards, &ids)?;
+    Ok(ids)
+}
+
+/// Store `specs` as cards of `goal`, all or none. `lineage` is the one they continue, if any.
 fn take_in(
     tx: &Transaction<'_>,
     goal: &read::GoalRow,
     specs: &[CardSpec],
+    lineage: Option<&str>,
     now: f64,
 ) -> Result<intake::IntakeResult, StoreError> {
     let mut failure = None;
     // The planner checked the paths against the seed tree. The start tree is checked again
     // before each card runs (DN-14).
-    let result = run_intake(tx, goal, specs, None, now, &mut |kind| {
+    let mut result = run_intake(tx, goal, specs, &[], None, now, &mut |kind| {
         let id = if kind == Kind::Card {
             plan_cards::new_card_id(tx)
         } else {
@@ -1307,6 +1326,13 @@ fn take_in(
     }
     if !result.ok() {
         return Err(StoreError::Invalid("plan cards refused at intake"));
+    }
+    if let Some(lineage) = lineage {
+        result.new_lineages.clear();
+        for accepted in &mut result.cards {
+            lineage.clone_into(&mut accepted.card.lineage_id);
+            accepted.new_lineage = false;
+        }
     }
     crate::manager::engine::insert_batch(tx, &result, &goal.repo_id, now)?;
     Ok(result)
@@ -1334,7 +1360,7 @@ pub(crate) fn add_cards(
             v4::set_goal_phase(tx, goal_id, "running", now)?;
         }
         let goal = read::get_goal(tx, goal_id)?.ok_or(StoreError::Invalid("missing_goal"))?;
-        for added in take_in(tx, &goal, specs, now)?.cards {
+        for added in take_in(tx, &goal, specs, None, now)?.cards {
             tx.execute(
                 "UPDATE cards SET milestone = ?1, playbook = ?2 WHERE id = ?3",
                 (milestone.as_str(), &meta.playbook, &added.card.id),
@@ -1345,11 +1371,13 @@ pub(crate) fn add_cards(
     .map_err(map_store_err)
 }
 
-/// `specs` against the goal and the cards and lineages stored now (§3.2 items 1-5).
+/// `specs` against the goal and the cards and lineages stored now (§3.2 items 1-5), as if the
+/// cards `replaced` were gone.
 fn run_intake(
     conn: &Connection,
     goal: &read::GoalRow,
     specs: &[CardSpec],
+    replaced: &[String],
     base_paths: Option<&[String]>,
     now: f64,
     issue: &mut dyn intake::IssueId,
@@ -1357,7 +1385,7 @@ fn run_intake(
     use crate::manager::codec::{card_from_row, goal_from_row};
 
     let unreadable = |_| StoreError::Invalid("unreadable goal or card");
-    let cards = read::list_cards(
+    let mut cards = read::list_cards(
         conn,
         read::CardFilter {
             repo_id: Some(&goal.repo_id),
@@ -1368,6 +1396,9 @@ fn run_intake(
     .map(card_from_row)
     .collect::<Result<Vec<_>, _>>()
     .map_err(unreadable)?;
+    for card in cards.iter_mut().filter(|c| replaced.contains(&c.id)) {
+        card.state = orch_contract::CardState::Cancelled;
+    }
     let lineages: Vec<_> = read::list_lineages(conn, &goal.repo_id, None)?
         .into_iter()
         .map(|l| LineageInfo {
@@ -1389,8 +1420,9 @@ fn run_intake(
     Ok(intake::intake(specs, &input, issue))
 }
 
-/// What intake would say of `specs` if the goal launched now. Nothing is stored and no id is
-/// issued: those of the accepted cards name nothing.
+/// What intake would say of `specs` if the goal launched now, or if they took the place of the
+/// cards `replaced`. Nothing is stored and no id is issued: those of the accepted cards name
+/// nothing.
 ///
 /// # Errors
 /// Returns [`SessionError`] on a missing goal or SQLite error.
@@ -1398,6 +1430,7 @@ pub(crate) fn try_intake(
     conn: &Connection,
     goal_id: &str,
     specs: &[CardSpec],
+    replaced: &[String],
     base_paths: Option<&[String]>,
     now: f64,
 ) -> Result<IntakeResult, SessionError> {
@@ -1410,7 +1443,7 @@ pub(crate) fn try_intake(
     }
     // Far above any stored id, so that a trial id names nothing.
     let mut next = 1_i64 << 60;
-    run_intake(conn, &goal, specs, base_paths, now, &mut |kind| {
+    run_intake(conn, &goal, specs, replaced, base_paths, now, &mut |kind| {
         next += 1;
         let letter = if kind == Kind::Card { 'C' } else { 'L' };
         format!("{letter}{next}")
@@ -1447,7 +1480,12 @@ pub(crate) fn load_plan_specs(
     conn: &Connection,
     goal_id: &str,
 ) -> Result<Option<Vec<CardSpec>>, StoreError> {
-    let Some(stored) = read::kv_get(conn, &plan_cards_kv_key(goal_id))? else {
+    specs_from(read::kv_get(conn, &plan_cards_kv_key(goal_id))?)
+}
+
+/// The cards of a stored card file.
+pub(crate) fn specs_from(stored: Option<Value>) -> Result<Option<Vec<CardSpec>>, StoreError> {
+    let Some(stored) = stored else {
         return Ok(None);
     };
     let corrupt = StoreError::Invalid("corrupt plan card file");

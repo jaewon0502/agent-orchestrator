@@ -2561,7 +2561,7 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 | `v` (`ㅍ`) | 카드를 `$EDITOR`로 직접 고치기. 카운트다운이 돌면 먼저 멈춘다 | 질의 `card_spec{goal_id}` → `launch_replace_cards{cards_json, base_hash}` |
 | `c` (`ㅊ`) | Seed만 남기고 끝내기 | `launch_seed_only` |
 
-- **편집기로 고친 카드:** 엔진이 받을 때까지 고친 글을 화면이 간직한다. 거절되면 그 글이 다시 열리고, 그새 카드가 바뀌었으면(`stale`) 새 카드 옆에 고친 글이 함께 열린다. JSON 형식이 깨진 글은 보내지 않는다. 보류된 카드(§25.5)와 실패한 계획의 `[3]`도 같다.
+- **편집기로 고친 카드:** 엔진이 받을 때까지 고친 글을 화면이 간직한다. 거절된 뒤 다시 열면 그 글이 나오고, 그새 카드가 바뀌었으면(`stale`) 새 카드 옆에 고친 글이 함께 나온다. JSON 형식이 깨진 글은 보내지 않는다. 보류된 카드(§25.5)와 실패한 계획의 `[3]`도 같다.
 - **접수 메모:** 엔진이 카드에 붙인 메모(`PlanCard.notes`: 크기를 올림, 오래된 작업에 이어 붙임, 지시문에 테스트 파일이나 카드 밖 파일이 있음)는 그 카드 바로 아래에 보인다.
 - 카운트다운은 20초(엔진 `deadline_at`)이고 두 승인 모드가 같다. 검토 모드에서 TUI 임대가 끊기면 멈춘다(§24.3). `seed_only`로 끝내면 목표가 끝나고, 기존 저장소라면 화면 5와 같은 착지 메뉴로 Seed만 반영할 수 있다.
 
@@ -2614,7 +2614,7 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 
 **되돌리기 어려운 변경 확인(`U57`, §30 X35):**
 1. **분류(결정적):** 관리 프로그램이 카드 diff를 §8.3 크기 신호와 같은 방식으로 보고 `OneWayKind`를 붙인다: `DB_MIGRATION`(스키마·데이터 이전), `PUBLIC_API`(내보낸 API·HTTP 경로·CLI 플래그를 지우거나 이름을 바꿈), `DEPENDENCY_MAJOR`(새 의존성이나 메이저 올림, `U40`, X27), `DATA_FORMAT`(저장 파일·직렬화 형식, 설정 스키마), `AUTH_PERMISSION`(인증·권한·비밀값 처리 경로), `DESTRUCTIVE_DATA`(사용자 데이터를 지우거나 덮어쓰는 코드), `LICENSE`, `CI_RELEASE`(CI·릴리스 설정, 이미 보호 파일). 붙은 카드는 최소 `standard`(다른 회사 판정 + breaker, §8.3)다.
-2. **중요한 것만 검토:** 붙은 카드는 게이트를 지난 뒤 병합 전에 '지금 결정 필요'의 `one_way_review`로 기다린다. `Enter`는 `one_way_approve{card_id}`(중립이라 보통 확인), `x`는 `one_way_hold{card_id}`(보류. 3연속 보류가 아닌 `HoldKind.ONE_WAY`라 실패로 세지 않고, 풀 때는 보통 확인 모달(`Enter`, 사람 전용 아님))다. 다른 카드는 계속 돈다.
+2. **중요한 것만 검토:** 붙은 카드는 게이트를 지난 뒤 병합 전에 '지금 결정 필요'의 `one_way_review`로 기다린다. `Enter`는 `one_way_approve{card_id}`(중립 1키, 확인 창 없음 §27.5. 그 항목을 끝까지 화면에 보인 뒤에만 보내고, 아니면 이어지는 부분을 보여 준다 §26.4), `x`는 `one_way_hold{card_id}`(보류. 3연속 보류가 아닌 `HoldKind.ONE_WAY`라 실패로 세지 않고, 풀 때는 보통 확인 모달(`Enter`, 사람 전용 아님))다. 이대로 병합하고 싶지 않으면 붙잡은 항목의 `d`가 3탭 진단을 열고, 다른 보류와 같은 답(힌트로 다시, 다른 모델로 다시, 카드 고치기, 건너뛰기, 직접 고치기)을 고른다. 다른 카드는 계속 돈다.
 3. **Auto:** 보통 게이트(§31 I1)로 병합하고 완료 브리핑에 모아 보인다(§25.6). v4 §11.1의 '사람에게 오는 것'은 늘지 않는다.
 4. **설명 세 줄(`OneWayFlag`):** 엔진 문구 키와 diff 사실로 `무엇이 바뀌나 · 왜 되돌리기 어렵나 · 되돌리는 법`을 쓰고, 판정자가 한 줄(`DisplayText`)을 더할 수 있다. 퀴즈는 없다.
 
@@ -2638,9 +2638,9 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 v4의 3연속 규칙(§5, 해석 C)과 계보 세기는 그대로이고, 바뀌는 것은 **3번째 시도가 하는 일**뿐이다.
 
 1. **조건:** 같은 계보에서 "작업 실패로 셈"(§5)이 연속 2번이고 둘이 같은 관문(같은 검사 코드, 같은 수락 테스트, 같은 판정 지적 종류)에서 떨어졌다. 관문이 다르면 v4 §4.3 4번 사다리(effort → 모델 → 회사 한 단계씩)를 그대로 탄다.
-2. **3번째 시도:** `premise_review` 모드로 앞 두 시도와 다른 회사의 모델에서 돈다. 연결된 회사가 하나뿐이면 §8.4 순서대로 같은 회사 다른 모델이 맡고 피드에 그렇게 적는다.
+2. **3번째 시도:** `premise_review` 모드로 앞 두 시도와 다른 회사의 모델에서 돈다. 연결된 회사가 하나뿐이면 §8.4 순서대로 같은 회사 다른 모델이 맡고 피드에 그렇게 적는다. 지금 쓸 수 있는 다른 모델이 하나도 없으면 재점검하지 않고 v4 사다리로 돈다.
 3. **지시:** 인계에 두 실패 인계가 모두 들어간다. 앞 시도들이 기댄 전제(카드 명세, 수락 테스트의 뜻, 고른 방법·라이브러리, 환경 가정, 데이터 가정)를 적고, 가장 의심스러운 하나를 실행이나 읽기로 직접 확인한 뒤, 원인을 고치거나(원전 원칙 `fix-root-causes`) `premise_broken{premise, evidence, proposal}`로 끝낸다. 수락 테스트나 명세가 틀렸다는 결론에는 다시 돌려 볼 수 있는 반례(테스트가 목표 글과 어긋나거나 불가능한 동작을 요구함을 실행으로 보인 것)가 있어야 한다.
-4. **결과:** 원인을 고쳐 검사와 판정을 지나면 보통처럼 병합한다. `premise_broken`이면 Planner Lite가 재계획안(`kind=plan` 카드, §3.2 1~5번 검사)을 만들고, 이 시도도 실패로 센다(재계획은 횟수를 초기화하지 않는다). 3번째 실패이므로 중요한 것만 검토에서는 보류 항목에 전제 보고와 재계획안이 붙고(`TodoItem.premise_report`, §27.4), Auto에서는 재계획안을 X10의 1회 자동 재계획으로 쓴다(계보 실패 수는 그대로). 전제 보고 없이 떨어져도 v4처럼 보류된다.
+4. **결과:** 원인을 고쳐 검사와 판정을 지나면 보통처럼 병합한다. `premise_broken`이면 Planner Lite가 재계획안(막힌 카드를 대신할 카드들, §3.2 1~5번 검사)을 만들고, 이 시도도 실패로 센다(재계획은 횟수를 초기화하지 않는다). 3번째 실패이므로 중요한 것만 검토에서는 보류 항목에 전제 보고와 재계획안이 붙고(`TodoItem.premise_report`, §27.4), Auto에서는 재계획안을 X10의 1회 자동 재계획으로 쓴다(계보 실패 수는 그대로). 전제 보고 없이 떨어져도 v4처럼 보류된다.
 5. **기준 약화는 사람만:** 고정된 수락 테스트를 빼거나 느슨하게 하는 재계획안에는 `기준 약화 — 잠재 버그일 수 있음`이 붙는다. X10의 Auto 재계획으로도 쓰지 않고 보류로 남아 사람이 사람 전용 확인으로 정한다. 기준을 그대로 두거나 조이는 수정은 보통 규칙을 따른다. 목표 동안 바뀐 수락 테스트와 명세는 모두 완료 브리핑의 "요청과 달라진 점"에 남는다(§25.6).
 6. **설정:** `[quality] premise_review_after`는 `2`(기본)나 `0`(끄고 v4 사다리만)만 받는다. 끄는 것은 중립 변경이라 `Enter`만 받는다.
 
@@ -2651,14 +2651,14 @@ v4의 3연속 규칙(§5, 해석 C)과 계보 세기는 그대로이고, 바뀌�
 │ 시도한 모델: 1차 Claude Sonnet(최신) · 2차 Claude Sonnet(최신) · 3차 Gemini Pro(최신) 전제 재점검 │
 │ ▸ 전제 보고(3차): 깨진 전제 "로그인 상태를 세션 쿠키로 지킨다"               │
 │   증거: 수락 테스트는 Authorization 헤더만 본다 (작업자 글)                  │
-│   재계획안 C00021(plan): C00014를 토큰 방식으로 다시 씀 · 수락 테스트 그대로 · §3.2 1~5번 통과 │
+│   재계획안: 로그인 화면을 토큰 방식으로 다시 쓰기(C00014 대신) · 수락 테스트 그대로 · §3.2 1~5번 통과 │
 │   Enter 재계획안 받기(사람 확인) · d 재계획안 자세히                          │
 │ [요약 3줄]  마지막 변경   실패 로그   (Tab 전환)                             │
 │ 1. 수락 테스트 test_login_rejects_bad_password 실패 (1·2차 같은 관문)        │
 │ 2. 마지막 판정: FAIL (Gemini Pro(최신) · 교차 판정) · 지적 2건               │
 │ 3. 바뀐 파일 4개, 보호 파일 수정 시도 0회                                    │
 │                                                                             │
-│ 1 힌트 적고 다시(사람 확인)   2 다른 모델로 다시(사람 확인)   3 카드 고치기·건너뛰기 │
+│ 1 힌트 적고 다시(사람 확인)   2 다른 모델로 다시(사람 확인)   3 건너뛰기   v 카드 고치기 │
 │ 4 작업 폴더 열기   5 AI에게 원인 물어보기   6 직접 수정 완료(폴더를 연 뒤, 사람 확인) │
 └ Enter 재계획안 받기 · 1-6 고르기 · Tab 탭 전환 · Esc 홈으로 · Ctrl+P 명령 찾기 ┘
 ```
@@ -2672,7 +2672,7 @@ v4의 3연속 규칙(§5, 해석 C)과 계보 세기는 그대로이고, 바뀌�
 
 | 선택 | 엔진 동작 | 사람 전용 확인 |
 |---|---|---|
-| `Enter` 재계획안 받기 (`U54`, 전제 보고가 있을 때만) | 재계획 카드를 접수하고(§3.2 1~5번 통과분) 보류 해제. 계보 실패 수는 이어진다 | 예(보류 해제) |
+| `Enter` 재계획안 받기 (`U54`, 전제 보고가 있을 때만) | 막힌 카드를 취소하고 재계획안의 카드를 접수한다(§3.2 1~5번 통과분). 새 카드는 같은 계보라 실패 수가 이어진다 | 예(보류 해제) |
 | `1` 힌트 적고 다시 | 보류 해제 + 사람 힌트를 다음 인계에 사람 지시로 넣음 | 예(보류 해제, 해석 H) |
 | `2` 다른 모델로 다시 (`U26`) | 목록 맨 위에 **이 카드에 아직 안 써 본 회사의 모델 1개를 추천 + 이유**와 함께 보이고, 고른 모델로 보류 해제. 이 카드의 어느 시도에서도 작업자로 쓰지 않은 회사가 아직 안 써 본 회사이고, 판정만 한 회사도 여기에 든다 | 예 |
 | `v`(`ㅍ`) 카드 고치기, `3` 건너뛰기 | `v`는 카드 파일을 `$EDITOR`로 고쳐 다시 접수(§3.2 1~5번. 질의 `card_spec{card_id}` → `hold_edit_card{card_json, base_hash}`), `3`은 카드 취소(의존 카드에 미치는 영향 목록을 먼저 보임) | 수정 뒤 재개는 예, 취소는 보통 확인 모달만 |
@@ -2681,7 +2681,7 @@ v4의 3연속 규칙(§5, 해석 C)과 계보 세기는 그대로이고, 바뀌�
 
 - "사람 전용 확인: 예"인 선택은 엔진이 `NEEDS_CONFIRM`(`ConfirmChallenge.human_only = true`)으로 답하고(§27.5) 사람이 '사람 전용' 표시가 붙은 확인 모달에서 `Enter`를 눌러야 진행된다. 나머지는 보통 확인 모달(`human_only = false`)이다.
 - `r`(`ㄱ`)은 이 카드의 마지막 시도가 남긴 원본 로그를 연다(§26.3).
-- 사람이 직접 고친 트리도 병합 게이트를 그대로 지난다(트리 대부분은 여전히 AI가 쓴 것이다). 수락 테스트나 보호 파일(의존성 파일, 가드레일 설정 포함)을 고친 트리는 비실행 검사(§8.1 1번)에서 떨어진다. 테스트가 틀렸다면 3번으로 test 카드를 고친다.
+- 사람이 직접 고친 트리도 병합 게이트를 그대로 지난다(트리 대부분은 여전히 AI가 쓴 것이다). 수락 테스트나 보호 파일(의존성 파일, 가드레일 설정 포함)을 고친 트리는 비실행 검사(§8.1 1번)에서 떨어진다. 테스트가 틀렸다면 `v`로 test 카드를 고친다.
 
 **실수를 규칙으로 고정하기(`U50`, 원전 원칙 `encode-lessons-in-structure`, 원전 명령 `/correct`):** 같은 실수를 판단(판정자·사람)에 계속 맡기지 않고 아래층 결정적 검사로 고정한다.
 
@@ -2695,7 +2695,7 @@ v4의 3연속 규칙(§5, 해석 C)과 계보 세기는 그대로이고, 바뀌�
 
 **진입(`U30`):** 모든 카드가 끝나고(`merged` 또는 사람이 건너뜀) 종단 검증, M3 회귀 스윕, 마지막 구동 증거(`proof_ready`, M3)가 정본 `main`에서 통과하면 `briefing_ready`가 난다. 보던 화면을 가리지 않고 상단 배너와 '참고·정리' 맨 위 `"완료 G3 · 결과 보기"`를 띄우며(터미널 탭 제목에도), 사람이 열어야 화면 5가 뜬다.
 
-**보는 순서(`U51`):** 구동 증거 → 되돌리기 어려운 변경 → 결과 요약(카드·검사·모델·검증 몫·한도, 바로 확인) → 이 결과가 기대는 것 → 요청과 달라진 점 → 규칙 정리(실수 고정 제안, 정리 후보 규칙) → 바뀐 코드(`d`) → 내 저장소. diff를 뒤로 둔 것은 사람이 보는 순서일 뿐이고, 병합 판정자(R0)는 카드마다 이미 diff를 읽었다. 원전 발표도 코드 리뷰가 검증 아티팩트(영상·스크린샷·도식·형식 검증)를 보는 일로 줄었다고 말한다.
+**보는 순서(`U51`):** 구동 증거 → 되돌리기 어려운 변경 → 결과 요약(카드·검사·모델·만든 모델과 판정한 모델·검증 몫·한도, 바로 확인) → 이 결과가 기대는 것 → 판정에서 나온 의견(병합을 막지 않은 것) → 요청과 달라진 점 → 규칙 정리(실수 고정 제안, 정리 후보 규칙) → 바뀐 코드(`d`) → 내 저장소. diff를 뒤로 둔 것은 사람이 보는 순서일 뿐이고, 병합 판정자(R0)는 카드마다 이미 diff를 읽었다. 원전 발표도 코드 리뷰가 검증 아티팩트(영상·스크린샷·도식·형식 검증)를 보는 일로 줄었다고 말한다.
 
 ```text
 ┌ 완료 · G3 동네 맛집 지도 · 프로토타입 ───────────────────────────────────────┐
@@ -2709,11 +2709,14 @@ v4의 3연속 규칙(§5, 해석 C)과 계보 세기는 그대로이고, 바뀌�
 │ 결과 요약                                                                    │
 │  카드 9/9 · 검사 통과 41 · 병합 9 · 소요 2시간 13분 · 2안 비교 1회(MapLibre 채택) │
 │  쓴 모델: Claude Sonnet(최신) 작업 7 · Gemini Pro(최신) 작업 2 / 판정 9       │
+│  만든 모델과 판정한 모델: Claude Sonnet(최신) → Gemini Pro(최신) (카드 7장)     │
 │  검증 몫: 목표 70% · 실제 67% · 한도 사용: Claude 주간 18% · Gemini 주간 6%    │
 │  바로 확인(웹): npm run dev [5/c 복사] · http://127.0.0.1:5173 (스모크 통과)   │
 │ 이 결과가 기대는 것                                                           │
 │  고정 수락 테스트 12개(ref a41c07e) · 결정적 검사 7종 · 판정 Gemini(다른 회사) │
 │  스텁으로 대신한 것: 지도 타일 API(loopback)                                  │
+│ 판정에서 나온 의견 (병합은 막지 않음)                                         │
+│  보통 · C00017 · [모델] 분류가 하나도 없을 때 빈 칩 줄이 남습니다.            │
 │ 요청과 달라진 점 (1)                                                          │
 │  수락 테스트 1개 고침(C00021, 전제 재점검 재계획) · 기준 약화 아님             │
 │ 규칙 정리                                                                    │
@@ -2889,11 +2892,11 @@ ML 목표의 구동 증거 블록 예:
 | 항목 종류(`TodoKind`, §27.4) | 칸 | 기본 동작 키 | v4 대응 |
 |---|---|---|---|
 | `resume_all`, `resume_pause`, `resume_scope` | 지금 결정 | `Enter` 재개(전체 정지 해제는 사람 전용 확인, 범위 정지·큐 일시정지 해제는 확인 없음, §27.5). 정본 무결성 어긋남으로 멈춘 병합 큐도 정지 항목으로 뜨고, 다시 돌리기는 전체 정지 해제처럼 사람 전용 확인이다(§24.2 1번) | v4 같은 이름 |
-| `unhold`(3회 실패·`blocked`·`human_undo`·`one_way`) | 지금 결정 | `Enter` 3탭 진단(§25.5). `one_way`(사람이 붙잡은 되돌리기 어려운 변경)는 3연속 보류가 아니라서 풀기(다시 병합 대기열로, `one_way_approve{card_id}`)가 보통 확인 모달(`Enter`)이고 사람 전용이 아니다 | v4 `unhold` |
+| `unhold`(3회 실패·`blocked`·`human_undo`·`one_way`) | 지금 결정 | `Enter` 3탭 진단(§25.5). `one_way`(사람이 붙잡은 되돌리기 어려운 변경)는 3연속 보류가 아니라서 풀기(다시 병합 대기열로, `one_way_approve{card_id}`)가 보통 확인 모달(`Enter`)이고 사람 전용이 아니다. 확인 창에는 그 항목의 제목을 함께 보인다. 병합 전과 같은 이유, 파일, 되돌리는 방법이 이 항목에도 보인다. 이 항목의 진단은 `d`로 열고, 답(힌트·다른 모델·카드 고치기·건너뛰기·직접 고치기)과 그 확인은 다른 보류와 같다 | v4 `unhold` |
 | `unhold` + `premise_report`(전제 재점검 뒤 3연속 보류) | 지금 결정 | `Enter` 재계획 받기(`hold_accept_replan{card_id}`, 사람 전용 확인), `d` 3탭 진단 | `unhold`의 새 변형(`U54`) |
 | `unhold` + `covers`(같은 이유로 보류된 카드 여럿, §27.4) | 지금 결정 | `Enter` 모두 다시 시도(`hold_retry_group{card_ids}`, 사람 전용 확인), `d` 3탭 진단(카드마다) | `unhold`의 새 변형 |
 | `package_request` | 지금 결정 | `Enter` 승인, `x` 거절, `d` 자세히 | 새 항목 |
-| `one_way_review`(되돌리기 어려운 변경, '중요한 것만 검토'에서만) | 지금 결정 | `Enter` 병합 허락(`one_way_approve{card_id}`, 보통 확인), `x` 붙잡아 두기(`one_way_hold{card_id}`), `d` diff | 새 항목(`U57`, §30 X35) |
+| `one_way_review`(되돌리기 어려운 변경, '중요한 것만 검토'에서만) | 지금 결정 | `Enter` 병합 허락(`one_way_approve{card_id}`, 중립 1키, 확인 창 없음), `x` 붙잡아 두기(`one_way_hold{card_id}`), `d` diff | 새 항목(`U57`, §30 X35) |
 | `proof_failed`(필수 마일스톤 증거가 `main`에서 떨어지거나 못 돎) | 지금 결정. 필수가 아닌 증거 실패·미검증 전이는 참고·정리 메모(`Enter` 증거 보기) | `Enter` 고칠 카드 더하기(`proof_fix_card{bundle_id}`), `r` 다시 돌리기(`proof_rerun{bundle_id}`), `d` 증거 보기 | 새 항목(`U51`) |
 | `hillclimb_decision`(목표치에 못 닿은 채 실험 예산을 다 씀) | 지금 결정 | `Enter` 고르기 모달: `1` 실험 더 하기(Planner Lite가 지난 기록으로 새 가설 카드), `2` 지금 결과로 M3 | 새 항목(`U53`, §30 X36) |
 | `phase0_waiting`(답할 역질문, 확정할 설계안) | 지금 결정 | `Enter` 그 화면 열기 | 새 항목(v4 `card_file` 대체) |
@@ -2921,10 +2924,10 @@ ML 목표의 구동 증거 블록 예:
 - 칸 안의 순서: 지금 결정은 수준(높음 → 낮음) 다음 오래된 순, 참고·정리는 새로운 순. 키는 엔진이 준 `actions`(§27.4 `ActionSpec`)만 보이고 TUI가 항목 글로 동작을 짐작하지 않는다.
 - 사람 전용 확인이 필요한 동작(§31 I2)은 엔진이 `NEEDS_CONFIRM`과 `ConfirmChallenge`(`human_only = true`)를 돌려주고 TUI가 '사람 전용' 표시가 붙은 모달에 그린다. 사람이 `Enter`를 누르면 `confirm{challenge_id}`가 간다(§27.5). 그 밖의 확인은 보통 `Enter` 모달(`human_only = false`)이다. 확인 코드는 없다(2026-12-09 격리 결정). 에이전트 앱 터미널은 상태 보기와 정지만 된다(§22.3).
 - 포그라운드 1단에서는 `daemon_missing`을 띄우지 않는다(데몬이 없는 것이 정상). v4의 "launchd 등록 또는 하지 않음"은 2단 승격으로 옮긴다.
-- **전제 보고가 붙은 보류(`U54`, §30 X31, 규칙은 §25.5):** 제목은 `보류 · 로그인 화면 (L3) · 3회 실패 · 전제가 틀렸을 수 있음`이고 펼치면 전제 보고(`premise_report`, §27.4)와 재계획안(v4 §3.2 접수 검사를 거친 `kind=plan` 초안)이 보인다. `Enter`(`hold_accept_replan{card_id}`)는 3연속 보류 해제라 사람 전용 확인을 거치고 지휘관은 할 수 없다(§16.3). 재계획안이 없거나(`replan=None`) 못 미더우면 `d`로 3탭 진단을 연다. `Auto`는 재계획안을 X10의 1회 자동 재계획으로 쓰지만(실패 수 그대로), 고정 수락 테스트를 약하게 하거나 빼는 안은 `기준 약화 — 잠재 버그일 수 있음`을 달고 자동으로 쓰지 않으며 늘 이 항목에서 사람이 정한다.
+- **전제 보고가 붙은 보류(`U54`, §30 X31, 규칙은 §25.5):** 제목은 `보류 · 로그인 화면 (L3) · 3회 실패 · 전제가 틀렸을 수 있음`이고 펼치면 전제 보고(`premise_report`, §27.4)와 재계획안(v4 §3.2 접수 검사를 거친, 막힌 카드를 대신할 카드들)이 보인다. `Enter`(`hold_accept_replan{card_id}`)는 3연속 보류 해제라 사람 전용 확인을 거치고 지휘관은 할 수 없다(§16.3). 재계획안이 없거나(`replan=None`) 못 미더우면 `d`로 3탭 진단을 연다. `Auto`는 재계획안을 X10의 1회 자동 재계획으로 쓰지만(실패 수 그대로), 고정 수락 테스트를 약하게 하거나 빼는 안은 `기준 약화 — 잠재 버그일 수 있음`을 달고 자동으로 쓰지 않으며 늘 이 항목에서 사람이 정한다.
 - **구동 증거 실패(`proof_failed`, `U51`):** 카드의 필수 증거(`ProofStep.required`)가 떨어지면 결정적 검사 실패(task_fail, §8.1)로 재시도할 뿐 항목은 없다(3연속이면 보통 `unhold`). '지금 결정' 항목은 필수 마일스톤 증거가 병합된 `main`에서 떨어지거나 못 돌았을 때만 뜨고(필수가 아닌 증거 실패·미검증 전이는 `urgency=fyi` 메모), 그동안 그 마일스톤의 `m1_preview`·완료 브리핑·착지가 멈춘다. 못 돌림(브라우저를 못 띄움, 포트가 참, 0개 수집)과 흔들림도 통과가 아니며(제목에 `검사 못 돌림`·`흔들림`), 환경 탓이면 작업 실패로 세지 않는다(§5). `Enter`(`proof_fix_card`)는 떨어진 증거 단계를 기준으로 고칠 카드를 그 마일스톤에 더하고, `r`(`proof_rerun`)은 환경을 고친 뒤 다시 돌린다. 증거 없이 넘어가는 키는 없다(필수 증거 빼기는 검증 명세 약화라 사람 전용 확인, §27.8).
 - **실수 고정 제안(`lesson_suggest`, `U50`, 원전 명령 `/correct`, 가드 순서까지 규칙은 §25.5):** 같은 실패 서명이 서로 다른 카드 2장 이상이나 같은 요지의 사람 힌트 2번 이상에서 나오면 뜬다(`LessonCandidate`·`GuardKind`, §27.10, `source = "recurrence"`). `Enter`(`lesson_accept`)는 가드닝 카드를 만들고(규칙을 더하는 쪽이라 보통 확인, 보호된 가드레일 설정이면 `kind=plan` 카드로 v4 §9.3 규칙을 탄다, §30 X30), `x`(`lesson_dismiss`)는 서명을 기억해 3번 더 나와야 다시 띄운다. 기존 저장소에 빠진 기본 가드레일(strict 타입 검사, 린터, import 경계, §25.3)은 첫 목표의 완료 브리핑 뒤 같은 항목(`source = "setup"`)으로 한 번만 제안한다.
-- **되돌리기 어려운 변경(`one_way_review`, `U57`, §30 X35):** '중요한 것만 검토'에서 결정적 분류기(`OneWayKind`: DB 마이그레이션, 공개 API 등)가 표시한 카드는 관문을 지난 뒤 병합 전에 기다린다. 펼치면 세 줄(무엇이 바뀌나 · 왜 되돌리기 어렵나 · 되돌리는 법, 엔진 문구 + diff 사실)과, 있으면 판정 모델의 한 줄(`DisplayText`)이 보인다(퀴즈 없음). `Auto`는 항목 없이 보통 관문(§31 I1)으로 병합하고 완료 브리핑에서 구동 증거 바로 다음에 적는다(§25.6).
+- **되돌리기 어려운 변경(`one_way_review`, `U57`, §30 X35):** '중요한 것만 검토'에서 결정적 분류기(`OneWayKind`: DB 마이그레이션, 공개 API 등)가 표시한 카드는 관문을 지난 뒤 병합 전에 기다린다. 펼치면 세 줄(무엇이 바뀌나 · 왜 되돌리기 어렵나 · 되돌리는 법, 엔진 문구 + diff 사실)과, 있으면 판정 모델의 한 줄(`DisplayText`)이 보인다(퀴즈 없음). `Enter`는 그 항목의 처음부터 끝까지 화면에 나온 뒤에만 허락을 보낸다. 창이 작아 남은 부분이 있으면 보내지 않고 이어지는 부분을 보여 주며, 항목의 버전·내용이나 창의 폭이 바뀌면 처음부터 다시 센다. `x`와 `d`는 바로 된다. `package_request`의 승인 `Enter`도 같다. `Auto`는 항목 없이 보통 관문(§31 I1)으로 병합하고 완료 브리핑에서 구동 증거 바로 다음에 적는다(§25.6).
 - **`arena_result`·`hillclimb_decision`(`U53`):** 2안 비교는 보통 판정이 고른 안과 가져올 부분 카드로 이미 진행하므로 사람 몫이 없고(두 작성 쪽 판정자가 저마다 자기 안을 고를 때만 '지금 결정'에 뜨고, 사람이 `p`(`arena_pick`)로 고르기 전까지 어느 안도 병합하지 않는다, §27.14), 비교 보기는 기준별 점수와 두 `ProofBundle`(§27.10)을 보인다. 실험은 목표치와 최소 실험 횟수를 다 채우면 묻지 않고 M3로 가고(§25.4), 개선 없는 실험(`Outcome.NEGATIVE_RESULT`)은 3연속에 들지 않는다(§30 X36).
 
 ### 26.5 쉬운 UI 라벨과 EN/KO 구조
@@ -3054,7 +3057,7 @@ ML 목표의 구동 증거 블록 예:
 - v4는 홈 `c`를 지휘관 화면(P1b)에 줬지만 v5 화면들이 `c`를 복사·취소에 쓰므로 지휘관 화면을 `m`으로 옮긴다(P1b 전이라 비용 없음, §30 X19). 화면 0의 `s`(AI 알아서 결정)처럼 홈과 뜻이 다른 키가 있어 급정지는 늘 `!`이고 바닥줄 맨 앞에 둔다.
 - **항목 키 규칙:** 엔진은 `ActionSpec.key`에 홈 키(`s`·`p`·`g`·`m`·`w`·`e`·`o`·`h`·`b`·`u`·`q`)를 쓰지 않고, 같은 글자가 필요한 동작은 겹창 안에 둔다. 그래서 항목을 고른 채 `p`를 눌러도 늘 일시정지다.
 - **화면에 적힌 항목 키만 듣는다:** 창이 좁아 바닥줄에도 적지 못한 항목 키를 누르면 아무것도 보내지 않고 창을 넓히라고 알린다. 새 소식으로 고른 항목이 바뀌거나 없어진 직후에 누른 키도 보내지 않는다.
-- **입력 칸이 열리기 전에 친 글:** 화면이 막 바뀌었거나 카운트다운이 아직 멈추는 중이라 `e` 같은 키가 입력 칸을 바로 열지 못했으면, 이어서 친 글자와 그 글을 끝내는 `Enter`는 다른 동작으로 받지 않고 그렇게 알린다. 글 가운데에 같은 글자가 또 나와도 입력 칸을 열지 않는다. 글을 `Enter`로 끝내거나 1.5초 쉬면 보통대로 돌아간다. 다른 글자를 치지 않았으면 0.75초 뒤에 같은 키를 다시 눌러 열 수 있다. 쓰던 문장의 `Enter`로 설계안이 확정되지 않게 하기 위해서다.
+- **입력 칸이 열리기 전에 친 글:** 화면이 막 바뀌었거나 카운트다운이 아직 멈추는 중이라 `e` 같은 키가 입력 칸을 바로 열지 못했으면, 이어서 친 글자와 그 글을 끝내는 `Enter`는 다른 동작으로 받지 않고 그렇게 알린다. 글 가운데에 같은 글자가 또 나와도 입력 칸을 열지 않는다. 글을 `Enter`로 끝내거나 1.5초 쉬면 보통대로 돌아간다. 다른 글자를 치지 않았으면 0.75초 뒤에 같은 키를 다시 눌러 열 수 있다. 급하지 않게(0.75초 넘는 간격으로) 같은 키를 세 번 누르면 글이 아니라 그 키로 받는다. 그때 붙여넣은 글과, 쓰던 입력 칸이 닫힌 뒤 이어 친 글도 같다. 이 두 경우에는 뒤따르는 `Enter` 하나를 얼마나 늦게 눌러도 받지 않는다. 앞 요청의 답을 기다리느라 `/`가 입력 칸을 열지 못했을 때도 그렇게 알리고 이어 친 글자를 막는다. 쓰던 문장의 `Enter`로 설계안이 확정되지 않게 하기 위해서다. 입력 칸을 열려 하지 않고 붙여넣은 글도, 확인 창 위에 붙여넣은 글도 받지 않았다고 알리고, 뒤따르는 `Enter` 하나는 받지 않는다.
 - **`u`의 첫 판:** 끝난 목표 가운데 마지막 것의 되돌리기 화면을 연다. 아직 도는 목표가 병합한 것이 있으면 어느 병합이 마지막인지 `Snapshot`에 없어서 못 고른다고 알리고 아무것도 보내지 않는다.
 - **두 뜻 키 점검(한 화면에 두 뜻이 같이 있지 않음):**
   - `g`·`e`: 홈은 목표 열기와 전체 기록, 도는 목표의 화면은 목표 메뉴와 그 목표의 기록. 화면 1과 3의 `e`는 조정(§25.2, §25.4).
@@ -3213,6 +3216,7 @@ class OneWayFlag:                       # 카드 하나에 걸린 종류 하나.
     undo: MessageRef
     judge_note: DisplayText | None      # 판정자가 더한 한 줄(origin=MODEL). 퀴즈는 없다
     approval: ConfirmInfo | None = None # 누가 언제 승인했나. None은 "모름"이라 승인했다고도, 기다린다고도 보이지 않는다. 한 목록에 20개까지. 판 고정 뒤
+    paths_left_out: int | None = None   # paths는 20개까지. 다 싣지 못했으면 남은 파일 수. None이면 키를 쓰지 않는다. 판 고정 뒤
 
 class Modes:
     run_mode: RunMode
@@ -3472,7 +3476,7 @@ class TodoItem:
     created_at: float
     actions: tuple[ActionSpec, ...]
     premise_report: PremiseReport | None = None   # kind=unhold이고 마지막 시도가 전제 재점검이었을 때만
-    one_way: tuple[OneWayFlag, ...] = ()           # kind=one_way_review일 때만(§27.3)
+    one_way: tuple[OneWayFlag, ...] = ()           # kind=one_way_review와, 사람이 그 변경을 보류한 kind=unhold일 때만(§27.3)
     package: PackageRequest | None = None          # kind=package_request·package_auto_installed일 때만(§27.9). 제목에 없는 생태계는 TUI가 여기서 그린다(§27.12)
     proof: ProofFailedRef | None = None            # kind=proof_failed이고 proof_rerun·proof_fix_card를 단 행만: 이 행이 말하는 묶음. None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
     control_apply: ControlApplyRef | None = None   # kind=control_apply이고 control_apply 동작을 단 행만: detail이 보여 주는 바로 그 계획의 해시. None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
@@ -3654,7 +3658,7 @@ class ActionResponse:
 - **`proof_open`(`U51`):** 엔진은 `artifact_id`가 DB `proof_artifacts`(§32.1)에 있고, 파일이 상태 디렉터리 `proofs/<goal_id>/` 안의 일반 파일(심볼릭 링크 아님)이며, 스크립트가 돌지 않는 그림 형식(`png`, `jpg`. 영상·HTML·SVG는 안 됨)일 때만 경로를 준다. 글 종류(`cli_transcript`, `http_check`, `dom_check`, `state_chart`의 Mermaid 원문)는 OS 열기 프로그램에 넘기지 않고 `proof_text`로 받아 읽기 전용 겹창에 보인다(§26.11). 로컬이면 TUI가 `open`(macOS)·`xdg-open`(Linux)에 그 경로 하나만 argv로 넘기고(셸 없음), SSH 터미널(`TerminalInfo`, §27.10)이면 경로만 보인다(§31 I5).
 - **`proof_rerun`·`proof_fix_card`(`U51`):** rerun은 환경을 고친 뒤 같은 SHA에서 그 묶음을 다시 돌리고, fix_card는 떨어진 증거 단계를 수락 기준으로 삼은 고치기 카드를 Planner Lite로 그 마일스톤에 더한다(§3.2 검사).
 - **`arena_pick`·`arena_drop_graft`(`U53`):** 고른 안이 병합 전이면 다른 안을 보통 병합 게이트(§31 I1)에 올리고, 이미 병합됐으면 `expect.merge_id`로 아직 마지막 병합인지 본 뒤 되돌리고(§25.6 revert 경로) 올린다. 그 위에 다른 병합이 있으면 `STALE`("다음 목표에서 바꾸기")이다. `arena_drop_graft`는 엔진이 더한 가져오기 카드(§27.7)를 뺀다.
-- **`one_way_approve`·`one_way_hold`(`U57`):** approve는 게이트를 지난 그 카드를 병합 대기열에 넣고, hold는 병합하지 않고 `HoldKind.ONE_WAY` 보류로 돌린다(실패로 세지 않음, 그 뒤는 3탭 진단). 풀기(다시 병합 대기열로)는 그 `unhold` 항목의 `Enter`가 보내는 `one_way_approve{card_id}`이고 사람 전용이 아닌 `Enter` 확인 모달(`NEEDS_CONFIRM`, `human_only=false`)이다.
+- **`one_way_approve`·`one_way_hold`(`U57`):** approve는 게이트를 지난 그 카드를 병합 대기열에 넣고, hold는 병합하지 않고 `HoldKind.ONE_WAY` 보류로 돌린다(실패로 세지 않음, 그 뒤는 3탭 진단). 풀기(다시 병합 대기열로)는 그 `unhold` 항목의 `Enter`가 보내는 `one_way_approve{card_id}`이고 사람 전용이 아닌 `Enter` 확인 모달(`NEEDS_CONFIRM`, `human_only=false`)이다. 확인은 물어본 때의 시도와 그 표시(`OneWayFlag`)에만 맞는다. 답하기 전에 카드가 다른 시도를 만들었거나, `main`이 움직여 같은 시도의 표시가 달라졌으면 `STALE`이고 아무것도 병합하지 않는다.
 - **`hillclimb_decide`:** `more`는 Planner Lite가 지난 실험 기록으로 새 가설 카드를 만들어 예산을 늘리고, `finish`는 지금까지 채택한 결과로 M3에 간다.
 - **`hold_accept_replan`(`U54`):** 보류를 풀고 `PremiseReport.replan`의 카드를 접수한다. 계보 횟수는 초기화되지 않는다(v4 §5).
 
@@ -4333,6 +4337,7 @@ class Briefing:
     verify_share: VerifyShare        # U56, §27.3. 이 목표의 검증 몫(목표값, 상한 아님)
     requirements: tuple[RequirementResult, ...] | None = None   # 설계안의 요구사항마다 하나, 같은 순서. 판 고정 뒤
     judge_notes: tuple[JudgeNote, ...] | None = None            # 심한 것부터 20개까지. 판 고정 뒤
+    one_way_left_out: int | None = None                         # one_way는 20개까지. 다 싣지 못했으면 남은 수. None이면 키를 쓰지 않는다. 판 고정 뒤
 
 class AttemptBrief: attempt_id: str; route: str; model: ModelInfo; outcome: types.Outcome; check_stage: str | None
                     failed_tests: tuple[DisplayText, ...]; verdict: VerdictValue | None; verdict_model: ModelInfo | None   # failed_tests origin=WORKER(시험 이름)
@@ -4786,8 +4791,8 @@ Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrat
   - `goals`: `origin TEXT`(`sentence` | `single_card`, `GoalRow.origin`. 문장으로 시작한 목표인지 `card_start`로 카드 하나만 시작한 목표인지)
   - `ledger`: `quota_pct TEXT`(JSON 글. 그 호출 앞뒤로 한도 창마다 쓴 양이 몇 퍼센트포인트 움직였는지. 창을 읽지 못한 호출은 `NULL`)
   - 열을 만들지 않은 것: 되돌리기 어려운 변경의 승인(`OneWayFlag.approval`)은 `attempts.one_way_json`의 그 표시 안에, 목표 시간 상자와 원격 공개 여부는 저장한 설계안 안에 있다
-- **그 뒤의 스키마(2-beta), 품질 전략 신규 표:** `ArenaOutcome.question`의 자리와 `rule_firings`의 보존 기간은 그때 정한다.
-  - `arenas(goal_id, card_id, attempt_ids_json, bundle_ids_json, rubric_json, judge_json, winner, decided_by, graft_json, graft_card_id, updated_at, PRIMARY KEY(goal_id, card_id))` — `U53` 2안 비교 한 번(`ArenaOutcome`, §27.14). `decided_by`는 `judge` | `human`이다. 질의 `arena{goal_id}`, `arena_pick`·`arena_drop_graft`의 되돌림 판단, 재시작 뒤 `arena_result` 항목의 원본이다
+- **스키마 7, 품질 전략 신규 표(5개):** 모두 빈 표로 생기고 기존 행은 바뀌지 않는다. 쓰는 것은 상주 관리 프로그램뿐이다. `ArenaOutcome.question`은 `arenas.question_json`에 두고, `rule_firings`는 최근 30개 목표의 줄만 남긴다(줄을 넣는 트랜잭션에서 더 오래된 목표의 줄을 지운다).
+  - `arenas(goal_id, card_id, question_json, attempt_ids_json, bundle_ids_json, rubric_json, judge_json, winner, decided_by, graft_json, graft_card_id, updated_at, PRIMARY KEY(goal_id, card_id))` — `U53` 2안 비교 한 번(`ArenaOutcome`, §27.14). `decided_by`는 `judge` | `human`이다. 질의 `arena{goal_id}`, `arena_pick`·`arena_drop_graft`의 되돌림 판단, 재시작 뒤 `arena_result` 항목의 원본이다
   - `lessons(id PRIMARY KEY, signature UNIQUE, source, occurrences, guard_kind, state, summary_json, draft_card_json, card_id, evidence_json, updated_at)` — id `N…`, `U50`. `signature`는 정규화한 실패 서명, `source`는 `recurrence` | `setup`(기존 저장소의 빠진 가드레일, `U49`), `guard_kind`는 `GuardKind` 값, `state`는 `suggested` | `accepted` | `dismissed`, `card_id`는 수락해 만든 `gardening` 카드다. 같은 서명이 두 번째로 나오면 `suggested`로 생기고, 무시하면 `dismissed`로 두고 `occurrences`를 0부터 다시 세어 3에 닿으면 다시 `suggested`다
   - `ratchet_baselines(repo_id, rule_id, path, count, updated_at, PRIMARY KEY(repo_id, rule_id, path))` — `U49` 래칫 기준선(`VerificationSpec.ratchet`의 원본, 관리 프로그램 소유, 채우고 낮추는 규칙은 §28.3 `ratchet.py`)
   - `spec_amendments(id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id, card_id, kind, tests_json, evidence_json, decided_by, created_at)` — `U54` 목표 중 수락 테스트·명세 변경 한 건(`SpecAmendment`, §27.10). `kind`는 `weaken` | `neutral` | `strengthen`, `tests_json`은 영향받은 수락 테스트 id, `evidence_json`은 전제 보고와 반례를 낸 시도의 참조, `decided_by`는 `human`(사람 전용 확인) | `auto`(중립·강화의 보통 규칙). 완료 브리핑 "요청과 달라진 점"의 원본이다

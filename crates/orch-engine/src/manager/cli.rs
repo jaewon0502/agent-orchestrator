@@ -173,7 +173,7 @@ pub struct CliWorker<A> {
     pub worktrees: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Collected {
     pub(super) tree: Option<String>,
     pub(super) refused: bool,

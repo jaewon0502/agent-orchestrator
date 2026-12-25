@@ -3,8 +3,8 @@
 //! closes the rest.
 use super::{
     Operate, P, T,
-    draw::{block, labelled, list, one_line, violations},
-    estimate, finish,
+    draw::{block, labelled, list, one_line, one_ways, violations},
+    estimate,
 };
 use crate::maedeup::{
     mapping::{check, notice, plain, playbook, proof_kind},
@@ -487,7 +487,7 @@ impl Operate {
             let text = format!("v{} → v{} · {changed}", before.version, bp.version);
             fold.push(true, say(format!("● {title}"), text, GOLD));
         }
-        finish::one_way(l, bp.one_way.iter().flatten(), fold.out);
+        one_ways(l, bp.one_way.as_deref(), fold.out);
         let goals = self.snapshot().into_iter().flat_map(|s| &s.goals);
         if let Some(goal) = goals.into_iter().find(|g| g.goal_id == bp.goal_id) {
             let share = goal.verify_share.target * 100.0;

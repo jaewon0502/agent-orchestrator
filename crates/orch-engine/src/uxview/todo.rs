@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionSpec, ChoiceOption, CommandSpec, ConfirmNeed, ConfirmState,
-    ControlApplyRef, DisplayText, GoalPhase, GoalRow, Level, MessageKey, MessageRef, ParamSpec,
-    Phase0Session, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle, ProofFailedRef,
-    Scalar, TargetRef, TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
+    ControlApplyRef, DisplayText, GoalPhase, GoalRow, Level, MessageKey, MessageRef, OneWayFlag,
+    ParamSpec, Phase0Session, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle,
+    ProofFailedRef, Scalar, TargetRef, TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
@@ -23,6 +23,7 @@ use orch_store::{Connection, StoreError};
 use sha2::{Digest, Sha256};
 
 use super::{PendingApply, shown};
+use crate::manager::oneway::Waiting;
 use crate::manager::packages::Shown;
 use crate::manager::previews::{self, Preview};
 use crate::pasted;
@@ -91,6 +92,8 @@ pub(super) struct HoldRow<'a> {
     /// The cards the row stands for, `card` first, when they are held for the same cause.
     pub covers: Vec<String>,
     pub blocked: bool,
+    /// The hard-to-undo change that the person put aside.
+    pub one_way: Option<Vec<OneWayFlag>>,
     pub strikes: i64,
     pub premise_report: Option<PremiseReport>,
     /// Why the person's own fix was not taken, as a code.
@@ -144,6 +147,8 @@ pub(super) struct Inputs<'a> {
     pub single_judge: BTreeMap<&'a str, f64>,
     /// Package changes that wait for the person, and those Auto made by its rule.
     pub packages: (Vec<Shown>, Vec<Shown>),
+    /// Hard-to-undo changes that wait for the person before their merge.
+    pub one_way: Vec<Waiting>,
 }
 
 /// The M1 previews of the running goals among `goals` (§25.5).
@@ -558,6 +563,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     for asked in &inputs.packages.0 {
         add(package_row(asked, true));
     }
+    for waiting in &inputs.one_way {
+        add(one_way_row(waiting));
+    }
     let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.
     decide_now.sort_by(|a, b| {
@@ -753,30 +761,56 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         ("card", Scalar::Str(card.id.clone())),
         ("lineage_id", Scalar::Str(card.lineage_id.clone())),
     ];
-    let key = if hold.blocked {
+    let key = if hold.one_way.is_some() {
+        MessageKey::TodoUnholdOneWayTitle
+    } else if hold.blocked {
         MessageKey::TodoUnholdBlockedTitle
     } else {
         args.push(("strikes", Scalar::Int(hold.strikes)));
-        MessageKey::TodoUnholdTitle
+        match &hold.premise_report {
+            Some(_) => MessageKey::TodoUnholdPremiseTitle,
+            None => MessageKey::TodoUnholdTitle,
+        }
     };
     let lineage = shown(&card.slug, TextOrigin::Model);
-    let mut actions = vec![diagnosis("enter")];
+    let mut actions = if hold.one_way.is_some() {
+        let params = ActionParams::OneWayApprove {
+            card_id: card.id.clone(),
+        };
+        let state = ConfirmState {
+            releases_one_way_hold: true,
+            ..ConfirmState::default()
+        };
+        let approve = action(
+            ActionKind::OneWayApprove,
+            MessageKey::ActionOneWayApproveLabel,
+            params.confirm_need(state),
+        );
+        // The person who does not want the change as it is has the answers of any hold.
+        vec![approve, diagnosis("d")]
+    } else {
+        vec![diagnosis("enter")]
+    };
     if hold
         .premise_report
         .as_ref()
         .is_some_and(|p| p.replan.is_some())
     {
-        actions.push(ActionSpec {
-            action: Some(ActionKind::HoldAcceptReplan),
-            query: None,
-            copy: None,
-            key: "r".to_owned(),
-            label: plain(MessageKey::ActionHoldAcceptReplanLabel),
-            human_only: true,
-            needs_confirm: true,
-            destructive: false,
-            params: Vec::new(),
-        });
+        actions = vec![diagnosis("d")];
+        actions.insert(
+            0,
+            ActionSpec {
+                action: Some(ActionKind::HoldAcceptReplan),
+                query: None,
+                copy: None,
+                key: "enter".to_owned(),
+                label: plain(MessageKey::ActionHoldAcceptReplanLabel),
+                human_only: true,
+                needs_confirm: true,
+                destructive: false,
+                params: Vec::new(),
+            },
+        );
     }
     let mut item = row(
         item_id(TodoKind::Unhold, &card.id),
@@ -788,10 +822,48 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         actions,
     );
     item.premise_report = hold.premise_report.clone();
+    // What the person decides about does not change with the key they pressed.
+    item.one_way = hold.one_way.clone().unwrap_or_default();
     item.detail = hold
         .refused
         .as_ref()
         .map(|why| shown(why, TextOrigin::Engine));
+    item
+}
+
+/// A hard-to-undo change that passed its gates (§27.4 `one_way_review`).
+fn one_way_row(waiting: &Waiting) -> TodoItem {
+    let approve = action(
+        ActionKind::OneWayApprove,
+        MessageKey::ActionOneWayApproveLabel,
+        ConfirmNeed::None,
+    );
+    let hold = ActionSpec {
+        key: "x".to_owned(),
+        ..action(
+            ActionKind::OneWayHold,
+            MessageKey::ActionOneWayHoldLabel,
+            ConfirmNeed::None,
+        )
+    };
+    let diff = ActionSpec {
+        key: "d".to_owned(),
+        ..open_screen("diff", MessageKey::ViewDiff)
+    };
+    let mut item = row(
+        item_id(TodoKind::OneWayReview, &waiting.card),
+        TodoKind::OneWayReview,
+        Level::High,
+        TargetRef::new(Kind::Card, &waiting.card).ok(),
+        message(
+            MessageKey::TodoOneWayReviewTitle,
+            &[("card", Scalar::Str(waiting.card.clone()))],
+            Vec::new(),
+        ),
+        waiting.since,
+        vec![approve, hold, diff],
+    );
+    item.one_way = waiting.flags.clone();
     item
 }
 
