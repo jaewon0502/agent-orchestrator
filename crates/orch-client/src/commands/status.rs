@@ -164,6 +164,10 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
         checked(ids::parse_id(&row.id, Some(Kind::Goal)))?;
         let meta = metas.get(&row.id);
         let stored = meta.and_then(|m| named(&m.phase));
+        // With the phase `running`, one from before Screen 0 is just done.
+        let unbriefed = row.state == "done"
+            && stored == Some(GoalPhase::Running)
+            && checked(v4::get_phase0_session(conn, &row.id))?.is_some();
         // As a live view reads them.
         let phase = match (row.state.as_str(), stored) {
             ("needs_cards", Some(GoalPhase::Intake)) => GoalPhase::Intake,
@@ -172,6 +176,7 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
             ("done", Some(p @ (GoalPhase::Briefing | GoalPhase::Landed | GoalPhase::SeedOnly))) => {
                 p
             }
+            ("done", _) if unbriefed => GoalPhase::Running,
             ("done", _) => GoalPhase::Done,
             ("cancelled", _) => GoalPhase::Cancelled,
             _ => return Err(invalid()),

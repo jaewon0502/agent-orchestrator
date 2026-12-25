@@ -214,6 +214,26 @@ fn offline_status_reads_the_phase_the_playbook_and_the_reason_of_a_pause() {
 }
 
 #[test]
+fn offline_status_keeps_a_goal_running_until_its_briefing() {
+    let dir = installation();
+    let db = store(dir.path());
+    db.execute_batch(
+        "UPDATE goals SET state = 'done', phase = 'running';
+         INSERT INTO phase0_sessions (goal_id, folder_json, updated_at) VALUES ('G1', '{}', 1);",
+    )
+    .unwrap();
+    let phases = || {
+        let goals = status(dir.path()).unwrap().status.unwrap().goals;
+        goals.iter().map(|g| g.phase).collect::<Vec<_>>()
+    };
+    // The second is from before Screen 0, which has no briefing.
+    assert_eq!(phases(), [GoalPhase::Running, GoalPhase::Done]);
+    db.execute("UPDATE goals SET phase = 'done' WHERE id = 'G1'", [])
+        .unwrap();
+    assert_eq!(phases(), [GoalPhase::Done, GoalPhase::Done]);
+}
+
+#[test]
 fn offline_projection_is_read_only_and_counts_all_cards_but_one_decision_per_lineage() {
     let dir = installation();
     let root = dir.path();
