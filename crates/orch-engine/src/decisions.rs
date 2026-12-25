@@ -105,7 +105,7 @@ fn parse(path: &str, text: &str) -> Option<Decision> {
     let globs = || header.scope.iter().chain(&header.forbid_paths);
     if header.scope.is_empty()
         || globs().any(|g| path_problem(g).is_some())
-        || !header.supersedes.iter().all(|n| is_number(n))
+        || !(header.supersedes.iter()).all(|n| is_number(n) && n != number)
     {
         return None;
     }
@@ -296,6 +296,7 @@ mod tests {
             "scope = [\"**\"]\nforbid_path = [\"a\"]",
             "scope = [\"**\"]\nforbid_paths = [\"../a\"]",
             "scope = [\"**\"]\nsupersedes = [\"1\"]",
+            "scope = [\"**\"]\nsupersedes = [\"0001\"]",
             "scope = [\"**\"]\norigin = \"worker\"",
             "scope = [\"**\"]\nexpires = \"2027-02-30\"",
             "scope = [\"**\"]\nexpires = \"soon\"",
