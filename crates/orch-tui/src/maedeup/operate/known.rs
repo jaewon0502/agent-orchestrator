@@ -71,8 +71,11 @@ impl Operate {
             self.known.reply = watch.query("settings", json!({})).ok();
         }
         let waits = self.waiting_decisions() > 0;
+        // One screen has one meaning for `y`, and that of a decision comes first (§26.11).
+        let rows = self.snapshot().into_iter().flat_map(|s| &s.todo.decide_now);
+        let taken = rows.flat_map(|row| &row.actions).any(|a| a.key == "y");
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
-        let asks = self.known.may_ask && !self.known.answered && waits && writable;
+        let asks = self.known.may_ask && !self.known.answered && waits && !taken && writable;
         self.home.logins = self.known.logins();
         let l = self.locale();
         self.home.alerts = (asks && self.known.alerts_off()).then(|| Banner {
