@@ -241,7 +241,12 @@ pub(crate) fn clear_unwritten(tx: &Transaction<'_>, goal_id: &str) -> Result<(),
 
 /// Whether proofs still hold back the completion briefing of a goal whose cards are merged.
 pub(crate) fn holds_briefing(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
-    if drive::load(conn, goal_id, Step::Fix)?.ask.is_some() || failing(conn, goal_id)?.is_some() {
+    Ok(goes_on(conn, goal_id)? || failing(conn, goal_id)?.is_some())
+}
+
+/// Whether the manager still has proofs to run for the goal, or a repair to plan.
+pub(crate) fn goes_on(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
+    if drive::load(conn, goal_id, Step::Fix)?.ask.is_some() {
         return Ok(true);
     }
     for (milestone, _) in steps(conn, goal_id)? {
