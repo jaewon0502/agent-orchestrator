@@ -144,3 +144,6 @@ cred_too_long = "Did not store the value of {kind}. The macOS prompt cuts a valu
 cred_logged_in = "{harness} is logged in."
 cred_no_login = "{harness} is not logged in yet. Finish its login, then try again."
 cred_unchecked = "Done with {harness}. orch checks the login when it next starts work."
+
+# What the commands for scripts and tests print (DESIGN §19.3).
+script_form = "There is no such form of orch {word}. If this is a sentence that says what you want, put it in quotes: orch \"...\" The commands are in orch --help."

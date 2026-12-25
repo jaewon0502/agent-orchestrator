@@ -144,3 +144,6 @@ cred_too_long = "{kind} 값을 저장하지 않았습니다. macOS 입력 창은
 cred_logged_in = "{harness} 로그인을 확인했습니다."
 cred_no_login = "{harness} 로그인이 아직 확인되지 않습니다. 로그인을 끝까지 했는지 보고 다시 하세요."
 cred_unchecked = "{harness} 로그인을 마쳤습니다. 다음에 orch가 일을 시작할 때 확인합니다."
+
+# What the commands for scripts and tests print (DESIGN §19.3).
+script_form = "orch {word} 를 이렇게 쓰는 명령은 없습니다. 하려는 일을 적은 문장이면 따옴표로 묶어 주세요: orch \"...\" 쓸 수 있는 명령은 orch --help 에 나옵니다."
