@@ -124,6 +124,8 @@ impl Operate {
             return;
         }
         let told = self.notice.take();
+        // From here on every key belongs to the line.
+        self.ahead = None;
         self.open_compose(now);
         if let Some(compose) = &mut self.compose {
             compose.line.unasked = true;

@@ -4,7 +4,8 @@
 #[path = "support/operate.rs"]
 mod rig;
 
-use orch_contract::ActionParams;
+use crossterm::event::Event;
+use orch_contract::{ActionKind, ActionParams};
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::json;
@@ -33,6 +34,13 @@ fn connect(r: &mut Rig) {
         r.draw();
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Let the page stand still. What the engine says of the folder comes a little later and changes
+/// it, and an Enter at that moment sends nothing.
+fn stands(r: &mut Rig) {
+    r.until_shown("~/work/demo");
+    r.settle();
 }
 
 fn types(r: &mut Rig, text: &str) {
@@ -75,7 +83,7 @@ fn a_sentence_that_began_before_its_line_is_never_sent_without_its_beginning() {
         assert!(r.screen.cursor().is_some(), "{}", r.draw());
         let whole = format!("{before}{after}");
         types(&mut r, &whole);
-        r.settle();
+        stands(&mut r);
         r.enter();
         r.until("the goal", |r| !r.sent().is_empty());
         assert_eq!(goals(&r), [whole]);
@@ -104,4 +112,123 @@ fn the_keys_of_the_home_work_before_the_engine_answers() {
         assert!(shown.contains(&squash(ko(title))), "{key}\n{shown}");
         assert_ne!(r.screen.notice(), Some(T::TypedAhead));
     }
+}
+
+fn pastes(r: &mut Rig, text: &str) {
+    assert!(!r.screen.handle(Event::Paste(text.into()), r.now));
+}
+
+/// Write the whole sentence again and send it.
+fn again(r: &mut Rig, whole: &str) {
+    assert!(r.screen.cursor().is_some(), "{}", r.draw());
+    types(r, whole);
+    stands(r);
+    r.enter();
+    r.until("the goal", |r| !r.sent().is_empty());
+    r.idle();
+    assert_eq!(goals(r), [whole]);
+}
+
+#[test]
+fn what_follows_a_paste_before_the_line_is_not_sent_without_it() {
+    // The engine answers at once, or long after the paste.
+    for waited in [0, 5_000] {
+        let mut r = opening();
+        pastes(&mut r, "검");
+        let told = r.screen.notice();
+        r.now += Duration::from_millis(waited);
+        connect(&mut r);
+        types(&mut r, "색을 붙여 줘");
+        r.now += Duration::from_millis(800);
+        r.enter();
+        r.idle();
+        assert_eq!(goals(&r), [""; 0], "{waited}");
+        assert_eq!(told, Some(T::PasteDropped));
+        assert_eq!(r.screen.notice(), Some(T::TypedAhead));
+        again(&mut r, "검색을 붙여 줘");
+    }
+}
+
+#[test]
+fn a_whole_paste_before_the_line_is_told_and_its_enter_does_nothing() {
+    for before in [true, false] {
+        let mut r = opening();
+        pastes(&mut r, "검색을 붙여 줘");
+        if before {
+            r.enter();
+        }
+        connect(&mut r);
+        let told = if before {
+            T::TypedAhead
+        } else {
+            T::PasteDropped
+        };
+        assert!(r.draw().contains(ko(told)), "{}", r.draw());
+        if !before {
+            r.now += Duration::from_millis(800);
+            r.enter();
+        }
+        r.idle();
+        assert_eq!(goals(&r), [""; 0]);
+        again(&mut r, "검색을 붙여 줘");
+    }
+}
+
+#[test]
+fn what_follows_an_early_paste_approves_nothing() {
+    for rest in ["", "색을 붙여 줘"] {
+        let mut r = Rig::opening(&scenario("s4_one_way_review"), 26.0, OPERATE, false);
+        r.size = (110, 60);
+        pastes(&mut r, "검");
+        connect(&mut r);
+        types(&mut r, rest);
+        r.now += Duration::from_millis(1_600);
+        r.draw();
+        if rest.is_empty() {
+            r.now += Duration::from_secs(60);
+        }
+        r.enter();
+        r.idle();
+        assert!(r.none_sent(), "{rest:?}: {:?}", r.kinds());
+        // One that is meant still does.
+        r.enter();
+        r.until("the approval", |r| !r.sent().is_empty());
+        assert_eq!(r.kinds(), [ActionKind::OneWayApprove]);
+    }
+}
+
+#[test]
+fn an_early_paste_leaves_the_other_keys_alone() {
+    let settings = |r: &mut Rig| r.draw().contains(ko(T::Settings));
+    // After a pause the keys of the home are keys again, with or without an engine.
+    let mut r = opening();
+    pastes(&mut r, "검");
+    r.now += Duration::from_millis(1_600);
+    r.key('o');
+    assert!(settings(&mut r));
+
+    // Who may only read has no line that a sentence could be cut on.
+    let mut data = scenario("s0_plain_folder");
+    data["queries"]["folder"]["kind"] = json!("git");
+    let mut r = Rig::opening(&data, 0.0, READ_ONLY, false);
+    pastes(&mut r, "검");
+    connect(&mut r);
+    r.key('o');
+    assert!(settings(&mut r) && r.screen.cursor().is_none());
+
+    let mut r = opening();
+    pastes(&mut r, "검");
+    connect(&mut r);
+    r.key('!');
+    r.until("the stop", |r| !r.sent().is_empty());
+    assert_eq!(r.kinds(), [ActionKind::Stop]);
+
+    // Once the line is there it takes the paste.
+    let mut r = opening();
+    connect(&mut r);
+    pastes(&mut r, "검색을 붙여 줘");
+    stands(&mut r);
+    r.enter();
+    r.until("the goal", |r| !r.sent().is_empty());
+    assert_eq!(goals(&r), ["검색을 붙여 줘"]);
 }
