@@ -289,17 +289,22 @@ impl CardProofs {
 /// What a card that names the proofs `named` runs of each milestone with one of them, still
 /// without scores. The commands that come before a named proof in its milestone and that the card
 /// does not name itself are the setup. A proof can need what they leave: a search finds what an
-/// earlier command stored. One that serves HTTP is only read from, so it leaves nothing.
+/// earlier command stored. One that serves HTTP is only read from, so it leaves nothing, and one
+/// that is scored runs in a copy of its own, so it needs nothing.
 fn stages(design: &Blueprint, named: &[String]) -> Vec<Stage> {
     let proofs = &design.contracts.verification.proofs;
-    let stores = |id: &&String| {
-        let cli = |p: &ProofStep| p.proof_id == **id && p.kind == ProofKind::CliTranscript;
-        proofs.iter().any(cli)
+    let is = |id: &String, kind| {
+        let step = |p: &ProofStep| p.proof_id == *id && p.kind == kind;
+        proofs.iter().any(step)
     };
     let work = design.contracts.work.milestones.iter();
     work.filter_map(|m| {
-        let last = m.proofs.iter().rposition(|id| named.contains(id))?;
-        let before = m.proofs[..last].iter().filter(|id| !named.contains(id));
+        let mine: Vec<_> = m.proofs.iter().filter(|id| named.contains(id)).collect();
+        mine.first()?;
+        let last = mine.iter().rfind(|id| !is(id, ProofKind::Metric));
+        let last = last.and_then(|last| m.proofs.iter().position(|id| id == *last));
+        let before = m.proofs[..last.unwrap_or_default()].iter();
+        let stores = |id: &&String| !named.contains(id) && is(id, ProofKind::CliTranscript);
         let setup: Vec<_> = before.filter(stores).cloned().collect();
         let of_card = |id: &String| named.contains(id) || setup.contains(id);
         let runs = |p: &&ProofStep| m.proofs.contains(&p.proof_id) && of_card(&p.proof_id);
@@ -831,6 +836,14 @@ mod tests {
         assert!(shown, "{said:?}");
         assert_eq!(said.len(), 3);
         assert_eq!(setup, [["bad"]]);
+        // A command that is scored sees none of it, so nothing runs for it.
+        let mut scored = design.clone();
+        let proofs = scored.contracts.verification.proofs.iter_mut();
+        let search = proofs.into_iter().find(|p| p.proof_id == "search");
+        search.ok_or("no search")?.kind = ProofKind::Metric;
+        let alone = stages(&scored, &["search".to_owned()]);
+        assert_eq!((alone.len(), alone[0].setup.len()), (1, 0));
+        assert_eq!(stages(&design, &["search".to_owned()])[0].setup.len(), 2);
         // Also not when the same card names a proof of that milestone.
         let (shown, said, _) = run(&["other", "apart"])?;
         assert!(shown, "{said:?}");
