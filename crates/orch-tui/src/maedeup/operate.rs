@@ -429,6 +429,11 @@ impl Ahead {
         }
     }
 
+    /// Whether the person may still be typing the text of which a part was dropped.
+    fn goes_on(&self, now: Instant) -> bool {
+        self.typed && now.saturating_duration_since(self.at) <= 2 * SETTLE
+    }
+
     /// Whether the person means the key: no word has the same letter three times in a row.
     fn insists(&mut self, code: KeyCode, passed: Duration) -> bool {
         let (last, times) = self.row;
@@ -1188,6 +1193,12 @@ impl Operate {
             .as_ref()
             .and_then(|goal| self.last_questions.get(goal)?.get(self.row))
             .map(|q| q.question_id.clone());
+        // The rest of a text that began without an engine can come only now.
+        if self.frame.is_none()
+            && let Some(ahead) = self.ahead.as_mut().filter(|a| a.typed)
+        {
+            ahead.at = now;
+        }
         self.frame = Some(frame);
         self.frame_at = now;
         if !self.opened_once {
@@ -1563,9 +1574,11 @@ impl Operate {
     }
 
     /// A paste that no line takes is told, and the Enter after it runs nothing.
+    /// A line break or blanks count too: the person pasted something and may end it.
     fn drop_paste(&mut self, text: &str, now: Instant) {
-        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
-        if !writable || paste::plain(text).trim().is_empty() {
+        // Without a frame nobody knows yet whether a line opens, and the text may go on there.
+        let writable = self.frame.as_ref().is_none_or(ForegroundFrame::writable);
+        if !writable || paste::plain(text).is_empty() {
             return;
         }
         let waited = self.ahead.is_some();
@@ -1741,6 +1754,14 @@ impl Operate {
             }
             if self.home.names("y") && matches!(code, Char('y' | 'n')) {
                 self.answer_alerts(code == Char('y'), now);
+                return false;
+            }
+            if self.began_early(code) {
+                self.ahead = Some(Ahead {
+                    typed: true,
+                    ..Ahead::new(KeyCode::Null, now)
+                });
+                self.drop_typed();
                 return false;
             }
             if self.home.page() == HomePage::Home
@@ -2205,6 +2226,10 @@ impl Operate {
         let Some(mut ahead) = self.ahead.take() else {
             return false;
         };
+        // Who may only read has no line for the rest of a text, and sends nothing.
+        if self.frame.as_ref().is_some_and(|f| !f.writable()) {
+            return false;
+        }
         let passed = now.saturating_duration_since(ahead.at);
         let settled = passed >= SETTLE;
         // The same key asks for the line again, unless it is held or a letter of the text.
