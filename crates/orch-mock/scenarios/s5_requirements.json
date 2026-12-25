@@ -1576,25 +1576,6 @@
       "truncated": false,
       "files": [
         {
-          "path": "src/filter.ts",
-          "status": "modified",
-          "added": 18,
-          "removed": 4,
-          "hunks": {
-            "text": "@@ -12,6 +12,20 @@\n+export function byCategory(places, cat) {",
-            "origin": "worker",
-            "tainted": true,
-            "truncated": false
-          },
-          "truncated": false,
-          "card_ids": [
-            "C00017"
-          ],
-          "card_kinds": [
-            "build"
-          ]
-        },
-        {
           "path": "tests/filter.spec.ts",
           "status": "added",
           "added": 26,
@@ -1611,6 +1592,25 @@
           ],
           "card_kinds": [
             "test"
+          ]
+        },
+        {
+          "path": "src/filter.ts",
+          "status": "modified",
+          "added": 18,
+          "removed": 4,
+          "hunks": {
+            "text": "@@ -12,6 +12,20 @@\n+export function byCategory(places, cat) {",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "truncated": false,
+          "card_ids": [
+            "C00017"
+          ],
+          "card_kinds": [
+            "build"
           ]
         }
       ]
