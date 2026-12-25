@@ -2,10 +2,10 @@
 //! the queue pause, a hold row for each lineage held after three failures and each card held
 //! as blocked, and the manager's notices that are to-do kinds.
 //!
-//! Holds of the other kinds (`card_problem`, `infra`, `overlap`) show on their card row only, but
-//! for several cards that the same failure of a tool holds (`covers`): §26.4 gives `unhold` rows
-//! to the three-strike, `blocked`, `human_undo` and `one_way` holds, and the last two come with
-//! schema 4 (α15).
+//! Holds of the other kinds (`card_problem`, `overlap`) show on their card row only: §26.4 gives
+//! `unhold` rows to the three-strike, `blocked`, `infra`, `human_undo` and `one_way` holds, and
+//! the last two come with schema 4 (α15). Several cards that the same failure of a tool holds
+//! share one (`covers`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
