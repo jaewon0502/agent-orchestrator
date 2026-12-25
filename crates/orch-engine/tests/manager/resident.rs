@@ -1937,6 +1937,105 @@ fn workers_start_and_end_while_a_judge_runs() {
     assert_eq!(row(&f, "C00003").hold_kind.as_deref(), Some("blocked"));
 }
 
+/// A verifier that turns every change down, with one counterexample.
+struct Disproves(VerdictValue);
+
+impl orch_engine::manager::ports::LiveJudge for Disproves {
+    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        Ok(Verdict::new(self.0, Some("other-model".into())))
+    }
+
+    fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
+        let finding = json!({"text":"the end is lost","severity":"high","kind":"regression"});
+        let test = "# promise: Write notes\ndef test_end():\n    \
+                    assert open('notes.txt').read().endswith('end\\n')\n";
+        (vec![finding], vec![test.to_owned()])
+    }
+}
+
+/// What main has for [`notes_checked`].
+const NOTES: &[(&str, &str)] = &[
+    (
+        "test_notes.py",
+        "def test_notes():\n    assert open('notes.txt').read()\n",
+    ),
+    ("notes.txt", "end\n"),
+];
+
+/// The first card, checked by a test.
+fn notes_checked() -> CardSpec {
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_notes.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    spec
+}
+
+/// §8.3: the card is ready again before its counterexamples run, and there is room for a worker.
+/// The next one still starts with what they showed, and so does a premise review.
+#[test]
+fn no_worker_of_the_lineage_starts_before_the_counterexamples_have_run() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for value in [VerdictValue::Fail, VerdictValue::PassConditional] {
+        let mut sibling = chore(SIBLING);
+        sibling.depends_on.clear();
+        sibling.owns_paths = vec!["sibling.txt".into()];
+        let f = Registered::with_cards(notes_checked(), sibling);
+        super::local_flow::add_to_main(&f, NOTES);
+        let pool = Script::default();
+        let mut judge = Disproves(value);
+        let mut measure = available;
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        let mut next = |count: usize| {
+            for _ in 0..6 {
+                resident.step(&mut judge).unwrap();
+                if pool.starts.borrow().len() == count {
+                    return Arc::clone(&pool.starts.borrow()[count - 1]);
+                }
+            }
+            panic!("no worker {count}: {}", row(&f, CARD).state);
+        };
+        let shown = |left: &serde_json::Value| {
+            let told = left["last_verdict"]["counterexamples"][0].as_str();
+            assert!(
+                told.is_some_and(|t| t.contains("test_end") && t.contains("It proves a defect")),
+                "{left}"
+            );
+        };
+        next(1);
+        pool.finish(0, pool.run(0, &f, Action::Write));
+        let second = next(2);
+        assert_eq!(second.work().card.id, CARD);
+        shown(second.work().handoff.unwrap());
+        if value == VerdictValue::PassConditional {
+            continue;
+        }
+        let again = one_file(&f.git, "notes.txt", b"again\n");
+        let start = second.work().start_tree;
+        let tree = f.git.overlay(start, &again, &["notes.txt"]).unwrap();
+        pool.finish(
+            1,
+            WorkResult::Succeeded {
+                tree,
+                served_model: None,
+            },
+        );
+        let third = next(3);
+        assert_eq!(third.work().card.id, CARD);
+        assert_eq!(third.work().review.len(), 2);
+        third.work().review.iter().for_each(shown);
+    }
+}
+
 /// §17.5: a worker is shed while a judge runs, and the judge goes on.
 #[test]
 fn a_worker_is_shed_while_a_judge_runs() {

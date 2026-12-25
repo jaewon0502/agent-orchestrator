@@ -1345,7 +1345,7 @@ fn pinned(python: &Path, more: &[(&str, &str)], full: bool) -> Registered {
     f
 }
 
-fn add_to_main(f: &Registered, files: &[(&str, &str)]) {
+pub(super) fn add_to_main(f: &Registered, files: &[(&str, &str)]) {
     for (name, body) in files {
         let main = f.git.rev_parse(MAIN).unwrap();
         let over = one_file(&f.git, name, body.as_bytes());

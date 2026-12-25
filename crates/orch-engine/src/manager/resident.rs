@@ -242,8 +242,8 @@ fn source_guard(paths: &StatePaths) -> FolderGuard {
 pub struct Resident<'a, P> {
     pool: P,
     running: BTreeMap<String, Running>,
-    /// What the review going on beside the workers may take; 0 without one.
-    review: i64,
+    /// The lineage of the card whose review goes on beside the workers, and what that may take.
+    review: Option<(String, i64)>,
     conn: Connection,
     git: Arc<Canonical>,
     paths: StatePaths,
@@ -811,7 +811,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(Self {
             pool,
             running: BTreeMap::new(),
-            review: 0,
+            review: None,
             conn,
             git,
             paths: paths.clone(),
@@ -2125,10 +2125,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         let mut reservations = self.reservations(&measured);
-        if self.review > 0 {
+        if let Some((_, peak)) = self.review {
             reservations.push(Reservation {
                 attempt_id: "review".into(),
-                expected_peak: self.review,
+                expected_peak: peak,
                 current: 0,
                 memory_max: None,
             });
@@ -2497,7 +2497,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             let mut delays = self.delays.lend();
             let underway = self.underway.clone();
             let admit = !self.review_waits(cards, &card.id, paused)?;
-            self.review = peak;
+            self.review = Some((card.lineage_id.clone(), peak));
             let beside = self.beside(admit, |conn, pump| {
                 runtime::advance(
                     PhaseContext {
@@ -2518,7 +2518,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                     }),
                 )
             });
-            self.review = 0;
+            self.review = None;
             self.delays = delays;
             if let Some(harness) = self.delays.no_login.take() {
                 self.logins.doubt(&harness);
@@ -2752,7 +2752,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         // It takes as long as a check, and no place is set aside for it (§17.5): it runs
         // neither beside the workers nor beside a review.
-        if !self.running.is_empty() || self.review > 0 {
+        if !self.running.is_empty() || self.review.is_some() {
             return Ok(Readiness::Waits);
         }
         let git = Arc::clone(&self.git);
@@ -2829,8 +2829,12 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.binding_retry.retain(|_, until| now < *until);
         super::claim::release(&mut self.conn, cards, now)?;
         let mut checked = false;
+        // A card that its judge sends back is ready before the counterexamples have run (§8.3).
+        // The next worker of its lineage starts with what they show.
+        let review = self.review.as_ref().map(|(lineage, _)| lineage.clone());
         for card in cards.iter().filter(|c| c.state == CardState::Ready) {
-            if self.delays.later.contains_key(&card.id)
+            if review.as_ref() == Some(&card.lineage_id)
+                || self.delays.later.contains_key(&card.id)
                 || !self.eligible(card)?
                 || !rules::deps_ready(card, cards)
             {
