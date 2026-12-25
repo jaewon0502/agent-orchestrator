@@ -152,6 +152,10 @@ impl Watched {
             }
             log.stale = true;
         }
+        // The page says that it is read again after a failure, and an older one does not grow.
+        if let Some(log) = self.log.as_mut().filter(|log| log.failed) {
+            log.stale = true;
+        }
     }
 
     fn open_log(&mut self) {
