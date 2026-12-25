@@ -8,12 +8,7 @@ use orch_contract::{ActionParams as P, Locale, Scalar, SettingKey as K};
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeSet,
-    sync::atomic::Ordering::SeqCst,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, sync::atomic::Ordering::SeqCst};
 
 fn opened(data: &Value) -> Rig {
     let mut r = Rig::home(data);
@@ -42,15 +37,6 @@ fn select(r: &mut Rig, text: &str) {
         r.press(KeyCode::Down);
     }
     panic!("no row {text}\n{}", r.draw());
-}
-
-/// Wait until the engine's own question has left the screen.
-fn question_gone(r: &mut Rig) {
-    let end = Instant::now() + LIMIT;
-    while r.draw().contains(ko(T::KeysDialog)) {
-        assert!(Instant::now() < end, "the question stays:\n{}", r.draw());
-        thread::sleep(Duration::from_millis(2));
-    }
 }
 
 fn setting<'a>(data: &'a mut Value, key: &str) -> &'a mut Value {
@@ -170,8 +156,7 @@ fn the_save_order_and_a_pin_are_sent_as_the_engine_takes_them() {
     r.idle();
     r.until_shown(ko(T::KeysDialog));
     r.press(KeyCode::Esc);
-    // The link takes the question back. Until then Esc would only do the same again.
-    question_gone(&mut r);
+    r.question_gone();
     r.settle();
     r.press(KeyCode::Esc);
     r.settle();

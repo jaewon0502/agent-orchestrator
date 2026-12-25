@@ -30,6 +30,8 @@ fn a_new_plan_is_accepted_only_after_all_of_its_row_was_shown() {
                 r.enter();
                 r.settle();
             }
+            // The screen is busy before the engine has the request.
+            r.idle();
             assert_eq!(r.kinds(), [ActionKind::HoldAcceptReplan], "{seen}");
             let l = if locale == "ko" {
                 orch_contract::Locale::Ko
@@ -41,7 +43,6 @@ fn a_new_plan_is_accepted_only_after_all_of_its_row_was_shown() {
                     .filter(|c| !c.is_whitespace() && *c != '│')
                     .collect()
             };
-            r.idle();
             for part in [T::Weakens, T::Replan] {
                 assert!(
                     bare(&seen).contains(&bare(part.text(l))),

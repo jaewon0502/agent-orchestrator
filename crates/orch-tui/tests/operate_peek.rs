@@ -62,7 +62,8 @@ fn until(r: &mut Rig, text: &str) {
             r.draw()
         );
         r.now += Duration::from_millis(100);
-        std::thread::sleep(Duration::from_millis(2));
+        // Not much faster than the clock, or every reading would be too old to go on from.
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

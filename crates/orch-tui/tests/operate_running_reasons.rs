@@ -155,6 +155,12 @@ impl Rig {
     /// Let the shown page stay long enough for a key to act on it.
     fn settle(&mut self) {
         self.draw();
+        let end = Instant::now() + LIMIT;
+        while self.screen.connected() && self.screen.looking() {
+            assert!(Instant::now() < end, "no lookup");
+            thread::sleep(Duration::from_millis(2));
+            self.draw();
+        }
         self.now += Duration::from_secs(1);
         self.draw();
     }
@@ -1018,6 +1024,7 @@ fn a_number_runs_its_own_choice_in_any_order_and_with_any_choice_missing() {
             let numbered: Vec<_> = rows.iter().filter(|(_, k)| *k == Some(key)).collect();
             assert!(numbered.len() <= 1, "{sent:?}: {rows:?}");
             r.key(key);
+            r.until("the answer", |r| !r.screen.busy());
             r.settle();
             // Editing has no number: `v` opens the editor. A fix waits for its note.
             let named = numbered.first().map(|(label, _)| *label);

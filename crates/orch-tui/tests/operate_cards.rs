@@ -154,6 +154,7 @@ fn a_held_card_goes_back_after_the_engine_asked() {
     replaces(&r.sent()[0], mine, "h1");
     // Until the person said yes the text is only here.
     r.press(KeyCode::Esc);
+    r.question_gone();
     r.idle();
     assert!(r.draw().contains(ko(T::CardsKept)), "{}", r.draw());
     assert_eq!(opened(&mut r, 'v')[0].1, mine);

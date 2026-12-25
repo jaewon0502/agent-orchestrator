@@ -119,6 +119,7 @@ fn esc_leaves_the_mode_as_it_is() {
     let mut r = start(&design(REVIEW));
     asked(&mut r);
     r.press(KeyCode::Esc);
+    r.question_gone();
     r.settle();
     let shown = r.draw();
     assert!(!shown.contains(ko(T::KeysDialog)), "{shown}");

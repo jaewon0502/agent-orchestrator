@@ -250,7 +250,7 @@ fn a_hold_that_changed_while_offline_gets_no_old_answer() {
         assert!(r.sent().is_empty(), "gone {gone}: {:?}", r.sent());
         r.ready();
         r.key('3');
-        r.settle();
+        r.idle();
         r.settle();
         let sent = r.sent();
         if gone {
@@ -276,7 +276,7 @@ fn a_landing_that_changed_while_offline_gets_no_old_choice() {
         assert!(r.sent().is_empty(), "gone {gone}: {:?}", r.sent());
         r.ready();
         r.key('1');
-        r.settle();
+        r.idle();
         r.settle();
         let sent = r.sent();
         if gone {

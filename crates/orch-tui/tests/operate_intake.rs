@@ -359,7 +359,7 @@ fn a_lost_start_is_unknown_and_the_goal_is_not_started_twice() {
     write(&mut r, "once");
     r.wire.lose_answer.store(true, SeqCst);
     r.enter();
-    r.until("loss", |r| !r.screen.connected());
+    r.until_still("loss", |r| !r.screen.connected());
     assert_eq!(r.screen.notice(), Some(T::Unknown));
     r.enter();
     r.wire.down.store(false, SeqCst);
