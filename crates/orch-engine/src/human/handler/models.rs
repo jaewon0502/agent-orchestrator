@@ -20,6 +20,7 @@ use crate::manager::ports::Clock as _;
 use crate::manager::runtime::WallClock;
 use crate::phase0::blueprint::load_blueprint;
 use crate::policy::control::ControlConfig;
+use crate::policy::routes::VENDORS;
 use crate::uxview::orchestration;
 
 /// What `orchestration` is asked about, when it is not the settings alone.
@@ -81,13 +82,12 @@ pub(super) fn query(
     Ok(view)
 }
 
-/// Whether the settings know every company and every route that `models` names.
+/// Whether every company that `models` names is one the control files can name, and every route is
+/// one of its role.
 fn fits(config: &ControlConfig, models: &GoalModelOverride) -> bool {
-    let offerings = config.offerings();
     let vendors = &models.enabled_vendors;
-    let once = |(i, v): (usize, &String)| {
-        !vendors[..i].contains(v) && offerings.iter().any(|o| o.model_vendor == *v)
-    };
+    let once =
+        |(i, v): (usize, &String)| !vendors[..i].contains(v) && VENDORS.contains(&v.as_str());
     !vendors.is_empty()
         && vendors.iter().enumerate().all(once)
         && models
