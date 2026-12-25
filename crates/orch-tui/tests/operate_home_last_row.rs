@@ -1,0 +1,276 @@
+//! The last row of the home goes away and the keys fall to the cards: Enter that was meant for
+//! the row opens no card, and a card that the person chose opens at once (DESIGN.md §26.4).
+#[path = "support/operate.rs"]
+mod rig;
+
+use crossterm::event::{
+    Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind as K,
+};
+use orch_tui::i18n::ScreenText as T;
+use rig::*;
+use serde_json::{Value, json};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
+/// When the engine takes the row away.
+const GOES: f64 = 10.0;
+/// The held card that the row is about. No card of the home has this number.
+const HELD: &str = "C00014";
+const FIRST: &str = "C00012";
+const SECOND: &str = "C00015";
+const RESUME: &str = "resume_pause:all";
+
+/// `home_running` with the row of a held card alone, which goes. Both cards have work to show,
+/// so Enter on them opens a page.
+fn data() -> Value {
+    let mut data = scenario("home_running");
+    let cards = data["snapshot"]["cards"].as_array_mut().unwrap();
+    cards.retain(|card| card["card_id"] == FIRST || card["card_id"] == SECOND);
+    assert_eq!(cards.len(), 2);
+    let row = data["snapshot"]["todo"]["decide_now"][0].clone();
+    assert_eq!(row["target"]["id"], HELD);
+    let id = row["item_id"].clone();
+    data["snapshot"]["todo"] = json!({"decide_now": [row], "fyi": []});
+    data["script"] = json!([{"after_s": GOES, "event": {"kind": "todo_removed", "item_id": id}}]);
+    data
+}
+
+/// The same with a row before it whose Enter sends a request.
+fn data_with_resume() -> Value {
+    let mut data = data();
+    let held = data["snapshot"]["todo"]["decide_now"][0].clone();
+    let mut row = held.clone();
+    row["item_id"] = json!(RESUME);
+    row["kind"] = json!("resume_pause");
+    row["target"] = Value::Null;
+    row["created_at"] = json!(1.0);
+    row["title"] = json!({"key": "todo.resume_pause.title", "args": {}, "text_args": {}});
+    row["actions"] = json!([{"action": "resume", "query": null, "copy": null, "key": "enter",
+        "label": {"key": "action.resume.label", "args": {}}, "human_only": false,
+        "needs_confirm": false, "destructive": false, "params": []}]);
+    data["snapshot"]["todo"]["decide_now"] = json!([row, held]);
+    data["responses"] = json!([{"match": {"action": "resume"},
+        "response": {"request_id": "", "status": "done"}}]);
+    data
+}
+
+fn millis(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn point(r: &mut Rig, kind: K, column: u16, row: u16) {
+    let event = MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(!r.screen.handle(Event::Mouse(event), r.now));
+}
+
+/// One way for the person to move among the cards or back to the rows.
+fn go(r: &mut Rig, way: &str) {
+    match way {
+        "tab" => r.press(KeyCode::Tab),
+        "up" => r.press(KeyCode::Up),
+        "down" => r.press(KeyCode::Down),
+        "page down" => r.press(KeyCode::PageDown),
+        "wheel up" => point(r, K::ScrollUp, 5, 5),
+        "wheel" => point(r, K::ScrollDown, 5, 5),
+        "click" => {
+            let shown = r.draw();
+            let y = shown.lines().position(|line| line.contains(SECOND));
+            point(r, K::Down(MouseButton::Left), 5, y.unwrap() as u16);
+        }
+        _ => unreachable!("{way}"),
+    }
+}
+
+/// Draw until the home shows what the engine did. The person's clock stands still.
+#[track_caller]
+fn drawn_without_the_row(r: &mut Rig) {
+    let end = Instant::now() + LIMIT;
+    loop {
+        r.refresh();
+        let shown = r.draw();
+        if !shown.contains(HELD) {
+            return;
+        }
+        assert!(Instant::now() < end, "the row stays:\n{shown}");
+        thread::sleep(millis(2));
+    }
+}
+
+/// The only row is the selected one.
+#[track_caller]
+fn on_the_last_row() -> Rig {
+    let mut r = Rig::home(&data());
+    let shown = r.draw();
+    assert!(shown.contains(HELD) && shown.contains("1/1"), "{shown}");
+    r
+}
+
+/// The home was just drawn without the row, after the person went these ways before that.
+#[track_caller]
+fn last_row_gone(before: &[&str]) -> Rig {
+    let mut r = on_the_last_row();
+    for way in before {
+        go(&mut r, way);
+    }
+    r.advance(GOES);
+    drawn_without_the_row(&mut r);
+    r
+}
+
+/// The page with the work of this card is open.
+fn opened(r: &mut Rig, card: &str) -> bool {
+    r.draw().contains(&format!("작업 보기 {card}"))
+}
+
+#[test]
+fn enter_meant_for_the_last_row_opens_no_card() {
+    // Each wait has a home of its own: two Enters this close together count as one held key.
+    for (wait, opens) in [(0, false), (749, false), (750, true)] {
+        let mut r = last_row_gone(&[]);
+        r.now += millis(wait);
+        r.enter();
+        assert_eq!(opened(&mut r, FIRST), opens, "{wait}\n{}", r.draw());
+        let told = (!opens).then_some(T::Changed);
+        assert_eq!(r.screen.notice(), told, "{wait}");
+        assert!(r.none_sent() && r.screen.open_goal().is_none());
+    }
+    // The next Enter opens it.
+    let mut r = last_row_gone(&[]);
+    r.enter();
+    r.now += millis(750);
+    r.enter();
+    assert!(opened(&mut r, FIRST), "{}", r.draw());
+}
+
+/// The person was on this card before the row went, so Enter was never meant for the row.
+#[test]
+fn a_card_chosen_before_the_last_row_went_opens_at_once() {
+    for (way, card) in [("tab", FIRST), ("click", SECOND)] {
+        let mut r = last_row_gone(&[way]);
+        r.enter();
+        assert!(opened(&mut r, card), "{way}\n{}", r.draw());
+        assert!(r.none_sent());
+    }
+}
+
+/// Whoever chooses a card on a home that is drawn without the row knows what Enter is for.
+#[test]
+fn a_card_chosen_after_the_last_row_went_opens_at_once() {
+    let mut refused = Vec::new();
+    for (way, card) in [
+        ("tab", FIRST),
+        ("down", SECOND),
+        ("page down", SECOND),
+        ("wheel", SECOND),
+        ("click", SECOND),
+    ] {
+        let mut r = last_row_gone(&[]);
+        go(&mut r, way);
+        r.enter();
+        if !opened(&mut r, card) {
+            refused.push(way);
+        }
+        assert!(r.none_sent());
+    }
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
+/// A move from before the home was drawn without the row chose no card.
+#[test]
+fn a_move_while_the_row_was_still_drawn_chooses_no_card() {
+    for way in ["down", "wheel"] {
+        let mut r = on_the_last_row();
+        r.advance(GOES);
+        r.refresh();
+        go(&mut r, way);
+        r.draw();
+        r.enter();
+        assert!(!opened(&mut r, FIRST) && !opened(&mut r, SECOND), "{way}");
+        assert_eq!(r.screen.notice(), Some(T::Changed), "{way}");
+        assert!(r.none_sent());
+    }
+}
+
+/// No row went away here, so there is nothing that the first Enter could have been meant for.
+#[test]
+fn the_first_enter_of_a_home_without_rows_opens_its_card() {
+    let mut data = data();
+    data["snapshot"]["todo"]["decide_now"] = json!([]);
+    data["script"] = json!([]);
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    // Past the welcome and the page of the goal, as in the rig, but without waiting.
+    r.enter();
+    if r.screen.open_goal().is_some() {
+        r.press(KeyCode::Esc);
+    }
+    // Two Enters closer together than this count as one held key. The cards are new all the same.
+    r.now += millis(750);
+    r.refresh();
+    let shown = r.draw();
+    assert!(shown.contains(&format!("{FIRST}▸")), "{shown}");
+    r.enter();
+    assert!(opened(&mut r, FIRST), "{}", r.draw());
+    assert!(r.none_sent());
+}
+
+/// The person was on the cards while another row took the place of the selected one. Back on the
+/// rows, Enter is not meant for that row until it could be read. Moving among the cards says
+/// nothing about it.
+#[test]
+fn a_row_that_changed_behind_the_cards_runs_nothing_at_once() {
+    let data = data_with_resume();
+    let mut wrong = Vec::new();
+    for drawn in [true, false] {
+        for moves in [
+            &[][..],
+            &["down"],
+            &["up"],
+            &["page down"],
+            &["down", "up"],
+            &["wheel"],
+            &["wheel up"],
+        ] {
+            for wait in [0, 749] {
+                let mut r = Rig::home(&data);
+                r.key('2');
+                r.settle();
+                let shown = r.draw();
+                assert!(shown.contains("2/2"), "{shown}");
+                go(&mut r, "tab");
+                r.advance(GOES);
+                if drawn {
+                    drawn_without_the_row(&mut r);
+                    assert!(r.draw().contains('▸'), "the cards have the keys");
+                } else {
+                    r.refresh();
+                }
+                for way in moves {
+                    go(&mut r, way);
+                }
+                go(&mut r, "tab");
+                r.now += millis(wait);
+                r.enter();
+                r.until_still("the answer", |r| !r.screen.busy());
+                if !r.none_sent() || r.screen.notice() != Some(T::Changed) {
+                    wrong.push(format!("drawn {drawn} {moves:?} {wait} {:?}", r.kinds()));
+                    continue;
+                }
+                assert!(r.screen.open_goal().is_none());
+                // Once the row could be read, Enter is meant for it.
+                r.now += millis(750);
+                r.enter();
+                r.idle();
+                let sent: Vec<_> = r.sent().into_iter().map(|q| q.item_id).collect();
+                assert_eq!(sent, [Some(RESUME.into())], "{drawn} {moves:?} {wait}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
