@@ -108,6 +108,8 @@ macro_rules! screen_text {
 }
 
 screen_text! {
+    LoggedIn = "badge.logged_in",
+    LoggedInUnsure = "badge.logged_in_unsure",
     BriefWhat = "brief.what",
     BriefScope = "brief.scope",
     BriefLimits = "brief.limits",
@@ -127,6 +129,9 @@ screen_text! {
     ChangePlan = "finish.diff.kind.plan",
     AskNote = "ask.note",
     ThenDone = "run.then_done",
+    AskAlerts = "alerts.ask",
+    AskAlertsKeys = "alerts.keys",
+    AlertsLater = "alerts.later",
     ViewOnly = "run.view_only",
     NoAsk = "run.no_ask",
     YouDecide = "run.you_decide",

@@ -246,6 +246,7 @@ impl Operate {
     /// Return to the page below, at the row it was left on.
     pub(super) fn close_over(&mut self, now: Instant) {
         let Some(over) = self.over.pop() else { return };
+        self.known.read = false;
         self.stop_watching(&over.page);
         self.follow.set(over.follow);
         self.row = over.row;
@@ -272,6 +273,7 @@ impl Operate {
 
     /// Close them without going back to a row of the page below.
     pub(super) fn close_all_over(&mut self) {
+        self.known.read &= self.over.is_empty();
         self.over.clear();
         self.peek = None;
     }

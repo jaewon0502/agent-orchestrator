@@ -44,13 +44,16 @@ impl Facts {
         }
     }
 
-    pub fn badges(&self, width: u16) -> Line<'_> {
+    /// `logins`: how many CLIs are logged in, and of how many that is not known.
+    pub fn badges(&self, l: Locale, width: u16, logins: Option<(usize, usize)>) -> Line<'_> {
+        let logins = logins.map(|logins| logged_in(l, logins));
         let line = |limits: &[Badge]| {
             let mut line = Line::default();
             for (text, color) in &self.modes {
                 line.push_span(span(format!("[{text}] "), *color));
             }
-            for (n, (text, color)) in limits.iter().chain(&self.reserve).enumerate() {
+            let parts = logins.iter().chain(limits).chain(&self.reserve);
+            for (n, (text, color)) in parts.enumerate() {
                 let gap = if n == 0 { " " } else { " · " };
                 line.push_span(span(gap, EDGE));
                 line.push_span(span(text.clone(), *color));
@@ -87,6 +90,17 @@ impl Facts {
             parts.retain(|(n, _)| *n != last);
         }
     }
+}
+
+pub(super) fn logged_in(l: Locale, (n, unknown): (usize, usize)) -> Badge {
+    let [n_text, unknown_text] = [n, unknown].map(|n| n.to_string());
+    let values = [("n", &*n_text), ("unknown", &unknown_text)];
+    let text = if unknown > 0 {
+        T::LoggedInUnsure
+    } else {
+        T::LoggedIn
+    };
+    (text.fill(l, &values), if n == 0 { GOLD } else { GREEN })
 }
 
 fn modes(s: &Snapshot) -> Vec<Badge> {

@@ -74,7 +74,7 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     if let Some(facts) = &data.facts {
         let r = area(a, 1, 1, a.width - 2, plan.facts);
         if plan.facts > 0 {
-            row(b, r, 0, facts.badges(r.width));
+            row(b, r, 0, facts.badges(l, r.width, ui.logins));
         }
         if plan.facts > 1 {
             clipped(b, r, 1, &facts.makeup(r.width), MUTED);
@@ -84,6 +84,9 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     let body = area(a, 1, top, a.width - 2, a.height - top - bottom);
     for (i, banner) in ui.banners().take(plan.banners.into()).enumerate() {
         let r = area(a, 1, 1 + plan.facts + i as u16, a.width - 2, 1);
+        if banner.asks {
+            ui.named.borrow_mut().push("y");
+        }
         let key = match banner.key {
             "" => Line::default(),
             key => Line::from(span(format!(" · {key}"), WHITE)),

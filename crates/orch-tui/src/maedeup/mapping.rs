@@ -809,6 +809,7 @@ fn recovery(snapshot: &Snapshot) -> Option<Banner> {
             recovery.cause,
             recovery.goal_ids.join(" ")
         )),
+        asks: false,
     })
 }
 
@@ -820,6 +821,7 @@ fn banners(snapshot: &Snapshot) -> Vec<Banner> {
         text: notice(snapshot.modes.locale, &b.message),
         key: if summary(&b.banner_id) { "b" } else { "" },
         closes: None,
+        asks: false,
     });
     recovery(snapshot).into_iter().chain(rows).collect()
 }

@@ -173,6 +173,9 @@ fn save_config(home: &Path, original: Option<&str>, prefs: Preferences) -> io::R
     result
 }
 
+/// Beside the display preferences: the person has answered about desktop notifications.
+const ASKED: &str = "alerts-asked";
+
 /// The saved display preferences, as they were when a screen opened.
 pub(super) struct Saved {
     home: Option<PathBuf>,
@@ -199,6 +202,19 @@ impl Saved {
             original,
             initial,
         })
+    }
+
+    /// Whether the person was never asked about desktop notifications. Without a place to keep
+    /// the answer they would be asked every time, so then they are not.
+    pub(super) fn may_ask(&self) -> bool {
+        let path = self.home.as_deref().map(|home| config_path(home, false));
+        path.is_some_and(|path| path.is_ok_and(|path| !path.with_file_name(ASKED).exists()))
+    }
+
+    pub(super) fn note_asked(&self) {
+        if let Some(Ok(path)) = self.home.as_deref().map(|home| config_path(home, true)) {
+            let _ = fs::write(path.with_file_name(ASKED), "");
+        }
     }
 
     pub(super) fn store(&self, prefs: Preferences) -> io::Result<()> {
@@ -460,6 +476,23 @@ mod tests {
         signal(&child, "HUP");
         let ended = end(child).expect("still open");
         assert_eq!(ended.signal(), Some(1), "{ended}");
+    }
+
+    #[test]
+    fn the_question_about_notifications_is_asked_once_and_only_where_that_can_be_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let saved = |home: Option<&Path>| Saved {
+            home: home.map(Path::to_owned),
+            original: None,
+            initial: Preferences::default(),
+        };
+        assert!(saved(Some(home.path())).may_ask());
+        saved(Some(home.path())).note_asked();
+        assert!(!saved(Some(home.path())).may_ask());
+        assert!(!saved(None).may_ask());
+        // The display preferences are read as before.
+        let path = config_path(home.path(), false).unwrap();
+        assert_eq!(read_config(&path).unwrap(), None);
     }
 
     #[test]

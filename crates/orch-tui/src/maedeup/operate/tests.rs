@@ -19,7 +19,7 @@ static STAND_IN: Module = Module {
     content: |v| json!([v.goal.cards_merged, v.json()]),
     rows: |_| 2,
     row_name: |_, _| None,
-    query: |_| Some(Look::Query("settings", json!({}))),
+    query: |_| Some(Look::Query("doctor", json!({}))),
     stage: |_| T::Running,
     draw: |v, out| {
         let shown = format!("found={:?} open={:?}", v.json(), v.open);
@@ -122,8 +122,8 @@ impl EngineClient for Client {
     }
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
         self.with(|e| {
-            e.queries += 1;
-            if name == "settings" {
+            if name == "doctor" {
+                e.queries += 1;
                 return Ok(e.answer.clone());
             }
             e.mock.query(name, args)

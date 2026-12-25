@@ -69,6 +69,8 @@ struct Banner {
     key: &'static str,
     /// What it is about, for one that a key closes on this screen alone.
     closes: Option<String>,
+    /// The question about desktop notifications, which its keys answer.
+    asks: bool,
 }
 #[derive(Default, Clone, Debug)]
 struct Goal {
@@ -227,6 +229,10 @@ pub struct Maedeup {
     /// Whether the person unfolded or folded the memory panel. Without a choice it opens while
     /// memory runs short.
     memory_open: Option<bool>,
+    /// How many CLIs are logged in, and of how many that is not known.
+    logins: Option<(usize, usize)>,
+    /// The question whether the person wants desktop notifications, while it is open.
+    alerts: Option<Banner>,
     /// Where the last drawing put each row and card.
     hits: RefCell<Vec<(Rect, Hit)>>,
 }
@@ -266,6 +272,8 @@ impl Maedeup {
             on_cards: false,
             card: None,
             memory_open: None,
+            logins: None,
+            alerts: None,
             hits: RefCell::default(),
         }
     }
@@ -444,7 +452,8 @@ impl Maedeup {
 
     fn banners(&self) -> impl Iterator<Item = &Banner> {
         let open = |b: &&Banner| b.closes.is_none() || b.closes != self.closed;
-        self.board.banners.iter().filter(open)
+        // What happened comes before the question.
+        self.board.banners.iter().filter(open).chain(&self.alerts)
     }
 
     /// What the banner that `x` closes is about.

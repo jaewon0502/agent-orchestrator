@@ -18,6 +18,7 @@ mod evidence;
 mod finish;
 mod home;
 mod intake;
+mod known;
 mod leave;
 mod makeup;
 mod mouse;
@@ -288,6 +289,7 @@ pub struct Operate {
     marked: Option<String>,
     /// A new goal being written. It takes the place of the goal page.
     compose: Option<intake::Compose>,
+    known: known::Known,
     /// The started goal, until the feed has its page.
     started: Option<String>,
     /// The questions' Esc leads back to the sentence they came from (§25.1).
@@ -500,6 +502,7 @@ impl Operate {
             events_due: now,
             follow: Cell::new(true),
             compose: None,
+            known: known::Known::default(),
             started: None,
             at_input: false,
             body: Cell::new((0, 0, 0)),
@@ -854,6 +857,7 @@ impl Operate {
         self.home.set_writable(writable);
         self.home
             .set_keys(self.row_keys(), self.card_keys(), self.quick_keys());
+        self.follow_settings();
         self.see_rows(now);
         self.follow_events(now);
         self.look_up(now);
@@ -1620,6 +1624,10 @@ impl Operate {
                 } else {
                     self.open_page(now);
                 }
+                return false;
+            }
+            if self.home.names("y") && matches!(code, Char('y' | 'n')) {
+                self.answer_alerts(code == Char('y'), now);
                 return false;
             }
             if self.home.page() == HomePage::Home
@@ -2673,7 +2681,7 @@ fn run_in(
     observer: Option<super::live::Observer>,
 ) -> io::Result<Option<ExitChoice>> {
     use super::terminal::{Saved, blank};
-    use crate::interaction::terminal::Terminal as Modes;
+    use crate::interaction::terminal::{Terminal as Modes, takes_title};
     use ratatui::{backend::CrosstermBackend, crossterm::event, layout::Size};
 
     let saved = Saved::load(options.no_save)?;
@@ -2696,11 +2704,24 @@ fn run_in(
     let mut modes = Modes::enter(screen.mouse_on())?;
     let mut terminal = blank(CrosstermBackend::new(io::stdout()))?;
     let mut shown = None;
+    let titles = takes_title(|name| std::env::var(name).ok()) && known::title_badge();
+    if saved.may_ask() && known::notifies() {
+        screen.ask_about_alerts();
+    }
+    let mut asked = false;
     loop {
         let now = Instant::now();
         screen.update(now);
         if screen.left().is_some() {
             break;
+        }
+        if titles {
+            // A title that did not come through is only missing.
+            let _ = modes.set_badge(screen.waiting_decisions());
+        }
+        if screen.alerts_answered() && !asked {
+            asked = true;
+            saved.note_asked();
         }
         if modes.mouse() != screen.mouse_on() && modes.set_mouse(screen.mouse_on()).is_err() {
             screen.mouse_failed();
