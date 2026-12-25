@@ -1775,7 +1775,13 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         changed |= self.plan(!paused)?;
         changed |= self.prove(!paused)?;
-        changed |= self.install_packages(!paused)?;
+        // The failure of a package change or of one card is reported after the others have had
+        // their turn.
+        let mut failed = None;
+        match self.install_packages(!paused) {
+            Err(error) if recoverable(&error) => failed = Some(error),
+            done => changed |= done?,
+        }
         if repository_changed {
             // Checks, repairs and merges all use the repository: none goes on before a
             // person resumes. Workers that still run are measured and shed as ever.
@@ -1846,8 +1852,6 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.delays.later.retain(|_, deadline| *deadline > now);
         self.places.keep_waiting(&cards);
         self.sample(now)?;
-        // One card's failure is reported after the others have had their turn.
-        let mut failed = None;
         // One review at a time goes on beside the workers, and more of them start meanwhile
         // ([`Beside`]).
         let reviewed = self.resume(&cards, judge, paused, &mut failed)?;
@@ -3770,6 +3774,46 @@ pub(super) mod tests {
         assert!(resident.pool.started.is_empty());
         assert!(read::list_attempts_for_card(&db, "C00002")?.is_empty());
         assert_eq!(read::get_card(&db, "C00002")?.ok_or("card")?.state, "ready");
+        Ok(())
+    }
+
+    /// The step goes on to the cards, where the look at the repository raises its row.
+    #[test]
+    fn a_package_change_that_git_fails_does_not_keep_the_cards_from_their_turn() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        card(&mut db, "C00003", "running", 3.0)?;
+        let asks = read::get_card(&db, "C00003")?.ok_or("card")?;
+        let asks = crate::manager::codec::card_from_row(&asks)?;
+        let asked = crate::manager::worker_status::MissingDependency {
+            ecosystem: orch_contract::Ecosystem::Pypi,
+            name: "pandas".to_owned(),
+            version_spec: None,
+            change: orch_contract::PackageChange::Add,
+            reason: "read_csv".to_owned(),
+        };
+        orch_store::write(&mut db, |tx| {
+            tx.execute_batch(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id,
+                         base_sha, start_tree, started_at, ended_at, outcome)
+                     VALUES ('A00001', 'C00003', 'L1', 'R1', 'o', 'local', 'b', 's', 1, 2,
+                         'blocked');",
+            )?;
+            packages::request(tx, &asks, "A00001", &asked, 2.0)
+        })?;
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        packages::decide(&mut db, "D1", true, 2.0)?;
+        let canonical = paths.root.join("repos/R1.git");
+        fs::rename(canonical.join("objects"), canonical.join("away"))?;
+        let step = resident.step(&mut Nothing::default());
+        assert!(matches!(step, Err(Error::Git(_))), "{step:?}");
+        assert!(crate::control::repository_changed(&db)?);
+        assert!(resident.pool.started.is_empty() && !resident.stopping());
         Ok(())
     }
 
