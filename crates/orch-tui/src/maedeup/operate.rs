@@ -2062,7 +2062,8 @@ impl Operate {
                     about: self.asked.clone(),
                     open: self.opened(),
                     question: None,
-                    from_draft: self.draft.borrow().is_some(),
+                    // The page of a new goal closes on the answer, and its line with it.
+                    from_draft: self.compose.is_none() && self.draft.borrow().is_some(),
                     settles: !self.at_home() && self.session().is_some(),
                     basis: self.basis(Some(&self.here())),
                     before: self.current(),
