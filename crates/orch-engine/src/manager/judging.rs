@@ -467,7 +467,7 @@ impl Engine<'_> {
         }
         let shown = match c.spec.proofs[..] {
             [] => String::new(),
-            _ => super::proofs::facts(self.conn, self.git, &c.id, &t.tree)?,
+            _ => super::proofs::facts(self.conn, self.git, c, &t.tree)?,
         };
         let summary = format!(
             "{summary}{}{}{shown}",

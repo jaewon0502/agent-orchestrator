@@ -4,7 +4,7 @@
 //! and one milestone at a time; the manager's thread stores the bundle.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -23,10 +23,11 @@ use crate::events::Level;
 use crate::gitops::Canonical;
 use crate::loopback;
 use crate::model::Card;
+use crate::pasted;
 use crate::phase0::gate;
 use crate::phase0::proof::metric::Score;
 use crate::phase0::proof::{
-    CliProofRunRequest, ProofSelector, bundle_gate_passed, execute_cli_proofs, load_bundle,
+    CliProofRunRequest, ProofSelector, bundle_gate_passed, execute_cli_proofs, load_bundle, missed,
     store_bundle,
 };
 use crate::state::StatePaths;
@@ -58,18 +59,52 @@ struct Job {
     bundle_id: String,
     goal_id: String,
     card_id: Option<String>,
-    milestone: Milestone,
     sha: String,
     playbook: PlaybookKind,
-    steps: Vec<ProofStep>,
-    /// Those of `steps` that a card needs only for what they leave.
-    setup: Vec<String>,
+    stages: Vec<Stage>,
     mocks: Vec<MockBoundary>,
-    scores: Vec<Score>,
     now: f64,
 }
 
+/// The proofs of one milestone. They see what each other leaves, and nothing of another stage.
+struct Stage {
+    milestone: Milestone,
+    steps: Vec<ProofStep>,
+    /// Those of `steps` that a card needs only for what they leave.
+    setup: Vec<String>,
+    scores: Vec<Score>,
+}
+
+impl Stage {
+    /// The commands of `setup`, as a person pastes them.
+    fn before(&self) -> impl Iterator<Item = String> {
+        let steps = self.steps.iter();
+        steps
+            .filter(|s| self.setup.contains(&s.proof_id))
+            .filter_map(|s| Some(pasted::line(s.command.as_ref()?, s.stdin.as_deref())))
+    }
+}
+
 impl Job {
+    fn request<'a>(&'a self, stage: &'a Stage, work_dir: &'a Path) -> CliProofRunRequest<'a> {
+        CliProofRunRequest {
+            bundle_id: &self.bundle_id,
+            goal_id: &self.goal_id,
+            card_id: self.card_id.as_deref(),
+            milestone: stage.milestone,
+            sha: &self.sha,
+            playbook: self.playbook,
+            state_root: &self.state_root,
+            work_dir,
+            steps: &stage.steps,
+            setup: &stage.setup,
+            mocks: &self.mocks,
+            scores: &stage.scores,
+            now: self.now,
+        }
+    }
+
+    /// The bundle of all stages has the milestone of the first.
     fn run(
         &self,
         git: &Canonical,
@@ -84,34 +119,36 @@ impl Job {
         git.tree_of(&self.sha)
             .and_then(|tree| git.write_files(&tree, &work_dir))
             .map_err(|_| "the checkout failed")?;
-        execute_cli_proofs(
-            &CliProofRunRequest {
-                bundle_id: &self.bundle_id,
-                goal_id: &self.goal_id,
-                card_id: self.card_id.as_deref(),
-                milestone: self.milestone,
-                sha: &self.sha,
-                playbook: self.playbook,
-                state_root: &self.state_root,
-                work_dir: &work_dir,
-                steps: &self.steps,
-                setup: &self.setup,
-                mocks: &self.mocks,
-                scores: &self.scores,
-                now: self.now,
-            },
-            stopped,
-            told,
-        )
-        .map_err(|_| "the proofs could not be recorded")
+        let total = self
+            .stages
+            .iter()
+            .map(|s| self.request(s, &work_dir).total())
+            .sum();
+        let mut before = 0;
+        let mut all: Option<ProofBundle> = None;
+        for stage in &self.stages {
+            let req = self.request(stage, &work_dir);
+            let bundle = execute_cli_proofs(&req, stopped, &|done, _| told(before + done, total))
+                .map_err(|_| "the proofs could not be recorded")?;
+            before += req.total();
+            match &mut all {
+                Some(all) => all.artifacts.extend(bundle.artifacts),
+                None => all = Some(bundle),
+            }
+        }
+        all.ok_or("no proofs to run")
     }
 }
 
 /// What a run of the proofs of a card says about its result.
 pub(super) enum Proved {
     Shown,
-    /// These required proofs failed, each with its command.
-    Failed(Vec<(String, String)>),
+    Failed {
+        /// The required proofs that failed, each with its command.
+        proofs: Vec<(String, String)>,
+        /// The commands that ran before them for what they leave.
+        before: Vec<String>,
+    },
     /// No run can decide it: the design has no such proof, or this engine cannot run it.
     Undecided(&'static str),
 }
@@ -140,18 +177,12 @@ impl CardProofs {
             return Ok(None);
         }
         let design = gate::design(conn, &card.goal_id)?;
-        let stage = design.as_ref().and_then(|bp| {
-            let mut stages = bp.contracts.work.milestones.iter();
-            stages.find(|m| named.iter().any(|id| m.proofs.contains(id)))
-        });
-        let setup = design.as_ref().map_or_else(Vec::new, |bp| setup(bp, named));
-        let steps = design.as_ref().map_or_else(Vec::new, |bp| {
-            let proofs = bp.contracts.verification.proofs.iter();
-            proofs
-                .filter(|p| named.contains(&p.proof_id) || setup.contains(&p.proof_id))
-                .cloned()
-                .collect()
-        });
+        let mut stages = design
+            .as_ref()
+            .map_or_else(Vec::new, |bp| stages(bp, named));
+        for s in &mut stages {
+            s.scores = scores(conn, design.as_ref(), &card.goal_id, s.milestone, &s.steps)?;
+        }
         let made: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM proof_bundles WHERE card_id = ?1",
@@ -159,7 +190,6 @@ impl CardProofs {
                 |r| r.get(0),
             )
             .map_err(orch_store::StoreError::from)?;
-        let milestone = stage.map_or(Milestone::M1, |m| m.milestone);
         Ok(Some(Self {
             named: named.len(),
             made: OnceLock::new(),
@@ -168,12 +198,9 @@ impl CardProofs {
                 bundle_id: format!("{}-{}", card.id, made + 1),
                 goal_id: card.goal_id.clone(),
                 card_id: Some(card.id.clone()),
-                milestone,
                 sha: git.commit_for_tree(tree, Some(base))?,
                 playbook: playbook(conn, &card.goal_id)?,
-                scores: scores(conn, design.as_ref(), &card.goal_id, milestone, &steps)?,
-                steps,
-                setup,
+                stages,
                 mocks: loopback::mocks(conn, &card.repo_id)?,
                 now,
             },
@@ -182,14 +209,14 @@ impl CardProofs {
 
     /// The commands with what they have to show, for the key of a check's result.
     pub(super) fn inputs(&self) -> Value {
-        let scores = self.job.scores.iter();
-        let scores: Vec<_> = scores
-            .map(|s| json!([s.check, s.confirm, s.baseline, s.measures]))
-            .collect();
-        if self.job.setup.is_empty() {
-            return json!([self.named, self.job.steps, scores]);
-        }
-        json!([self.named, self.job.steps, scores, self.job.setup])
+        let stages = self.job.stages.iter().map(|stage| {
+            let scores = stage.scores.iter();
+            let scores: Vec<_> = scores
+                .map(|s| json!([s.check, s.confirm, s.baseline, s.measures]))
+                .collect();
+            json!([stage.steps, scores, stage.setup])
+        });
+        json!([self.named, stages.collect::<Vec<_>>()])
     }
 
     /// Run them, and tell `turn` how many are done. An error is trouble of this machine.
@@ -199,7 +226,9 @@ impl CardProofs {
         stopped: &dyn Fn() -> bool,
         turn: &Turn,
     ) -> std::result::Result<Proved, &'static str> {
-        if self.job.steps.len() - self.job.setup.len() < self.named {
+        let stages = &self.job.stages;
+        let found: usize = stages.iter().map(|s| s.steps.len() - s.setup.len()).sum();
+        if found < self.named {
             return Ok(Proved::Undecided(
                 "the card names a driving proof the design does not have",
             ));
@@ -207,27 +236,34 @@ impl CardProofs {
         let told = |done, total| turn.proved(done, total);
         let bundle = self.job.run(git, stopped, &told)?;
         let bundle = self.made.get_or_init(|| bundle);
-        let required = || bundle.artifacts.iter().filter(|a| a.required);
         if bundle_gate_passed(bundle) {
             return Ok(Proved::Shown);
         }
-        if required().any(|a| a.status == "skipped") {
+        let failed = bundle.artifacts.iter().filter(|a| missed(a));
+        if failed.clone().any(|a| a.status == "skipped") {
             return Ok(Proved::Undecided(
                 "the card names a driving proof that cannot run here",
             ));
         }
-        let failed = required().filter(|a| a.status != "pass" || a.flaky);
-        Ok(Proved::Failed(
-            failed
-                .map(|a| {
-                    let command = a.command.as_ref().map(|c| c.display.clone());
-                    (
-                        a.proof_id.clone().unwrap_or_default(),
-                        command.unwrap_or_default(),
-                    )
-                })
-                .collect(),
-        ))
+        let proofs: Vec<_> = failed
+            .map(|a| {
+                let command = a.command.as_ref().map(|c| c.display.clone());
+                (
+                    a.proof_id.clone().unwrap_or_default(),
+                    command.unwrap_or_default(),
+                )
+            })
+            .collect();
+        let failed = |s: &&Stage| {
+            s.steps
+                .iter()
+                .any(|p| proofs.iter().any(|f| f.0 == p.proof_id))
+        };
+        let before = stages.iter().filter(failed).flat_map(Stage::before);
+        Ok(Proved::Failed {
+            before: before.collect(),
+            proofs,
+        })
     }
 
     /// Keep what the run showed.
@@ -239,33 +275,40 @@ impl CardProofs {
     }
 }
 
-/// The commands of the design that come before a `named` proof in its milestone, and that the card
-/// does not name itself. A proof can need what they leave: a search finds what an earlier command
-/// stored. One that serves HTTP is only read from, so it leaves nothing.
-fn setup(design: &Blueprint, named: &[String]) -> Vec<String> {
-    let work = &design.contracts.work.milestones;
-    let before = work.iter().flat_map(|m| {
-        let last = m.proofs.iter().rposition(|id| named.contains(id));
-        &m.proofs[..last.unwrap_or(0)]
-    });
+/// What a card that names the proofs `named` runs of each milestone with one of them, still
+/// without scores. The commands that come before a named proof in its milestone and that the card
+/// does not name itself are the setup. A proof can need what they leave: a search finds what an
+/// earlier command stored. One that serves HTTP is only read from, so it leaves nothing.
+fn stages(design: &Blueprint, named: &[String]) -> Vec<Stage> {
+    let proofs = &design.contracts.verification.proofs;
     let stores = |id: &&String| {
-        let mut proofs = design.contracts.verification.proofs.iter();
-        proofs.any(|p| p.proof_id == **id && p.kind == ProofKind::CliTranscript)
+        let cli = |p: &ProofStep| p.proof_id == **id && p.kind == ProofKind::CliTranscript;
+        proofs.iter().any(cli)
     };
-    before
-        .filter(|id| !named.contains(id))
-        .filter(stores)
-        .cloned()
-        .collect()
+    let work = design.contracts.work.milestones.iter();
+    work.filter_map(|m| {
+        let last = m.proofs.iter().rposition(|id| named.contains(id))?;
+        let before = m.proofs[..last].iter().filter(|id| !named.contains(id));
+        let setup: Vec<_> = before.filter(stores).cloned().collect();
+        let of_card = |id: &String| named.contains(id) || setup.contains(id);
+        let runs = |p: &&ProofStep| m.proofs.contains(&p.proof_id) && of_card(&p.proof_id);
+        Some(Stage {
+            milestone: m.milestone,
+            steps: proofs.iter().filter(runs).cloned().collect(),
+            setup,
+            scores: Vec::new(),
+        })
+    })
+    .collect()
 }
 
 /// What the manager's own run of the proofs of `card` showed on `tree`, for the judge: values
 /// of the engine, and the start of what each command printed (§8.2, §27.8 rule 10). Empty
 /// without such a run.
-pub(super) fn facts(conn: &Connection, git: &Canonical, card: &str, tree: &str) -> Result<String> {
+pub(super) fn facts(conn: &Connection, git: &Canonical, card: &Card, tree: &str) -> Result<String> {
     /// Of the output of one proof.
     const SHOWN: usize = 800;
-    let Some(bundle) = load_bundle(conn, ProofSelector::Card(card))? else {
+    let Some(bundle) = load_bundle(conn, ProofSelector::Card(&card.id))? else {
         return Ok(String::new());
     };
     if git.tree_of(&bundle.sha)? != git.tree_of(tree)? {
@@ -275,6 +318,15 @@ pub(super) fn facts(conn: &Connection, git: &Canonical, card: &str, tree: &str) 
         "\nDriving proofs the manager ran on this exact change, commit {}:\n",
         bundle.sha
     );
+    let design = gate::design(conn, &card.goal_id)?;
+    let stages = design.map_or_else(Vec::new, |bp| stages(&bp, &card.spec.proofs));
+    let before: Vec<_> = stages.iter().flat_map(Stage::before).collect();
+    if !before.is_empty() {
+        let before = before.join("; ");
+        out.push_str(&format!(
+            "Ran before them for what they leave, and not judged: {before}\n"
+        ));
+    }
     for a in &bundle.artifacts {
         let mut words = vec![a.kind.as_str()];
         words.extend(a.path.map(ProofPath::as_str));
@@ -489,12 +541,14 @@ impl Proofs {
                     bundle_id: bundle_id(conn, &goal_id, milestone)?,
                     goal_id: goal_id.clone(),
                     card_id: None,
-                    milestone,
                     sha,
                     playbook: playbook(conn, &goal_id)?,
-                    scores: scores(conn, design.as_ref(), &goal_id, milestone, &steps)?,
-                    steps,
-                    setup: Vec::new(),
+                    stages: vec![Stage {
+                        milestone,
+                        scores: scores(conn, design.as_ref(), &goal_id, milestone, &steps)?,
+                        steps,
+                        setup: Vec::new(),
+                    }],
                     mocks: loopback::mocks(conn, repo)?,
                     now,
                 };
@@ -550,6 +604,7 @@ mod tests {
     use crate::manager::runtime;
     use crate::mergeq::MAIN_REF;
     use crate::phase0::blueprint::save_blueprint;
+    use crate::uxview::Review;
     use orch_contract::{BasePolarity, DatasetRef, FoldPlan, Improvement, MetricCheck, ScorerRef};
 
     #[test]
@@ -573,7 +628,9 @@ mod tests {
             required: false,
             ..step("p2", "error", &["/bin/cat", "none.txt"], None, 0)
         };
-        save_blueprint(&mut db, &blueprint(vec![shows(), extra])?).map_err(|e| format!("{e:?}"))?;
+        let first = step("p0", "success", &["/usr/bin/touch", "seen"], None, 0);
+        let steps = vec![first, shows(), extra];
+        save_blueprint(&mut db, &blueprint(steps)?).map_err(|e| format!("{e:?}"))?;
         let tree_with = |name: &str| -> Test<String> {
             commit_main(&git, name, "hello\n")?;
             Ok(git.tree_of(MAIN_REF)?)
@@ -613,7 +670,7 @@ mod tests {
             if let Some(proofs) = &proofs {
                 proofs.store(&mut db)?;
             }
-            let said = facts(&db, &git, "C00001", tree)?;
+            let said = facts(&db, &git, &card, tree)?;
             Ok((report, said))
         };
 
@@ -625,8 +682,14 @@ mod tests {
         assert_eq!(report.stage, "proof");
         assert_eq!(report.tests.at_fault, ["p1"]);
         assert!(
-            matches!(report.result, CheckResult::Fail(why) if why.contains("/bin/cat app.txt"))
+            matches!(&report.result, CheckResult::Fail(why) if why.contains("/bin/cat app.txt"))
         );
+        // The next worker and the judge read what ran before it.
+        assert!(
+            matches!(&report.result, CheckResult::Fail(why) if why.contains("/usr/bin/touch seen"))
+        );
+        assert!(said.contains("not judged: "), "{said}");
+        assert!(said.contains("/usr/bin/touch seen\n- p1"), "{said}");
         assert!(
             said.contains("- p1: fail (cli_transcript, success, required)"),
             "{said}"
@@ -644,7 +707,7 @@ mod tests {
             "{said}"
         );
         // What was shown of another result says nothing of this one.
-        assert_eq!(facts(&db, &git, "C00001", &base)?, "");
+        assert_eq!(facts(&db, &git, &card_from_row(&row)?, &base)?, "");
         let ids: Vec<String> = db
             .prepare("SELECT id FROM proof_bundles ORDER BY rowid")?
             .query_map([], |r| r.get(0))?
@@ -690,11 +753,12 @@ mod tests {
         let main = git.rev_parse(MAIN_REF)?;
         let tree = git.tree_of(MAIN_REF)?;
         let mut card = card_from_row(&row)?;
+        let turns = Shared::default();
         let mut run = |ids: &[&str]| -> Test<_> {
             card.spec.proofs = ids.iter().map(|&id| id.to_owned()).collect();
             let proofs = CardProofs::of(&db, &git, &paths, &card, (&tree, &main), 5.0)?;
             let proofs = proofs.ok_or("no proofs")?;
-            let turn = Shared::default().check(&card.id, 2);
+            let turn = turns.check(&card.id, 2);
             let end = proofs.run(&git, &|| false, &turn)?;
             let made = proofs.made.get().ok_or("no bundle")?;
             let shown: Vec<_> = made
@@ -702,26 +766,33 @@ mod tests {
                 .iter()
                 .map(|a| (a.proof_id.clone().unwrap_or_default(), a.status.clone()))
                 .collect();
-            Ok((matches!(end, Proved::Shown), shown, proofs.inputs()))
+            let setup: Vec<_> = proofs.job.stages.iter().map(|s| s.setup.clone()).collect();
+            assert_eq!(
+                turns.now().review.map(|(_, at)| at),
+                Some(Review::Prove(Count {
+                    done: ids.len(),
+                    total: ids.len()
+                }))
+            );
+            Ok((matches!(end, Proved::Shown), shown, setup))
         };
 
         // The search finds what `add` stored. A command that fails before it takes nothing from
         // the card, and the bundle speaks of the named proof alone.
-        let (shown, said, inputs) = run(&["search"])?;
+        let (shown, said, setup) = run(&["search"])?;
         assert!(shown, "{said:?}");
         assert_eq!(said, [("search".to_owned(), "pass".to_owned())]);
-        assert_eq!(inputs[3], json!(["add", "bad"]));
+        assert_eq!(setup, [["add", "bad"]]);
         // One that is named is asked as before, and another milestone leaves nothing here.
-        let (shown, said, inputs) = run(&["add", "search", "apart"])?;
+        let (shown, said, setup) = run(&["add", "search", "apart"])?;
         assert!(shown, "{said:?}");
         assert_eq!(said.len(), 3);
-        assert_eq!(inputs[3], json!(["bad"]));
-        let (_, _, inputs) = run(&["add"])?;
-        assert_eq!(
-            inputs.as_array().map(Vec::len),
-            Some(3),
-            "the key of before"
-        );
+        assert_eq!(setup, [["bad"]]);
+        // Also not when the same card names a proof of that milestone.
+        let (shown, said, _) = run(&["other", "apart"])?;
+        assert!(shown, "{said:?}");
+        let ids: Vec<_> = said.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["other", "apart"]);
         Ok(())
     }
 
