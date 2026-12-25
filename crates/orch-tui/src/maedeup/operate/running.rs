@@ -1077,10 +1077,11 @@ fn heading(v: &View, row: &TodoItem) -> String {
         && row.repo_changes.is_none()
         && let Some(spec) = (row.actions.iter()).find(|a| a.action == Some(ActionKind::Resume))
         && let Some(P::Resume {
-            target: Some(id), ..
+            scope,
+            target: Some(id),
         }) = row_params(v.snapshot, row, spec)
     {
-        text.push_str(&format!(" · {}", plain(&id)));
+        text.push_str(&format!(" · {}", stopped(v.snapshot, &scope, &id)));
     }
     text
 }
@@ -1223,8 +1224,11 @@ fn engine(v: &View, out: &mut Lines) {
     for stop in &engine.stops {
         let what = if stop.scope == "all" {
             T::StopScopeAll.text(l).to_owned()
+        } else if stop.targets.is_empty() {
+            plain(&stop.scope)
         } else {
-            let targets = stop.targets.iter().map(|t| stopped(v.snapshot, stop, t));
+            let targets = stop.targets.iter();
+            let targets = targets.map(|t| stopped(v.snapshot, &stop.scope, t));
             targets.collect::<Vec<_>>().join(", ")
         };
         let text = format!("{}: {what}", T::StopScope.text(l));

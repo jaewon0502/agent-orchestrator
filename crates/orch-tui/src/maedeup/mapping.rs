@@ -10,7 +10,7 @@ use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
     GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
     PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Scalar, Snapshot,
-    StopState, TargetRef, TextOrigin, TodoItem, TodoKind, ids::Kind,
+    TargetRef, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -247,9 +247,9 @@ fn passed_over<'a>(item: &TodoItem, snapshot: &'a Snapshot) -> &'a [RouteSkip] {
 }
 
 /// One target of a stop, in words.
-pub(super) fn stopped(s: &Snapshot, stop: &StopState, target: &str) -> String {
+pub(super) fn stopped(s: &Snapshot, scope: &str, target: &str) -> String {
     let l = s.modes.locale;
-    let (text, name) = match stop.scope.as_str() {
+    let (text, name) = match scope {
         "vendor" => (T::StopVendor, vendor(l, target)),
         "offering" => {
             let routes = s.engine.stops.iter().filter(|s| s.scope == "offering");
@@ -257,7 +257,8 @@ pub(super) fn stopped(s: &Snapshot, stop: &StopState, target: &str) -> String {
             (T::StopRoute, route(l, target, &routes))
         }
         "repo" => (T::StopRepo, plain(target)),
-        _ => return plain(target),
+        "card" => return plain(target),
+        _ => return format!("{} {}", plain(scope), plain(target)),
     };
     text.fill(l, &[("name", &name)])
 }
@@ -269,7 +270,10 @@ fn stopped_part(item: &TodoItem, snapshot: &Snapshot) -> String {
     let target = id.split_once(':').map_or(id.as_str(), |(_, target)| target);
     let mut stops = snapshot.engine.stops.iter();
     let stop = stops.find(|s| s.targets.iter().any(|t| t == target));
-    stop.map_or_else(|| plain(target), |stop| stopped(snapshot, stop, target))
+    stop.map_or_else(
+        || plain(target),
+        |stop| stopped(snapshot, &stop.scope, target),
+    )
 }
 
 pub(super) fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {

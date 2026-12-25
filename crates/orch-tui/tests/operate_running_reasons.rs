@@ -410,6 +410,9 @@ fn the_stopped_scope_is_said_in_words() {
         ("vendor", Some("anthropic")),
         ("card", Some("C00024")),
         ("repo", Some("R1")),
+        // Scopes of a newer engine.
+        ("harness", Some("claude")),
+        ("queue", None),
     ];
     data["snapshot"]["engine"]["stops"] = rows
         .iter()
@@ -429,8 +432,40 @@ fn the_stopped_scope_is_said_in_words() {
     let repo = ko(T::StopRepo).replace("{name}", "R1");
     assert_eq!(
         stops,
-        [ko(T::StopScopeAll), &route, &vendor, "C00024", &repo]
+        [
+            ko(T::StopScopeAll),
+            &route,
+            &vendor,
+            "C00024",
+            &repo,
+            "harness claude",
+            "queue"
+        ]
     );
+}
+
+#[test]
+fn the_row_of_a_stop_names_it_as_the_line_above_does() {
+    let route = "claude.claude_plan.default.high";
+    let name = format!("claude · {} · high", ko(T::RouteDefault));
+    for (scope, target, text, name) in [
+        ("offering", route, T::StopRoute, &*name),
+        ("vendor", "google", T::StopVendor, "Google"),
+    ] {
+        let mut data = scenario("home_stopped");
+        data["script"] = json!([]);
+        let stop = &mut data["snapshot"]["engine"]["stops"][0];
+        (stop["scope"], stop["targets"]) = (json!(scope), json!([target]));
+        let row = &mut data["snapshot"]["todo"]["decide_now"][0];
+        row["item_id"] = json!(format!("resume_scope:{target}"));
+        row["target"] = Value::Null;
+        let mut r = Rig::start(&data, 0.0);
+        r.size = (200, 80);
+        let shown = r.draw();
+        let name = ko(text).replace("{name}", name);
+        assert_eq!(shown.matches(&name).count(), 2, "{shown}");
+        assert!(!shown.contains(target), "{shown}");
+    }
 }
 
 #[test]
