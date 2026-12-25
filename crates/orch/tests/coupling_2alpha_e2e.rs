@@ -871,6 +871,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
                 failed_detail: None,
                 log_tail: Vec::new(),
                 skipped_detail: None,
+                suites_left_out: None,
             },
             None,
             NOW + 8.5,

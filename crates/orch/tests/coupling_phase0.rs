@@ -278,6 +278,7 @@ fn sample_prep_failure() -> (PrepareProgress, FailureMenu) {
         failed_detail: None,
         log_tail: Vec::new(),
         skipped_detail: None,
+        suites_left_out: None,
     };
     let failure = FailureMenu {
         menu: "prepare".to_owned(),
@@ -416,6 +417,7 @@ impl LiveEngine {
                                 failed_detail: None,
                                 log_tail: Vec::new(),
                                 skipped_detail: None,
+                                suites_left_out: None,
                             };
                             update_prepare(&mut conn, &gid, &prog, None, now).unwrap();
                             desk.board().publish(&conn, &facts, now).unwrap();

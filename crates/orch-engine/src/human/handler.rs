@@ -159,6 +159,8 @@ const WITHDRAWN: u8 = 2;
 /// One action waiting for the manager thread, with the way back to its asker.
 pub struct Ticket {
     request: ActionRequest,
+    /// Whether the screen of the asker has this contract version ([`PeerContext::current`]).
+    current: bool,
     state: Arc<AtomicU8>,
     reply: SyncSender<Result<ActionResponse, WireError>>,
 }
@@ -168,6 +170,10 @@ impl Ticket {
     #[must_use]
     pub fn request(&self) -> &ActionRequest {
         &self.request
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.current
     }
 
     /// Runs `answer` unless the asker already gave up on it, and sends the result back.
@@ -3642,17 +3648,19 @@ impl EngineHandler {
     fn forward(
         &self,
         req: ActionRequest,
+        current: bool,
         wait: Duration,
     ) -> Option<Result<ActionResponse, WireError>> {
-        self.send(req).and_then(|sent| sent.wait(wait))
+        self.send(req, current).and_then(|sent| sent.wait(wait))
     }
 
     /// Hands `req` to the manager thread; `None` when no one takes actions any more.
-    fn send(&self, req: ActionRequest) -> Option<Sent> {
+    fn send(&self, req: ActionRequest, current: bool) -> Option<Sent> {
         let (reply, answer) = mpsc::sync_channel(1);
         let state = Arc::new(AtomicU8::new(PENDING));
         let ticket = Ticket {
             request: req,
+            current,
             state: Arc::clone(&state),
             reply,
         };
@@ -3661,7 +3669,7 @@ impl EngineHandler {
     }
 
     /// A request [`Board::take`] let run.
-    fn run(&self, req: ActionRequest) -> Result<ActionResponse, WireError> {
+    fn run(&self, req: ActionRequest, current: bool) -> Result<ActionResponse, WireError> {
         if matches!(req.params, ActionParams::Se4Decide { .. }) {
             return Ok(refused(&req));
         }
@@ -3690,7 +3698,7 @@ impl EngineHandler {
                         .is_ok_and(|m| m.file_type().is_file()),
                     Err(_) => false,
                 };
-                (left, self.send(req))
+                (left, self.send(req, current))
             };
             return match sent.and_then(|sent| sent.wait(self.stop_wait)) {
                 Some(result) => result,
@@ -3709,7 +3717,7 @@ impl EngineHandler {
         }
         let leaving = matches!(req.params, ActionParams::ExitChoice { .. });
         let answer = self
-            .forward(req, self.human_wait)
+            .forward(req, current, self.human_wait)
             .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)));
         if leaving
             && answer
@@ -4634,6 +4642,35 @@ fn resolve_phase0_goal(
         }
         _ => Ok(Err(bad_request_response(req))),
     }
+}
+
+/// The answer to a screen of another contract version that agrees to a design in folders, which
+/// it was not sent (DESIGN.md §27.1): its `blueprint_confirm`, or the start of the plan made from
+/// that design. `None` for every other request.
+pub(crate) fn unseen_design(
+    conn: &Connection,
+    req: &ActionRequest,
+) -> Result<Option<ActionResponse>, WireError> {
+    let phase = match req.params {
+        ActionParams::BlueprintConfirm {} => "blueprint",
+        ActionParams::LaunchNow {} | ActionParams::LaunchSeedOnly {} => "launching",
+        _ => return Ok(None),
+    };
+    let internal = || WireError::new(ErrorCode::Internal);
+    // A request for no such goal gets the answer of the action itself.
+    let Ok(goal_id) = resolve_phase0_goal(conn, req, &[phase], true).map_err(|()| internal())?
+    else {
+        return Ok(None);
+    };
+    let design = gate::design(conn, &goal_id).map_err(|_| internal())?;
+    let unseen = design.is_some_and(|bp| bp.contracts.in_folders());
+    Ok(unseen.then(|| {
+        crate::control::rejected(
+            req.request_id.clone(),
+            ErrorCode::BadVersion.as_str(),
+            ErrorCode::BadVersion.key(),
+        )
+    }))
 }
 
 fn blueprint_cancel_preflight(
@@ -6160,7 +6197,7 @@ impl Handler for EngineHandler {
         }
     }
 
-    fn act(&self, req: ActionRequest, _peer: &PeerContext) -> Result<ActionResponse, WireError> {
+    fn act(&self, req: ActionRequest, peer: &PeerContext) -> Result<ActionResponse, WireError> {
         let run = match self.board.take(&req) {
             Take::Answer(answer) => return *answer,
             Take::Run(run) => run,
@@ -6171,7 +6208,7 @@ impl Handler for EngineHandler {
             req: req.clone(),
             landed: false,
         };
-        let answer = self.run(req);
+        let answer = self.run(req, peer.current);
         self.board.land(run, &landing.req, &answer);
         landing.landed = true;
         answer
@@ -9179,6 +9216,7 @@ mod tests {
             amendments: Vec::new(),
             one_way: Vec::new(),
             one_way_left_out: None,
+            suites_left_out: None,
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share: orch_contract::VerifyShare {

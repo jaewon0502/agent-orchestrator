@@ -37,7 +37,7 @@ use crate::criteria::DoneCriterion;
 use crate::estimate;
 use crate::gitops::Canonical;
 use crate::hold_actions::LOGIN_REASON;
-use crate::human::handler::{Board, Desk, Ticket};
+use crate::human::handler::{Board, Desk, Ticket, unseen_design};
 use crate::human::server::{
     HumanServer, PeerCheck, Refusal, ServerOptions, Stopper, live_peer_check,
 };
@@ -696,7 +696,13 @@ fn reply(
     let was_stopped = stopped(conn);
     // A stop pressed meanwhile leaves its file after this, or has its ticket waiting.
     let file = was_stopped.then(|| desk.board().stop_file());
-    ticket.answer(|req| desk.board().answer(conn, facts, req, running, now));
+    let current = ticket.current();
+    ticket.answer(|req| {
+        if !current && let Some(refused) = unseen_design(conn, req)? {
+            return Ok(refused);
+        }
+        desk.board().answer(conn, facts, req, running, now)
+    });
     if let Some(path) = file.as_ref().and_then(|f| f.as_ref())
         && !stopped(conn)
     {

@@ -20,8 +20,9 @@
 //! whose `ux_hello` gave this contract version (`contract_match: true`). A peer of another
 //! version, or one that has not said hello, refuses a word it does not know, so every query
 //! answer, action answer and event it is sent goes through [`trim_for_older`] first. An event that
-//! cannot be made readable is sent as `resync_required` under the same `seq`, and a refusal of an
-//! action keeps its code and is worded `error.refused`.
+//! cannot be made readable is sent as `resync_required` under the same `seq`, a query whose answer
+//! cannot be is `bad_version`, and a refusal of an action keeps its code and is worded
+//! `error.refused`.
 //!
 //! Difference from the reference: a refusal sends its `error.*` key alone, since §27.12 gives
 //! those keys no arguments. A `readonly` or `stop_only` peer still learns the reason and the
@@ -95,6 +96,9 @@ pub struct PeerContext {
     pub reasons: Vec<String>,
     /// The agent CLI or host app behind the level, printable and at most 40 characters.
     pub agent: Option<String>,
+    /// Its `ux_hello` gave this contract version. An older screen, or one that has not said
+    /// hello, is not shown a design in folders and may not agree to one (DESIGN.md §27.1).
+    pub current: bool,
 }
 
 impl PeerContext {
@@ -106,6 +110,7 @@ impl PeerContext {
             level: verdict.level,
             reasons: verdict.reasons,
             agent: verdict.agent.as_deref().and_then(safe_name),
+            current: false,
         }
     }
 
@@ -1054,7 +1059,7 @@ impl Greeted {
         if self.current || trim_for_older(name, &mut v) {
             Ok(v)
         } else {
-            Err(internal())
+            Err(WireError::new(ErrorCode::BadVersion))
         }
     }
 
@@ -1231,8 +1236,12 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext, greeted: &mut Gr
                     Err(_) => return Outcome::Line(error_line(id, &bad())),
                 };
             let request_id = action.request_id.clone();
+            let peer = PeerContext {
+                current: greeted.current,
+                ..peer.clone()
+            };
             let result = call(&|| {
-                let mut resp = shared.handler.act(action.clone(), peer)?;
+                let mut resp = shared.handler.act(action.clone(), &peer)?;
                 resp.request_id.clone_from(&request_id);
                 greeted.acted(resp)
             });
