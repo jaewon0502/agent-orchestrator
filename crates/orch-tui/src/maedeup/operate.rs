@@ -22,6 +22,7 @@ mod intake;
 mod known;
 mod leave;
 mod makeup;
+mod models;
 mod mouse;
 mod over;
 mod page;
@@ -1444,6 +1445,12 @@ impl Operate {
                     _ => T::Done,
                 };
                 self.report(text, about.clone());
+                if let Some(over) = self.over.last_mut().filter(|_| here)
+                    && let over::Page::GoalModels(_, draft) = &mut over.page
+                {
+                    // The page goes on with what the engine has.
+                    *draft = None;
+                }
                 // Another goal or item can be on the page by now, and this says nothing about it.
                 self.result = response.result.filter(|_| here);
                 self.open_result();
@@ -2398,6 +2405,14 @@ impl Operate {
                     self.notice = None;
                     self.repaint(now);
                 }
+            }
+            (phase, Char('w')) if models::open(phase) => {
+                let page = over::Page::GoalModels(s.goal_id.clone(), None);
+                self.open_over(page, now);
+            }
+            (Phase::Launching, Char(' ')) => {
+                let page = over::Page::PlanModels(s.goal_id.clone());
+                self.open_over(page, now);
             }
             (Phase::Blueprint, Char('r')) => self.open_rules(now),
             (Phase::Blueprint | Phase::Launching, Char('s')) => {

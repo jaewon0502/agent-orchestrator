@@ -3,7 +3,7 @@
 use super::{
     Content, Operate, T, control, doctor,
     draw::Sheet,
-    events, makeup,
+    events, makeup, models,
     page::{Found, Look, Step},
     peek, settings, skills, stop, summaries,
 };
@@ -42,6 +42,12 @@ pub(super) enum Page {
     Stop,
     /// Who works, and with which model.
     Makeup,
+    /// The cards of this goal's plan, to open one and pick its model.
+    PlanModels(String),
+    /// The routes that this card can take.
+    CardModel(String),
+    /// The models of this goal, and the choice that is not sent yet.
+    GoalModels(String, models::Draft),
 }
 
 /// An open page, and where the person was on the one below it.
@@ -126,7 +132,9 @@ impl Page {
             Self::Peek(_, attempt) => peek::look(s, attempt),
             Self::Events(part) => Some(events::look(part)),
             Self::Ended(ended) => Some(events::log_look(ended)),
-            Self::Log | Self::Stop | Self::Makeup | Self::Control(_) => None,
+            Self::CardModel(card) => Some(models::card_look(card)),
+            Self::GoalModels(goal, draft) => Some(models::goal_look(goal, draft)),
+            Self::Log | Self::Stop | Self::Makeup | Self::Control(_) | Self::PlanModels(_) => None,
         }
     }
 
@@ -139,6 +147,9 @@ impl Page {
             Self::Skills(_) => skills::rows(v),
             Self::Stop => stop::rows(v),
             Self::Events(_) => events::rows(v),
+            Self::PlanModels(goal) => models::plan_rows(v, goal),
+            Self::CardModel(_) => models::card_rows(v),
+            Self::GoalModels(..) => models::goal_rows(v),
             _ => Vec::new(),
         }
     }
@@ -149,6 +160,8 @@ impl Page {
             Self::Settings | Self::Setting(_) => settings::content(v),
             Self::Control(id) => control::content(v, id),
             Self::Skills(_) => skills::content(v),
+            Self::PlanModels(goal) => models::plan_content(v, goal),
+            Self::CardModel(card) => models::card_content(v, card),
             _ => json!({ "found": v.json(), "failed": v.failed, "rows": self.rows(v) }),
         }
     }
@@ -168,6 +181,9 @@ impl Page {
             Self::Ended(ended) => Some(events::log_sheet(v, ended)),
             Self::Stop => Some(stop::sheet(v)),
             Self::Makeup => Some(makeup::sheet(v)),
+            Self::PlanModels(goal) => Some(models::plan_sheet(v, goal)),
+            Self::CardModel(card) => Some(models::card_sheet(v, card)),
+            Self::GoalModels(goal, draft) => Some(models::goal_sheet(v, goal, draft)),
         }
     }
 
@@ -185,6 +201,9 @@ impl Page {
             Self::Ended(ended) => events::log_key(v, ended, code),
             Self::Stop => stop::key(v, code),
             Self::Makeup => Move::Step(Step::Nothing),
+            Self::PlanModels(goal) => models::plan_key(v, goal, code),
+            Self::CardModel(card) => models::card_key(v, card, code),
+            Self::GoalModels(goal, draft) => models::goal_key(v, goal, draft, code),
         }
     }
 }
