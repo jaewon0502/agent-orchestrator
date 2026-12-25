@@ -12645,6 +12645,7 @@ mod final_contract {
             Some(MessageKey::PlaceBlockedProcesses)
         );
         assert!(place.free_disk_gib.is_some() && mock.state().places[0].blocked_reason.is_none());
+        assert_eq!(start.orchestration.effective_width, Some(6.4));
         let rows: Vec<&TodoItem> = start
             .todo
             .decide_now

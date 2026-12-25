@@ -100,6 +100,8 @@ pub struct EngineFacts {
     pub places: Vec<PlaceRow>,
     /// What the manager works on beside its own thread.
     pub underway: Underway,
+    /// The repository the manager works on.
+    pub repo: Option<String>,
 }
 
 /// A plan of the control folder that differs from what was applied (§27.4 `control_apply`).
@@ -139,6 +141,7 @@ impl EngineFacts {
             restarted_goals: BTreeSet::new(),
             places: Vec::new(),
             underway: Underway::default(),
+            repo: None,
         }
     }
 

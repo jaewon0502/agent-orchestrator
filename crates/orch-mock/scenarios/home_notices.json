@@ -84,7 +84,8 @@
       "verify_share": {
         "target": 0.7,
         "actual": null
-      }
+      },
+      "effective_width": 6.4
     },
     "counters": {
       "merged_today": 0,
@@ -613,7 +614,8 @@
           "verify_share": {
             "target": 0.7,
             "actual": null
-          }
+          },
+          "effective_width": 6.4
         }
       }
     },

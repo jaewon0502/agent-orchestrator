@@ -993,6 +993,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         let now = self.clock.now();
         let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
         let mut facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        facts.repo = Some(self.repo.clone());
         if !held_back(&self.conn) {
             facts.restarted_goals = under_way(&self.conn, &self.repo)?;
         }

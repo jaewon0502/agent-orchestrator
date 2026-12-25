@@ -7175,3 +7175,147 @@ fn a_pause_from_a_lost_screen_is_not_the_persons() {
     write_control(&mut f, |tx| orch_engine::control::pause(tx, Fixed.now()));
     assert_eq!(reason(&f, CARD, Fixed.now()), "person:paused");
 }
+
+/// `n` done cards like [`CARD`], each with a run of ten minutes that used `tokens`, and a merge
+/// that took a minute.
+fn done_before(conn: &Connection, n: usize, tokens: i64) {
+    for i in 0..n {
+        let done = Fixed.now() - 1e6 + i as f64 * 1e3;
+        conn.execute_batch(&format!(
+            "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state,
+                 created_at, updated_at)
+             SELECT 'C9{i:04}', goal_id, repo_id, lineage_id, 'done-{i}', kind, spec, 'merged', 1, 1
+             FROM cards WHERE id = '{CARD}';
+             INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha,
+                 start_tree, started_at, ended_at, outcome)
+             SELECT 'A9{i:04}', id, lineage_id, kind, '{WRITER}', 'mac', '', '', {done} - 700,
+                 {done} - 100, 'succeeded'
+             FROM cards WHERE id = 'C9{i:04}';
+             INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, duration_s)
+                 VALUES ({done} - 100, 'A9{i:04}', '{WRITER}', {tokens}, 600);
+             INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at, merged_at)
+                 VALUES ('M9{i:04}', 'R1', 'C9{i:04}', 'merged', {done} - 60, 1, {done});"
+        ))
+        .unwrap();
+    }
+}
+
+/// The cards the person was told of for their cost.
+fn costly(conn: &Connection) -> Vec<String> {
+    let mut q = conn
+        .prepare("SELECT json_extract(subject_ids,'$.card') FROM events WHERE kind='card_cost'")
+        .unwrap();
+    q.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// §12: the reports of the runs of one account say what each used, a run that moved nothing
+/// included, and the next worker's handoff has it. A card that uses far more than others is told
+/// of once.
+#[test]
+fn a_run_records_what_it_moved_and_a_card_that_costs_too_much_is_told_once() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    done_before(&f.conn, 30, 100);
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = || {
+        Some(Point::Mac(MacPoint {
+            ts: clock.now(),
+            ..roomy_mac()
+        }))
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let mut run = |i: usize, used: f64| {
+        resident.step(&mut judge).unwrap();
+        let id = pool.starts.borrow()[i].work().attempt_id.to_owned();
+        clock.0.set(clock.now() + 60.);
+        let told = EventBody::RateLimit(RateLimit {
+            status: RateStatus::Allowed,
+            window: Some("five_hour".into()),
+            resets_at: Some(Fixed.now() + 9000.),
+            utilization: Some(used),
+            overage_enabled: None,
+            using_overage: None,
+        });
+        let output = Output {
+            at: clock.now(),
+            line: String::new(),
+            events: vec![Event::new("codex", told)],
+        };
+        pool.heard.borrow_mut().push((id.clone(), output));
+        let facts = Facts {
+            usage: Some(Usage {
+                output: 2000,
+                ..Usage::default()
+            }),
+            ..Facts::default()
+        };
+        let failed = WorkResult::Failed("worker task failed".into());
+        pool.finish(i, WorkResult::Observed(Box::new(failed), Box::new(facts)));
+        clock.0.set(clock.now() + 1.);
+        resident.step(&mut judge).unwrap();
+        f.conn.execute("DELETE FROM card_retry", []).unwrap();
+        let moved: Option<String> = f
+            .conn
+            .query_row(
+                "SELECT quota_pct FROM ledger WHERE attempt_id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let handoff = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+            .unwrap()
+            .unwrap();
+        (moved, handoff["spent"]["quota_pct"].clone())
+    };
+    assert_eq!(run(0, 0.4), (None, json!({})));
+    assert_eq!(costly(&f.conn), [CARD]);
+    let still = json!({"five_hour": 0.0});
+    assert_eq!(run(1, 0.4), (Some(still.to_string()), still));
+    assert_eq!(costly(&f.conn), [CARD]);
+}
+
+/// §12: what the judges of a card use is part of its cost, and the screens get how many workers
+/// the merges of this repository keep up with.
+#[test]
+fn a_judge_can_make_a_card_cost_too_much_and_the_screens_get_the_width() {
+    struct Spends;
+    impl orch_engine::manager::ports::LiveJudge for Spends {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            Ok(pass())
+        }
+
+        fn spend(&self) -> Option<Usage> {
+            Some(Usage {
+                output: 5000,
+                ..Usage::default()
+            })
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    done_before(&f.conn, 30, 100);
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let snapshot = ask(&f.paths.human_socket(), SNAPSHOT);
+    let width = &snapshot["result"]["orchestration"]["effective_width"];
+    assert_eq!(width, &json!(10.0), "{snapshot}");
+    resident.step(&mut Spends).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut Spends).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(costly(&f.conn), [CARD]);
+}
