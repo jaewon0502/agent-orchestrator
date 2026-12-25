@@ -586,7 +586,10 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
     }
     if !b.amendments.is_empty() {
         heading(l, T::Amendments, out);
-        for a in &b.amendments {
+        // A lowered bar comes first, with what it may mean (§27.10).
+        let (lowered, rest): (Vec<_>, Vec<_>) =
+            b.amendments.iter().partition(|a| a.kind == "weaken");
+        for a in lowered.into_iter().chain(rest) {
             let tests = list(a.tests.iter().cloned(), "");
             let text = format!(
                 "  {} · {} · {tests} · {}",
@@ -603,8 +606,12 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
                     by => plain(by),
                 }
             );
-            let color = if a.kind == "weaken" { GOLD } else { TEXT };
-            out.push(Line::from(span(text, color)));
+            let weakens = a.kind == "weaken";
+            out.push(Line::from(span(text, if weakens { GOLD } else { TEXT })));
+            if weakens {
+                let text = format!("    {}", T::Weakens.text(l));
+                out.push(Line::from(span(text, GOLD)));
+            }
         }
     }
     if !b.lessons.is_empty() || !b.idle_rules.is_empty() {

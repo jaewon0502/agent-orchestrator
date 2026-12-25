@@ -2846,7 +2846,7 @@ ML 목표의 구동 증거 블록 예:
 | `Compaction` | `compacting` 문맥 정리 | 없음 |
 | 60초 넘게 이벤트 없음 | `idle` 응답 기다림 | 경과 시간 |
 | 카드 상태 `checking`, `red_check`, `judging`, `queued`, `merging`, `waiting_env` | `checking`, `judging`, `merging`, `waiting_env` | 단계 이름(엔진 문구 키) |
-| 검사 단계의 가짜 테스트 확인(red-on-base, §30 X34) | `checking` 검사 | `가짜 테스트 확인 · 새 테스트 4개` |
+| 검사 단계의 변경 전 테스트 검증(red-on-base, §30 X34) | `checking` 검사 | `변경 전 테스트 검증 · 새 테스트 4개` |
 | 검사 단계의 구동 증거 실행(카드 증거가 필요한 플레이북, `ProofStep`, §27.8) | `proving` 증거 | 끝난 수/전체와 종류별 수: `증거 3/4 · 스크린샷 2` |
 | 새 시도 방식 `premise_review`(`premise_review_started`, §27.6) | `premise_review` 전제 점검 | `전제 다시 보는 중 · 다른 회사 모델`(연결된 회사가 하나뿐이면 `· 같은 회사 다른 모델`) |
 | 새 시도 방식 `arena`(`prototype`의 2안 비교) | 그 시도의 동사, 줄 앞에 `A안`·`B안` | 두 안이 끝나면 목표 줄에 `2안 비교 판정 중` |

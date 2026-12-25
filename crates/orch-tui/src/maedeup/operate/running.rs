@@ -25,10 +25,11 @@ use crate::{
 };
 use orch_contract::{
     ActionKind, ActionResult, ActionSpec, ActivityVerb, ApprovalMode, AttemptMode, CardRow,
-    CardSize, CardState, CauseAsk, CauseAskState, ChoiceOption, DisplayText, EngineState, Expect,
-    FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey, MessageRef, Milestone,
-    Outcome, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle, ProofFailedRef, RouteOption,
-    RunMode, Scalar, SizeRaise, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
+    CardSize, CardState, CauseAsk, CauseAskState, ChoiceOption, DisplayText, Ecosystem,
+    EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey,
+    MessageRef, Milestone, Outcome, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle,
+    ProofFailedRef, RouteOption, RunMode, Scalar, SizeRaise, Snapshot, TextOrigin, TodoItem,
+    TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -1177,6 +1178,10 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                 if let Some(package) = &row.package {
                     let from = ecosystem_label(l, package.ecosystem);
                     out.push(Line::from(span(format!("  {from}"), TEXT)));
+                    if package.ecosystem == Ecosystem::System {
+                        let text = T::PackageBySelf.text(l);
+                        out.push(Line::from(span(format!("  {text}"), GOLD)));
+                    }
                     block(l, &package.reason, out);
                 }
                 if let Some(report) = &row.premise_report {

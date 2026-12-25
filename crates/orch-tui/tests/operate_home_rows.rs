@@ -206,3 +206,41 @@ fn a_selected_note_is_not_called_a_decision() {
     assert!(shown.contains(ko(T::CueNote)), "{shown}");
     assert!(!shown.contains(ko(T::CueReason)), "{shown}");
 }
+
+/// The hint says what Enter does before anything else when it starts something.
+#[test]
+fn a_note_that_enter_acts_on_is_not_only_read() {
+    let mut data = scenario("home_notices");
+    data["script"] = json!([]);
+    let rows = data["snapshot"]["todo"]["fyi"].as_array_mut().unwrap();
+    let off = rows
+        .iter()
+        .position(|r| r["kind"] == "offering_off")
+        .unwrap();
+    let mut note = rows[off].clone();
+    note["item_id"] = json!("offering_off:other");
+    note["actions"] = json!([]);
+    let off = rows[off].clone();
+    let starts = |shown: &str| shown.contains(ko(T::CueStarts).split('{').next().unwrap());
+    for (row, acts) in [(off, true), (note, false)] {
+        data["snapshot"]["todo"] = json!({"decide_now": [], "fyi": [row]});
+        let mut r = Rig::home(&data);
+        r.size = (148, 45);
+        r.settle();
+        let shown = r.draw();
+        assert_eq!(
+            (starts(&shown), shown.contains(ko(T::CueNote))),
+            (acts, !acts),
+            "{shown}"
+        );
+        r.enter();
+        r.idle();
+        // The engine asks for a yes to the action, and the note only opens.
+        let sent = r.sent();
+        assert_eq!(sent.len(), usize::from(acts));
+        assert!(
+            sent.iter()
+                .all(|a| matches!(a.params, P::OfferingEnable { .. }))
+        );
+    }
+}
