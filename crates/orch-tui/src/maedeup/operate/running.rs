@@ -796,7 +796,9 @@ fn list_key(v: &View, code: KeyCode) -> Step {
 fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> Step {
     if code == KeyCode::Char('r') {
         let last = d.attempts.last();
-        return last.map_or(Step::Nothing, |a| Step::Over(events::log_of(&a.attempt_id)));
+        return last.map_or(Step::Tell(T::LogNone), |a| {
+            Step::Over(events::log_of(&a.attempt_id))
+        });
     }
     let mut all = answers(v, row, d);
     let chosen = if code == KeyCode::Enter {
