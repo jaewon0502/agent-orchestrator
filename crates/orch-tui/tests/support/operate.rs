@@ -265,9 +265,12 @@ impl Rig {
         self.draw()
     }
 
-    /// Let the shown page stay long enough for a key to act on it.
+    /// Let the shown page stay long enough for a key to act on it, with all that it looked up.
     pub fn settle(&mut self) {
         self.draw();
+        self.until_still("the lookup", |r| {
+            !r.screen.connected() || !r.screen.looking()
+        });
         self.now += Duration::from_secs(1);
         self.draw();
     }
@@ -286,6 +289,28 @@ impl Rig {
     }
 
     /// The same without the person's clock moving on.
+    pub fn until_still(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + LIMIT;
+        loop {
+            let shown = self.draw();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < end, "no {what}:\n{shown}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Wait until the engine's own question has left the screen. The link takes it back only
+    /// after Esc, and until then another Esc would do the same again.
+    pub fn question_gone(&mut self) {
+        let end = Instant::now() + LIMIT;
+        while self.draw().contains(ko(T::KeysDialog)) {
+            assert!(Instant::now() < end, "the question stays:\n{}", self.draw());
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     pub fn until_shown(&mut self, text: &str) {
         let end = Instant::now() + LIMIT;
         loop {

@@ -217,7 +217,7 @@ fn only_the_goal_on_the_page_is_stopped() {
 fn a_held_key_asks_for_the_stop_once() {
     let mut r = Rig::start(&refuses("rejected"), 7.0, OPERATE);
     r.press(KeyCode::Down);
-    r.until("the refusal", |r| r.screen.notice() == Some(T::Rejected));
+    r.until_still("the refusal", |r| r.screen.notice() == Some(T::Rejected));
     for _ in 0..20 {
         r.now += std::time::Duration::from_millis(100);
         r.press(KeyCode::Down);

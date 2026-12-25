@@ -13,7 +13,7 @@ use orch_mock::MockEngine;
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, atomic::Ordering::SeqCst};
 
 /// A running goal whose card C00012 is held, and a finished one that waits to be landed.
 const HELD: &str = "G1";
@@ -156,11 +156,14 @@ fn land(r: &ActionRequest) -> bool {
 fn a_key_never_reaches_the_hold_of_the_goal_that_was_left() {
     let mut r = both(&two_goals());
     r.diagnose();
-    // At once, before the other goal could be read.
+    // At once, before the other goal could be read: the engine answers no lookup meanwhile.
+    let engine = Arc::clone(&r.mock);
+    let silent = engine.lock().unwrap();
     r.press(KeyCode::Tab);
     r.key('3');
     r.draw();
     r.key('3');
+    drop(silent);
     assert!(r.sent().is_empty());
     r.arrive(DONE);
     // The same key has a meaning here: the follow-up of the goal on the screen.
@@ -247,7 +250,7 @@ fn a_hold_that_changed_while_offline_gets_no_old_answer() {
         assert!(r.sent().is_empty(), "gone {gone}: {:?}", r.sent());
         r.ready();
         r.key('3');
-        r.settle();
+        r.idle();
         r.settle();
         let sent = r.sent();
         if gone {
@@ -273,7 +276,7 @@ fn a_landing_that_changed_while_offline_gets_no_old_choice() {
         assert!(r.sent().is_empty(), "gone {gone}: {:?}", r.sent());
         r.ready();
         r.key('1');
-        r.settle();
+        r.idle();
         r.settle();
         let sent = r.sent();
         if gone {

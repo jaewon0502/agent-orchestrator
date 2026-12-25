@@ -79,7 +79,9 @@ fn press_during_reread(r: &mut Rig, key: char) {
     let held = wire.slow.lock().unwrap();
     for _ in 0..5 {
         r.key(key);
-        r.settle();
+        r.draw();
+        r.now += Duration::from_secs(1);
+        r.draw();
     }
     drop(held);
     turns(r);

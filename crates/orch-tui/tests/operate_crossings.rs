@@ -10,7 +10,11 @@ use orch_mock::MockEngine;
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
-use std::{sync::atomic::Ordering::SeqCst, thread, time::Duration};
+use std::{
+    sync::atomic::Ordering::SeqCst,
+    thread,
+    time::{Duration, Instant},
+};
 
 /// Two goals at the same stage of the scenario, each waiting for the person.
 fn two_goals(name: &str, seconds: f64) -> Value {
@@ -170,11 +174,17 @@ fn a_held_key_answers_one_question() {
 fn a_held_key_does_not_repeat_a_request_whose_result_is_unknown() {
     let mut r = Rig::load("s0_three_questions", 5.0);
     r.wire.fate.store(LATE, SeqCst);
-    for _ in 0..40 {
+    // The key stays down for a while after the screen gave the answer up.
+    let end = Instant::now() + LIMIT;
+    let (mut held, mut after) = (0, 0);
+    while held < 40 || after < 5 {
+        assert!(Instant::now() < end, "no end:\n{}", r.draw());
         r.key('1');
         r.now += Duration::from_millis(15);
         thread::sleep(Duration::from_millis(2));
         r.draw();
+        held += 1;
+        after += usize::from(!r.screen.busy());
     }
     assert!(!r.screen.busy());
     assert_eq!(r.sent().len(), 1, "{:?}", r.sent());

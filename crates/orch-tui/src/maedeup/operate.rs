@@ -1022,7 +1022,7 @@ impl Operate {
     }
 
     /// Whether the page still waits for the answer it is drawn from.
-    fn looking(&self) -> bool {
+    pub fn looking(&self) -> bool {
         self.fetch
             .as_ref()
             .is_some_and(|f| f.reply.is_some() || f.again)

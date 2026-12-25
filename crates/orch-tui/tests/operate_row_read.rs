@@ -48,19 +48,37 @@ fn page(data: &Value, size: (u16, u16)) -> Rig {
     r
 }
 
-/// Press Enter until something is sent. Returns what was on the screen at each press.
+/// Press Enter until one request is sent, and nothing before that. Returns what was on the
+/// screen at each press. The engine takes the request only once the presses are over: the
+/// screen is busy before the request is there.
 fn enter_until_sent(r: &mut Rig) -> Vec<String> {
+    r.wire.hold_answer.store(true, SeqCst);
     let mut seen = Vec::new();
-    while r.none_sent() {
+    loop {
+        assert!(r.none_sent(), "sent without Enter: {:?}", r.kinds());
         assert!(seen.len() < 12, "never sent:\n{}", r.draw());
         seen.push(r.draw());
         r.enter();
-        if r.none_sent() {
-            assert_eq!(r.screen.notice(), Some(T::RowUnread), "{}", r.draw());
+        if r.screen.busy() {
+            break;
         }
+        assert_eq!(r.screen.notice(), Some(T::RowUnread), "{}", r.draw());
         r.settle();
     }
+    assert_eq!(r.kinds(), [], "the engine has nothing yet");
+    r.wire.hold_answer.store(false, SeqCst);
+    r.idle();
+    assert_eq!(r.sent().len(), 1, "{:?}", r.kinds());
     seen
+}
+
+/// The lines of the selected row, up to its last key.
+fn row(shown: &str) -> Vec<&str> {
+    let from = shown.lines().skip_while(|l| !l.contains('▸'));
+    let mut row: Vec<_> = from.collect();
+    let end = row.iter().position(|l| l.contains("d  "));
+    row.truncate(end.expect("the last key") + 1);
+    row
 }
 
 #[test]
@@ -71,6 +89,7 @@ fn enter_lets_a_change_in_only_after_all_of_its_row_was_shown() {
                 let mut data = data.clone();
                 data["snapshot"]["modes"]["locale"] = json!(locale);
                 let whole = page(&data, (200, 80)).draw();
+                let tall = page(&data, (size.0, 200)).draw();
                 let mut r = page(&data, size);
                 let seen = enter_until_sent(&mut r).concat();
                 assert_eq!(r.kinds(), [ActionKind::OneWayApprove]);
@@ -79,6 +98,9 @@ fn enter_lets_a_change_in_only_after_all_of_its_row_was_shown() {
                         whole.contains(part) && seen.contains(part),
                         "{part}:\n{seen}"
                     );
+                }
+                for line in row(&tall) {
+                    assert!(seen.contains(line), "{line}:\n{seen}");
                 }
                 if whole.contains("route_11.py") {
                     assert!(seen.contains("route_0.py") && seen.contains("route_11.py"));
