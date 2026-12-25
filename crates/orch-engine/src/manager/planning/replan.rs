@@ -146,8 +146,7 @@ impl Planning {
             if card.repo_id != cx.repo || self.busy() || self.waiting(&card.id) {
                 continue;
             }
-            let mut stops = read::active_stops(conn)?.into_iter();
-            if stops.any(|s| s.scope == "card" && s.target.as_deref() == Some(&card.id)) {
+            if premise::stopped(conn, &card)? {
                 continue;
             }
             // Without a planner or a design there is no plan to make.
@@ -280,7 +279,11 @@ impl Planning {
         };
         let card = task.wanted.card(conn)?;
         if !task.thread.is_finished() {
-            if card.is_none() {
+            let ends = match &card {
+                Some(card) => premise::stopped(conn, card)?,
+                None => true,
+            };
+            if ends {
                 task.cancel();
             }
             self.replan = Some(task);
@@ -428,7 +431,8 @@ fn misfit(
 }
 
 /// Auto takes the plan here and now, unless it asks for less than before or the person changed
-/// the mode meanwhile: then the card is held for them.
+/// the mode meanwhile: then the card is held for them. After a stop of the card the plan is
+/// asked for again.
 fn offer(
     conn: &mut Connection,
     wanted: &Wanted,
@@ -440,6 +444,9 @@ fn offer(
         && !report.weakens_acceptance
         && premise::takes_alone(conn, &card.goal_id, &wanted.lineage)?;
     orch_store::write(conn, |tx| {
+        if premise::stopped(tx, card)? {
+            return Ok(());
+        }
         attach(tx, wanted, report, specs, now)?;
         if alone {
             wanted.forget(tx)?;

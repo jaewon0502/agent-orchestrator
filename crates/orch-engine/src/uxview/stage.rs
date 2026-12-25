@@ -13,7 +13,7 @@ use super::snapshot::text_enum;
 use super::underway::{Count, Review, Underway};
 use crate::hold_actions::premise_report;
 use crate::manager::codec::card_from_row;
-use crate::manager::premise::replanned;
+use crate::manager::premise::{replanned, stopped};
 use crate::manager::rules::test_card_ids;
 use crate::router::Diversity;
 
@@ -90,7 +90,10 @@ pub(super) fn premise(
     if !matches!(card.state, CardState::Held | CardState::Ready) {
         return Ok(None);
     }
-    if replanned(conn, &card.lineage_id)?.as_ref() == Some(&card.card_id) {
+    if replanned(conn, &card.lineage_id)?.as_ref() == Some(&card.card_id)
+        && let Some(row) = read::get_card(conn, &card.card_id)?
+        && !stopped(conn, &row)?
+    {
         let stage = message(MessageKey::PremiseBrokenReplanning, &[]);
         return Ok(Some((ActivityVerb::PremiseReview, stage)));
     }

@@ -308,6 +308,29 @@ fn step_planning(room: &mut Room, script: Option<&Script>, mut done: impl FnMut(
     if let Some(script) = script {
         planning.connect(Box::new(script.clone()));
     }
+    while !done() {
+        step(&mut planning, room);
+    }
+}
+
+/// Step until no call runs and nothing is left to do.
+fn settle(planning: &mut Planning, room: &mut Room) {
+    let (mut idle, started) = (0, Instant::now());
+    while idle < 5 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a call goes on"
+        );
+        let changed = step(planning, room);
+        idle = if changed || planning.busy() {
+            0
+        } else {
+            idle + 1
+        };
+    }
+}
+
+fn step(planning: &mut Planning, room: &mut Room) -> bool {
     let git = Arc::new(crate::manager::runtime::registered(&room.paths, &room.db, "R1").unwrap());
     let cx = Context {
         git: &git,
@@ -321,11 +344,10 @@ fn step_planning(room: &mut Room, script: Option<&Script>, mut done: impl FnMut(
         undoing: false,
         facts: None,
     };
-    while !done() {
-        planning.collect(&mut room.db, &cx).unwrap();
-        planning.advance(&mut room.db, &cx).unwrap();
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let collected = planning.collect(&mut room.db, &cx).unwrap();
+    let advanced = planning.advance(&mut room.db, &cx).unwrap();
+    std::thread::sleep(Duration::from_millis(1));
+    collected || advanced
 }
 
 #[test]
@@ -343,6 +365,69 @@ fn no_plan_is_made_for_a_card_the_person_stopped_or_answered() -> Test {
     prove(&mut room, &script);
     assert!(script.asked().is_empty(), "answered");
     assert!(premise::wanted(&room.db)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_card_stopped_while_its_plan_is_made_keeps_the_plan_waiting() -> Test {
+    // The stop comes in the middle of the call, or when its answer is there already.
+    for waits in [true, false] {
+        let script = Script {
+            waits,
+            ..Script::default()
+        };
+        let mut room = Room::reviewed(&script, "auto", &said(&[], ""))?;
+        if !waits {
+            script.say(&plan(&[again("add-header")]));
+        }
+        let mut planning = Planning::default();
+        planning.connect(Box::new(script.clone()));
+        step(&mut planning, &mut room);
+        while script.asked().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        room.db.execute(
+            "INSERT INTO stops (scope, target, created_at) VALUES ('card', ?1, 1)",
+            [ADD],
+        )?;
+        settle(&mut planning, &mut room);
+        assert_eq!(script.asked().len(), 1, "none is asked for meanwhile");
+        assert_eq!(room.named("add").state, "ready");
+        assert!(room.cards().iter().all(|c| c.slug != "add-header"));
+        assert_eq!(room.line(ADD), Some((ActivityVerb::Idle, None)));
+        assert!(!planning.goes_on(&room.db, "R1")?);
+
+        script.say(&plan(&[again("add-header")]));
+        room.db.execute("UPDATE stops SET cleared_at = 2", [])?;
+        assert!(planning.goes_on(&room.db, "R1")?);
+        assert!(!planning.goes_on(&room.db, "R2")?, "of another repository");
+        settle(&mut planning, &mut room);
+        assert_eq!(script.asked().len(), 2);
+        assert_eq!(room.named("add").state, "cancelled");
+        assert_eq!(room.named("add-header").state, "waiting");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plan_waits_for_a_stopped_build_that_it_takes_the_place_of() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    let test = room.named("add-test");
+    room.db.execute(
+        "UPDATE lineages SET strikes = 2 WHERE id = ?1",
+        [&test.lineage_id],
+    )?;
+    room.breaks(&test.id, "A00003", &said(&[], ""))?;
+    script.asked.lock().unwrap().clear();
+    room.db.execute(
+        "INSERT INTO stops (scope, target, created_at) VALUES ('card', ?1, 1)",
+        [ADD],
+    )?;
+    prove(&mut room, &script);
+    assert!(script.asked().is_empty());
+    assert_eq!(premise::wanted(&room.db)?.len(), 1);
     Ok(())
 }
 

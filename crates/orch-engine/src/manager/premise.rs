@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::applied;
 use super::engine::state;
 use super::holds::{self, count, hold_struck};
+use crate::hold_actions::replaced_with;
 use crate::model::Card;
 use crate::router::{self, Diversity, Offering};
 use crate::uxview::diagnosis;
@@ -224,6 +225,30 @@ impl Wanted {
         let strikes = read::get_lineage(tx, &self.lineage)?.map_or(0, |l| l.strikes);
         hold_struck(tx, (&self.card, &self.lineage), &why, strikes, now)
     }
+}
+
+/// Whether the person stopped `card`, or another card its new plan takes the place of. The
+/// plan waits then: a stop of a card says nothing about the cards that come after it.
+pub(crate) fn stopped(conn: &Connection, card: &CardRow) -> Result<bool, StoreError> {
+    let stops = read::active_stops(conn)?;
+    let stopped = |c: &CardRow| {
+        let mut stops = stops.iter();
+        stops.any(|s| s.scope == "card" && s.target.as_deref() == Some(&c.id))
+    };
+    Ok(replaced_with(conn, card)?.iter().any(stopped))
+}
+
+/// Whether a plan for a card of `repo` is made without a person.
+pub(super) fn plans_go_on(conn: &Connection, repo: &str) -> Result<bool, StoreError> {
+    for wanted in wanted(conn)? {
+        if let Some(card) = wanted.card(conn)?
+            && card.repo_id == repo
+            && !stopped(conn, &card)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The plans still to be made, oldest first.

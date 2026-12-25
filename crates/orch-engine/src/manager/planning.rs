@@ -272,7 +272,7 @@ impl Planning {
             || self.replan.is_some()
     }
 
-    /// Whether a goal in screens 0 to 3 goes on without a person, now or once a delay or a
+    /// Whether a goal in screens 0 to 3 or a new plan for a card goes on without a person, now or once a delay or a
     /// countdown is over (§25.0).
     pub(super) fn goes_on(&self, conn: &Connection, repo: &str) -> Result<bool> {
         if self.busy() {
@@ -290,7 +290,7 @@ impl Planning {
                 |r| r.get(0),
             )
             .map_err(orch_store::StoreError::Sqlite)?;
-        Ok(waits || !self.retry_at.is_empty() || !super::premise::wanted(conn)?.is_empty())
+        Ok(waits || !self.retry_at.is_empty() || super::premise::plans_go_on(conn, repo)?)
     }
 
     /// End the running call and the preparation; [`Self::collect`] and
