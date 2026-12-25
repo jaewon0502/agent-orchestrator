@@ -1306,6 +1306,84 @@ fn a_change_that_is_hard_to_undo_waits_for_the_person_before_its_merge() {
     assert_eq!(home.calls(), CALLS);
 }
 
+/// The database as a program of schema 4 left it: that schema, and nothing a later one adds.
+fn as_schema_4(path: &Path) {
+    let old = path.with_extension("v4");
+    let mut db = orch_store::open(&old).unwrap();
+    assert_eq!(orch_store::migrate_to(&mut db, 4).unwrap(), 4);
+    db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+    db.execute("ATTACH ?1 AS new", [path.to_str().unwrap()])
+        .unwrap();
+    let names = |db: &orch_store::Connection, sql: &str| -> Vec<String> {
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    let tables =
+        "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'";
+    for table in names(&db, tables) {
+        let columns = format!("SELECT name FROM pragma_table_info('{table}', 'main')");
+        let columns = names(&db, &columns).join(", ");
+        db.execute_batch(&format!(
+            "DELETE FROM main.{table};
+             INSERT INTO main.{table} ({columns}) SELECT {columns} FROM new.{table}"
+        ))
+        .unwrap();
+    }
+    db.execute("UPDATE main.attempts SET one_way_json = NULL", [])
+        .unwrap();
+    db.execute_batch("DETACH new; PRAGMA journal_mode = DELETE")
+        .unwrap();
+    drop(db);
+    for ending in ["-wal", "-shm"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(ending);
+        let _ = fs::remove_file(side);
+    }
+    fs::rename(&old, path).unwrap();
+}
+
+/// A version without the classifier left a judged card in the merge queue. The new one looks at
+/// its change before it merges, though main never moved.
+#[test]
+fn a_card_that_an_older_version_left_in_the_queue_is_asked_about_before_it_merges() {
+    let home = Home::new();
+    home.mark("drops-table");
+    let orch = home.running();
+    let asked = |s: &serde_json::Value| {
+        let rows = s["todo"].as_array().unwrap();
+        rows.iter().any(|row| row["kind"] == "one_way_review")
+    };
+    home.until("the question", asked);
+    home.kill_manager();
+    drop(orch);
+    let db = home.0.join("state/orch.db");
+    as_schema_4(&db);
+    let read = || orch_store::open_read_only(&db).unwrap();
+    assert_eq!(orch_store::user_version(&read()).unwrap(), 4);
+    let main = || {
+        let sql = "SELECT canonical_path FROM repos";
+        let at: String = read().query_row(sql, [], |r| r.get(0)).unwrap();
+        home.git(&["--git-dir", &at, "rev-parse", "refs/heads/main"])
+    };
+    let before = main();
+
+    let mut orch = home.orch();
+    orch.opens();
+    home.until("the question of the new version", asked);
+    let version = orch_store::user_version(&read()).unwrap();
+    assert_eq!(version, orch_store::SCHEMA_VERSION);
+    assert_eq!(main(), before, "nothing merges before the answer");
+    let merged = |s: &serde_json::Value| s["goals"][0]["cards_merged"].as_i64().unwrap();
+    let had = merged(&home.status());
+    orch.goes("g", "one_way.destructive_data.why");
+    // The page takes no answer before it could be read.
+    thread::sleep(Duration::from_millis(900));
+    orch.press("\r");
+    home.until("the merge", |s| merged(s) > had);
+    assert_ne!(main(), before);
+}
+
 /// A change the person put aside can be made by hand instead. What they made is asked about
 /// again, and the page shows that change and not the worker's.
 #[test]

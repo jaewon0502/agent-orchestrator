@@ -83,9 +83,18 @@ pub(super) fn from_entries<'a>(
     for (path, entry) in entries {
         let path = glob_text(path);
         let (here, name) = path.rsplit_once('/').unwrap_or(("", &path));
-        if !matches!(entry.mode.as_str(), FILE_MODE | EXEC_MODE)
-            || !(INI_FILES.contains(&name) || TOML_FILES.contains(&name))
-        {
+        if !matches!(entry.mode.as_str(), FILE_MODE | EXEC_MODE) {
+            continue;
+        }
+        if name == "conftest.py" {
+            // A hook or a plugin, its own or one it takes in, can do what the settings do.
+            let blob = git.blob_text(&entry.oid, MAX_PYPROJECT_BYTES)?;
+            let hooks = ["pytest_", "import *"]
+                .iter()
+                .any(|s| blob.text.contains(s));
+            result.own_names |= blob.truncated || blob.binary || hooks;
+        }
+        if !(INI_FILES.contains(&name) || TOML_FILES.contains(&name)) {
             continue;
         }
         let blob = git.blob_text(&entry.oid, MAX_PYPROJECT_BYTES)?;

@@ -408,9 +408,16 @@ impl Engine<'_> {
             }
             _ => {}
         }
-        // Main moved, so what merges is not the change that was classified (§25.5).
-        if cand.main_old != a.base_sha && c.spec.kind != CardKind::Test && !cand.empty() {
-            let flags = oneway::of_change(self.git, &from, tree, strip)?;
+        // Main moved, so what merges is not the change that was classified (§25.5), or a version
+        // without the classifier left the card here.
+        let moved = cand.main_old != a.base_sha && !cand.empty();
+        if c.spec.kind != CardKind::Test && (moved || oneway::unclassified(self.conn, &a.id)?) {
+            // Of a change that main has already, only the attempt still tells what it was.
+            let change = match &a.result_tree {
+                Some(result) if cand.empty() => (a.start_tree.as_str(), result.as_str()),
+                _ => (from.as_str(), tree),
+            };
+            let flags = oneway::of_change(self.git, change.0, change.1, strip)?;
             write(self.conn, |tx| oneway::store(tx, &a.id, flags))?;
             if oneway::asks(self.conn, &c.goal_id, &c.id)?.is_some() {
                 write(self.conn, |tx| state(tx, c, "queued", now))?;
@@ -990,6 +997,7 @@ impl Engine<'_> {
                             |r| r.get::<_, bool>(0),
                         )?;
                     work::set_goal_state(tx, &goal.id, "done", now)?;
+                    super::finish::lands_alone(tx, &goal.id, now)?;
                     if running {
                         orch_store::v4::set_goal_phase(tx, &goal.id, "running", now)?;
                     }

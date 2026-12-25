@@ -5451,6 +5451,7 @@ pub(super) mod tests {
             [],
         )?;
         orch_store::write(&mut db, |tx| {
+            crate::manager::finish::lands_alone(tx, "G1", 90.0)?;
             crate::control::pause(tx, 100.0).unwrap();
             Ok(())
         })?;
