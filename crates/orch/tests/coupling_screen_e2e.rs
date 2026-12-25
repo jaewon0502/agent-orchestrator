@@ -1319,6 +1319,77 @@ fn a_cancelled_goal_makes_no_card() {
     assert_eq!(home.git(&["branch", "--format=%(refname:short)"]), "main\n");
 }
 
+/// `w` on the design and Space on the plan (§25.2, §25.4), against the real manager.
+#[test]
+fn the_models_of_a_goal_and_of_a_card_are_chosen_on_the_screen() {
+    let home = Home::new();
+    let mut orch = home.blueprint("a notes command");
+    let one = |sql: &str| -> String {
+        let db = orch_store::open_read_only(home.0.join("state/orch.db")).unwrap();
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let page = orch.goes("w", "ui.operate.makeup.role.verify");
+    assert!(has(&page, "ui.operate.models.now"), "{page}");
+    // Claude Code alone has two models. The one that builds as the only judge leaves nobody to
+    // judge it, which the page says and the manager refuses.
+    let judge = 13;
+    for _ in 0..judge {
+        orch.types("\u{1b}[B");
+        thread::sleep(Duration::from_millis(60));
+    }
+    let picked = |p: &str| {
+        let row = p.lines().find(|l| l.starts_with(" ▸"));
+        row.is_some_and(|l| l.contains("claude.claude_plan.default.high"))
+    };
+    orch.until("the judge", picked);
+    let page = orch.goes(" ", "disabled.single_judge");
+    assert!(has(&page, "ui.operate.models.then"), "{page}");
+    orch.goes("\r", "ui.operate.result.rejected");
+    let stored = "SELECT COALESCE(model_override_json, '') FROM goals";
+    assert_eq!(one(stored), "");
+    orch.press(" ");
+    // Back to the first row, a preset.
+    for _ in 0..judge {
+        orch.types("\u{1b}[A");
+        thread::sleep(Duration::from_millis(60));
+    }
+    orch.press(" ");
+    orch.until("the first preset", |p| {
+        p.lines().any(|l| l.starts_with(" ▸ ●"))
+    });
+    // Leaving the page drops the pin with the rest of a choice that was not sent.
+    orch.goes("\u{1b}", "ui.operate.keys.blueprint");
+    orch.goes("w", "ui.operate.models.now");
+    orch.goes(" ", "ui.operate.models.then");
+    orch.goes("\r", "ui.operate.models.now");
+    let preset = "SELECT json_extract(model_override_json, '$.preset') FROM goals";
+    assert_eq!(one(preset), "fast");
+    orch.goes("\u{1b}", "ui.operate.keys.blueprint");
+
+    orch.goes("\r", "ui.operate.keys.launch");
+    orch.press("p");
+    let page = orch.goes(" ", "ui.operate.models.plan_about");
+    assert!(page.contains("opus") && page.contains("sonnet"), "{page}");
+    orch.press("\u{1b}[B");
+    orch.goes("\r", "ui.operate.models.card_about");
+    orch.until("the route it takes now", |p| {
+        picked(p) && p.lines().any(|l| l.starts_with(" ▸ ●"))
+    });
+    thread::sleep(Duration::from_millis(900));
+    orch.goes("\r", "ui.operate.result.done");
+    let pin = "SELECT json_extract(pins_json, '$.add') FROM phase0_sessions";
+    assert_eq!(one(pin), "claude.claude_plan.default.high");
+    orch.goes("\u{1b}", "ui.operate.models.plan_about");
+    orch.goes("\u{1b}", "ui.operate.keys.launch");
+    orch.goes("\r", "ui.operate.run.cards_now");
+    orch.briefed();
+    assert_eq!(home.calls(), CALLS);
+    let ran = "SELECT c.pinned_offering || ' ' || a.offering_id FROM cards c \
+               JOIN attempts a ON a.card_id = c.id WHERE c.slug = 'add'";
+    let route = "claude.claude_plan.default.high";
+    assert_eq!(one(ran), format!("{route} {route}"));
+}
+
 /// A worker that says what it lacks holds its own card, without a strike; the others go on.
 #[test]
 fn a_blocked_card_is_held_alone_and_goes_on_once_a_person_says_so() {
