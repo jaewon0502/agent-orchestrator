@@ -685,3 +685,21 @@ fn a_plan_is_flagged_by_the_paths_it_names() {
         assert_eq!(found(&[spec]), None);
     }
 }
+
+#[test]
+fn a_change_of_many_files_says_how_many_it_does_not_name() {
+    let step = "def upgrade():\n    op.add_column('a', c)\n";
+    let steps = |n: usize| -> Vec<Changed> {
+        (0..n)
+            .map(|i| file(&format!("alembic/versions/{i:02}.py"), "", step))
+            .collect()
+    };
+    for (n, named, left_out) in [(20, 20, None), (23, 20, Some(3))] {
+        let flags = classify(&steps(n));
+        assert_eq!(flags.len(), 1);
+        assert_eq!(
+            (flags[0].paths.len(), flags[0].paths_left_out),
+            (named, left_out)
+        );
+    }
+}

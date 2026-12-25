@@ -31,9 +31,6 @@ pub struct Changed {
     pub new: Option<String>,
 }
 
-/// The most files one flag names.
-const PATHS_MAX: usize = 20;
-
 macro_rules! pattern {
     ($($name:ident = $text:expr;)*) => {$(
         static $name: LazyLock<Regex> =
@@ -806,14 +803,16 @@ pub(crate) fn flag(kind: OneWayKind, paths: Vec<&str>, field: &(String, String))
         // One card brings the old format back, as one card changed it.
         undo.args.insert("cards".to_owned(), Scalar::Int(1));
     }
-    let paths = paths.into_iter().take(PATHS_MAX);
+    let left_out = paths.len().saturating_sub(OneWayFlag::PATHS_MAX);
+    let named = paths.into_iter().take(OneWayFlag::PATHS_MAX);
     OneWayFlag {
         kind,
-        paths: paths.map(str::to_owned).collect(),
+        paths: named.map(str::to_owned).collect(),
         why,
         undo,
         judge_note: None,
         approval: None,
+        paths_left_out: i64::try_from(left_out).ok().filter(|n| *n > 0),
     }
 }
 

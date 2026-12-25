@@ -64,11 +64,21 @@ pub(super) fn of_change(
     Ok(classify(&files))
 }
 
-/// The flags an attempt keeps. One from before the classifier has none.
-fn read_flags(stored: Option<Value>) -> Vec<OneWayFlag> {
-    stored
-        .and_then(|flags| serde_json::from_value(flags).ok())
-        .unwrap_or_default()
+/// The flags an attempt keeps. One from before the classifier has none. `None`: they are of
+/// another version and cannot be read, which never means that there are none.
+fn read_flags(stored: Option<Value>) -> Option<Vec<OneWayFlag>> {
+    stored.map_or_else(
+        || Some(Vec::new()),
+        |flags| serde_json::from_value(flags).ok(),
+    )
+}
+
+/// Whether a person who let `old` in has seen all that `new` says.
+fn as_shown(old: &OneWayFlag, new: &OneWayFlag) -> bool {
+    old.kind == new.kind
+        && old.paths == new.paths
+        && old.paths_left_out == new.paths_left_out
+        && old.why == new.why
 }
 
 fn save(
@@ -89,23 +99,23 @@ pub(super) fn store(
     mut flags: Vec<OneWayFlag>,
 ) -> std::result::Result<(), StoreError> {
     let before = v4::get_attempt_v4_fields(tx, attempt)?.and_then(|a| a.one_way);
-    for old in read_flags(before) {
-        let same =
-            |f: &&mut OneWayFlag| f.kind == old.kind && f.paths == old.paths && f.why == old.why;
-        if let Some(flag) = flags.iter_mut().find(same) {
+    for old in read_flags(before).unwrap_or_default() {
+        if let Some(flag) = flags.iter_mut().find(|f| as_shown(&old, f)) {
             flag.approval = old.approval;
         }
     }
     save(tx, attempt, &flags)
 }
 
-/// The flags of the change a card has now: that of the last attempt with a result.
+/// The flags of the change a card has now, for a screen: that of the last attempt with a result.
 pub(crate) fn of_card(
     conn: &Connection,
     card: &str,
 ) -> std::result::Result<Vec<OneWayFlag>, StoreError> {
     let last = v4::last_one_way(conn, card)?;
-    Ok(last.map_or_else(Vec::new, |(_, flags)| read_flags(flags)))
+    Ok(last
+        .and_then(|(_, flags)| read_flags(flags))
+        .unwrap_or_default())
 }
 
 /// Whether a person is asked about such a change of the goal before it merges (§24.3).
@@ -119,14 +129,21 @@ fn reviewed(conn: &Connection, goal: &str) -> std::result::Result<bool, StoreErr
 }
 
 /// The flags the person has to answer before this change of `goal` may merge, if there are any.
+/// An empty list: there are some that cannot be read. Such a change waits, and nobody can let it
+/// in, but the person can put it aside and have it made again.
 pub(super) fn asks(
     conn: &Connection,
     goal: &str,
     card: &str,
 ) -> std::result::Result<Option<Vec<OneWayFlag>>, StoreError> {
-    let flags = of_card(conn, card)?;
-    let open = flags.iter().any(|f| f.approval.is_none());
-    Ok((open && reviewed(conn, goal)?).then_some(flags))
+    let Some((_, flags)) = v4::last_one_way(conn, card)? else {
+        return Ok(None);
+    };
+    let flags = read_flags(flags);
+    let open = flags
+        .as_ref()
+        .is_none_or(|all| all.iter().any(|f| f.approval.is_none()));
+    Ok((open && reviewed(conn, goal)?).then(|| flags.unwrap_or_default()))
 }
 
 /// A card that passed its gates and waits for the person's word.
@@ -189,7 +206,9 @@ pub(crate) fn approve(conn: &mut Connection, id: &str, now: f64) -> Result<Answe
     if !held(&card) && !waits(conn, &card)? {
         return Ok(Answered::Stale);
     }
-    let mut flags = read_flags(flags);
+    let Some(mut flags) = read_flags(flags) else {
+        return Ok(Answered::Stale);
+    };
     orch_store::write(conn, |tx| {
         for flag in &mut flags {
             flag.approval.get_or_insert_with(|| ConfirmInfo {
@@ -244,4 +263,28 @@ pub(crate) fn hold(conn: &mut Connection, id: &str, now: f64) -> Result<Answered
         Ok(())
     })?;
     Ok(Answered::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_approval_does_not_reach_files_that_joined_past_the_named_ones() {
+        let steps = |n: usize| -> Vec<Changed> {
+            let step = "def upgrade():\n    op.add_column('a', c)\n";
+            (0..n)
+                .map(|i| Changed {
+                    path: format!("alembic/versions/{i:02}.py"),
+                    old: None,
+                    new: Some(step.to_owned()),
+                })
+                .collect()
+        };
+        let flag = |n| classify(&steps(n)).remove(0);
+        assert!(as_shown(&flag(21), &flag(21)));
+        assert_eq!(flag(21).paths, flag(22).paths);
+        assert!(!as_shown(&flag(21), &flag(22)));
+        assert!(!as_shown(&flag(20), &flag(21)));
+    }
 }

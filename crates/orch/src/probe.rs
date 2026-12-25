@@ -39,6 +39,8 @@ pub const CLIS: [&str; 5] = ["claude", "agy", "codex", "gemini", "opencode"];
 /// How long one check may take (§23.1), and one that starts a whole CLI for its login.
 const LIMIT: Duration = Duration::from_secs(3);
 const LOGIN_LIMIT: Duration = Duration::from_secs(10);
+/// A busy machine can take seconds to start a program, and without git nothing goes on.
+const GIT_LIMIT: Duration = Duration::from_secs(10);
 /// Bytes of an answer that are read, and of a list of models: Codex sends each one's whole
 /// description.
 const ANSWER: u64 = 4096;
@@ -338,7 +340,7 @@ impl Probe {
     #[must_use]
     pub fn git_ok(&self) -> bool {
         self.find("git")
-            .and_then(|exe| self.ask(&exe, &["--version"], LIMIT))
+            .and_then(|exe| self.ask(&exe, &["--version"], GIT_LIMIT))
             .and_then(|(ok, text)| parse_git_version(text.as_bytes()).filter(|_| ok))
             .is_some_and(|v| v >= MIN_GIT_VERSION)
     }
@@ -516,6 +518,17 @@ mod tests {
         assert_eq!(machine.login(), LoginState::Ok);
         fs::remove_file(&found).unwrap();
         assert_eq!(machine.login(), LoginState::Ok);
+    }
+
+    /// A busy machine answers late, which is not the same as no Git.
+    #[test]
+    fn a_git_that_answers_late_is_there() {
+        let machine = Machine::new();
+        assert!(!machine.probe.git_ok());
+        let exe = machine.root.join("bin/git");
+        fs::write(&exe, "#!/bin/sh\n/bin/sleep 4\necho 'git version 2.45.0'\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(machine.probe.git_ok());
     }
 
     fn models(main: &str, second: Option<&str>) -> Option<Models> {

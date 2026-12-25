@@ -1265,6 +1265,8 @@ impl Board {
                 .is_some_and(|card| oneway::held(&card)),
             _ => false,
         };
+        // Read here first, so that a database that cannot be read asks nothing.
+        one_way_change(conn, &req.params).map_err(|()| WireError::new(ErrorCode::Internal))?;
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
             let admitted = lock(&self.gate).admit(
                 req,
@@ -1285,7 +1287,9 @@ impl Board {
                             },
                             releases_one_way_hold: releases_one_way,
                         },
-                        about: repository.filter(|_| accepts),
+                        about: repository
+                            .filter(|_| accepts)
+                            .or_else(|| one_way_change(conn, &original.params).ok().flatten()),
                     }
                 },
                 now,
@@ -3825,6 +3829,17 @@ fn one_way_card_id(params: &ActionParams) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+/// What `one_way_approve` lets in: the attempt and what is hard to undo in it. By the time the
+/// person confirms, the card can have another attempt, or main can have moved so that the same one
+/// does more. They were shown neither.
+fn one_way_change(conn: &Connection, params: &ActionParams) -> Result<Option<Value>, ()> {
+    let ActionParams::OneWayApprove { card_id } = params else {
+        return Ok(None);
+    };
+    let last = orch_store::v4::last_one_way(conn, card_id).map_err(drop)?;
+    Ok(last.map(|(attempt, flags)| serde_json::json!([attempt, flags])))
 }
 
 /// `one_way_approve` and `one_way_hold` (§25.5): the person's word on a hard-to-undo change.
@@ -9176,6 +9191,7 @@ mod tests {
             trusted_base: None,
             amendments: Vec::new(),
             one_way: Vec::new(),
+            one_way_left_out: None,
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share: orch_contract::VerifyShare {

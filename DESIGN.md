@@ -3180,6 +3180,7 @@ class OneWayFlag:                       # 카드 하나에 걸린 종류 하나.
     undo: MessageRef
     judge_note: DisplayText | None      # 판정자가 더한 한 줄(origin=MODEL). 퀴즈는 없다
     approval: ConfirmInfo | None = None # 누가 언제 승인했나. None은 "모름"이라 승인했다고도, 기다린다고도 보이지 않는다. 한 목록에 20개까지. 판 고정 뒤
+    paths_left_out: int | None = None   # paths는 20개까지. 다 싣지 못했으면 남은 파일 수. None이면 키를 쓰지 않는다. 판 고정 뒤
 
 class Modes:
     run_mode: RunMode
@@ -3439,7 +3440,7 @@ class TodoItem:
     created_at: float
     actions: tuple[ActionSpec, ...]
     premise_report: PremiseReport | None = None   # kind=unhold이고 마지막 시도가 전제 재점검이었을 때만
-    one_way: tuple[OneWayFlag, ...] = ()           # kind=one_way_review일 때만(§27.3)
+    one_way: tuple[OneWayFlag, ...] = ()           # kind=one_way_review와, 사람이 그 변경을 보류한 kind=unhold일 때만(§27.3)
     package: PackageRequest | None = None          # kind=package_request·package_auto_installed일 때만(§27.9). 제목에 없는 생태계는 TUI가 여기서 그린다(§27.12)
     proof: ProofFailedRef | None = None            # kind=proof_failed이고 proof_rerun·proof_fix_card를 단 행만: 이 행이 말하는 묶음. None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
     control_apply: ControlApplyRef | None = None   # kind=control_apply이고 control_apply 동작을 단 행만: detail이 보여 주는 바로 그 계획의 해시. None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
@@ -3621,7 +3622,7 @@ class ActionResponse:
 - **`proof_open`(`U51`):** 엔진은 `artifact_id`가 DB `proof_artifacts`(§32.1)에 있고, 파일이 상태 디렉터리 `proofs/<goal_id>/` 안의 일반 파일(심볼릭 링크 아님)이며, 스크립트가 돌지 않는 그림 형식(`png`, `jpg`. 영상·HTML·SVG는 안 됨)일 때만 경로를 준다. 글 종류(`cli_transcript`, `http_check`, `dom_check`, `state_chart`의 Mermaid 원문)는 OS 열기 프로그램에 넘기지 않고 `proof_text`로 받아 읽기 전용 겹창에 보인다(§26.11). 로컬이면 TUI가 `open`(macOS)·`xdg-open`(Linux)에 그 경로 하나만 argv로 넘기고(셸 없음), SSH 터미널(`TerminalInfo`, §27.10)이면 경로만 보인다(§31 I5).
 - **`proof_rerun`·`proof_fix_card`(`U51`):** rerun은 환경을 고친 뒤 같은 SHA에서 그 묶음을 다시 돌리고, fix_card는 떨어진 증거 단계를 수락 기준으로 삼은 고치기 카드를 Planner Lite로 그 마일스톤에 더한다(§3.2 검사).
 - **`arena_pick`·`arena_drop_graft`(`U53`):** 고른 안이 병합 전이면 다른 안을 보통 병합 게이트(§31 I1)에 올리고, 이미 병합됐으면 `expect.merge_id`로 아직 마지막 병합인지 본 뒤 되돌리고(§25.6 revert 경로) 올린다. 그 위에 다른 병합이 있으면 `STALE`("다음 목표에서 바꾸기")이다. `arena_drop_graft`는 엔진이 더한 가져오기 카드(§27.7)를 뺀다.
-- **`one_way_approve`·`one_way_hold`(`U57`):** approve는 게이트를 지난 그 카드를 병합 대기열에 넣고, hold는 병합하지 않고 `HoldKind.ONE_WAY` 보류로 돌린다(실패로 세지 않음, 그 뒤는 3탭 진단). 풀기(다시 병합 대기열로)는 그 `unhold` 항목의 `Enter`가 보내는 `one_way_approve{card_id}`이고 사람 전용이 아닌 `Enter` 확인 모달(`NEEDS_CONFIRM`, `human_only=false`)이다.
+- **`one_way_approve`·`one_way_hold`(`U57`):** approve는 게이트를 지난 그 카드를 병합 대기열에 넣고, hold는 병합하지 않고 `HoldKind.ONE_WAY` 보류로 돌린다(실패로 세지 않음, 그 뒤는 3탭 진단). 풀기(다시 병합 대기열로)는 그 `unhold` 항목의 `Enter`가 보내는 `one_way_approve{card_id}`이고 사람 전용이 아닌 `Enter` 확인 모달(`NEEDS_CONFIRM`, `human_only=false`)이다. 확인은 물어본 때의 시도와 그 표시(`OneWayFlag`)에만 맞는다. 답하기 전에 카드가 다른 시도를 만들었거나, `main`이 움직여 같은 시도의 표시가 달라졌으면 `STALE`이고 아무것도 병합하지 않는다.
 - **`hillclimb_decide`:** `more`는 Planner Lite가 지난 실험 기록으로 새 가설 카드를 만들어 예산을 늘리고, `finish`는 지금까지 채택한 결과로 M3에 간다.
 - **`hold_accept_replan`(`U54`):** 보류를 풀고 `PremiseReport.replan`의 카드를 접수한다. 계보 횟수는 초기화되지 않는다(v4 §5).
 
@@ -4300,6 +4301,7 @@ class Briefing:
     verify_share: VerifyShare        # U56, §27.3. 이 목표의 검증 몫(목표값, 상한 아님)
     requirements: tuple[RequirementResult, ...] | None = None   # 설계안의 요구사항마다 하나, 같은 순서. 판 고정 뒤
     judge_notes: tuple[JudgeNote, ...] | None = None            # 심한 것부터 20개까지. 판 고정 뒤
+    one_way_left_out: int | None = None                         # one_way는 20개까지. 다 싣지 못했으면 남은 수. None이면 키를 쓰지 않는다. 판 고정 뒤
 
 class AttemptBrief: attempt_id: str; route: str; model: ModelInfo; outcome: types.Outcome; check_stage: str | None
                     failed_tests: tuple[DisplayText, ...]; verdict: VerdictValue | None; verdict_model: ModelInfo | None   # failed_tests origin=WORKER(시험 이름)

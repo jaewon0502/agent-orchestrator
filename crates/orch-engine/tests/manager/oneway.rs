@@ -144,7 +144,8 @@ fn a_judged_change_of_a_schema_waits_for_one_key_and_then_merges() {
 fn a_change_put_aside_is_no_failure_and_merges_once_the_person_confirms() {
     let (mut f, board) = schema_card(2);
     settle(&mut f);
-    shown(&f, &board);
+    let asked = row(&shown(&f, &board), TodoKind::OneWayReview).unwrap();
+    let asked = asked.one_way;
     let hold = ActionParams::OneWayHold {
         card_id: CARD.into(),
     };
@@ -159,6 +160,8 @@ fn a_change_put_aside_is_no_failure_and_merges_once_the_person_confirms() {
     assert!(row(&seen, TodoKind::OneWayReview).is_none());
     let item = row(&seen, TodoKind::Unhold).unwrap();
     assert_eq!(item.title.key, MessageKey::TodoUnholdOneWayTitle);
+    // Why, where and the way back stay on the row.
+    assert_eq!(item.one_way, asked);
     assert!(item.actions[0].needs_confirm && !item.actions[0].human_only);
     // Auto takes nothing out of a hold.
     mode(&f, ApprovalMode::Auto);
@@ -217,7 +220,7 @@ fn a_change_put_aside_can_be_made_again_another_way() {
     let (mut f, board) = put_aside();
     let report = uxview::diagnosis::load_diagnosis(&f.conn, CARD, None, None, Vec::new());
     let (why, ..) = report.unwrap().unwrap().summary;
-    assert_eq!(why.key, MessageKey::OneWayWaiting);
+    assert_eq!(why.key, MessageKey::OneWayHeld);
 
     let hint = ActionParams::HoldRetryHint {
         card_id: CARD.into(),
@@ -232,6 +235,91 @@ fn a_change_put_aside_can_be_made_again_another_way() {
     // The new change is no change of a schema, so nobody is asked about it.
     assert_eq!(flags(&f), []);
     assert!(main_has_it(&f));
+}
+
+#[test]
+fn a_confirmation_lets_in_no_change_made_after_it_was_asked() {
+    let (mut f, board) = put_aside();
+    let asked = press(&mut f, &board, "r", HELD, approve());
+    assert_eq!(asked.status, ActionStatus::NeedsConfirm);
+
+    // While the question is open, another screen has the change made again, and the new one
+    // drops the table.
+    let hint = ActionParams::HoldRetryHint {
+        card_id: CARD.into(),
+        hint: "start the table again".into(),
+    };
+    answer(&mut f, &board, hint);
+    f.changed = one_file(&f.git, "due.sql", b"DROP TABLE notes;\n");
+    f.worker.results.push_back(f.success());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge.results.push_back(pass());
+    settle(&mut f);
+    assert_eq!(f.state(CARD), "queued");
+
+    let confirm = ActionParams::Confirm {
+        challenge_id: asked.challenge.unwrap().challenge_id,
+    };
+    let late = press(&mut f, &board, "c", "", confirm);
+    assert_eq!(late.status, ActionStatus::Stale);
+    assert!(flags(&f).iter().all(|flag| flag.approval.is_none()));
+    settle(&mut f);
+    assert_eq!(f.state(CARD), "queued");
+    assert!(!main_has_it(&f));
+}
+
+/// What the merge queue does when main moved: the same attempt, classified again.
+fn reclassified(f: &Fixture, change: impl FnOnce(&mut serde_json::Value)) {
+    let (attempt, flags) = orch_store::v4::last_one_way(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    let mut flags = flags.unwrap();
+    change(&mut flags);
+    let stored = "UPDATE attempts SET one_way_json = ?1 WHERE id = ?2";
+    f.conn
+        .execute(stored, [flags.to_string(), attempt])
+        .unwrap();
+}
+
+#[test]
+fn a_confirmation_lets_in_nothing_more_of_the_same_attempt() {
+    let (mut f, board) = put_aside();
+    let asked = press(&mut f, &board, "r", HELD, approve());
+    assert_eq!(asked.status, ActionStatus::NeedsConfirm);
+    reclassified(&f, |flags| {
+        let mut more = flags[0].clone();
+        more["kind"] = "destructive_data".into();
+        flags.as_array_mut().unwrap().push(more);
+    });
+    let confirm = ActionParams::Confirm {
+        challenge_id: asked.challenge.unwrap().challenge_id,
+    };
+    let late = press(&mut f, &board, "c", "", confirm);
+    assert_eq!(late.status, ActionStatus::Stale);
+    assert_eq!(f.state(CARD), "held");
+    assert!(flags(&f).iter().all(|flag| flag.approval.is_none()));
+}
+
+#[test]
+fn a_change_whose_flags_cannot_be_read_waits_and_can_only_be_put_aside() {
+    let (mut f, board) = schema_card(2);
+    settle(&mut f);
+    reclassified(&f, |flags| flags[0]["of_a_later_version"] = 1.into());
+    settle(&mut f);
+    assert_eq!(f.state(CARD), "queued");
+    assert!(!main_has_it(&f));
+    let item = row(&shown(&f, &board), TodoKind::OneWayReview).unwrap();
+    assert_eq!(item.one_way, []);
+    let refused = press(&mut f, &board, "a", REVIEW, approve());
+    assert_eq!(refused.status, ActionStatus::Stale);
+    settle(&mut f);
+    assert!(!main_has_it(&f));
+    let hold = ActionParams::OneWayHold {
+        card_id: CARD.into(),
+    };
+    let done = press(&mut f, &board, "x", REVIEW, hold);
+    assert_eq!(done.status, ActionStatus::Done);
+    assert_eq!(f.state(CARD), "held");
 }
 
 #[test]

@@ -412,7 +412,7 @@ pub fn generate_goal_done_briefing(
     let judge_notes = facts::judge_notes(conn, goal_id)?;
     let amendments = facts::amendments(conn, goal_id)?;
     let pairs = facts::pairs(conn, goal_id)?;
-    let one_way = facts::one_way(conn, Some(goal_id), period_from, period_to)?;
+    let (one_way, one_way_left_out) = facts::one_way(conn, Some(goal_id), period_from, period_to)?;
 
     let briefing = orch_store::write(conn, |tx| {
         let briefing_id = next_briefing_id(tx)?;
@@ -445,6 +445,7 @@ pub fn generate_goal_done_briefing(
             trusted_base,
             amendments,
             one_way,
+            one_way_left_out,
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share,
@@ -512,7 +513,8 @@ pub(crate) fn refresh_landing(
     briefing.actions = goal_done_actions(undo_merge_id.is_some(), standing > 0, &landing);
     briefing.undo_merge_id = undo_merge_id;
     briefing.landing = Some(landing);
-    briefing.one_way = facts::one_way(tx, Some(goal_id), briefing.period_from, briefing.period_to)?;
+    (briefing.one_way, briefing.one_way_left_out) =
+        facts::one_way(tx, Some(goal_id), briefing.period_from, briefing.period_to)?;
     let payload = serde_json::to_value(&briefing)
         .map_err(|_| StoreError::Invalid("failed to serialize goal_done briefing"))?;
     v4::set_briefing_payload(tx, &id, &payload)
@@ -665,7 +667,7 @@ fn generate_since(
 
     let (models, limits) = facts::work(conn, None, since_at, now)?;
     let api_usd_est = facts::paid(conn, None, since_at, now)?;
-    let one_way = facts::one_way(conn, None, since_at, now)?;
+    let (one_way, one_way_left_out) = facts::one_way(conn, None, since_at, now)?;
 
     let briefing = orch_store::write(conn, |tx| {
         let briefing_id = next_briefing_id(tx)?;
@@ -698,6 +700,7 @@ fn generate_since(
             trusted_base: None,
             amendments: Vec::new(),
             one_way,
+            one_way_left_out,
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share,

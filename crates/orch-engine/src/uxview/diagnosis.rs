@@ -1272,7 +1272,7 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
     // True of every hold. For a strike that no other message explains, the log has the reason.
     let on_hold = || {
         if hold_kind == HoldKind::OneWay {
-            return msg(MessageKey::OneWayWaiting, &[], Vec::new());
+            return msg(MessageKey::OneWayHeld, &[], Vec::new());
         }
         msg(
             MessageKey::BriefItemUnhold,
