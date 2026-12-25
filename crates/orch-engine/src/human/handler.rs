@@ -6,7 +6,8 @@
 //!
 //! - the `snapshot` query and `ux_subscribe` from the [`Board`], the event feed the manager
 //!   thread publishes after each step (§27.6), with one screen lease at a time;
-//! - `se4_decide` with `refused`: there is no approval broker before P1b;
+//! - `se4_decide` about anything but a draft pull request (§25.6) with `refused`: there is no
+//!   approval broker before P1b;
 //! - every other action by handing it to the manager thread ([`Inbox::Human`]) and waiting for
 //!   its answer, at most [`HUMAN_WAIT`] ([`STOP_WAIT`] for a stop). The manager thread answers
 //!   between steps and, while a check or a verifier runs on a helper thread, from inside that
@@ -69,6 +70,7 @@ use crate::hold_actions::{
 };
 use crate::manager::apply::ApplyFailure;
 use crate::manager::cancel;
+use crate::manager::draft_pr;
 use crate::manager::finish::{self, End, Start};
 use crate::manager::install::{follow_branch, move_into};
 use crate::manager::landing::{
@@ -1134,6 +1136,14 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if let Some(goal_id) = publishes(&req.params)
+            && let Some(response) = self
+                .publish_rejection(conn, req, goal_id)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         if matches!(req.params, ActionParams::BlueprintCancel {})
             && let Err(response) = match self.recovery_row(req) {
                 Ok(plain) => blueprint_cancel_preflight(conn, plain.as_ref().unwrap_or(req))
@@ -1411,6 +1421,7 @@ impl Board {
             | ActionParams::GoalAcceptSingleJudge { .. }
             | ActionParams::OfferingEnable { .. }
             | ActionParams::OfferingDisable { .. } => true,
+            ActionParams::Se4Decide { .. } => publishes(params).is_some(),
             ActionParams::ControlApply { .. }
             | ActionParams::SettingsSet { .. }
             | ActionParams::SettingsSetList { .. }
@@ -1454,6 +1465,9 @@ impl Board {
         {
             let to = (*target, branch.as_deref());
             return self.landing_apply_action(conn, req, goal_id, to, now);
+        }
+        if let Some(goal_id) = publishes(&req.params) {
+            return self.publish_action(conn, req, goal_id, now);
         }
         if let Some(done) = self.undo_action(conn, req, now) {
             return done;
@@ -2024,7 +2038,7 @@ impl Board {
     ) -> Result<Option<ActionResponse>, ()> {
         // Another branch is only for a landing on one, and only a name orch may have offered.
         let named =
-            branch.is_none_or(|b| target == LandingTarget::Branch && is_goal_branch(goal_id, b));
+            branch.is_none_or(|b| target != LandingTarget::Main && is_goal_branch(goal_id, b));
         if !named
             || parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
             || req.expect.blueprint.is_some()
@@ -2054,9 +2068,6 @@ impl Board {
                 ErrorCode::BadRequest.as_str(),
                 MessageKey::ErrorBadRequest,
             )));
-        }
-        if !matches!(target, LandingTarget::Branch | LandingTarget::Main) {
-            return Ok(Some(refused(req)));
         }
         if let Some(expected_version) = req.expect.item_version
             && self.shown_version(&expected_item) != Some(expected_version)
@@ -2109,7 +2120,66 @@ impl Board {
                 MessageKey::ErrorConflict,
             )));
         }
+        // One at a time, or the second would push what the first has not told of yet.
+        if draft_pr::under_way(conn, &goal.repo_id).map_err(drop)? {
+            return Ok(Some(refused_for(
+                req,
+                ErrorCode::Busy,
+                message(MessageKey::ErrorBusy),
+            )));
+        }
         self.checks_refusal(conn, req, Some(&goal.repo_id))
+    }
+
+    /// The answer of an `se4_decide` about a draft pull request that does nothing: nobody asks
+    /// about it any more, or the person was not shown the row as it is now (§27.5).
+    fn publish_rejection(
+        &self,
+        conn: &Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+    ) -> Result<Option<ActionResponse>, ()> {
+        let ActionParams::Se4Decide { item_id, decision } = &req.params else {
+            return Ok(Some(refused(req)));
+        };
+        if req.item_id.as_ref() != Some(item_id)
+            || !matches!(decision.as_str(), "approve" | "reject")
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+            || req
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kind != Kind::Goal || t.id != goal_id)
+        {
+            return Ok(Some(bad_request_response(req)));
+        }
+        if draft_pr::asked(conn, goal_id).map_err(drop)?.is_none() || self.row_moved(req) {
+            return Ok(Some(crate::control::stale(req.request_id.clone())));
+        }
+        let goal = orch_store::read::get_goal(conn, goal_id).map_err(drop)?;
+        self.checks_refusal(conn, req, goal.as_ref().map(|g| g.repo_id.as_str()))
+    }
+
+    /// `se4_decide` on a draft pull request that everyone could read (§25.6).
+    fn publish_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+        if let Some(rejection) = self.publish_rejection(conn, req, goal_id)? {
+            return Ok((rejection, Vec::new()));
+        }
+        if matches!(&req.params, ActionParams::Se4Decide { decision, .. } if decision == "reject") {
+            draft_pr::reject(conn, goal_id, now).map_err(drop)?;
+            return Ok((done_response(req), Vec::new()));
+        }
+        let approved = draft_pr::approve(conn, goal_id, &self.folder_guard, now).map_err(drop)?;
+        Ok(match approved {
+            Some((end, events)) => (landed_response(req, end), events),
+            None => (crate::control::stale(req.request_id.clone()), Vec::new()),
+        })
     }
 
     /// Whether a person may still be looking at a confirmation.
@@ -2271,6 +2341,10 @@ impl Board {
         if let Some(branch) = branch {
             start = start.on(conn, branch).map_err(drop)?;
         }
+        if target == LandingTarget::DraftPr {
+            let order = draft_pr::order(conn, &start, &self.folder_guard).map_err(drop)?;
+            return Ok(order.as_ref().map(draft_pr::question));
+        }
         let count = if start.filled_up {
             first_commit_count(Path::new(&start.repo.canonical_path))
         } else {
@@ -2331,24 +2405,12 @@ impl Board {
             if start.filled_up && !begin_repository(folder, &start.repo.default_branch) {
                 let why = LandingError::GitFailed("git init of the folder failed");
                 (End::Refused(why), Vec::new())
+            } else if target == LandingTarget::DraftPr {
+                draft_pr::choose(conn, &start, guard, now).map_err(drop)?
             } else {
                 finish::land(conn, &start, target, guard, now).map_err(drop)?
             };
-        let rejected = |code: ErrorCode, key| {
-            crate::control::rejected(req.request_id.clone(), code.as_str(), key)
-        };
-        let response = match end {
-            End::Landed => crate::control::done(req.request_id.clone()),
-            End::Refused(LandingError::UnsupportedTarget) => refused(req),
-            End::Refused(LandingError::InvalidGoalId | LandingError::InvalidDefaultBranch) => {
-                rejected(ErrorCode::BadRequest, MessageKey::ErrorBadRequest)
-            }
-            End::BranchMoved
-            | End::Refused(LandingError::InvalidRepository(_) | LandingError::GitFailed(_)) => {
-                rejected(ErrorCode::Conflict, MessageKey::ErrorConflict)
-            }
-        };
-        Ok((response, events))
+        Ok((landed_response(req, end), events))
     }
 
     /// Whether the canonical repository a landing or an undo works on is the one last accepted.
@@ -2387,6 +2449,12 @@ impl Board {
                     .map_err(drop)?
                     .map(|g| g.repo_id))
             }
+            ActionParams::Se4Decide { .. } => match publishes(&req.params) {
+                Some(goal_id) => Ok(orch_store::read::get_goal(conn, goal_id)
+                    .map_err(drop)?
+                    .map(|g| g.repo_id)),
+                None => Ok(None),
+            },
             ActionParams::UndoLastMerge {
                 repo_id: Some(rid), ..
             } => Ok(Some(rid.clone())),
@@ -3662,7 +3730,8 @@ impl EngineHandler {
 
     /// A request [`Board::take`] let run.
     fn run(&self, req: ActionRequest) -> Result<ActionResponse, WireError> {
-        if matches!(req.params, ActionParams::Se4Decide { .. }) {
+        if matches!(req.params, ActionParams::Se4Decide { .. }) && publishes(&req.params).is_none()
+        {
             return Ok(refused(&req));
         }
         let is_foreground_exit_stop = req.target.is_none()
@@ -3821,7 +3890,13 @@ fn one_way_card_id(params: &ActionParams) -> Option<&str> {
 /// What `one_way_approve` lets in: the attempt and what is hard to undo in it. By the time the
 /// person confirms, the card can have another attempt, or main can have moved so that the same one
 /// does more. They were shown neither.
+///
+/// The same for the approval of a draft pull request: the commit, the remote and who reads it.
 fn one_way_change(conn: &Connection, params: &ActionParams) -> Result<Option<Value>, ()> {
+    if let Some(goal_id) = publishes(params) {
+        let asked = draft_pr::asked(conn, goal_id).map_err(drop)?;
+        return Ok(asked.and_then(|draft| serde_json::to_value(draft.order).ok()));
+    }
     let ActionParams::OneWayApprove { card_id } = params else {
         return Ok(None);
     };
@@ -4240,6 +4315,35 @@ fn conflict_response(req: &ActionRequest) -> ActionResponse {
     )
 }
 
+/// The goal whose draft pull request an `se4_decide` is about.
+fn publishes(params: &ActionParams) -> Option<&str> {
+    let ActionParams::Se4Decide { item_id, .. } = params else {
+        return None;
+    };
+    let goal_id = item_id.strip_prefix("se4_approval:")?;
+    parse_canonical_id(goal_id, Some(Kind::Goal)).ok()?;
+    Some(goal_id)
+}
+
+/// The answer to a landing that ended as `end`.
+fn landed_response(req: &ActionRequest, end: End) -> ActionResponse {
+    match end {
+        End::Landed => done_response(req),
+        End::Accepted => ActionResponse {
+            status: ActionStatus::Accepted,
+            ..done_response(req)
+        },
+        End::NotOffered | End::Refused(LandingError::UnsupportedTarget) => refused(req),
+        End::Refused(LandingError::InvalidGoalId | LandingError::InvalidDefaultBranch) => {
+            bad_request_response(req)
+        }
+        End::BranchMoved
+        | End::Refused(LandingError::InvalidRepository(_) | LandingError::GitFailed(_)) => {
+            conflict_response(req)
+        }
+    }
+}
+
 /// `req` is refused for a reason the person can act on.
 fn refused_for(req: &ActionRequest, code: ErrorCode, why: MessageRef) -> ActionResponse {
     let mut answer = crate::control::rejected(req.request_id.clone(), code.as_str(), why.key);
@@ -4389,6 +4493,17 @@ fn confirm_label(
         }),
         ActionParams::OfferingEnable { .. } => message(MessageKey::ActionOfferingEnableLabel),
         ActionParams::OfferingDisable { .. } => message(MessageKey::ActionOfferingDisableLabel),
+        ActionParams::Se4Decide { decision, .. } => {
+            let goal_id = publishes(&req.params).filter(|_| decision == "approve");
+            let asked = match goal_id {
+                Some(goal_id) => draft_pr::asked(conn, goal_id).map_err(drop)?,
+                None => None,
+            };
+            asked.map_or_else(
+                || message(MessageKey::ActionSe4DecideLabel),
+                |draft| draft_pr::question(&draft.order),
+            )
+        }
         ActionParams::GoalCancel { goal_id } => with(
             MessageKey::ConfirmGoalCancel,
             vec![("goal_id", Scalar::Str(goal_id.clone()))],

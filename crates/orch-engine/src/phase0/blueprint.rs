@@ -7,9 +7,9 @@ use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ApprovalMode, ArenaSpec, ArtifactForm, Blueprint, BlueprintRef, Check, CommonContracts,
     ConfirmInfo, DisplayText, EstimateTier, EtaEstimate, FieldOrigin, FreeDesign, GuardrailKind,
-    GuardrailSpec, LandingTarget, LimitPreset, LimitSafety, MessageKey, MessageRef, Milestone,
-    ModelInfo, OneWayFlag, PlaybookKind, ProofPath, Requirement, Scalar, SkeletonEntry, StateEdge,
-    TextOrigin, Violation,
+    GuardrailSpec, LandingPlan, LandingTarget, LimitPreset, LimitSafety, MessageKey, MessageRef,
+    Milestone, ModelInfo, OneWayFlag, PlaybookKind, ProofPath, Requirement, Scalar, SkeletonEntry,
+    StateEdge, TextOrigin, Violation,
 };
 use orch_store::v4::{self, BlueprintRow};
 use orch_store::{Connection, StoreError};
@@ -612,6 +612,69 @@ pub fn set_field(
             .insert(format!("contracts.work.{field}"), FieldOrigin::Human);
         Ok(())
     })
+}
+
+/// Where a goal lands, every place it may, and the remote of its repository.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LandingChoice {
+    pub target: LandingTarget,
+    pub available: Vec<LandingTarget>,
+    pub remote: Option<String>,
+    pub remote_public: Option<bool>,
+}
+
+impl LandingChoice {
+    pub(crate) fn of(plan: &LandingPlan) -> Self {
+        Self {
+            target: plan.target,
+            available: plan.available.clone(),
+            remote: plan.remote.clone(),
+            remote_public: plan.remote_public,
+        }
+    }
+}
+
+/// Bring the landing of the latest unconfirmed design of `goal_id` in line with `choice` once
+/// its remote, or whether a draft PR can go there, is another. A place that a person chose
+/// stays while it can be reached.
+pub(crate) fn offer_place(
+    conn: &mut Connection,
+    goal_id: &str,
+    choice: &LandingChoice,
+    now: f64,
+) -> Result<bool, BlueprintError> {
+    const TARGET: &str = "contracts.work.landing.target";
+    let Some(bp) = load_blueprint(conn, goal_id, None)?.filter(|bp| bp.confirmed.is_none()) else {
+        return Ok(false);
+    };
+    let about = |choice: &LandingChoice| {
+        let draft_pr = choice.available.contains(&LandingTarget::DraftPr);
+        (draft_pr, choice.remote.clone(), choice.remote_public)
+    };
+    if about(&LandingChoice::of(&bp.contracts.work.landing)) == about(choice) {
+        return Ok(false);
+    }
+    let shown = BlueprintRef {
+        goal_id: bp.goal_id.clone(),
+        version: bp.version,
+        hash: bp.hash.clone(),
+    };
+    let outcome = next_version(conn, goal_id, &shown, now, |next| {
+        let theirs = next.field_origins.get(TARGET) == Some(&FieldOrigin::Human);
+        let auto = next.approval_mode == ApprovalMode::Auto;
+        let landing = &mut next.contracts.work.landing;
+        landing.available.clone_from(&choice.available);
+        landing.remote.clone_from(&choice.remote);
+        landing.remote_public = choice.remote_public;
+        if !theirs || !choice.available.contains(&landing.target) {
+            landing.target = choice.target;
+            next.field_origins
+                .insert(TARGET.to_owned(), FieldOrigin::AiAuto);
+        }
+        landing.auto_apply = lands_alone(auto, landing.target);
+        Ok(())
+    })?;
+    Ok(matches!(outcome, UpdateBlueprintOutcome::Updated(_)))
 }
 
 /// Change who approves the steps of a goal (`ActionParams::GoalSetApprovalMode`, §24.3).

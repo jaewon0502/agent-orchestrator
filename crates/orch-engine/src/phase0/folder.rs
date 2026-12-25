@@ -1171,6 +1171,13 @@ pub(crate) fn hook_overrides(dir: &Path) -> Option<Vec<String>> {
     )
 }
 
+/// Whether the folder's config, includes followed, names a program that a push over https or ssh
+/// would run: an ssh command or a credential helper. `None` when it cannot be listed.
+pub(crate) fn names_push_program(dir: &Path) -> Option<bool> {
+    let programs = r"^(core\.sshcommand|credential\.(.*\.)?helper)$";
+    config_listing(dir, &["--name-only", "--get-regexp", programs]).map(|out| !out.is_empty())
+}
+
 /// The subsections of `section` that a `--name-only -z` listing of `<section>.*` keys names:
 /// in `<section>.<name>.<variable>`, everything between the first and the last dot, its case
 /// kept, as only the section and variable names of a key are case-insensitive;

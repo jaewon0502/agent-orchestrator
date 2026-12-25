@@ -31,11 +31,12 @@ use orch_contract::{
     PlanPreview, PlaybookKind, ProofBundle, ProofStep, Scalar, TextOrigin, UxEventBody, Violation,
 };
 use orch_store::routes::Unavailable;
-use orch_store::{Connection, read, v4, work};
+use orch_store::{Connection, StoreError, read, v4, work};
 use serde_json::json;
 
 use super::blind::{Snapshot, refusal};
 use super::cli::{Failure, Request, Response, Usage, Workspace};
+use super::draft_pr;
 use super::engine::{Error, Result, offering_available};
 use super::envcache::{Project, Recipe};
 use super::finish;
@@ -49,8 +50,8 @@ use crate::guardrails;
 use crate::intake::{IntakeResult, Note};
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
-    BlueprintError, ConfirmBlueprintOutcome, LIMIT_PRESETS, confirm_blueprint, load_blueprint,
-    save_blueprint, validate_blueprint,
+    BlueprintError, ConfirmBlueprintOutcome, LIMIT_PRESETS, LandingChoice, confirm_blueprint,
+    load_blueprint, offer_place, save_blueprint, validate_blueprint,
 };
 use crate::phase0::drive::{self, COUNTDOWN_S, DRAFT_TRIES, Drive, RouteGap, RouteWait, Step};
 use crate::phase0::folder::{self, FolderGuard};
@@ -1146,7 +1147,7 @@ fn base<'a>(
     goal: &'a Goal,
     now: f64,
 ) -> Result<draft::Base<'a>> {
-    let (landing, available) = landing_choice(conn);
+    let landing = landing_choice(conn, cx.repo)?;
     let (playbook, playbook_reason, playbook_auto) = goal_playbook(conn, &cx.paths.root, goal)?;
     Ok(draft::Base {
         goal_id: &goal.session.goal_id,
@@ -1157,7 +1158,6 @@ fn base<'a>(
         playbook_auto,
         python: cx.python,
         landing,
-        available,
         limits: limit_choice(conn),
         left_out: drive::left_out(conn, &goal.session.goal_id)?,
         stacks: design_stacks(conn, cx, &goal.session.folder)?,
@@ -1267,23 +1267,57 @@ fn name_skills(conn: &Connection, bp: &mut Blueprint) -> Result<()> {
 
 /// Where a new design lands by the settings (§32.2 `[landing] default`), and every place it
 /// may. One model that judges its own work lands on a branch only (§23.1), and so does a
-/// default the engine cannot carry out yet.
-fn landing_choice(conn: &Connection) -> (LandingTarget, Vec<LandingTarget>) {
+/// default that cannot be carried out now, such as a draft PR without a remote on GitHub.
+fn landing_choice(conn: &Connection, repo: &str) -> std::result::Result<LandingChoice, StoreError> {
     let control = applied::control_of(conn);
+    let remote = draft_pr::found(conn, repo)?;
     let mut available = vec![LandingTarget::Branch];
     if control
         .as_ref()
         .is_some_and(|c| finish::judged_by_another(c))
     {
+        if remote.as_ref().is_some_and(|r| r.why_not.is_none()) {
+            available.push(LandingTarget::DraftPr);
+        }
         available.push(LandingTarget::Main);
     }
     let wanted = control.map_or(LandingTarget::Branch, |c| c.policy.landing.default);
-    let landing = if available.contains(&wanted) {
-        wanted
-    } else {
-        LandingTarget::Branch
-    };
-    (landing, available)
+    Ok(LandingChoice {
+        target: if available.contains(&wanted) {
+            wanted
+        } else {
+            LandingTarget::Branch
+        },
+        available,
+        remote_public: remote.as_ref().and_then(|r| r.public),
+        remote: remote.and_then(|r| r.remote),
+    })
+}
+
+/// Bring the designs of `repo` that wait for a person in line with what is known of the remote
+/// now (§25.2). One that Auto is about to confirm stays as it is: Auto opens no draft PR.
+pub(super) fn offer_landing(
+    conn: &mut Connection,
+    repo: &str,
+    now: f64,
+) -> std::result::Result<bool, StoreError> {
+    let goals: Vec<String> = conn
+        .prepare(
+            "SELECT g.id FROM goals g JOIN phase0_sessions s ON s.goal_id = g.id \
+             WHERE g.repo_id = ?1 AND g.phase = 'blueprint' AND s.countdown_deadline IS NULL",
+        )?
+        .query_map([repo], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    if goals.is_empty() {
+        return Ok(false);
+    }
+    let choice = landing_choice(conn, repo)?;
+    let mut changed = false;
+    for goal_id in goals {
+        changed |= offer_place(conn, &goal_id, &choice, now)
+            .map_err(|_| StoreError::Invalid("cannot offer the landing"))?;
+    }
+    Ok(changed)
 }
 
 /// How much of the limits a new design leaves to the person by the settings (§23.3 `[quota]`,
@@ -1895,8 +1929,7 @@ pub(crate) fn replace_design(
         playbook_reason: last.playbook_reason.clone(),
         playbook_auto: last.playbook_auto,
         python: Path::new(python.ok_or(Error::Invalid("the design has no check"))?),
-        landing: last.contracts.work.landing.target,
-        available: last.contracts.work.landing.available.clone(),
+        landing: LandingChoice::of(&last.contracts.work.landing),
         limits: last.contracts.work.limits.clone(),
         left_out: drive::left_out(conn, goal_id)?,
         stacks: vec![Stack::designed(&last)],

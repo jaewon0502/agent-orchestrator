@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::diff::diff_stats;
 use crate::gitops::Canonical;
 use crate::manager::live::READING_HOLDS_S;
-use crate::manager::{nonexec, oneway, packages};
+use crate::manager::{draft_pr, nonexec, oneway, packages};
 use crate::model::CardKind;
 use crate::pasted;
 use crate::phase0::gate;
@@ -315,7 +315,14 @@ pub(super) fn landed(conn: &Connection, from: f64, to: f64) -> Result<Vec<BriefI
             }
             told
         } else {
-            let to = ("ref", Scalar::Str(last.branch.clone()));
+            let url = match last.target.as_str() {
+                "draft_pr" => draft_pr::of_goal(conn, &goal_id)?.and_then(|d| d.url),
+                _ => None,
+            };
+            let to = (
+                "ref",
+                Scalar::Str(url.unwrap_or_else(|| last.branch.clone())),
+            );
             item(kind, &goal_id, MessageKey::BriefItemLanded, &[goal, to])
         };
         out.extend(told.map(|told| (last.updated_at, told)));

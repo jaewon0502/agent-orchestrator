@@ -20,6 +20,7 @@ use orch_store::{Connection, StoreError, read, v4};
 
 use super::verify_share_actual;
 use crate::gitops::Canonical;
+use crate::manager::draft_pr;
 use crate::manager::setup::CHECK_RESULT_MAX_AGE_S;
 use crate::manager::undo::has_merged_revert;
 use crate::phase0::proof::{ProofSelector, load_bundle};
@@ -813,6 +814,11 @@ fn derive_landing_state(conn: &Connection, goal_id: &str) -> Result<LandingState
         "reverted" => LandingStateKind::Reverted,
         _ => LandingStateKind::NotLanded,
     };
+    // A draft PR is where its address is.
+    let url = match target {
+        LandingTarget::DraftPr => draft_pr::of_goal(conn, goal_id)?.and_then(|d| d.url),
+        _ => None,
+    };
     let sha_short = last
         .sha
         .as_deref()
@@ -821,7 +827,7 @@ fn derive_landing_state(conn: &Connection, goal_id: &str) -> Result<LandingState
     Ok(LandingState {
         target,
         state,
-        r#ref: (!last.branch.trim().is_empty()).then(|| last.branch.clone()),
+        r#ref: url.or_else(|| (!last.branch.trim().is_empty()).then(|| last.branch.clone())),
         sha_short,
         at: last.updated_at.is_finite().then_some(last.updated_at),
     })

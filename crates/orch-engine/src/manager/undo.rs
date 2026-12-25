@@ -2067,7 +2067,7 @@ fn active_landing_for_goal(
 ) -> Result<Option<ActiveLanding>, StoreError> {
     let landings = v4::list_landings(conn, goal_id)?;
     let Some(last) = landings.iter().rev().find(|row| {
-        matches!(row.target.as_str(), "branch" | "main")
+        matches!(row.target.as_str(), "branch" | "draft_pr" | "main")
             && matches!(row.state.as_str(), "landed" | "reverted")
     }) else {
         return Ok(None);
@@ -2307,7 +2307,7 @@ fn apply_landed_target_revert(
     branch_not_in_a_rebase(&prep.source_canon, &prep.full_ref)?;
     let checked_out_in = landing::checked_out_worktrees_for(&prep.source_canon, &prep.full_ref)
         .map_err(|_| LandingBlockReason::GitFailed)?;
-    if prep.target == "branch" && !checked_out_in.is_empty() {
+    if prep.target != "main" && !checked_out_in.is_empty() {
         return Err(LandingBlockReason::BranchCheckedOut);
     }
     if prep.target == "main" && checked_out_in.iter().any(|p| p != &prep.source_canon) {

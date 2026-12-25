@@ -54,7 +54,7 @@ impl Gate {
     }
 }
 
-fn serve(resident: &mut Resident<'_, Seats>, board: Board) -> Test {
+pub(super) fn serve(resident: &mut Resident<'_, Seats>, board: Board) -> Test {
     resident.serve_humans_with_board(
         ServerOptions::new(Arc::new(|_| {
             PeerContext::new(
@@ -72,7 +72,7 @@ fn serve(resident: &mut Resident<'_, Seats>, board: Board) -> Test {
 }
 
 /// Ask `board` for `params` on the manager's connection.
-fn ask(
+pub(super) fn ask(
     board: &Board,
     conn: &mut Connection,
     facts: &EngineFacts,
@@ -100,7 +100,7 @@ fn ask(
 }
 
 /// The answer to `params` once the person said yes to its modal.
-fn agreed(
+pub(super) fn agreed(
     mut ask: impl FnMut(&str, ActionParams) -> Test<ActionResponse>,
     id: &str,
     params: ActionParams,
@@ -142,7 +142,7 @@ fn undo_last() -> ActionParams {
     }
 }
 
-fn shown(resident: &Resident<'_, Seats>) -> Test<Snapshot> {
+pub(super) fn shown(resident: &Resident<'_, Seats>) -> Test<Snapshot> {
     let humans = resident.humans.as_ref().ok_or("no screens")?;
     Ok(humans.desk.board().shown().ok_or("no feed")?)
 }
@@ -151,7 +151,7 @@ fn refusal(resident: &Resident<'_, Seats>) -> Test<Option<Banner>> {
     banner(resident, "landing:G3")
 }
 
-fn banner(resident: &Resident<'_, Seats>, id: &str) -> Test<Option<Banner>> {
+pub(super) fn banner(resident: &Resident<'_, Seats>, id: &str) -> Test<Option<Banner>> {
     let mut banners = shown(resident)?.banners;
     banners.retain(|b| b.banner_id == id);
     Ok(banners.pop())

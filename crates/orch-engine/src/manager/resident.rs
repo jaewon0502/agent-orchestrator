@@ -17,6 +17,7 @@ use super::applied::{self, Config};
 use super::attempt::INFRA_LIMIT;
 use super::awake::{KeepAwake, LOOK_S, cards_go_on};
 use super::claim::{Claim, StopKind};
+use super::draft_pr::{self, DraftPrs};
 use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
 use super::live::{Live, Output};
@@ -316,6 +317,7 @@ pub struct Resident<'a, P> {
     /// joined before the lock goes.
     planning: Planning,
     proofs: Proofs,
+    draft_prs: DraftPrs,
     logins: Logins,
     packages: Packages,
     live: Live,
@@ -845,6 +847,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             awake: None,
             planning: Planning::default(),
             proofs: Proofs::telling(underway.clone()),
+            draft_prs: DraftPrs::default(),
             logins: Logins::default(),
             packages: Packages::default(),
             live: Live::default(),
@@ -1190,6 +1193,22 @@ impl<'a, P: Pool> Resident<'a, P> {
                 &self.repo,
                 self.clock,
             )?;
+        }
+        Ok(changed)
+    }
+
+    /// Look at the person's remote, and take a draft pull request that is under way further
+    /// (§25.6).
+    fn publish_drafts(&mut self, go_on: bool) -> Result<bool> {
+        let cx = draft_pr::Context {
+            repo: &self.repo,
+            tools: &self.tools,
+            guard: &self.source_guard,
+        };
+        let now = self.clock.now();
+        let (changed, events) = self.draft_prs.step(&mut self.conn, &cx, go_on, now)?;
+        if let Some(board) = self.board() {
+            board.emit_events(events, now);
         }
         Ok(changed)
     }
@@ -1566,6 +1585,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             && self.running.is_empty()
             && !self.planning.busy()
             && !self.proofs.busy()
+            && !self.draft_prs.busy()
             && !self.packages.busy()
             && !self.board().is_some_and(Board::checking)
             && (crate::control::paused(&self.conn)? || !has_active_goal(&self.conn)?);
@@ -1690,12 +1710,15 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.stopping() {
             self.planning.cancel();
             self.proofs.cancel();
+            self.draft_prs.cancel();
             self.packages.cancel();
             self.plan(false)?;
             self.prove(false)?;
+            self.publish_drafts(false)?;
             self.install_packages(false)?;
             let idle = !self.planning.busy()
                 && !self.proofs.busy()
+                && !self.draft_prs.busy()
                 && !self.packages.busy()
                 && !self.board().is_some_and(Board::checking);
             return Ok(if self.running.is_empty() && idle {
@@ -1744,6 +1767,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             changed |= wrote;
         }
         changed |= self.logins.step(&mut self.conn, now)?;
+        // The person asked for it, so a paused queue does not hold it back.
+        changed |= self.publish_drafts(true)?;
         if now >= self.kept_at {
             self.kept_at = now + LOOK_EVERY;
             changed |= super::tokens::sync(&mut self.conn, &self.paths, now)?;
@@ -3175,6 +3200,7 @@ pub(super) mod tests {
     use crate::manager::{apply, local};
     use crate::mergeq::MAIN_REF;
 
+    mod draft_pr;
     mod slow_checks;
 
     pub(in crate::manager) type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
