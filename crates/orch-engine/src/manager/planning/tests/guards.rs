@@ -121,6 +121,51 @@ fn a_new_python_project_shows_its_rules_and_a_person_turns_single_ones_off() -> 
     Ok(())
 }
 
+/// A rule that is on again is checked again, and a choice on a page that is out of date changes
+/// nothing.
+#[test]
+fn a_rule_goes_on_again_and_an_old_page_switches_none() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    setting(&mut room, "strict")?;
+    run_until_settled(&room, &Script::new(&[NO_QUESTIONS, &layered()]));
+    let first = room.goal().blueprint.ok_or("no design")?;
+    let seen = |bp: &Blueprint| BlueprintRef {
+        goal_id: bp.goal_id.clone(),
+        version: bp.version,
+        hash: bp.hash.clone(),
+    };
+    let off = switch(&mut room, "py.mypy.strict", false);
+    assert_eq!(off, ActionStatus::Done);
+    let without = room.goal().blueprint.ok_or("no design")?;
+
+    // The page still shows the first version, where the rule is on.
+    let goal = room.goal.clone();
+    let field = "guardrails.py.ruff.bugbear.enabled";
+    let mut set = |expect: &BlueprintRef| {
+        let change = (field, &Scalar::Bool(false));
+        crate::phase0::blueprint::set_field(&mut room.db, &goal, expect, change, 50.0)
+    };
+    let stale = crate::phase0::blueprint::UpdateBlueprintOutcome::Stale;
+    assert_eq!(set(&seen(&first)).map_err(|e| format!("{e:?}"))?, stale);
+    let other = BlueprintRef {
+        hash: first.hash.clone(),
+        ..seen(&without)
+    };
+    assert_eq!(set(&other).map_err(|e| format!("{e:?}"))?, stale);
+    assert_eq!(room.goal().blueprint.as_ref(), Some(&without));
+
+    let on_again = switch(&mut room, "py.mypy.strict", true);
+    assert_eq!(on_again, ActionStatus::Done);
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!(bp.guardrails, first.guardrails);
+    assert_eq!(
+        (installs(&bp), checked(&bp)),
+        (installs(&first), checked(&first))
+    );
+    assert_eq!(validate_blueprint(&bp), []);
+    Ok(())
+}
+
 #[test]
 fn the_setting_and_the_playbook_say_how_strong_the_rules_of_a_new_project_are() -> Test {
     for (strength, rules, warns) in [("strict", 6, 0), ("light", 6, 1), ("off", 0, 0)] {
