@@ -2,10 +2,17 @@
 //! fields, setting keys, message keys, actions and queries added after the contract was fixed. Such a
 //! peer refuses the whole message for one word it does not know, so the engine runs everything it
 //! sends to it through [`trim_for_older`]. A `places` event has nothing to leave out: the peer gets
-//! a `resync_required` instead and reads the places from the next snapshot.
+//! a `resync_required` instead and reads the places from the next snapshot. Nor is a design with a
+//! folder other than the top sent: without its folders it would still have its hash, and a person
+//! would confirm what the screen does not show.
 
-use crate::{ActionKind, MessageKey, QUERIES};
+use crate::{
+    ActionKind, BriefItem, BriefItemKind, DisplayText, MessageKey, MessageRef, QUERIES,
+    SuiteLeftOut, TOP_FOLDER, TextOrigin,
+};
+use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 /// The `Option` fields a type got later: its own keys, and the places inside it (`*`: each element
 /// of a list) of other types that have some.
@@ -32,7 +39,8 @@ const PLACE: Later = later(&["free_disk_gib"]);
 const ONE_WAY: Later = later(&["approval", "paths_left_out"]);
 const VIOLATION: Later = later(&["reason"]);
 const LANDING: Later = later(&["remote_public"]);
-const PREPARE: Later = later(&["skipped_detail"]);
+const PREPARE: Later = later(&["skipped_detail", "suites_left_out"]);
+const PREPARE_EVENT: Later = later(&["suites_left_out"]);
 const PLAN_CARD: Later = later(&[
     "requirement_ids",
     "difficulty",
@@ -74,7 +82,12 @@ const TODO: Later = Later {
 const STATS: Later = later(&["check_counts", "change_size", "pairs"]);
 const TRUSTED_BASE: Later = later(&["protected_changes", "false_tests_blocked"]);
 const BRIEFING: Later = Later {
-    keys: &["requirements", "judge_notes", "one_way_left_out"],
+    keys: &[
+        "requirements",
+        "judge_notes",
+        "one_way_left_out",
+        "suites_left_out",
+    ],
     inside: &[
         ("stats", &STATS),
         ("trusted_base", &TRUSTED_BASE),
@@ -106,6 +119,7 @@ const LATER_FIELDS: &[(&str, &str, &Later)] = &[
     ("card_upsert", "card", &CARD),
     ("todo_upsert", "item", &TODO),
     ("phase0_update", "session", &SESSION),
+    ("prepare_progress", "", &PREPARE_EVENT),
     ("blueprint", "", &BLUEPRINT),
     ("plan", "", &PLAN),
     ("briefing", "", &BRIEFING),
@@ -114,6 +128,11 @@ const LATER_FIELDS: &[(&str, &str, &Later)] = &[
     ("diff", "files/*", &DIFF_FILE),
     ("ux_act", "", &RESULT),
 ];
+
+/// The places of a design that is a field of its session.
+const DESIGNS: [(&str, &str); 2] = [("snapshot", "phase0/*"), ("phase0_update", "session")];
+/// The places of a briefing.
+const BRIEFINGS: [(&str, &str); 2] = [("briefing", ""), ("briefings", "*")];
 
 /// The message keys, actions and queries added later: the ends of their lists, which only grow
 /// there, and the message keys that later notes put among their families: one of
@@ -181,12 +200,62 @@ const OPTIONAL_LINES: [&str; 10] = [
 /// read. `false`: `v` as a whole cannot be read by that peer, so it is not sent.
 #[must_use]
 pub fn trim_for_older(name: &str, v: &mut Value) -> bool {
+    if name == "blueprint" && in_folders(v) {
+        return false;
+    }
+    for (_, path) in DESIGNS.iter().filter(|(at, _)| *at == name) {
+        each(v, path, &mut |session| {
+            if let Some(design) = session.get_mut("blueprint").filter(|b| in_folders(b)) {
+                *design = Value::Null;
+            }
+        });
+    }
+    for (_, path) in BRIEFINGS.iter().filter(|(at, _)| *at == name) {
+        each(v, path, &mut name_left_out);
+    }
     for (at, path, fields) in LATER_FIELDS {
         if *at == name {
             leave_out(v, path, fields);
         }
     }
     name != "places" && readable(v)
+}
+
+/// Whether a check or a package of the design is in a folder other than the top, which writes no
+/// key ([`crate::CommonContracts::in_folders`]).
+fn in_folders(design: &Value) -> bool {
+    ["verification/checks", "environment/packages"]
+        .iter()
+        .filter_map(|list| design.pointer(&format!("/contracts/{list}"))?.as_array())
+        .flatten()
+        .any(|x| x.get("cwd").is_some())
+}
+
+/// Names each of `suites_left_out` in `items`, with a line that every version has, so that a
+/// check that did not run does not go unsaid with the field.
+fn name_left_out(briefing: &mut Value) {
+    let suites = briefing.get("suites_left_out").map(Vec::deserialize);
+    let Some(Ok(suites)) = suites else { return };
+    let Some(Value::Array(items)) = briefing.get_mut("items") else {
+        return;
+    };
+    items.extend(suites.iter().filter_map(|suite: &SuiteLeftOut| {
+        let step = match suite.cwd.as_str() {
+            TOP_FOLDER => suite.runner.clone(),
+            folder => format!("{folder} · {}", suite.runner),
+        };
+        let step = DisplayText::new(step, TextOrigin::Worker);
+        serde_json::to_value(BriefItem {
+            kind: BriefItemKind::Other("suite_left_out".to_owned()),
+            target: None,
+            message: MessageRef {
+                key: MessageKey::ProofTitleNotRun,
+                args: BTreeMap::new(),
+                text_args: BTreeMap::from([("step".to_owned(), step)]),
+            },
+        })
+        .ok()
+    }));
 }
 
 /// Takes the later fields of every object at `path`, and of the types inside it, out of `v`.

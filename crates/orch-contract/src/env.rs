@@ -70,6 +70,14 @@ pub struct PackageSpec {
     pub approved_by: String,
     #[serde(default)]
     pub request_id: Option<String>,
+    /// The folder of the manifest that names the package, as `JUnitCheck.cwd`.
+    #[serde(
+        default = "crate::defaults::top_folder",
+        skip_serializing_if = "crate::json::is_top_folder",
+        serialize_with = "crate::json::folder",
+        deserialize_with = "crate::json::folder_from"
+    )]
+    pub cwd: String,
 }
 
 /// DESIGN.md §27.9 `PackageChange`.

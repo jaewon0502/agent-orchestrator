@@ -6,6 +6,7 @@
 //! - A number field refuses `NaN` and `Infinity` both ways. serde_json already refuses them
 //!   when decoding (they are not JSON, and an overflowing literal is an error), but encodes a
 //!   non-finite `f64` as `null` without an error; [`finite`] refuses it instead.
+//! - A folder of a repository has one spelling, both ways ([`folder`]).
 
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::ser::{Error as _, Serializer};
@@ -67,6 +68,45 @@ pub fn finite_opt<S: Serializer>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Erro
         Some(v) => finite(v, s),
         None => s.serialize_none(),
     }
+}
+
+/// The folder at the top of a repository.
+pub const TOP_FOLDER: &str = ".";
+
+pub(crate) fn is_top_folder(path: &str) -> bool {
+    path == TOP_FOLDER
+}
+
+/// Whether `path` names a folder of a repository in the one way §27.8 allows: `.`, or names with
+/// one `/` between them, none of them `.` or `..`.
+fn is_folder(path: &str) -> bool {
+    is_top_folder(path)
+        || !path.contains(char::is_control)
+            && path.split('/').all(|name| !matches!(name, "" | "." | ".."))
+}
+
+/// `#[serde(serialize_with = "crate::json::folder")]` on a folder of a repository: another path
+/// than [`folder_from`] takes is an error.
+pub fn folder<S: Serializer>(path: &str, s: S) -> Result<S::Ok, S::Error> {
+    if is_folder(path) {
+        s.serialize_str(path)
+    } else {
+        Err(S::Error::custom(not_a_folder(path)))
+    }
+}
+
+/// `#[serde(deserialize_with = "crate::json::folder_from")]`, as [`folder`].
+pub fn folder_from<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let path = <String as serde::Deserialize>::deserialize(d)?;
+    if is_folder(&path) {
+        Ok(path)
+    } else {
+        Err(serde::de::Error::custom(not_a_folder(&path)))
+    }
+}
+
+fn not_a_folder(path: &str) -> String {
+    format!("{path:?} is not a folder of the repository")
 }
 
 /// `#[serde(deserialize_with = "crate::json::nullable")]` on an `Option` field without a
