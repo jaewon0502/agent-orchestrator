@@ -83,8 +83,11 @@ fn the_plan_names_the_personal_skills_each_card_gets() {
     cards[2]["skills"] = json!([]);
     let mut r = Rig::start(&data, 10.0, OPERATE);
     r.size = (140, 60);
-    let shown = r.draw();
     let named = format!("{}: cli-style", ko(T::Skills));
+    assert!(!r.draw().contains(&named), "a detail, so it is folded");
+    r.settle();
+    r.key('s');
+    let shown = r.draw();
     let (_, first) = shown.split_once("마감일 칸 더하기").unwrap();
     let (first, rest) = first.split_once("마감일 순 정렬").unwrap();
     assert!(first.contains(&named), "{shown}");

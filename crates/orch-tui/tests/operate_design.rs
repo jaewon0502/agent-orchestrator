@@ -112,6 +112,7 @@ fn what_needs_the_person_is_never_folded() {
     // Every note of the open plan is on the folded one too.
     let notes = |shown: &str| {
         let notes = shown.lines().filter(|l| l.starts_with("       "));
+        let notes = notes.filter(|l| !l.trim_start().starts_with(ko(T::Skills)));
         notes.filter(|l| !l.trim().is_empty()).count()
     };
     assert!(notes(&folded) > 0, "{folded}");
