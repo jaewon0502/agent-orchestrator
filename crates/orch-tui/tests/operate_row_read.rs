@@ -215,8 +215,15 @@ fn the_question_names_the_change_it_is_about() {
         r.size = size;
         r.settle();
         r.wire.hold_answer.store(true, SeqCst);
-        r.enter();
-        r.settle();
+        // The row says why and how to undo, so a small window takes more than one.
+        for _ in 0..12 {
+            if r.screen.busy() {
+                break;
+            }
+            r.enter();
+            r.settle();
+        }
+        assert!(r.screen.busy(), "never sent:\n{}", r.draw());
         // Another row is selected when the question comes.
         r.press(KeyCode::Up);
         r.press(KeyCode::Up);

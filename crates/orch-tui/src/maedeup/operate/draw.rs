@@ -16,12 +16,12 @@ use crate::{
     input::Focus,
     interaction::editor::Editor,
     maedeup::{
-        mapping::{marked, notice, plain, playbook},
+        mapping::{files_left_out, marked, notice, plain, playbook},
         theme::*,
     },
 };
 use orch_contract::{
-    ActionKind, AnswerChoice, ApprovalMode, DisplayText, EngineState, FolderKind,
+    ActionKind, AnswerChoice, ApprovalMode, Briefing, DisplayText, EngineState, FolderKind,
     GoalPhase as Phase, LeaseState, LimitRow, Locale, MessageKey, MessageRef, OneWayFlag,
     OneWayKind, Phase0Session, PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode,
     Scalar, StepStatus, Violation,
@@ -288,7 +288,7 @@ pub(super) fn one_way(
     out.push(Line::from(span(why, GOLD)));
     let mut say = |text: String| out.push(Line::from(span(format!("    {text}"), TEXT)));
     if !flag.paths.is_empty() {
-        say(plain(&flag.paths.join(", ")));
+        say(plain(&flag.paths.join(", ")) + &files_left_out(flag));
     }
     say(notice(l, &flag.undo));
     if let Some(note) = &flag.judge_note {
@@ -298,6 +298,16 @@ pub(super) fn one_way(
     if let (Some(now), Some(approval)) = (now, approval) {
         let ago = ago(l, now - approval.at);
         say(T::OneWayApproved.fill(l, &[("ago", &ago)]));
+    }
+}
+
+/// The hard-to-undo changes of a briefing, and how many more there are than it names.
+pub(super) fn one_way_changes(l: Locale, b: &Briefing, now: f64, out: &mut Vec<Line<'static>>) {
+    for flag in &b.one_way {
+        one_way(l, flag, Some(now), out);
+    }
+    if let Some(more) = b.one_way_left_out.filter(|n| *n > 0) {
+        out.push(Line::from(span(format!("  … +{more}"), GOLD)));
     }
 }
 

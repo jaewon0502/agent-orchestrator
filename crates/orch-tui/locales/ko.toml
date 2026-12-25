@@ -348,6 +348,7 @@ proof.how.not_run.port_in_use = "{sha} · 포트가 이미 사용 중입니다."
 proof.how.not_run.browser_failed = "{sha} · 브라우저를 열 수 없습니다."
 
 one_way.waiting = "되돌리기 어려운 변경 · 병합 승인 대기 중"
+one_way.held = "되돌리기 어려운 변경 · 사람이 병합을 보류함"
 
 route.skip.limit_exhausted = "사용 한도 소진"
 route.skip.own_share_reserved = "본인 몫으로 예약한 한도만 남음"
@@ -640,7 +641,7 @@ brief.landing.fallback_git = "{fallback} 브랜치에 반영했습니다. Git이
 brief.landing.fallback_one_judge = "{fallback} 브랜치에 반영했습니다. 판정할 다른 모델이 없어 기본 브랜치에는 저절로 반영하지 않습니다."
 brief.landing.auto_failed = "목표 {goal_id}의 결과를 저절로 반영하지 못했습니다. 브리핑에서 직접 반영해 주세요."
 confirm.goal_set_auto = "목표 {goal_id}를 Auto로 바꿀까요? 설계안 확정, 공개 저장소의 패키지 설치, 되돌리기 어려운 변경의 병합, 끝난 결과의 반영을 묻지 않고 진행합니다."
-undo.refused.main_moved = "orch가 병합하지 않은 커밋이 main에 있어서 되돌리지 않았어요. ‘지금 할 일’에서 바뀐 저장소를 확인해 주세요."
+undo.refused.main_moved = "orch가 병합하지 않은 커밋이 main에 있어서 되돌리지 않았어요. ‘지금 결정 필요’에서 바뀐 저장소를 확인해 주세요."
 violation.no_success_proof = "마일스톤 {milestone}에 성공을 확인할 필수 증명이 없어요"
 
 ui.doctor.no_report = "아직 통합 점검 보고서가 없습니다. 터미널에서 orch doctor를 실행하세요."
@@ -1663,7 +1664,7 @@ ui.operate.look.keys_small = "↑↓ 이동  ←→ 변경  Enter 전환  o / Es
 ui.operate.look.bad.json = "화면 설정 JSON을 읽지 못했습니다."
 ui.operate.look.bad.version = "화면 설정 버전은 1이어야 합니다."
 ui.operate.look.bad.density = "density는 auto, compact, roomy 중 하나여야 합니다."
-ui.operate.look.bad.switch = "켜고 끄는 항목에는 true 또는 false를 지정하세요."
+ui.operate.look.bad.switch = "{key}에는 true 또는 false를 지정하세요."
 ui.operate.look.bad.field = "지원하지 않는 화면 설정 항목이 있습니다."
 ui.operate.look.no_save = "--no-save로 실행하면 화면 설정 없이 열립니다."
 ui.operate.look.bad.home = "홈 경로가 없습니다."

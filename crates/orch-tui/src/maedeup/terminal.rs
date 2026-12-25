@@ -94,15 +94,19 @@ fn dump(mut ui: Maedeup, (width, height): (u16, u16)) -> io::Result<()> {
     Ok(())
 }
 
-/// Said before any screen, so in the system's language.
-fn said(text: T) -> String {
+/// Said before any screen, so in the system's language, about the entry `key` where it names one.
+fn said(text: T, key: &str) -> String {
     let lang = env::var("LANG").ok();
-    text.text(Locale::of_system(lang.as_deref())).to_owned()
+    text.fill(Locale::of_system(lang.as_deref()), &[("key", key)])
 }
 
 /// What is wrong with the display settings, and how to go on without them.
 fn unusable(why: T) -> io::Error {
-    io::Error::other(format!("{} {}", said(why), said(T::LookNoSave)))
+    unusable_entry((why, ""))
+}
+
+fn unusable_entry((why, key): (T, &str)) -> io::Error {
+    io::Error::other(format!("{} {}", said(why, key), said(T::LookNoSave, "")))
 }
 
 /// Keep display preferences separate from engine data and project files.
@@ -168,7 +172,7 @@ fn save_config(home: &Path, original: Option<&str>, prefs: Preferences) -> io::R
         drop(file);
         // A second session or editor may have changed this file since launch.
         if read_config(&path)?.as_deref() != original {
-            return Err(io::Error::other(said(T::LookChanged)));
+            return Err(io::Error::other(said(T::LookChanged, "")));
         }
         fs::rename(&temp, &path)
     })();
@@ -197,7 +201,7 @@ impl Saved {
             .as_deref()
             .map(Preferences::from_json)
             .transpose()
-            .map_err(unusable)?
+            .map_err(unusable_entry)?
             .unwrap_or_default();
         Ok(Self {
             home,
@@ -284,7 +288,7 @@ pub fn run(
         return dump(ui, size);
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other(said(T::LookNoTerminal)));
+        return Err(io::Error::other(said(T::LookNoTerminal, "")));
     }
     let saved = Saved::load(no_save)?;
     let initial = saved.initial;

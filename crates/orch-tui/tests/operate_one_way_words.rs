@@ -143,10 +143,10 @@ fn diagnosis(summary: Option<Value>) -> String {
 
 #[test]
 fn a_summary_says_the_same_thing_once() {
-    let waiting = "되돌리기 어려운 변경 · 병합 승인 대기 중";
+    let held = "되돌리기 어려운 변경 · 사람이 병합을 보류함";
     let shown = diagnosis(None);
-    assert_eq!(shown.matches(waiting).count(), 1, "{shown}");
-    assert!(shown.contains(&format!("1. {waiting}")), "{shown}");
+    assert_eq!(shown.matches(held).count(), 1, "{shown}");
+    assert!(shown.contains(&format!("1. {held}")), "{shown}");
     assert!(shown.contains("2. 바뀐 파일 1개"), "{shown}");
     assert!(!shown.contains("3. "), "{shown}");
 
@@ -154,12 +154,12 @@ fn a_summary_says_the_same_thing_once() {
     let given = &scenario("s4_one_way_review")["queries"]["diagnosis"]["summary"];
     let (hold, size) = (&given[0], &given[2]);
     let shown = diagnosis(Some(json!([hold, hold, hold])));
-    assert_eq!(shown.matches(waiting).count(), 1, "{shown}");
+    assert_eq!(shown.matches(held).count(), 1, "{shown}");
     let shown = diagnosis(Some(json!([hold, size, hold])));
     for line in [
-        format!("1. {waiting}"),
+        format!("1. {held}"),
         "2. 바뀐 파일 1개".into(),
-        format!("3. {waiting}"),
+        format!("3. {held}"),
     ] {
         assert!(shown.contains(&line), "no {line}:\n{shown}");
     }

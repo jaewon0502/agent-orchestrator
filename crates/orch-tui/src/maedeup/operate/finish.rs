@@ -4,7 +4,7 @@
 //! again whenever the goal changes or a menu opens, so a choice names what is true now.
 use super::{
     P, T,
-    draw::{label, labelled, list, one_line, one_way},
+    draw::{label, labelled, list, one_line, one_way_changes},
     evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
 };
@@ -560,9 +560,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         // The engine may not have looked (§25.6), so an empty list is no promise.
         not_given(l, out);
     } else {
-        for flag in &b.one_way {
-            one_way(l, flag, Some(v.snapshot.at), out);
-        }
+        one_way_changes(l, b, v.snapshot.at, out);
     }
     results(l, b, &undone(v), out);
     outputs(l, b, out);
