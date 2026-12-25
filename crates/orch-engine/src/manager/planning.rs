@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use orch_contract::{
     ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LandingTarget, LimitPlan,
     LimitPreset, LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, PlaybookKind,
-    ProofBundle, Scalar, TextOrigin, UxEventBody, Violation,
+    ProofBundle, ProofStep, Scalar, TextOrigin, UxEventBody, Violation,
 };
 use orch_store::routes::Unavailable;
 use orch_store::{Connection, read, v4, work};
@@ -54,7 +54,7 @@ use crate::phase0::drive::{self, COUNTDOWN_S, DRAFT_TRIES, Drive, RouteGap, Rout
 use crate::phase0::folder::{self, FolderGuard};
 use crate::phase0::gate;
 use crate::phase0::proof::metric::Datasets;
-use crate::phase0::proof::{ProofSelector, load_bundle};
+use crate::phase0::proof::{ProofSelector, load_bundle, missed};
 use crate::phase0::seed;
 use crate::phase0::session::{self, LaunchMode, SessionError};
 use crate::router::{Offering, same_model};
@@ -660,7 +660,7 @@ impl Planning {
                 .collect();
                 let taken = crate::feedback::applied(conn, &s.goal_id)?;
                 (
-                    draft::cards_schema(),
+                    draft::repair_schema(),
                     prompt::fix(s, root, bp, &failed, &slugs, &taken, &state.problems),
                 )
             }
@@ -1383,8 +1383,9 @@ fn failed_bundle(conn: &Connection, state: &Drive) -> Result<Option<ProofBundle>
     Ok(load_bundle(conn, ProofSelector::Bundle(id))?)
 }
 
-/// Add the cards that repair a failed milestone proof to that milestone (§27.5
-/// `proof_fix_card`). After the last refused answer the person gets the row back.
+/// Add the cards that repair a failed milestone proof to that milestone, or the commands that
+/// the proof lacks (§27.5 `proof_fix_card`). After the last refused answer the person gets the
+/// row back.
 fn take_fix(
     conn: &mut Connection,
     cx: &Context<'_>,
@@ -1397,14 +1398,13 @@ fn take_fix(
     let (Some(failed), Some(bp)) = (failed_bundle(conn, &state)?, &goal.blueprint) else {
         return forget(conn, id);
     };
-    let problems = match draft::cards(
-        answer,
-        Stack::designed(bp),
-        &bp.contracts.verification.proofs,
-    ) {
+    let problems = match draft::repair(answer, bp, failed.milestone, cx.python) {
         Err(why) => malformed(&why),
-        Ok(Err(errors)) => errors.iter().map(reason).collect(),
-        Ok(Ok(mut specs)) => {
+        Ok(draft::Repair::Commands(steps)) => {
+            return add_commands(conn, cx, bp, &failed, steps, now);
+        }
+        Ok(draft::Repair::Cards(Err(errors))) => errors.iter().map(reason).collect(),
+        Ok(draft::Repair::Cards(Ok(mut specs))) => {
             for spec in &mut specs {
                 spec.milestone = Some(failed.milestone.as_str().to_owned());
                 // The goal has its one end-to-end card already.
@@ -1438,6 +1438,51 @@ fn take_fix(
         )
     })?;
     forget(conn, id)
+}
+
+/// Put `steps` before the first proof that failed in `failed`, and prove its milestone again.
+/// The design stays confirmed: no proof that a person saw is changed or left out.
+fn add_commands(
+    conn: &mut Connection,
+    cx: &Context<'_>,
+    bp: &Blueprint,
+    failed: &ProofBundle,
+    steps: Vec<ProofStep>,
+    now: f64,
+) -> Result<()> {
+    let mut next = bp.clone();
+    next.version += 1;
+    next.hash.clear();
+    next.created_at = now;
+    let ids: Vec<String> = steps.iter().map(|p| p.proof_id.clone()).collect();
+    let mut artifacts = failed.artifacts.iter();
+    let first = artifacts
+        .find(|a| missed(a))
+        .and_then(|a| a.proof_id.as_ref());
+    let proofs = &mut next.contracts.verification.proofs;
+    let at = proofs.iter().position(|p| Some(&p.proof_id) == first);
+    let at = at.unwrap_or_default();
+    proofs.splice(at..at, steps);
+    let mut stages = next.contracts.work.milestones.iter_mut();
+    if let Some(stage) = stages.find(|m| m.milestone == failed.milestone) {
+        let at = stage.proofs.iter().position(|id| Some(id) == first);
+        let at = at.unwrap_or_default();
+        stage.proofs.splice(at..at, ids.iter().cloned());
+    }
+    save_blueprint(conn, &next).map_err(unreadable)?;
+    orch_store::write(conn, |tx| {
+        gate::request_rerun(tx, failed, now)?;
+        drive::clear(tx, &bp.goal_id)?;
+        super::engine::event(
+            tx,
+            "goal_state",
+            crate::events::Level::Info,
+            &[("goal", &bp.goal_id), ("repo", cx.repo)],
+            json!({"state": "running", "reason": "commands added before a failed proof", "proofs": ids}),
+            now,
+        )
+    })?;
+    Ok(())
 }
 
 fn plan_violation(code: &str) -> Violation {

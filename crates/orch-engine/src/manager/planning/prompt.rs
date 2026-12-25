@@ -13,6 +13,7 @@ use super::super::diff_view;
 use super::super::prompt::marker;
 use crate::phase0::drive::Drive;
 use crate::phase0::proof::metric::{Datasets, PRED_OUT, SEED};
+use crate::phase0::proof::missed;
 use crate::phase0::session::attachment_texts;
 use crate::stacks::Stack;
 
@@ -194,8 +195,9 @@ or depends on it. A build card of M3, such as one for the README, has a test car
 - Every card has its milestone. Put at least one test and one build card in M1.
 - \"proofs\": the ids of the proofs of the design that the result of this one build card must \
 pass by itself, before it is merged. Name a proof only on the build card that brings the last \
-piece of what it shows. The commands before it in its milestone run first, so that piece may also \
-be a command which stores what the proof shows. Every other card has [], and every test card.
+piece of what it shows. The commands before it in its milestone that end by themselves run first \
+on the result of this card, so the card depends on every build card that brings one of them. \
+Every other card has [], and every test card.
 - \"instructions\" say all the agent needs: the behavior, names and formats that other cards rely \
 on, and what is out of scope. Never put passwords or keys in them.
 - \"untrusted_inputs\" is true for a card whose agent reads web pages, data from outside the \
@@ -206,9 +208,19 @@ that each finish something.
 
 const FIX: &str = "
 The cards of this goal are merged, but the commands that prove one milestone failed on the \
-result. Make only the cards that repair it, usually one test card and one build card:
-- The test card shows the failure the way the proof does, and the build card makes it pass and \
-names the failed proof in \"proofs\".
+result. The proofs of a milestone run in their order in a fresh copy of the repository without \
+data, and see only what the earlier commands of the same milestone left. Find out which of the \
+two happened, and answer with \"cards\" or with \"commands\", the other one empty:
+- The result is wrong. \"cards\" are only the ones that repair it, usually one test card and one \
+build card. The test card shows the failure the way the proof does, and the build card makes it \
+pass and names the failed proof in \"proofs\".
+- The result is right, and no right result can pass the proof, because nothing in its milestone \
+stores what it shows. \"commands\" are the ones that store it, written like the proofs of the \
+design: \"argv\" is a command without a shell that ends by itself, with its exit code and the \
+texts its output must contain. The manager adds them to the design before the first failed proof and \
+proves the milestone again. Every proof stays as it is.
+- Never plan output whose only use is to satisfy a proof, such as a search that prints the word it \
+did not find.
 - No card is \"end_to_end\": the goal has that card already. This overrides the rule above.
 ";
 
@@ -617,7 +629,7 @@ pub(super) fn fix(
     blueprint(&mut out, "design", bp, &marker);
     taken_in(&mut out, taken, &marker);
     for a in &failed.artifacts {
-        if !a.required || (a.status == "pass" && !a.flaky) {
+        if !missed(a) {
             continue;
         }
         let text = format!(
