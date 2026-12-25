@@ -909,6 +909,27 @@ fn the_changed_settings_files_are_shown_with_what_is_wrong_in_them() {
     }
 }
 
+/// §27.4: a manager of another version sends the changes without the hash that applies them.
+#[test]
+fn changes_without_a_plan_are_shown_and_not_applied() {
+    let view = scenario(include_str!(
+        "../../orch-mock/scenarios/control_apply_old_engine.json"
+    ));
+    let row = view["todo"]["decide_now"][0].clone();
+    assert!(row["control_apply"].is_null());
+    let root = Root::new();
+    let asked = answering(&root, "operate", move |_| view.clone());
+    let out = root.command(&["policy", "diff"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let changes = row["detail"]["text"].as_str().unwrap();
+    assert!(said(out.stdout).starts_with(changes));
+    let out = root.command(&["policy", "apply"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(said(out.stderr), ko("policy_no_plan", &[]) + "\n");
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().all(|args| args["params"].is_null()));
+}
+
 /// The log of `count` events, a page at a time as the engine gives it.
 fn event_page(count: i64, args: &Value) -> Value {
     let end = args["before"].as_i64().unwrap_or(count + 1);

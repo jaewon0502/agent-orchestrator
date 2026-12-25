@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::os::fd::AsRawFd as _;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use orch_client::{ClientError, intent};
 use orch_contract::ids::{Kind, parse_id};
@@ -15,6 +15,7 @@ use orch_contract::{
     ActionParams, CardState, DisplayText, EventPage, EventRow, GoalRow, RawLogPage, Snapshot,
     TodoItem, TodoKind,
 };
+use orch_engine::manager::install;
 use serde_json::{Value, json};
 
 use crate::entry::{agreed, worded};
@@ -53,6 +54,10 @@ const LEVELS: [&str; 2] = ["warn", "high"];
 /// How often `orch events -f` looks for new events, as the screens do.
 const EVERY: Duration = Duration::from_secs(2);
 
+/// How long a manager gets to read changed control files. One with nothing to do looks at them
+/// every second.
+const LOOKS: Duration = Duration::from_secs(5);
+
 /// Whether `args` are a command of [`WORDS`] or a mistake in one. What reads as an action that a
 /// sentence can name, as `orch unhold L42` does, stays a sentence (§18.1).
 pub(crate) fn takes(args: &[OsString]) -> bool {
@@ -80,7 +85,7 @@ pub(crate) fn run(words: &[OsString]) -> Reply {
         ["events", ref options @ ..] => events(options).unwrap_or_else(|| mistaken("events")),
         ["log", "attempt", id] if is(Kind::Attempt, id) => log(id),
         ["policy", "diff"] => {
-            plan().map_or_else(|said| said, |(_, _, changes)| Reply::out(0, changes))
+            changed().map_or_else(|said| said, |(_, changes)| Reply::out(0, changes))
         }
         ["policy", "apply"] => apply(),
         _ => mistaken(words[0]),
@@ -318,37 +323,66 @@ fn log(attempt: &str) -> Reply {
     }
 }
 
-/// The changed control files that wait for the person (§27.4), with what they change. `Err` says
-/// that nothing waits, or why the files cannot be applied.
-fn plan() -> Result<(ActionParams, TodoItem, String), Reply> {
+/// The row of the changed control files that wait for the person (§27.4), if any, once it tells of
+/// the files as they are now.
+fn waiting() -> Result<Option<TodoItem>, Reply> {
+    let deadline = Instant::now() + LOOKS;
+    loop {
+        let mut rows = board()?.todo.decide_now.into_iter();
+        let row = rows.find(|r| r.kind == TodoKind::ControlApply);
+        let behind = crate::place()
+            .is_ok_and(|at| !install::shows_control(&at.paths, &at.control, row.as_ref()));
+        if !behind {
+            return Ok(row);
+        }
+        if Instant::now() >= deadline {
+            return Err(Reply::err(1, line(locale(), Msg::PolicyUnread, &[])));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// That row with what the files change. `Err` says that nothing waits, or why the files cannot be
+/// applied.
+fn changed() -> Result<(TodoItem, String), Reply> {
     let l = locale();
-    let rows = board()?.todo.decide_now;
-    let Some(row) = rows.into_iter().find(|r| r.kind == TodoKind::ControlApply) else {
+    let Some(row) = waiting()? else {
         return Err(Reply::out(0, line(l, Msg::PolicySame, &[])));
     };
     if let Some(problems) = &row.violations {
         let mut said = worded(&row.title) + "\n";
         for problem in problems {
-            let field = plain(&problem.field_path);
-            said += &format!("  {} \u{b7} {field}\n", worded(&problem.message));
+            said += &format!("  {}", worded(&problem.message));
+            // Empty for the whole file, else a key or "line 5".
+            let field = problem.field_path.replace(char::is_control, "");
+            if !field.is_empty() {
+                said += &format!(" \u{b7} {field}");
+            }
+            said.push('\n');
         }
         return Err(Reply::err(1, said));
     }
-    // The hash and what the person reads go together, or nothing can be confirmed.
-    let (Some(changes), Some(plan)) = (&row.detail, &row.control_apply) else {
+    let Some(changes) = &row.detail else {
         return Err(Reply::err(1, line(l, Msg::PolicyNoPlan, &[])));
     };
     let more = if changes.truncated { "\u{2026}" } else { "" };
     let changes = format!("{}{more}\n", changes.text);
-    let plan_hash = plan.plan_hash.clone();
-    Ok((ActionParams::ControlApply { plan_hash }, row, changes))
+    Ok((row, changes))
 }
 
 fn apply() -> Reply {
-    match plan() {
-        Ok((params, row, changes)) => light::act(params, Some(&row), |asked| {
-            agreed(&format!("{changes}{asked}"))
-        }),
-        Err(reply) => reply,
-    }
+    let (row, changes) = match changed() {
+        Ok(found) => found,
+        Err(reply) => return reply,
+    };
+    // A manager of another version sends no hash: its changes are only shown (§27.4).
+    let Some(plan) = &row.control_apply else {
+        return Reply::err(1, line(locale(), Msg::PolicyNoPlan, &[]));
+    };
+    let plan_hash = plan.plan_hash.clone();
+    light::act(
+        ActionParams::ControlApply { plan_hash },
+        Some(&row),
+        |asked| agreed(&format!("{changes}{asked}")),
+    )
 }

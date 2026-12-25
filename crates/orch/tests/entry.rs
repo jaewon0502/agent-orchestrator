@@ -1058,12 +1058,13 @@ fn a_terminal_without_the_screen_reads_and_confirms_what_the_screens_do() {
     let before = fs::read_to_string(&policy).unwrap();
     let after = before.replace("human_reserve_pct = 20", "human_reserve_pct = 30");
     assert_ne!(before, after);
+    fs::write(&policy, &after).unwrap();
+    // At once, though an idle manager looks at the files only every second.
+    assert!(run(&["policy", "diff"], 0).contains("human_reserve_pct"));
+    fs::write(&policy, "[quota\n").unwrap();
+    let refused = run(&["policy", "apply"], 1);
+    assert!(refused.contains("policy.toml") && !refused.contains('?'));
     fs::write(&policy, after).unwrap();
-    let deadline = Instant::now() + WAIT;
-    while !run(&["policy", "diff"], 0).contains("human_reserve_pct") {
-        assert!(Instant::now() < deadline, "the change does not show");
-        thread::sleep(Duration::from_millis(200));
-    }
     let (apply, ask) = (&["policy", "apply"][..], ko("act_ask_apply"));
     answers(apply, &ask, "q\r", 1, &ko("open_cancelled"));
     // Nobody is there to confirm it.
