@@ -1900,6 +1900,25 @@
       }
     },
     {
+      "after_s": 62,
+      "event": {
+        "kind": "places",
+        "places": [
+          {
+            "place": "local",
+            "kind": "local",
+            "free_gib": 9.0,
+            "pressure": "normal",
+            "blocked_reason": {
+              "key": "place.blocked.memory_growth",
+              "args": {},
+              "text_args": {}
+            }
+          }
+        ]
+      }
+    },
+    {
       "after_s": 65,
       "event": {
         "kind": "places",
