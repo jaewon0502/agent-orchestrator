@@ -101,6 +101,13 @@ impl Watched {
         self.live.as_ref().map(LivePeek::view)
     }
 
+    /// The pages of the log. The page that was read knows them too when no reading is there.
+    fn log_pages(&self) -> i64 {
+        let pages = self.view().map_or(0, |view| view.raw_pages);
+        let shown = self.log.as_ref().and_then(|log| log.shown.as_ref());
+        shown.map_or(pages, |page| page.pages.max(pages))
+    }
+
     fn turn(&mut self, watch: &ForegroundWatch, s: &Snapshot, follow: bool, now: Instant) {
         match self.reply.as_ref().and_then(take) {
             None => {}
@@ -310,10 +317,11 @@ pub(super) fn sheet(v: &Side, attempt: &str) -> Option<Sheet> {
     let info = info.or(row.and_then(|c| c.model.as_ref()));
     let mut lines = Lines::new();
     lines.extend(watched.entries.iter().map(|e| entry(l, v.s.at, e)));
-    if watched.failed {
-        lines.push(Line::from(span(T::PeekFailed.text(l), RED)));
-    } else if watched.ended {
+    // An attempt that ended is not read again, also when its last reading failed.
+    if watched.ended {
         lines.push(Line::from(span(T::PeekEnded.text(l), GOLD)));
+    } else if watched.failed {
+        lines.push(Line::from(span(T::PeekFailed.text(l), RED)));
     } else if watched.live.is_none() && lines.is_empty() {
         lines.push(Line::from(span(T::Loading.text(l), GOLD)));
     } else if lines.is_empty() {
@@ -340,8 +348,7 @@ pub(super) fn log_lines(page: &RawLogPage, out: &mut Lines) {
 pub(super) fn log_sheet(v: &Side) -> Option<Sheet> {
     let (l, watched) = (v.l, v.peek?);
     let log = watched.log.as_ref()?;
-    let pages = watched.view().map_or(0, |view| view.raw_pages);
-    let pages = log.shown.as_ref().map_or(pages, |p| p.pages.max(pages));
+    let pages = watched.log_pages();
     let head = T::LogTitle.fill(
         l,
         &[
@@ -355,7 +362,10 @@ pub(super) fn log_sheet(v: &Side) -> Option<Sheet> {
     if let Some(page) = shown {
         log_lines(page, &mut lines);
     }
-    if log.failed {
+    if watched.ended && (log.failed || shown.is_none()) {
+        // The link refuses the log of an attempt that no card has, so no later reading helps.
+        lines.push(Line::from(span(T::PeekEnded.text(l), GOLD)));
+    } else if log.failed {
         lines.push(Line::from(span(T::LogFailed.text(l), RED)));
     } else if pages == 0 {
         lines.push(Line::from(span(T::LogNone.text(l), MUTED)));
@@ -447,7 +457,7 @@ impl Operate {
         let Some(watched) = &mut self.peek else {
             return;
         };
-        let pages = watched.view().map_or(0, |v| v.raw_pages);
+        let pages = watched.log_pages();
         if let Some(log) = &mut watched.log {
             let page = (log.page + by).clamp(0, (pages - 1).max(0));
             if page != log.page {
