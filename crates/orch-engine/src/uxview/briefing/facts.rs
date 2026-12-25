@@ -415,24 +415,29 @@ pub(super) fn one_way(
 }
 
 /// What changed on the way from what was asked (§25.6): the held cards a person edited, skipped
-/// or replaced by the new plan of a premise review, and the cards their feedback changed. The
-/// weakened ones first.
+/// or replaced by the new plan of a premise review, and the cards the planner changed for their
+/// feedback, which it never weakens. The weakened ones first.
 pub(super) fn amendments(
     conn: &Connection,
     goal_id: &str,
 ) -> Result<Vec<SpecAmendment>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT c.id, json_extract(e.payload, '$.change') FROM events e \
+        "SELECT c.id, json_extract(e.payload, '$.change'), \
+           iif(e.kind = 'unheld', 'human', 'auto') FROM events e \
          JOIN cards c ON c.id = json_extract(e.subject_ids, '$.card') \
          WHERE e.kind IN ('unheld', 'card_state') AND c.goal_id = ?1 \
            AND json_type(e.payload, '$.change') = 'object' ORDER BY e.n",
     )?;
     let rows = stmt.query_map([goal_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (card_id, change) = row?;
+        let (card_id, change, decided_by) = row?;
         let change: Value = serde_json::from_str(&change)
             .map_err(|_| StoreError::Invalid("an event is not JSON"))?;
         let attempt = change["attempt"].as_str();
@@ -449,7 +454,7 @@ pub(super) fn amendments(
                 .and_then(|id| TargetRef::new(Kind::Attempt, id).ok())
                 .into_iter()
                 .collect(),
-            decided_by: "human".to_owned(),
+            decided_by,
         });
     }
     out.sort_by_key(|a| a.kind != "weaken");

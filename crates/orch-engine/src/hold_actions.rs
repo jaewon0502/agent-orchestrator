@@ -1473,13 +1473,13 @@ fn spec_of(card: &read::CardRow) -> Option<CardSpec> {
     crate::manager::codec::spec_from_value(&card.spec).ok()
 }
 
-fn tests_of(spec: &CardSpec) -> Vec<String> {
+pub(crate) fn tests_of(spec: &CardSpec) -> Vec<String> {
     let acceptance = spec.acceptance.as_ref();
     acceptance.map(|a| a.test_ids.clone()).unwrap_or_default()
 }
 
 /// What an edit of `card` (`new`), or skipping it, changes of what was asked: the `change` of
-/// the event, which the finish briefing lists (§25.6). Weaker once a test or criterion it had
+/// the event, which the finish briefing lists (§25.6). Weaker once a test, proof or criterion it had
 /// is gone. Empty when only how it runs changed, such as its time limit.
 pub(crate) fn asked_change(card: &read::CardRow, new: Option<&CardSpec>) -> Value {
     let Some(old) = spec_of(card) else {
@@ -1488,7 +1488,10 @@ pub(crate) fn asked_change(card: &read::CardRow, new: Option<&CardSpec>) -> Valu
     let (had, has) = (tests_of(&old), new.map(tests_of).unwrap_or_default());
     let criteria = new.map_or(&[][..], |n| &n.done_criteria);
     let mut tests: Vec<&String> = had.iter().filter(|t| !has.contains(t)).collect();
-    let weaker = !tests.is_empty() || old.done_criteria.iter().any(|c| !criteria.contains(c));
+    let proofs = new.map_or(&[][..], |n| &n.proofs);
+    let weaker = !tests.is_empty()
+        || old.proofs.iter().any(|p| !proofs.contains(p))
+        || (old.done_criteria.iter()).any(|c| !criteria.iter().any(|n| n.covers(c)));
     tests.extend(has.iter().filter(|t| !had.contains(t)));
     let kind = if weaker {
         "weaken"
@@ -2402,14 +2405,23 @@ mod tests {
         edit(&mut conn, &tests(r#"["t::a","t::b"]"#));
         edit(&mut conn, r#"{"instructions":"Unknown users get 401."}"#);
         edit(&mut conn, &tests(r#"["t::a"]"#));
+        let criteria = |argv: &str, proof: &str| {
+            format!(r#"{{"done_criteria":[{{"runner":"pytest","argv":[{argv}]}}{proof}]}}"#)
+        };
+        let argv = r#""pytest","tests/a.py""#;
+        edit(&mut conn, &criteria(argv, r#",{"proof":"m1-cli-1"}"#));
         assert_eq!(
             listed(&mut conn),
             [
                 row("weaken", "t::b"),
                 row("strengthen", "t::a t::b"),
                 row("neutral", "t::a t::b"),
+                row("strengthen", "t::a"),
             ]
         );
+        edit(&mut conn, &criteria(argv, ""));
+        let less = listed(&mut conn);
+        assert_eq!(less[1], row("weaken", "t::a"), "a proof is gone");
         conn.execute("UPDATE cards SET state = 'held'", []).unwrap();
         skip_card(&mut conn, "C00014", NOW + 2.0).unwrap();
         let skipped = listed(&mut conn);

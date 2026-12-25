@@ -15,7 +15,7 @@ use super::super::engine::{Result, event, hold_overlap, insert_batch, test_ids};
 use super::{Context, Goal, PLAN_ROUNDS, draft, main_paths, malformed, note, reason};
 use crate::events::Level;
 use crate::feedback::{self, TransitionOutcome};
-use crate::hold_actions::asked_change;
+use crate::hold_actions::{asked_change, tests_of};
 use crate::intake::{self, IntakeInput, IntakeResult};
 use crate::manager::codec::{goal_from_row, spec_to_value};
 use crate::model::{Card, CardKind, CardSpec};
@@ -425,8 +425,9 @@ fn revise(
     Ok(Ok(stored))
 }
 
-/// `new` in the place of `old`, with what the planner does not write kept. `fixed`: the tests
-/// that show the card done are written already, and only a person can change what they ask.
+/// `new` in the place of `old`, with what the planner does not write kept. It may ask for more
+/// than `old` and never for less: only a person lowers what shows a card done (§27.8 rule 5).
+/// `fixed`: its tests are written already.
 fn changed_card(
     old: &CardSpec,
     mut new: CardSpec,
@@ -435,12 +436,22 @@ fn changed_card(
     if new.kind != old.kind {
         return Err("keeps its kind");
     }
-    let dropped = old.proofs.iter().any(|p| !new.proofs.contains(p));
-    if fixed && (new.acceptance != old.acceptance || dropped) {
-        return Err("keeps its tests and proofs: they are fixed already");
+    if fixed && new.acceptance != old.acceptance {
+        return Err("keeps its tests: they are fixed already");
+    }
+    let has = tests_of(&new);
+    if tests_of(old).iter().any(|t| !has.contains(t))
+        || old.proofs.iter().any(|p| !new.proofs.contains(p))
+    {
+        return Err("keeps every test id and proof it has: only the person takes one away");
     }
     if new.acceptance == old.acceptance {
         new.done_criteria.clone_from(&old.done_criteria);
+    } else {
+        let lost = old.done_criteria.iter();
+        let lost = lost.filter(|c| !new.done_criteria.iter().any(|n| n.covers(c)));
+        let lost: Vec<_> = lost.cloned().collect();
+        new.done_criteria.extend(lost);
     }
     new.end_to_end = old.end_to_end;
     new.effect_request = old.effect_request;

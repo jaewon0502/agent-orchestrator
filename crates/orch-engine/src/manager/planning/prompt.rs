@@ -219,8 +219,11 @@ none. To change an open card, give the whole card again under its slug, with its
 out every card that stays as it is.
 - The started cards are being worked on or done, and cannot be changed. What the feedback changes \
 about their result is the work of a new card that depends on them.
-- An open build card keeps its \"tests\" and its \"proofs\" when its test card is a started one: \
-those tests are written. A new build card gets its tests from a new test card, or from an open \
+- An open card keeps every test id and every proof it has, and may get more. What a test shows \
+may change with the feedback: say so in \"instructions\". Only the person takes a test or a proof \
+away, so give a piece that can be taken in no other way no cards.
+- An open build card keeps its \"tests\" as they are when its test card is a started one: those \
+tests are written. A new build card gets its tests from a new test card, or from an open \
 one that you extend.
 - A new card has a slug no card has yet, and is never \"end_to_end\": the goal has that card.
 - \"feedback\" has one entry for each piece of feedback: its \"id\", and as \"cards\" the slugs of \

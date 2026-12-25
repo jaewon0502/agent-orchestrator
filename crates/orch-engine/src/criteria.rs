@@ -40,6 +40,19 @@ pub struct DoneCriterion {
     pub expect: Expect,
 }
 
+impl DoneCriterion {
+    /// Whether passing this one shows all that `other` asks: the same command, perhaps with
+    /// more files, and at least as many tests.
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        self.runner == other.runner
+            && other.argv.iter().all(|a| self.argv.contains(a))
+            && (self.argv.iter()).all(|a| other.argv.contains(a) || !a.starts_with('-'))
+            && self.expect.tests_min >= other.expect.tests_min
+            && (self.expect.failed, self.expect.skipped)
+                == (other.expect.failed, other.expect.skipped)
+    }
+}
+
 /// Why a criterion cannot be run as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {

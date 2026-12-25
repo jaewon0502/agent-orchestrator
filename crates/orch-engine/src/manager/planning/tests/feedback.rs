@@ -190,7 +190,7 @@ fn feedback_leaves_started_cards_and_their_tests_alone() -> Test {
     prove(&mut room, &script);
     let asked = calls(&script);
     assert_eq!(asked.len(), 3);
-    assert!(asked[1].contains("add keeps its tests and proofs"));
+    assert!(asked[1].contains("add keeps its tests: they are fixed"));
     assert!(asked[2].contains("slug_taken at cards.add-test"));
     assert_eq!(room.row("add").spec["instructions"], "Take empty notes");
     assert_eq!(tests(&room), before);
@@ -355,22 +355,73 @@ fn feedback_is_handled_once_by_the_manager_that_comes_after_a_stop() -> Test {
     Ok(())
 }
 
-/// The finish briefing lists what feedback changed of the request, a dropped test first of all.
+/// Feedback asks for more tests or for other things to be shown, never for less: only the person
+/// lowers what shows a card done (§27.8 rule 5). The finish briefing lists what was added.
 #[test]
-fn a_test_that_feedback_drops_is_among_what_differs_from_the_request() -> Test {
+fn feedback_adds_tests_and_takes_none_away() -> Test {
     let script = Script::default();
     let mut room = Room::launched(&script)?;
+    room.db.execute(
+        "UPDATE cards SET spec = \
+             json_set(spec, '$.done_criteria[1]', json('{\"proof\": \"m1-cli-1\"}')) \
+         WHERE slug = 'add'",
+        [],
+    )?;
     let id = room.says("Leave the second check out");
-    let mut whole = card("whole-test", "test", "M3", "whole-test", true);
-    whole["tests"]["test_ids"] = json!(["tests/test_whole_test.py::test_shorter"]);
-    script.say(&answer(&[whole], &[(&id, &["whole-test"])]));
+    let whole = |ids: &[&str]| {
+        let mut whole = card("whole-test", "test", "M3", "whole-test", true);
+        whole["tests"]["test_ids"] = json!(ids);
+        whole
+    };
+    let (old, new) = (
+        "tests/test_whole_test.py::test_it",
+        "tests/test_whole_test.py::test_other",
+    );
+    script.say(&answer(&[whole(&[new])], &[(&id, &["whole-test"])]));
+    // The test card of `add` has not started, and its proof is still not for the planner to drop.
+    let mut unproved = card("add", "build", "M1", "add-test", false);
+    unproved["instructions"] = json!("Do it faster");
+    script.say(&answer(&[unproved], &[(&id, &["add"])]));
+    script.say(&answer(&[whole(&[old, new])], &[(&id, &["whole-test"])]));
+    let add = room.row("add");
     prove(&mut room, &script);
+    let asked = calls(&script);
+    assert_eq!(asked.len(), 3);
+    assert!(asked[1].contains("whole-test keeps every test id and proof"));
+    assert!(asked[2].contains("add keeps every test id and proof"));
     assert_eq!(room.became(&id).0, "applied");
+    assert_eq!(room.row("add"), add);
+    let criteria = &room.row("whole-test").spec["done_criteria"];
+    assert_eq!(criteria.as_array().map(Vec::len), Some(1), "{criteria}");
+    assert_eq!(criteria[0]["expect"]["tests_min"], 2);
     let made =
         crate::uxview::briefing::generate_goal_done_briefing(&mut room.db, None, GOAL, 0.7, 30.0)?;
     let changed = made.ok_or("no briefing")?.amendments;
     assert_eq!(changed.len(), 1);
-    assert_eq!(changed[0].kind, "weaken");
     assert_eq!(changed[0].card_id, room.row("whole-test").id);
+    let how = (changed[0].kind.as_str(), changed[0].decided_by.as_str());
+    assert_eq!(how, ("strengthen", "auto"));
+    Ok(())
+}
+
+/// A criterion of the person's own card file outlives a change of the tests.
+#[test]
+fn feedback_keeps_a_criterion_its_new_tests_do_not_cover() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.db.execute(
+        "UPDATE cards SET spec = json_set(spec, '$.done_criteria[0].expect.tests_min', 7) \
+         WHERE slug = 'whole-test'",
+        [],
+    )?;
+    let own = room.row("whole-test").spec["done_criteria"][0].clone();
+    let id = room.says("Show the colours too");
+    let mut whole = card("whole-test", "test", "M3", "whole-test", true);
+    let ids = ["test_it", "test_blue"].map(|t| format!("tests/test_whole_test.py::{t}"));
+    whole["tests"]["test_ids"] = json!(ids);
+    script.say(&answer(&[whole], &[(&id, &["whole-test"])]));
+    prove(&mut room, &script);
+    let criteria = &room.row("whole-test").spec["done_criteria"];
+    assert!(criteria.as_array().unwrap().contains(&own), "{criteria}");
     Ok(())
 }
