@@ -540,7 +540,7 @@ autocomplete.wordtable = "Command"
 autocomplete.recent = "Recent commands"
 
 place.blocked.memory = "Not enough memory · Closing other programs helps"
-place.blocked.memory_growth = "Not enough memory · Keeping room for what workers may still use · Set the number of workers in the settings (o) to start sooner"
+place.blocked.memory_growth = "Not enough memory · Set max workers (home: o) · May start sooner · Keeping room for what workers may still use"
 place.blocked.cpu = "Not enough CPU capacity"
 place.blocked.disk = "Not enough disk space · Free some and work goes on"
 place.blocked.limit = "Usage limit reached"

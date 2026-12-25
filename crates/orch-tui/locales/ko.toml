@@ -540,7 +540,7 @@ autocomplete.wordtable = "명령어"
 autocomplete.recent = "최근 명령"
 
 place.blocked.memory = "메모리 부족 · 다른 프로그램을 닫으면 도움이 됨"
-place.blocked.memory_growth = "메모리 부족 · 작업자가 앞으로 더 쓸 몫까지 비워 두는 중 · 설정(o)에서 작업자 수를 정하면 더 일찍 시작"
+place.blocked.memory_growth = "메모리 부족 · 작업자 수를 정하면(홈에서 o) 더 빨리 시작할 수도 있음 · 작업자가 더 쓸 몫을 비워 두는 중"
 place.blocked.cpu = "CPU 여유 부족"
 place.blocked.disk = "디스크 공간 부족 · 공간을 비우면 이어서 시작"
 place.blocked.limit = "사용 한도 소진"
