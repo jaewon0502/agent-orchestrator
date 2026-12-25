@@ -2362,6 +2362,29 @@ mod tests {
         let quiet = ("test_new.py", "def check_silent():\n    assert True\n");
         let why = check(&own, &own, &[DONE, old, names, quiet]).unwrap();
         assert!(why.contains(PASSES_ON_BASE), "{why}");
+        // `conftest.py` can say so as well.
+        let conftest = (
+            "conftest.py",
+            "def pytest_configure(config):\n    \
+             config.addinivalue_line(\"python_functions\", \"check_*\")\n",
+        );
+        let own = [TODAY, old, conftest];
+        let why = check(&own, &own, &[DONE, old, conftest, quiet]).unwrap();
+        assert!(why.contains(PASSES_ON_BASE), "{why}");
+        let hooks = ("hooks.py", conftest.1);
+        let conftest = ("conftest.py", "from hooks import *\n");
+        let own = [TODAY, old, conftest, hooks];
+        let why = check(&own, &own, &[DONE, old, conftest, hooks, quiet]).unwrap();
+        assert!(why.contains(PASSES_ON_BASE), "{why}");
+        // A test in a block of the module is one too.
+        for block in [
+            "match 1:\n    case 1:\n        def test_silent():\n            assert True\n",
+            "for _ in [1]:\n    def test_silent():\n        assert True\n",
+            "while True:\n    def test_silent():\n        assert True\n    break\n",
+        ] {
+            let why = check(&today, &today, &[DONE, old, ("test_new.py", block)]);
+            assert!(why.unwrap().contains(PASSES_ON_BASE), "{block}");
+        }
         // Without such a setting it is a helper of the file.
         assert_eq!(check(&today, &today, &[DONE, old, quiet]), None);
 

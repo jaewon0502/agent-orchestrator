@@ -10,6 +10,7 @@ use orch_contract::{
     MessageRef, Scalar, TextOrigin, UxEventBody,
 };
 use orch_store::work::RepoRow;
+use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, Transaction, read, v4, work};
 use serde_json::json;
 
@@ -289,6 +290,17 @@ pub(super) fn judged_by_another(config: &ControlConfig) -> bool {
     )
 }
 
+/// Let Auto land the goal by itself, in the step that finishes it. A goal that an older version
+/// finished has no such word: none of those versions landed one without the person.
+pub(super) fn lands_alone(tx: &Transaction<'_>, goal_id: &str, now: f64) -> Result<(), StoreError> {
+    kv_set(
+        tx,
+        &format!("goal:{goal_id}:lands_alone"),
+        &json!(true),
+        now,
+    )
+}
+
 /// Whether [`land_alone`] has a goal to land.
 pub(super) fn waits_in_auto(conn: &Connection, repo: &str) -> Result<bool, StoreError> {
     Ok(!waiting_in_auto(conn, repo)?.is_empty())
@@ -348,8 +360,9 @@ pub(super) fn land_alone(
     Ok(events)
 }
 
-/// The finished goals in Auto that nobody tried to land yet. A draft PR is always the person's.
-/// The row of an older goal has no target; its confirmed design has.
+/// The finished goals in Auto that nobody tried to land yet. A draft PR is always the person's,
+/// and so is a goal that an older version finished ([`lands_alone`]). The row of an older goal has
+/// no target; its confirmed design has.
 fn waiting_in_auto(
     conn: &Connection,
     repo: &str,
@@ -363,6 +376,7 @@ fn waiting_in_auto(
            FROM goals \
            WHERE repo_id = ?1 AND state = 'done' AND phase = 'briefing' \
              AND approval_mode = 'auto' \
+             AND EXISTS (SELECT 1 FROM kv WHERE key = 'goal:' || goals.id || ':lands_alone') \
              AND NOT EXISTS (SELECT 1 FROM landings l WHERE l.goal_id = goals.id)) \
          SELECT id, target = 'main' FROM waiting \
          WHERE target IN ('branch', 'main') ORDER BY id",
@@ -481,6 +495,17 @@ mod tests {
         conn.execute(
             "UPDATE goals SET approval_mode = ?1, landing_target = ?2",
             [mode, target],
+        )
+        .unwrap();
+        finished_here(conn);
+    }
+
+    /// The goal was finished by a version that lands goals by itself.
+    fn finished_here(conn: &Connection) {
+        conn.execute(
+            "INSERT OR REPLACE INTO kv (key, value, updated_at) \
+             VALUES ('goal:G3:lands_alone', 'true', 2.0)",
+            [],
         )
         .unwrap();
     }
@@ -608,6 +633,36 @@ mod tests {
         }
     }
 
+    /// No version before landed a goal in Auto by itself, so nobody agreed to it for those.
+    #[test]
+    fn a_goal_that_an_older_version_finished_is_landed_by_the_person() {
+        for target in ["branch", "main"] {
+            let repos = Repos::new("main");
+            repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+            let before = git(&repos.source, &["for-each-ref"]);
+            let (_dir, mut conn) = finished(&repos);
+            apply_policy(&mut conn, "[hosts.mac]\nkind = 'mac'\n").unwrap();
+            in_mode(&conn, "auto", target);
+            conn.execute("DELETE FROM kv WHERE key = 'goal:G3:lands_alone'", [])
+                .unwrap();
+            assert!(!waits_in_auto(&conn, "R1").unwrap());
+            assert!(
+                land_alone(&mut conn, "R1", &repos.guard, 4.0)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(git(&repos.source, &["for-each-ref"]), before);
+            assert!(landings(&conn).is_empty());
+            // The person is asked, and may still land it.
+            let facts = crate::uxview::EngineFacts::new("run", 4.0);
+            let seen = crate::uxview::snapshot(&conn, &facts, 4.0, &mut Default::default());
+            let todo = seen.unwrap().todo;
+            let mut rows = todo.decide_now.iter().chain(&todo.fyi);
+            assert!(rows.any(|row| row.item_id == "landing_pending:G3"));
+            assert!(matches!(to_branch(&mut conn, &repos).1, End::Landed));
+        }
+    }
+
     #[test]
     fn a_goal_from_before_its_target_was_stored_lands_where_its_design_says() {
         let repos = Repos::new("main");
@@ -615,6 +670,7 @@ mod tests {
         let (_dir, mut conn) = finished(&repos);
         conn.execute("UPDATE goals SET approval_mode = 'auto'", [])
             .unwrap();
+        finished_here(&conn);
         let alone = |conn: &mut Connection| land_alone(conn, "R1", &repos.guard, 4.0).unwrap();
         assert!(alone(&mut conn).is_empty(), "nothing says where");
         for (version, target, confirmed) in [(1, "branch", Some(1.0)), (2, "main", None)] {

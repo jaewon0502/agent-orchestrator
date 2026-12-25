@@ -89,12 +89,17 @@ fn answer(mut cmd: Command, limit: Duration, bytes: u64) -> Option<(bool, String
         match child.try_wait() {
             Ok(Some(status)) => {
                 // All it said is in the pipe now, but a busy machine may hand it over late. It ends
-                // with the pipe, or in silence: a process it left behind may hold the pipe open.
+                // with the pipe, in silence or at the limit: a process it left behind may hold the
+                // pipe open, and write on.
                 let mut text = Vec::new();
                 loop {
                     let left = deadline.saturating_duration_since(Instant::now());
-                    let wait = if text.is_empty() { left } else { SILENCE };
-                    match received.recv_timeout(wait.max(SILENCE)) {
+                    let wait = if text.is_empty() {
+                        left
+                    } else {
+                        left.min(SILENCE)
+                    };
+                    match received.recv_timeout(wait) {
                         Ok(part) => text.extend(part),
                         Err(_) => break,
                     }
@@ -556,6 +561,18 @@ mod tests {
         let heard = answer(cmd, GIT_LIMIT, ANSWER);
         assert_eq!(heard, Some((true, "git version 2.45.0\nend\n".to_owned())));
         assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    /// Nor does what that process goes on to write keep anybody waiting past the limit.
+    #[test]
+    fn words_that_never_end_are_heard_until_the_limit() {
+        let mut cmd = Command::new("/bin/sh");
+        let drips = "i=0; while [ $i -lt 100 ]; do printf .; /bin/sleep 0.1; i=$((i+1)); done";
+        cmd.args(["-c", &format!("echo 'git version 2.45.0'; ({drips}) &")]);
+        let (limit, started) = (Duration::from_secs(2), Instant::now());
+        let (ok, text) = answer(cmd, limit, ANSWER).unwrap();
+        assert!(ok && text.starts_with("git version 2.45.0\n"), "{text}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     fn models(main: &str, second: Option<&str>) -> Option<Models> {

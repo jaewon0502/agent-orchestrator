@@ -2186,6 +2186,9 @@ fn auto_lands_nothing_from_a_repository_that_changed() -> Test {
          landing_target = 'branch' WHERE id = ?1",
         [&room.goal],
     )?;
+    orch_store::write(&mut other, |tx| {
+        crate::manager::finish::lands_alone(tx, &room.goal, 11.0)
+    })?;
     settle(&mut resident);
     assert!(crate::control::repository_changed(&other)?);
     assert!(!landed());
