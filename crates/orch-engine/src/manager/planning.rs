@@ -1507,7 +1507,8 @@ fn with_commands(
     let start = draft::stored_for(first);
     let earlier = |id: &str| {
         let n = id.strip_prefix(&start);
-        n.is_some_and(|n| n.parse::<usize>().is_ok()) && bp.field_origins.contains_key(&origin(id))
+        n.is_some_and(|n| n.parse::<usize>().is_ok())
+            && bp.field_origins.get(&origin(id)) == Some(&FieldOrigin::AiAuto)
     };
     for id in &ids {
         next.field_origins.insert(origin(id), FieldOrigin::AiAuto);

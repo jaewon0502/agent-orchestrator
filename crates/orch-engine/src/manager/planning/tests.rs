@@ -3966,6 +3966,12 @@ fn a_repair_leaves_the_proofs_of_the_design() -> Test {
     let stages = &mut bp.contracts.work.milestones;
     stages[1].proofs.splice(0..0, kept.clone());
     stages[0].proofs.insert(0, "m2-cli-1-data-5".into());
+    let origin = |n: u8| format!("contracts.verification.proofs.m2-cli-1-data-{n}");
+    let theirs = [
+        (origin(7), orch_contract::FieldOrigin::Human),
+        (origin(3), orch_contract::FieldOrigin::AiDecided),
+    ];
+    bp.field_origins.extend(theirs);
     bp.version += 1;
     bp.hash.clear();
     save_blueprint(&mut room.db, &bp).map_err(|e| format!("{e:?}"))?;
@@ -3987,8 +3993,9 @@ fn a_repair_leaves_the_proofs_of_the_design() -> Test {
         let of_m2 = proofs.filter(|p| p.proof_id.starts_with("m2-"));
         assert!(of_m2.map(|p| &p.proof_id).eq(&ids));
         // The next repair tells its own by this.
-        let origins = design.field_origins.keys();
-        let added = origins.filter(|f| f.starts_with("contracts.verification.proofs."));
+        let origins = design.field_origins.iter();
+        let origins = origins.filter(|(f, _)| f.starts_with("contracts.verification.proofs."));
+        let added = origins.filter(|(_, by)| **by == orch_contract::FieldOrigin::AiAuto);
         assert_eq!(added.count(), 1);
     }
     assert!(room.rows().is_empty());
