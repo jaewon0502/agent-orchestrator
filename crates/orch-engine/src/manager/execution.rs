@@ -272,17 +272,23 @@ fn prove(local: &Local, job: &Check<'_>, turn: &Turn) -> Checked<()> {
     };
     match proofs.run(job.git, &|| local.interrupted(), turn) {
         Ok(Proved::Shown) => Ok(()),
-        Ok(Proved::Failed(failed)) => {
-            let named: Vec<_> = failed
+        Ok(Proved::Failed { proofs, before }) => {
+            let named: Vec<_> = proofs
                 .iter()
                 .map(|(id, cmd)| format!("{id} ({cmd})"))
                 .collect();
-            let why = format!(
+            let mut why = format!(
                 "driving proofs failed in one of their two runs: {}",
                 named.join(", ")
             );
+            if !before.is_empty() {
+                why.push_str(&format!(
+                    "; these commands ran before them, run them first when you repeat it: {}",
+                    before.join("; ")
+                ));
+            }
             let tests = Tests {
-                at_fault: failed.into_iter().map(|(id, _)| id).collect(),
+                at_fault: proofs.into_iter().map(|(id, _)| id).collect(),
                 ..Tests::default()
             };
             Err(failed_tests(PROOF, &why, named.len(), tests))

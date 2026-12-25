@@ -522,6 +522,18 @@ impl CliProofRunRequest<'_> {
     fn asks(&self, step: &ProofStep) -> bool {
         !self.setup.contains(&step.proof_id)
     }
+
+    fn scored(&self, step: &ProofStep) -> bool {
+        self.scores.iter().any(|of| of.proof_id == step.proof_id)
+    }
+
+    /// How many of the steps run here for what they show.
+    pub(crate) fn total(&self) -> usize {
+        let runs = |s: &&ProofStep| {
+            self.asks(s) && (drives(s.kind) || (s.kind == ProofKind::Metric && self.scored(s)))
+        };
+        self.steps.iter().filter(runs).count()
+    }
 }
 
 /// Errors raised when running CLI proofs and saving their bundle.
@@ -607,11 +619,7 @@ pub(crate) fn execute_cli_proofs(
             return Err(CliProofError::Invalid("proof step missing command"));
         }
     }
-    let scored = |s: &ProofStep| req.scores.iter().any(|of| of.proof_id == s.proof_id);
-    let runs = |s: &&ProofStep| {
-        req.asks(s) && (drives(s.kind) || (s.kind == ProofKind::Metric && scored(s)))
-    };
-    let total = req.steps.iter().filter(runs).count();
+    let total = req.total();
     let done = Cell::new(0);
     let proved = || {
         done.set(done.get() + 1);
@@ -635,7 +643,7 @@ pub(crate) fn execute_cli_proofs(
         );
         if step.kind == ProofKind::Metric {
             artifacts.extend(metric::prove(req, step, idx, &safe_name, stopped)?);
-            if scored(step) {
+            if req.scored(step) {
                 proved();
             }
             continue;
@@ -880,12 +888,12 @@ fn not_run(req: &CliProofRunRequest<'_>, step: &ProofStep, idx: usize) -> ProofA
 /// artifact passed without flakiness.
 #[must_use]
 pub fn bundle_gate_passed(bundle: &ProofBundle) -> bool {
-    !bundle.artifacts.is_empty()
-        && bundle
-            .artifacts
-            .iter()
-            .filter(|a| a.required)
-            .all(|a| a.status == "pass" && !a.flaky)
+    !bundle.artifacts.is_empty() && !bundle.artifacts.iter().any(missed)
+}
+
+/// Whether `artifact` keeps its bundle from passing.
+pub(crate) fn missed(artifact: &ProofArtifact) -> bool {
+    artifact.required && (artifact.status != "pass" || artifact.flaky)
 }
 
 /// Whether `goal_id` has a passing M1 proof bundle ready for Screen 4/M1 preview (PORTING.md 2-alpha).
