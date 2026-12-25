@@ -60,7 +60,7 @@ use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::Position,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -174,6 +174,10 @@ impl Content {
 
 enum Reply {
     Json(Receiver<Result<Value, LinkError>>),
+    Models {
+        settings: Receiver<Result<Value, LinkError>>,
+        view: Receiver<Result<Value, LinkError>>,
+    },
     Diagnosis(Receiver<Result<Diagnosis, LinkError>>),
 }
 
@@ -181,6 +185,10 @@ impl Reply {
     fn start(watch: &ForegroundWatch, look: &Look) -> Option<Self> {
         match look {
             Look::Query(name, args) => watch.query(name, args.clone()).ok().map(Self::Json),
+            Look::Models(args) => Some(Self::Models {
+                settings: watch.query("settings", json!({})).ok()?,
+                view: watch.query("orchestration", args.clone()).ok()?,
+            }),
             Look::Diagnosis(item) => watch.diagnosis(item).ok().map(Self::Diagnosis),
         }
     }
@@ -196,6 +204,14 @@ impl Reply {
         }
         match self {
             Self::Json(reply) => take(reply).map(|a| a.map(Found::Json)),
+            // The lookups run one after another, so the first has its answer when the second has.
+            Self::Models { settings, view } => {
+                let (view, settings) = (take(view)?, take(settings)?);
+                Some(view.and_then(|view| {
+                    let settings = settings?;
+                    Ok(Found::Json(json!({ "view": view, "settings": settings })))
+                }))
+            }
             Self::Diagnosis(reply) => take(reply).map(|a| a.map(|d| Found::Diagnosis(Arc::new(d)))),
         }
     }

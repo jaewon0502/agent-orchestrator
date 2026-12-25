@@ -14,8 +14,8 @@ use crate::maedeup::{
     theme::*,
 };
 use orch_contract::{
-    CardState, Difficulty, GoalModelOverride, GoalPhase, Locale, MessageKey, ModelInfo,
-    ModelPreset, OrchestrationView, PlanPreview, RoleRouteView, Snapshot,
+    CardState, Difficulty, GoalModelOverride, GoalPhase, Locale, MessageKey, MessageRef, ModelInfo,
+    ModelPreset, OrchestrationView, PlanPreview, RoleRouteView, SettingKey, SettingsView, Snapshot,
 };
 use ratatui::{crossterm::event::KeyCode, text::Line};
 use serde_json::{Value, json};
@@ -26,10 +26,6 @@ const VENDORS: [&str; 3] = ["anthropic", "google", "openai"];
 
 /// A choice that is not sent yet. `None`: the person changed nothing on the page.
 pub(super) type Draft = Option<GoalModelOverride>;
-
-fn read(v: &Side) -> Option<OrchestrationView> {
-    serde_json::from_value(v.json()?.clone()).ok()
-}
 
 pub(super) fn difficulty(l: Locale, how: Difficulty) -> &'static str {
     match how {
@@ -147,7 +143,8 @@ pub(super) fn card_look(card: &str) -> Look {
 
 /// The routes of the card's role, as the engine has them for this card.
 fn options(v: &Side) -> Option<RoleRouteView> {
-    read(v)?.roles.pop()
+    let view: OrchestrationView = serde_json::from_value(v.json()?.clone()).ok()?;
+    view.roles.into_iter().next()
 }
 
 /// The route that the card takes as things are.
@@ -245,7 +242,26 @@ pub(super) fn goal_look(goal: &str, draft: &Draft) -> Look {
         None => json!({ "goal_id": goal }),
         Some(models) => json!({ "goal_id": goal, "override": models }),
     };
-    Look::Query("orchestration", args)
+    Look::Models(args)
+}
+
+/// What the choice comes to, and the routes that the settings pin.
+fn read(v: &Side) -> Option<(OrchestrationView, BTreeMap<String, String>)> {
+    let found = v.json()?;
+    let settings: SettingsView = serde_json::from_value(found["settings"].clone()).ok()?;
+    let mut rows = settings.rows.into_iter();
+    let pins = rows.find(|row| row.key == SettingKey::ParserPins);
+    let view = serde_json::from_value(found["view"].clone()).ok()?;
+    Some((view, pins.map(|row| row.map).unwrap_or_default()))
+}
+
+/// Whether the company of this route is off for the goal, so that a pin on it does not hold. Then
+/// every route of the role is there with what becomes of it. Under a pin the others are not.
+fn let_go(role: &RoleRouteView, id: &str) -> bool {
+    let skip = |id: &str| role.skipped.iter().find(|s| s.offering_id == id);
+    let all = |id: &String| role.active.contains(id) || skip(id).is_some();
+    skip(id).is_some_and(|s| s.reason.key == MessageKey::RouteSkipTurnedOff)
+        && role.order.iter().all(all)
 }
 
 /// What the person has before changing anything: every company, and nothing pinned.
@@ -356,7 +372,7 @@ fn cards_left(s: &Snapshot, goal: &str) -> usize {
 /// The model each role comes to, and what the person has to know of it before Enter.
 fn outcome(v: &Side, draft: &Draft, lines: &mut Lines) {
     let l = v.l;
-    let Some(view) = read(v) else {
+    let Some((view, settings)) = read(v) else {
         return lines.push(v.pending(T::ModelsFailed));
     };
     let role = |name: &str| view.roles.iter().find(|r| r.role == name);
@@ -399,6 +415,20 @@ fn outcome(v: &Side, draft: &Draft, lines: &mut Lines) {
             lines.push(Line::from(span(text, GOLD)));
         }
     }
+    for (name, id) in &settings {
+        if role(name).is_some_and(|r| let_go(r, id)) {
+            let text = T::SettingsPinLetGo.text(l);
+            let text = format!("  ↺ {} · {text} · {}", role_name(l, name), plain(id));
+            lines.push(Line::from(span(text, GOLD)));
+        }
+    }
+}
+
+/// Why this route cannot be picked for the role now.
+fn not_now<'a>(s: &'a Snapshot, role: &str, id: &str) -> Option<&'a MessageRef> {
+    let role = s.orchestration.roles.iter().find(|r| r.role == role)?;
+    let skip = role.skipped.iter().find(|s| s.offering_id == id)?;
+    Some(&skip.reason)
 }
 
 pub(super) fn goal_sheet(v: &Side, goal: &str, draft: &Draft) -> Sheet {
@@ -434,7 +464,10 @@ pub(super) fn goal_sheet(v: &Side, goal: &str, draft: &Draft) -> Sheet {
                 let name = match (id, info) {
                     (None, _) => T::ModelsAuto.text(l).to_owned(),
                     (Some(id), Some((_, m))) => format!("{} · {}", model(l, m), plain(id)),
-                    (Some(id), None) => plain(id),
+                    (Some(id), None) => match not_now(s, role, id) {
+                        Some(why) => format!("{} · {}", plain(id), notice(l, why)),
+                        None => plain(id),
+                    },
                 };
                 let of = format!("{} · {}", T::ModelsPins.text(l), role_name(l, role));
                 (of, name, "📌 ")
@@ -483,6 +516,12 @@ pub(super) fn goal_key(v: &Side, goal: &str, draft: &Draft, code: KeyCode) -> Mo
     let all = choices(v.s);
     match (code, all.get(v.row), draft) {
         (KeyCode::Char(' '), Some(_), _) if !v.row_shown => Move::Step(Step::ShowRow),
+        // The reason stands beside the route.
+        (KeyCode::Char(' '), Some(Choice::Pin(role, Some(id))), _)
+            if not_now(v.s, role, id).is_some() =>
+        {
+            Move::Step(Step::Tell(T::ModelNotNow))
+        }
         (KeyCode::Char(' '), Some(choice), _) => {
             let mut models = draft.clone().unwrap_or_else(plainly);
             choice.take(v.s, &mut models);

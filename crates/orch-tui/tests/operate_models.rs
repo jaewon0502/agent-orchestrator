@@ -211,15 +211,79 @@ fn a_card_that_waits_for_its_picked_model_says_why() {
     card["route"] = "agy-build".into();
     card["model"] = model;
     card["stall"] = json!({"class": "environment", "reason": "no_route", "blocked_by": null});
-    card["activity"] = json!({
-        "at": 1.0, "verb": "waiting_limit", "object": null, "idle_s": 0, "tool_calls": 0,
-        "stage": {"key": "route.skip.login_needed", "args": {}},
-    });
     data["script"] = json!([]);
-    let mut r = Rig::start(&data, 0.0, OPERATE);
-    r.size = (140, 60);
-    let shown = r.draw_goal();
-    for text in ["로그인 필요", ko(T::StallPicked), "model-strong-g"] {
-        assert!(shown.contains(text), "{text}:\n{shown}");
+    // The judge can be what is missing, and so can something that no reason names.
+    let picked = ("waiting_limit", "route.skip.login_needed", T::StallPicked);
+    let judge = ("judging", "route.skip.login_needed", T::StallJudge);
+    let other = ("waiting_limit", "stage.judge_error", T::StallNoRoute);
+    for (verb, why, says) in [picked, judge, other] {
+        data["snapshot"]["cards"][0]["activity"] = json!({
+            "at": 1.0, "verb": verb, "object": null, "idle_s": 0, "tool_calls": 0,
+            "stage": {"key": why, "args": {}},
+        });
+        let mut r = Rig::start(&data, 0.0, OPERATE);
+        r.size = (140, 60);
+        let shown = r.draw_goal();
+        for text in [ko(says), "model-strong-g"] {
+            assert!(shown.contains(text), "{text}:\n{shown}");
+        }
+        assert_eq!(shown.contains("로그인 필요"), why.starts_with("route."));
     }
+}
+
+/// `U14`: the pin that the settings have for a role does not hold for a goal without its company.
+#[test]
+fn a_pin_of_the_settings_whose_company_is_off_is_said_to_be_let_go() {
+    let mut r = plan();
+    judged_by(&r, |judges| {
+        // As the engine has a pinned role: the other routes are not there.
+        judges["active"] = json!(["claude-verify"]);
+        judges["models"].as_array_mut().unwrap().remove(0);
+    });
+    r.key('w');
+    r.until_shown(ko(T::RoleBuild));
+    r.settle();
+    assert!(!r.draw().contains(ko(T::SettingsPinLetGo)));
+    judged_by(&r, |judges| {
+        judges["active"] = json!(["agy-verify"]);
+        judges["models"].as_array_mut().unwrap().remove(1);
+        let off = json!({"key": "route.skip.turned_off", "args": {}});
+        judges["skipped"] = json!([{"offering_id": "claude-verify", "reason": off}]);
+    });
+    go(&mut r, "[x] Anthropic");
+    r.key(' ');
+    r.until_shown(ko(T::SettingsPinLetGo));
+    let shown = r.draw();
+    let line = shown.lines().find(|l| l.contains(ko(T::SettingsPinLetGo)));
+    assert!(line.unwrap().contains("claude-verify"), "{shown}");
+    assert!(line.unwrap().contains(ko(T::RoleVerify)), "{shown}");
+}
+
+/// A route that cannot work now is not pinned, and its line says why.
+#[test]
+fn a_route_that_cannot_work_now_is_not_pinned_for_a_goal() {
+    let mut data = scenario("s3_models");
+    let roles = &mut data["snapshot"]["orchestration"]["roles"];
+    let build = roles.as_array_mut().unwrap().iter_mut();
+    let build = build.into_iter().find(|r| r["role"] == "build").unwrap();
+    build["active"].as_array_mut().unwrap().remove(1);
+    build["models"].as_array_mut().unwrap().remove(1);
+    let off = json!({"key": "route.skip.turned_off", "args": {}});
+    build["skipped"] = json!([{"offering_id": "agy-build", "reason": off}]);
+    let mut r = Rig::start(&data, 10.0, OPERATE);
+    r.size = (110, 60);
+    r.settle();
+    judged_by(&r, |_| {});
+    r.key('w');
+    r.until_shown(ko(T::RoleBuild));
+    r.settle();
+    go(&mut r, "agy-build");
+    assert!(
+        picked(&mut r).contains("실행 경로가 꺼져 있음"),
+        "{}",
+        r.draw()
+    );
+    r.key(' ');
+    assert_eq!(r.screen.notice(), Some(T::ModelNotNow));
+    assert!(r.draw().contains(ko(T::ModelsNow)));
 }
