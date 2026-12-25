@@ -25,9 +25,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LandingTarget, LimitPlan,
-    LimitPreset, LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, PlaybookKind,
-    ProofBundle, ProofStep, Scalar, TextOrigin, UxEventBody, Violation,
+    ApprovalMode, Blueprint, BlueprintRef, FieldOrigin, FolderInfo, GoalPhase, LandingTarget,
+    LimitPlan, LimitPreset, LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview,
+    PlaybookKind, ProofBundle, ProofStep, Scalar, TextOrigin, UxEventBody, Violation,
 };
 use orch_store::routes::Unavailable;
 use orch_store::{Connection, read, v4, work};
@@ -1489,8 +1489,9 @@ fn take_fix(
 }
 
 /// The design `bp` with `steps` before the proof `first` of `milestone`, in the place of the
-/// commands that an earlier repair of the same proof put there. The design stays confirmed: no
-/// proof that a person saw is changed or left out.
+/// commands that an earlier repair of the same proof put there. Those are known by their origin,
+/// since a proof of the design can have an id like theirs. The design stays confirmed: no proof
+/// that a person saw is changed or left out.
 fn with_commands(
     bp: &Blueprint,
     (milestone, first): (orch_contract::Milestone, &str),
@@ -1502,15 +1503,25 @@ fn with_commands(
     next.hash.clear();
     next.created_at = now;
     let ids: Vec<String> = steps.iter().map(|p| p.proof_id.clone()).collect();
-    let earlier = draft::stored_for(first);
+    let origin = |id: &str| format!("contracts.verification.proofs.{id}");
+    let start = draft::stored_for(first);
+    let earlier = |id: &str| {
+        let n = id.strip_prefix(&start);
+        n.is_some_and(|n| n.parse::<usize>().is_ok()) && bp.field_origins.contains_key(&origin(id))
+    };
+    for id in &ids {
+        next.field_origins.insert(origin(id), FieldOrigin::AiAuto);
+    }
     let proofs = &mut next.contracts.verification.proofs;
-    proofs.retain(|p| !p.proof_id.starts_with(&earlier));
+    for old in proofs.extract_if(.., |p| earlier(&p.proof_id)) {
+        next.field_origins.remove(&origin(&old.proof_id));
+    }
     let at = proofs.iter().position(|p| p.proof_id == first);
     let at = at.unwrap_or_default();
     proofs.splice(at..at, steps);
     let mut stages = next.contracts.work.milestones.iter_mut();
     if let Some(stage) = stages.find(|m| m.milestone == milestone) {
-        stage.proofs.retain(|id| !id.starts_with(&earlier));
+        stage.proofs.retain(|id| !earlier(id));
         let at = stage.proofs.iter().position(|id| id == first);
         let at = at.unwrap_or_default();
         stage.proofs.splice(at..at, ids);

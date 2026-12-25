@@ -3932,38 +3932,64 @@ fn a_wrong_command_before_a_proof_does_not_stay_in_the_way() -> Test {
     Ok(())
 }
 
-/// A proof that the person confirmed as optional is no command of a repair, also right before the
-/// proof that failed.
+/// No proof that the person confirmed is taken for a command of an earlier repair: not an
+/// optional one right before the proof that failed, and none with an id like that of a command.
 #[test]
-fn a_repair_leaves_the_optional_proofs_of_the_design() -> Test {
+fn a_repair_leaves_the_proofs_of_the_design() -> Test {
     let script = Script::default();
     let mut room = Room::searching(&script)?;
     let mut bp = room.goal().blueprint.ok_or("no design")?;
     let proofs = &mut bp.contracts.verification.proofs;
     let at = proofs.iter().position(|p| p.proof_id == "m2-cli-1");
     let at = at.ok_or("no search")?;
-    let optional = orch_contract::ProofStep {
-        proof_id: "m2-cli-9".into(),
+    let search = proofs[at].clone();
+    let mut stored = search.clone();
+    stored.proof_id = "m2-cli-1-data-7".into();
+    let command = stored.command.as_mut().ok_or("no command")?;
+    let words = command.argv.len() - 2;
+    command.argv[words..].clone_from_slice(&["add".into(), "bread".into()]);
+    stored.expect.stdout_contains = vec!["added".into()];
+    let optional = |id: &str| orch_contract::ProofStep {
+        proof_id: id.into(),
         required: false,
-        ..proofs[at].clone()
+        ..search.clone()
     };
-    proofs.insert(at, optional);
-    let stage = &mut bp.contracts.work.milestones[1].proofs;
-    stage.insert(0, "m2-cli-9".into());
+    let of_m2 = [
+        stored,
+        optional("m2-cli-9"),
+        optional("m2-cli-1-data-manual"),
+        optional("m2-cli-1-data-3"),
+    ];
+    let kept: Vec<String> = of_m2.iter().map(|p| p.proof_id.clone()).collect();
+    proofs.splice(at..at, of_m2);
+    proofs.insert(0, optional("m2-cli-1-data-5"));
+    let stages = &mut bp.contracts.work.milestones;
+    stages[1].proofs.splice(0..0, kept.clone());
+    stages[0].proofs.insert(0, "m2-cli-1-data-5".into());
     bp.version += 1;
     bp.hash.clear();
     save_blueprint(&mut room.db, &bp).map_err(|e| format!("{e:?}"))?;
 
-    for (id, word, added) in [("r-1", "store", "1"), ("r-2", "add", "2")] {
-        let answer = command(&["python", "-m", "notes", word, "milk"]);
+    for (id, word, added) in [("r-1", "store", "8"), ("r-2", "add", "9")] {
+        let answer = self::command(&["python", "-m", "notes", word, "milk"]);
         room.repair(&script, id, &[answer])?;
-        let added = format!("m2-cli-1-data-{added}");
         let design = room.goal().blueprint.ok_or("no design")?;
-        let ids = ["m2-cli-9", added.as_str(), "m2-cli-1"];
+        let mut ids = kept.clone();
+        ids.extend([format!("m2-cli-1-data-{added}"), "m2-cli-1".into()]);
         assert_eq!(design.contracts.work.milestones[1].proofs, ids);
+        assert!(
+            design.contracts.work.milestones[0]
+                .proofs
+                .contains(&"m2-cli-1-data-5".into())
+        );
+        ids.insert(0, "m2-cli-1-data-5".into());
         let proofs = design.contracts.verification.proofs.iter();
         let of_m2 = proofs.filter(|p| p.proof_id.starts_with("m2-"));
-        assert!(of_m2.map(|p| p.proof_id.as_str()).eq(ids));
+        assert!(of_m2.map(|p| &p.proof_id).eq(&ids));
+        // The next repair tells its own by this.
+        let origins = design.field_origins.keys();
+        let added = origins.filter(|f| f.starts_with("contracts.verification.proofs."));
+        assert_eq!(added.count(), 1);
     }
     assert!(room.rows().is_empty());
     Ok(())
