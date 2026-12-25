@@ -10,6 +10,7 @@ mod baseline;
 pub mod blind;
 pub(crate) mod cancel;
 pub mod checker;
+pub(crate) mod chosen;
 pub mod claim;
 pub mod cli;
 mod clis;

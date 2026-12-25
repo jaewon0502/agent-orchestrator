@@ -381,7 +381,7 @@ pub fn worker_with_environment<A: Adapter>(
         return Ok(Turn::Idle);
     };
     let worktrees = paths.root.join("worktrees");
-    let config = applied::routes(&conn, kind_str(c.spec.kind))?;
+    let config = applied::routes_of(&conn, &c)?;
     let selected = config
         .workers
         .iter()
@@ -1221,9 +1221,7 @@ pub(super) fn advance(
     if !matches!(c.state, CardState::Checking | CardState::RedCheck) && mark.blocked() {
         return Err(Error::Invalid("blocked attempt cannot be reviewed"));
     }
-    let config = python
-        .map(|_| applied::routes(conn, kind_str(c.spec.kind)))
-        .transpose()?;
+    let config = python.map(|_| applied::routes_of(conn, c)).transpose()?;
     let full_test = full_test(conn, repo)?;
     // The preflight starts Python, which a loaded host can hold for seconds: people are
     // answered meanwhile, as during the checks themselves.

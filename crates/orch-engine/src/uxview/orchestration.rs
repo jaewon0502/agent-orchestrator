@@ -18,7 +18,10 @@ use super::settings::message;
 use super::snapshot::SnapshotError;
 use super::{DEFAULT_VERIFY_SHARE_TARGET, EngineFacts, verify_share_actual};
 use crate::manager::applied;
+use crate::manager::chosen::{self, Chosen, Subject};
 use crate::manager::logins::waits_for_login;
+use crate::policy::control::ControlConfig;
+use crate::router::Offering;
 
 /// The routes the store knows and the attempts that run on them, read once for the card rows
 /// and the orchestration view of one snapshot.
@@ -56,7 +59,12 @@ impl Routes {
 
     /// The model `offering` gives `role`: as its newest running attempt there knows it, else
     /// as it last served it to anyone since the routes were applied (`served`).
-    fn model(&self, role: &str, offering: &str, served: &HashMap<String, String>) -> ModelInfo {
+    pub(super) fn model(
+        &self,
+        role: &str,
+        offering: &str,
+        served: &HashMap<String, String>,
+    ) -> ModelInfo {
         self.running
             .iter()
             .rev()
@@ -102,6 +110,113 @@ impl Routes {
         off.rests(&meta.harness, &meta.route, &meta.limit_owner)
             .map(|_| MessageKey::RouteSkipInfraRest)
     }
+}
+
+/// Every role of the settings with the routes it takes, in their order, for a goal with the models
+/// `chosen` for it (§25.2 `w`). `alone`: no other model could judge its work.
+pub(crate) fn of_goal(
+    conn: &Connection,
+    config: &ControlConfig,
+    chosen: &Chosen,
+    alone: bool,
+    now: f64,
+) -> Result<Vec<RoleRouteView>, StoreError> {
+    let off = |o: &Offering| {
+        let mut on = chosen.models().into_iter().flat_map(|m| &m.enabled_vendors);
+        (chosen.models().is_some() && !on.any(|v| *v == o.model_vendor))
+            .then_some(MessageKey::RouteSkipTurnedOff)
+    };
+    let mut views = Vec::new();
+    for (role, items) in &config.routes {
+        let taken = chosen.routes(config, role);
+        let left_out = items.iter().filter(|o| !taken.contains(o));
+        let left_out = left_out.filter_map(|o| Some((o.clone(), Some(off(o)?))));
+        let judge = (alone && *role == "verify").then_some(MessageKey::DisabledSingleJudge);
+        let routes = taken.iter().map(|o| (o.clone(), judge)).chain(left_out);
+        views.push(role_of(conn, role, items, routes.collect(), now)?);
+    }
+    Ok(views)
+}
+
+/// The routes a person can pick for the card `card_id`, and why each of the others cannot be
+/// (§25.4 `Space`). `None` when no attempt of it can come.
+pub(crate) fn of_card(
+    conn: &Connection,
+    config: &ControlConfig,
+    card_id: &str,
+    now: f64,
+) -> Result<Option<(Subject, RoleRouteView)>, StoreError> {
+    let Some(card) = chosen::subject(conn, card_id)?.filter(|card| card.open) else {
+        return Ok(None);
+    };
+    let routes = chosen::options(conn, config, &card)?;
+    let routes = routes
+        .into_iter()
+        .map(|(o, judged)| (o, (!judged).then_some(MessageKey::DisabledSingleJudge)));
+    let items = config.role(card.role);
+    let view = role_of(conn, card.role, items, routes.collect(), now)?;
+    Ok(Some((card, view)))
+}
+
+/// `routes` of `role` as a view: the ones that can take work now, and the others with why not.
+fn role_of(
+    conn: &Connection,
+    role: &str,
+    items: &[Offering],
+    routes: Vec<(Offering, Option<MessageKey>)>,
+    now: f64,
+) -> Result<RoleRouteView, StoreError> {
+    let known = Routes::load(conn)?;
+    let (stops, off) = (read::active_stops(conn)?, applied::unavailable(conn, now)?);
+    let served = last_served(conn)?;
+    let mut view = RoleRouteView {
+        role: role.to_owned(),
+        order: items.iter().map(|o| o.id.clone()).collect(),
+        active: Vec::new(),
+        models: Vec::new(),
+        skipped: Vec::new(),
+        running_attempts: 0,
+    };
+    for (o, why) in routes {
+        match known.skipped(&o.id, &stops, &off).or(why) {
+            Some(key) => view.skipped.push(RouteSkip {
+                offering_id: o.id,
+                reason: message(key, &[]),
+            }),
+            None => {
+                view.models.push(known.model(role, &o.id, &served));
+                view.active.push(o.id);
+            }
+        }
+    }
+    Ok(view)
+}
+
+/// The route a person picked for each card that waits, and why the card gets nowhere with it now
+/// if the route itself is the reason.
+pub(super) fn picks(
+    conn: &Connection,
+    routes: &Routes,
+    now: f64,
+) -> Result<HashMap<String, (String, Option<MessageKey>)>, StoreError> {
+    let (stops, off) = (read::active_stops(conn)?, applied::unavailable(conn, now)?);
+    let mut picks = HashMap::new();
+    for card in chosen::waiting(conn)? {
+        let Some((id, route)) = chosen::picked(conn, &card)? else {
+            continue;
+        };
+        let why = match route {
+            None => Some(MessageKey::RouteOffModelGone),
+            Some(o) => match routes.skipped(&o.id, &stops, &off) {
+                None if chosen::kept_back(conn, &card, o, now)? => {
+                    Some(MessageKey::RouteSkipOwnShareReserved)
+                }
+                why => why,
+            },
+        };
+        picks.insert(card.id, (id, why));
+    }
+    Ok(picks)
 }
 
 /// The model each offering last served, to a worker or a judge, since it was last applied or

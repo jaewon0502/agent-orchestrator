@@ -4,7 +4,7 @@
 //! Choosing an offering against quota and harness state (`router.select`) needs the
 //! harness contract and comes with it. [`Offering`] here holds only what the ladder reads.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::sizing::Size;
 
@@ -263,6 +263,26 @@ pub fn ladder_step(
     failures: usize,
 ) -> Option<&(Offering, Option<String>)> {
     ladder.get(failures.min(ladder.len().checked_sub(1)?))
+}
+
+/// The route and effort of a card's next attempt among `routes`, best first, after `failures`
+/// counted ones: not the route that wrote its tests nor one to `avoid`, while another is left.
+#[must_use]
+pub fn next_step(
+    mut routes: Vec<Offering>,
+    author: Option<&str>,
+    avoid: &BTreeSet<String>,
+    size: Size,
+    failures: usize,
+) -> Option<(Offering, Option<String>)> {
+    if routes.iter().any(|o| author != Some(&o.id)) {
+        routes.retain(|o| author != Some(&o.id));
+    }
+    // When both preferences cannot hold, avoid the test author first.
+    if routes.iter().any(|o| !avoid.contains(&o.id)) {
+        routes.retain(|o| !avoid.contains(&o.id));
+    }
+    ladder_step(&effort_ladder(&routes, size), failures).cloned()
 }
 
 #[cfg(test)]

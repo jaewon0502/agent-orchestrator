@@ -35,6 +35,7 @@ use orch_store::{Connection, StoreError, read, v4, work};
 use serde_json::json;
 
 use super::blind::{Snapshot, refusal};
+use super::chosen::Chosen;
 use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::draft_pr;
 use super::engine::{Error, Result, offering_available};
@@ -680,7 +681,7 @@ impl Planning {
                 )
             }
         };
-        let offering = match self.route(conn, now)? {
+        let offering = match self.route(conn, &s.goal_id, now)? {
             Ok(offering) => offering,
             Err(wait) => {
                 let again = (wait.until).map_or(now + RETRY_S, |at| at.min(now + RETRY_S));
@@ -743,10 +744,12 @@ impl Planning {
         Ok(true)
     }
 
-    /// The first route free for a planning call, or why there is none and when one comes back.
+    /// The first route free for a planning call of `goal`, or why there is none and when one
+    /// comes back.
     fn route(
         &self,
         conn: &Connection,
+        goal: &str,
         now: f64,
     ) -> Result<std::result::Result<Offering, RouteWait>> {
         let wait = |gap, until, skipped| RouteWait {
@@ -755,7 +758,7 @@ impl Planning {
             until,
             since: now,
         };
-        let Ok(config) = applied::routes(conn, "plan") else {
+        let Ok(config) = applied::routes_with(conn, "plan", &Chosen::of_goal(conn, goal)?) else {
             return Ok(Err(wait(RouteGap::NoRoute, None, Vec::new())));
         };
         let stops = read::active_stops(conn)?;

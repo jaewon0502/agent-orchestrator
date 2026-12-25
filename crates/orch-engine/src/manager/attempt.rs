@@ -281,15 +281,9 @@ impl Engine<'_> {
                 }));
             }
         }
-        if routes.iter().any(|o| !wrote_tests(o)) {
-            routes.retain(|o| !wrote_tests(o));
-        }
-        // When both preferences cannot hold, avoid the test author first.
-        if routes.iter().any(|o| !retry.avoid.contains(&o.id)) {
-            routes.retain(|o| !retry.avoid.contains(&o.id));
-        }
-        let ladder = router::effort_ladder(&routes, card.spec.size_planned);
-        let step = router::ladder_step(&ladder, lin.strikes as usize).cloned();
+        let author = author.as_ref().map(|a| a.offering_id.as_str());
+        let size = card.spec.size_planned;
+        let step = router::next_step(routes, author, &retry.avoid, size, lin.strikes as usize);
         Ok(step.map(|(offering, effort)| Route {
             offering,
             effort,

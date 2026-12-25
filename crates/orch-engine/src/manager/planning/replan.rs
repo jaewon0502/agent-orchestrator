@@ -180,7 +180,7 @@ impl Planning {
         let Some(bp) = &goal.blueprint else {
             return Ok(false);
         };
-        let offering = match self.route(conn, now)? {
+        let offering = match self.route(conn, &card.goal_id, now)? {
             Ok(offering) => offering,
             Err(wait) => {
                 // A person has to act before a route comes back: they are asked about the card.

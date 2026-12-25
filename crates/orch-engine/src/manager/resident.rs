@@ -42,7 +42,7 @@ use crate::human::handler::{Board, Desk, Ticket};
 use crate::human::server::{
     HumanServer, PeerCheck, Refusal, ServerOptions, Stopper, live_peer_check,
 };
-use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
+use crate::model::{Card, CardKind, CardState, HoldKind};
 use crate::peercheck::{HumanCheck, PeerLevel};
 use crate::phase0::folder::FolderGuard;
 use crate::router::Offering;
@@ -2469,7 +2469,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             let attempt = read::list_attempts_for_card(&self.conn, &card.id)?
                 .pop()
                 .ok_or(Error::Invalid("missing saved worker attempt"))?;
-            let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            let config = applied::routes_of(&self.conn, card)?;
             self.places.follow(&config);
             let peak = review_peak(&previous, card.spec.kind, &config);
             if !self.running.is_empty() && !self.review_fits(&card.id, peak)? {
@@ -2829,7 +2829,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             {
                 continue;
             }
-            let mut config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            let mut config = applied::routes_of(&self.conn, card)?;
             super::premise::add_reviewers(&self.conn, card, &mut config)?;
             // The policy's memory mode and number of workers reach the shed controller even
             // while this card waits: the next step's measurement uses them.

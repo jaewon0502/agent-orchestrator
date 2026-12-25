@@ -29,6 +29,7 @@ use serde_json::Value;
 use crate::clean::strip_controls;
 use crate::hex;
 use crate::intake::{self, IntakeInput, IntakeResult, LineageInfo};
+use crate::manager::chosen::difficulty;
 use crate::manager::codec::{Unreadable, card_from_row, goal_from_row};
 use crate::model::{Card, CardSpec, Effect};
 use crate::redact::redact;
@@ -1065,8 +1066,6 @@ pub fn set_plan_preview_with_specs(
     } else {
         "planning"
     };
-    let plan_val = serde_json::to_value(plan)
-        .map_err(|_| SessionError::Invalid("failed to serialize plan preview"))?;
     let fail_val = failure
         .map(serde_json::to_value)
         .transpose()
@@ -1089,7 +1088,11 @@ pub fn set_plan_preview_with_specs(
                 key: goal_id.to_owned(),
             });
         };
-        row.plan = Some(plan_val);
+        let plan = with_ids(tx, plan, row.plan.as_ref())?;
+        row.plan = Some(
+            serde_json::to_value(plan)
+                .map_err(|_| StoreError::Invalid("failed to serialize plan preview"))?,
+        );
         row.failure = fail_val;
         if !launch_stopped(&row) {
             row.countdown_purpose = effective_deadline.map(|_| "launch".to_owned());
@@ -1116,6 +1119,26 @@ pub fn set_plan_preview_with_specs(
     .map_err(map_store_err)?;
 
     load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)
+}
+
+/// `plan` with an id for every card, which the card keeps from there on: a person can name it
+/// before it starts (`card_set_model`). A card of the plan `before` keeps the one it had.
+fn with_ids(
+    tx: &Transaction<'_>,
+    plan: &PlanPreview,
+    before: Option<&Value>,
+) -> Result<PlanPreview, StoreError> {
+    let mut plan = plan.clone();
+    let before = before.and_then(|p| p["cards"].as_array());
+    for card in plan.cards.iter_mut().filter(|c| c.card_id.is_none()) {
+        let same = |old: &&Value| old["slug"] == card.slug.as_str();
+        let old = before.and_then(|cards| cards.iter().find(same)?["card_id"].as_str());
+        card.card_id = Some(match old {
+            Some(id) => id.to_owned(),
+            None => plan_cards::new_card_id(tx)?,
+        });
+    }
+    Ok(plan)
 }
 
 /// Whether the countdown of screen 3 was stopped: a purpose without a deadline.
@@ -1212,6 +1235,7 @@ pub fn launch_goal(
         crate::manager::premise::fix_setting(tx, goal_id, now)?;
 
         let promoted_pins = v4::promote_phase0_pins_to_cards(tx, goal_id, now)?;
+        row.pins.clear();
         row.countdown_purpose = None;
         row.countdown_deadline = None;
         row.updated_at = now;
@@ -1268,7 +1292,13 @@ fn launch_specs(
     if !same_cards(plan, specs) {
         return Err(StoreError::Invalid("card file does not match the plan"));
     }
-    let result = take_in(tx, goal, specs, None, now)?;
+    // The ids that the plan showed and that a person may have picked a model for.
+    let shown = |spec: &CardSpec| {
+        let mut cards = plan.cards.iter();
+        cards.find(|pc| pc.slug == spec.slug)?.card_id.clone()
+    };
+    let shown: Vec<String> = specs.iter().map_while(shown).collect();
+    let result = take_in(tx, goal, specs, shown, None, now)?;
     let by_slug: HashMap<&str, &str> = result
         .cards
         .iter()
@@ -1294,26 +1324,31 @@ pub(crate) fn take_replan(
     now: f64,
 ) -> Result<Vec<String>, StoreError> {
     let goal = read::get_goal(tx, goal_id)?.ok_or(StoreError::Invalid("missing_goal"))?;
-    let result = take_in(tx, &goal, specs, Some(lineage), now)?;
+    let result = take_in(tx, &goal, specs, Vec::new(), Some(lineage), now)?;
     let ids: Vec<String> = result.cards.into_iter().map(|a| a.card.id).collect();
     plan_cards::mark(tx, &plan.cards, &ids)?;
     Ok(ids)
 }
 
-/// Store `specs` as cards of `goal`, all or none. `lineage` is the one they continue, if any.
+/// Store `specs` as cards of `goal`, all or none: the first ones under the ids `issued` before.
+/// `lineage` is the one they continue, if any.
 fn take_in(
     tx: &Transaction<'_>,
     goal: &read::GoalRow,
     specs: &[CardSpec],
+    issued: Vec<String>,
     lineage: Option<&str>,
     now: f64,
 ) -> Result<intake::IntakeResult, StoreError> {
     let mut failure = None;
+    let mut issued = issued.into_iter();
     // The planner checked the paths against the seed tree. The start tree is checked again
     // before each card runs (DN-14).
     let mut result = run_intake(tx, goal, specs, &[], None, now, &mut |kind| {
         let id = if kind == Kind::Card {
-            plan_cards::new_card_id(tx)
+            issued
+                .next()
+                .map_or_else(|| plan_cards::new_card_id(tx), Ok)
         } else {
             plan_cards::new_lineage_id(tx)
         };
@@ -1361,10 +1396,11 @@ pub(crate) fn add_cards(
             v4::set_goal_phase(tx, goal_id, "running", now)?;
         }
         let goal = read::get_goal(tx, goal_id)?.ok_or(StoreError::Invalid("missing_goal"))?;
-        for added in take_in(tx, &goal, specs, None, now)?.cards {
+        for added in take_in(tx, &goal, specs, Vec::new(), None, now)?.cards {
+            let hard = difficulty(added.card.spec.size_planned).as_str();
             tx.execute(
-                "UPDATE cards SET milestone = ?1, playbook = ?2 WHERE id = ?3",
-                (milestone.as_str(), &meta.playbook, &added.card.id),
+                "UPDATE cards SET milestone = ?1, playbook = ?2, difficulty = ?3 WHERE id = ?4",
+                (milestone.as_str(), &meta.playbook, hard, &added.card.id),
             )?;
         }
         Ok(())

@@ -16,7 +16,7 @@ mod diff;
 pub mod doctor;
 pub(crate) mod event_log;
 mod feed;
-mod orchestration;
+pub(crate) mod orchestration;
 pub mod peek;
 pub mod settings;
 mod signals;

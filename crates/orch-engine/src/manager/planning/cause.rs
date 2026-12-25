@@ -90,7 +90,7 @@ impl Planning {
     ) -> Result<bool> {
         // Without a planner this manager asks nobody anything.
         let route = match &self.planner {
-            Some(_) => self.route(conn, cx.clock.now())?.ok(),
+            Some(_) => self.route(conn, &card.goal_id, cx.clock.now())?.ok(),
             None => None,
         };
         let Some(offering) = route else {

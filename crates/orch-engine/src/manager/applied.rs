@@ -14,10 +14,12 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use orch_store::routes::Unavailable;
 use orch_store::{Connection, StoreError};
 
+use super::chosen::Chosen;
 use super::engine::{Error, Result, stopped};
 use super::live;
 use crate::admission::{GIB, Mode};
 use crate::events;
+use crate::model::{Card, kind_str};
 use crate::policy::control::{ControlConfig, parse_control};
 use crate::policy::hosts::{HostConfig, HostKind};
 use crate::policy::schema::{MemoryMode, QuotaPolicy};
@@ -173,7 +175,7 @@ pub(super) fn control_of(conn: &Connection) -> Option<Arc<ControlConfig>> {
     RECENT.latest(conn)?.0.control()
 }
 
-fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
+fn applied(conn: &Connection, role: &str, chosen: &Chosen, recent: &Recent) -> Option<Config> {
     if !WORKER_ROLES.contains(&role) {
         return None;
     }
@@ -197,8 +199,8 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
         return None;
     }
     Some(Config {
-        workers: config.selectable(role).cloned().collect(),
-        verifiers: config.selectable("verify").cloned().collect(),
+        workers: chosen.routes(&config, role),
+        verifiers: chosen.routes(&config, "verify"),
         all: active.into_values().collect(),
         mode: match config.policy.memory.mode {
             MemoryMode::Max => Mode::Max,
@@ -229,8 +231,20 @@ fn vm_size(hosts: &BTreeMap<String, HostConfig>) -> i64 {
     (gib * GIB as f64) as i64
 }
 
+/// The routes of `role` for nothing in particular: a person chose no models for it.
 pub(super) fn routes(conn: &Connection, role: &str) -> Result<Config> {
-    applied(conn, role, &RECENT).ok_or(Error::Invalid("applied worker routes unavailable"))
+    routes_with(conn, role, &Chosen::default())
+}
+
+pub(super) fn routes_with(conn: &Connection, role: &str, chosen: &Chosen) -> Result<Config> {
+    let config = applied(conn, role, chosen, &RECENT);
+    config.ok_or(Error::Invalid("applied worker routes unavailable"))
+}
+
+/// The routes of `card`, with the models a person chose for it and for its goal.
+pub(super) fn routes_of(conn: &Connection, card: &Card) -> Result<Config> {
+    let chosen = Chosen::of_card(conn, card)?;
+    routes_with(conn, kind_str(card.spec.kind), &chosen)
 }
 
 /// What may not take work now (§4.4). An account that can go on with bought credits past its
@@ -366,6 +380,10 @@ fn share_of(conn: &Connection, goal: &str) -> std::result::Result<Option<i64>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
+        super::applied(conn, role, &Chosen::default(), recent)
+    }
 
     const CRITIC: &str =
         r#"{ harness = "claude", route = "claude_plan", model = "critic", effort = "max" }"#;

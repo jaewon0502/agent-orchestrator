@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use orch_contract::PlanCard;
+use orch_contract::{Difficulty, PlanCard};
 use orch_store::work::{NewCard, insert_cards, insert_lineage, issue_id};
 use orch_store::write::IdKind;
 use orch_store::{StoreError, Transaction};
@@ -192,7 +192,7 @@ pub(crate) fn insert<'a>(
     insert_cards(tx, &new, now)
 }
 
-/// Write what only the plan says about its cards: milestone, zone, playbook and arena.
+/// Write what the plan says about its cards: milestone, zone, playbook, arena and difficulty.
 pub(crate) fn mark(
     tx: &Transaction<'_>,
     cards: &[PlanCard],
@@ -200,13 +200,14 @@ pub(crate) fn mark(
 ) -> Result<(), StoreError> {
     for (card, id) in cards.iter().zip(ids) {
         tx.execute(
-            "UPDATE cards SET milestone = ?1, zone_id = ?2, playbook = ?3, arena = ?4 \
-             WHERE id = ?5",
+            "UPDATE cards SET milestone = ?1, zone_id = ?2, playbook = ?3, arena = ?4, \
+             difficulty = ?5 WHERE id = ?6",
             (
                 card.milestone.as_str(),
                 card.zone_id.as_deref(),
                 card.playbook.as_str(),
                 i64::from(card.arena),
+                card.difficulty.map(Difficulty::as_str),
                 id,
             ),
         )?;

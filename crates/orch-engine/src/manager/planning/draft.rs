@@ -29,6 +29,7 @@ use crate::guardrails::{self, Configured};
 use crate::hold_actions::MAX_HINT_CHARS;
 use crate::intake::{IntakeResult, Note};
 use crate::loopback::{valid_mock, valid_route};
+use crate::manager::chosen::difficulty;
 use crate::manager::codec::criterion_value;
 use crate::manager::worker_status::{MissingDependency, versions};
 use crate::model::CardSpec;
@@ -1670,6 +1671,12 @@ pub(super) fn preview(
             })
             .map(|z| z.zone_id.clone())
     };
+    // Intake may have raised it.
+    let size = |spec: &CardSpec| {
+        let mut cards = tried.cards.iter().map(|a| &a.card.spec);
+        let taken = cards.find(|s| s.slug == spec.slug).unwrap_or(spec);
+        taken.size_planned
+    };
     let count = |only_m1: bool| {
         specs
             .iter()
@@ -1690,7 +1697,7 @@ pub(super) fn preview(
                 playbook: bp.playbook,
                 arena: false,
                 requirement_ids: None,
-                difficulty: None,
+                difficulty: Some(difficulty(size(s))),
                 route: None,
                 model: None,
                 skills: None,
