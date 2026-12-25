@@ -57,6 +57,10 @@ M2 widens it, and M3 brings it together and shows the whole goal.
 - \"proofs\" of a milestone: commands that show its result at work once its cards are merged. \
 \"argv\" is a command without a shell. A person reads it and runs it again, so write what they \
 would type. Give the exit code and the texts its output must contain. M1 and M3 need at least one.
+- The proofs of one milestone run in their order in a fresh copy of the repository. A later one \
+sees what an earlier one of the same milestone left, and none sees the data of a person, of the \
+tests or of another milestone. So a proof that shows stored data comes after one of its own \
+milestone that stores it: to show a search in M2, let M2 first add what the search finds.
 - \"http\" of a proof is null for a command that ends by itself. For a program that serves HTTP it is \
 the list of up to ten GET requests that show the result: a path from /, the status and a text the \
 answer contains. The manager starts \"argv\", asks, and ends it. Such a program listens on 127.0.0.1 \
@@ -190,7 +194,8 @@ or depends on it. A build card of M3, such as one for the README, has a test car
 - Every card has its milestone. Put at least one test and one build card in M1.
 - \"proofs\": the ids of the proofs of the design that the result of this one build card must \
 pass by itself, before it is merged. Name a proof only on the build card that brings the last \
-piece of what it shows. Every other card has [], and every test card.
+piece of what it shows. The commands before it in its milestone run first, so that piece may also \
+be a command which stores what the proof shows. Every other card has [], and every test card.
 - \"instructions\" say all the agent needs: the behavior, names and formats that other cards rely \
 on, and what is out of scope. Never put passwords or keys in them.
 - \"untrusted_inputs\" is true for a card whose agent reads web pages, data from outside the \

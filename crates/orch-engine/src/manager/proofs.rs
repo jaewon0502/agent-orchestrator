@@ -10,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 use orch_contract::{
-    Blueprint, Check, MetricValue, Milestone, MockBoundary, PlaybookKind, ProofBundle, ProofPath,
-    ProofStep,
+    Blueprint, Check, MetricValue, Milestone, MockBoundary, PlaybookKind, ProofBundle, ProofKind,
+    ProofPath, ProofStep,
 };
 use orch_store::{Connection, v4};
 use serde_json::{Value, json};
@@ -62,6 +62,8 @@ struct Job {
     sha: String,
     playbook: PlaybookKind,
     steps: Vec<ProofStep>,
+    /// Those of `steps` that a card needs only for what they leave.
+    setup: Vec<String>,
     mocks: Vec<MockBoundary>,
     scores: Vec<Score>,
     now: f64,
@@ -93,6 +95,7 @@ impl Job {
                 state_root: &self.state_root,
                 work_dir: &work_dir,
                 steps: &self.steps,
+                setup: &self.setup,
                 mocks: &self.mocks,
                 scores: &self.scores,
                 now: self.now,
@@ -141,10 +144,11 @@ impl CardProofs {
             let mut stages = bp.contracts.work.milestones.iter();
             stages.find(|m| named.iter().any(|id| m.proofs.contains(id)))
         });
+        let setup = design.as_ref().map_or_else(Vec::new, |bp| setup(bp, named));
         let steps = design.as_ref().map_or_else(Vec::new, |bp| {
             let proofs = bp.contracts.verification.proofs.iter();
             proofs
-                .filter(|p| named.contains(&p.proof_id))
+                .filter(|p| named.contains(&p.proof_id) || setup.contains(&p.proof_id))
                 .cloned()
                 .collect()
         });
@@ -169,6 +173,7 @@ impl CardProofs {
                 playbook: playbook(conn, &card.goal_id)?,
                 scores: scores(conn, design.as_ref(), &card.goal_id, milestone, &steps)?,
                 steps,
+                setup,
                 mocks: loopback::mocks(conn, &card.repo_id)?,
                 now,
             },
@@ -181,7 +186,10 @@ impl CardProofs {
         let scores: Vec<_> = scores
             .map(|s| json!([s.check, s.confirm, s.baseline, s.measures]))
             .collect();
-        json!([self.named, self.job.steps, scores])
+        if self.job.setup.is_empty() {
+            return json!([self.named, self.job.steps, scores]);
+        }
+        json!([self.named, self.job.steps, scores, self.job.setup])
     }
 
     /// Run them, and tell `turn` how many are done. An error is trouble of this machine.
@@ -191,7 +199,7 @@ impl CardProofs {
         stopped: &dyn Fn() -> bool,
         turn: &Turn,
     ) -> std::result::Result<Proved, &'static str> {
-        if self.job.steps.len() < self.named {
+        if self.job.steps.len() - self.job.setup.len() < self.named {
             return Ok(Proved::Undecided(
                 "the card names a driving proof the design does not have",
             ));
@@ -229,6 +237,26 @@ impl CardProofs {
         }
         Ok(())
     }
+}
+
+/// The commands of the design that come before a `named` proof in its milestone, and that the card
+/// does not name itself. A proof can need what they leave: a search finds what an earlier command
+/// stored. One that serves HTTP is only read from, so it leaves nothing.
+fn setup(design: &Blueprint, named: &[String]) -> Vec<String> {
+    let work = &design.contracts.work.milestones;
+    let before = work.iter().flat_map(|m| {
+        let last = m.proofs.iter().rposition(|id| named.contains(id));
+        &m.proofs[..last.unwrap_or(0)]
+    });
+    let stores = |id: &&String| {
+        let mut proofs = design.contracts.verification.proofs.iter();
+        proofs.any(|p| p.proof_id == **id && p.kind == ProofKind::CliTranscript)
+    };
+    before
+        .filter(|id| !named.contains(id))
+        .filter(stores)
+        .cloned()
+        .collect()
 }
 
 /// What the manager's own run of the proofs of `card` showed on `tree`, for the judge: values
@@ -466,6 +494,7 @@ impl Proofs {
                     playbook: playbook(conn, &goal_id)?,
                     scores: scores(conn, design.as_ref(), &goal_id, milestone, &steps)?,
                     steps,
+                    setup: Vec::new(),
                     mocks: loopback::mocks(conn, repo)?,
                     now,
                 };
@@ -521,9 +550,7 @@ mod tests {
     use crate::manager::runtime;
     use crate::mergeq::MAIN_REF;
     use crate::phase0::blueprint::save_blueprint;
-    use orch_contract::{
-        BasePolarity, DatasetRef, FoldPlan, Improvement, MetricCheck, ProofKind, ScorerRef,
-    };
+    use orch_contract::{BasePolarity, DatasetRef, FoldPlan, Improvement, MetricCheck, ScorerRef};
 
     #[test]
     fn a_card_that_names_a_proof_passes_only_when_its_own_result_shows_it() -> Test {
@@ -623,6 +650,78 @@ mod tests {
             .query_map([], |r| r.get(0))?
             .collect::<std::result::Result<_, _>>()?;
         assert_eq!(ids, ["C00001-1", "C00001-2"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_proof_of_a_card_finds_what_the_commands_before_it_leave() -> Test {
+        let dir = tempfile::tempdir()?;
+        let paths = registered(dir.path())?;
+        let mut db = orch_store::open(paths.db())?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        orch_store::write(&mut db, |tx| {
+            tx.execute(
+                "INSERT INTO phase0_sessions (goal_id, folder_json, updated_at)
+                    VALUES ('G1', '{}', 1)",
+                [],
+            )?;
+            Ok(())
+        })?;
+        commit_main(&git, "app.txt", "milk\n")?;
+        let steps = vec![
+            step("other", "success", &["/usr/bin/touch", "other"], None, 0),
+            step("add", "success", &["/bin/cp", "app.txt", "notes"], None, 0),
+            step("bad", "error", &["/bin/cat", "none"], None, 0),
+            step("search", "success", &["/bin/cat", "notes"], None, 0),
+            step("apart", "error", &["/bin/cat", "other"], None, 1),
+            step("after", "success", &["/bin/cat", "none"], None, 0),
+        ];
+        let mut design = blueprint(steps)?;
+        for stage in &mut design.contracts.work.milestones {
+            let of: &[&str] = match stage.milestone {
+                Milestone::M1 => &["other"],
+                Milestone::M2 => &["add", "bad", "search", "apart", "after"],
+                _ => &[],
+            };
+            stage.proofs = of.iter().map(|&id| id.to_owned()).collect();
+        }
+        save_blueprint(&mut db, &design).map_err(|e| format!("{e:?}"))?;
+        let row = orch_store::read::get_card(&db, "C00001")?.ok_or("card")?;
+        let main = git.rev_parse(MAIN_REF)?;
+        let tree = git.tree_of(MAIN_REF)?;
+        let mut card = card_from_row(&row)?;
+        let mut run = |ids: &[&str]| -> Test<_> {
+            card.spec.proofs = ids.iter().map(|&id| id.to_owned()).collect();
+            let proofs = CardProofs::of(&db, &git, &paths, &card, (&tree, &main), 5.0)?;
+            let proofs = proofs.ok_or("no proofs")?;
+            let turn = Shared::default().check(&card.id, 2);
+            let end = proofs.run(&git, &|| false, &turn)?;
+            let made = proofs.made.get().ok_or("no bundle")?;
+            let shown: Vec<_> = made
+                .artifacts
+                .iter()
+                .map(|a| (a.proof_id.clone().unwrap_or_default(), a.status.clone()))
+                .collect();
+            Ok((matches!(end, Proved::Shown), shown, proofs.inputs()))
+        };
+
+        // The search finds what `add` stored. A command that fails before it takes nothing from
+        // the card, and the bundle speaks of the named proof alone.
+        let (shown, said, inputs) = run(&["search"])?;
+        assert!(shown, "{said:?}");
+        assert_eq!(said, [("search".to_owned(), "pass".to_owned())]);
+        assert_eq!(inputs[3], json!(["add", "bad"]));
+        // One that is named is asked as before, and another milestone leaves nothing here.
+        let (shown, said, inputs) = run(&["add", "search", "apart"])?;
+        assert!(shown, "{said:?}");
+        assert_eq!(said.len(), 3);
+        assert_eq!(inputs[3], json!(["bad"]));
+        let (_, _, inputs) = run(&["add"])?;
+        assert_eq!(
+            inputs.as_array().map(Vec::len),
+            Some(3),
+            "the key of before"
+        );
         Ok(())
     }
 

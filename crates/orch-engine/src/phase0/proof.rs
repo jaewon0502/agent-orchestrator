@@ -507,11 +507,21 @@ pub struct CliProofRunRequest<'a> {
     pub state_root: &'a Path,
     pub work_dir: &'a Path,
     pub steps: &'a [ProofStep],
+    /// The ids of the `steps` that only leave what a later one needs: they run in their place,
+    /// and what they show is not asked.
+    pub setup: &'a [String],
     /// The services the product does not call here (§24.2).
     pub mocks: &'a [MockBoundary],
     /// The scores of the metric steps.
     pub scores: &'a [metric::Score],
     pub now: f64,
+}
+
+impl CliProofRunRequest<'_> {
+    /// Whether the bundle says what `step` showed.
+    fn asks(&self, step: &ProofStep) -> bool {
+        !self.setup.contains(&step.proof_id)
+    }
 }
 
 /// Errors raised when running CLI proofs and saving their bundle.
@@ -598,7 +608,9 @@ pub(crate) fn execute_cli_proofs(
         }
     }
     let scored = |s: &ProofStep| req.scores.iter().any(|of| of.proof_id == s.proof_id);
-    let runs = |s: &&ProofStep| drives(s.kind) || (s.kind == ProofKind::Metric && scored(s));
+    let runs = |s: &&ProofStep| {
+        req.asks(s) && (drives(s.kind) || (s.kind == ProofKind::Metric && scored(s)))
+    };
     let total = req.steps.iter().filter(runs).count();
     let done = Cell::new(0);
     let proved = || {
@@ -613,7 +625,7 @@ pub(crate) fn execute_cli_proofs(
     let mut artifacts = Vec::with_capacity(req.steps.len());
     let mut used_filenames = HashSet::new();
     let run_nonce = next_proof_run_nonce();
-    for (idx, step) in req.steps.iter().enumerate() {
+    for (idx, step) in req.steps.iter().enumerate().filter(|(_, s)| req.asks(s)) {
         let safe_name = unique_proof_filename(
             req.bundle_id,
             run_nonce,
@@ -737,7 +749,7 @@ fn driven_command(step: &ProofStep) -> Option<&CommandSpec> {
 /// Run every CLI step once, in order, in a fresh copy of the tree with a HOME and TMPDIR of
 /// its own: a later step sees what an earlier one left, but no round sees another's files, so
 /// two rounds that differ mean the product does. A step that is not run has an empty result;
-/// each other one calls `ran`.
+/// each other one that the bundle asks about calls `ran`.
 fn run_round(
     req: &CliProofRunRequest<'_>,
     stopped: &dyn Fn() -> bool,
@@ -767,7 +779,9 @@ fn run_round(
                     stopped,
                 )
             };
-            ran();
+            if req.asks(step) {
+                ran();
+            }
             result
         })
         .collect())
@@ -1873,6 +1887,7 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &steps,
+                setup: &[],
                 mocks: &[],
                 scores: &[],
                 now: 500.0,
@@ -1948,6 +1963,7 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &flaky_steps,
+                setup: &[],
                 mocks: &[],
                 scores: &[],
                 now: 501.0,
@@ -2016,6 +2032,7 @@ mod tests {
                 state_root: &tmp.path().join("state"),
                 work_dir: &work_dir,
                 steps: &steps,
+                setup: &[],
                 mocks: &[],
                 scores: &[],
                 now: 500.0,
@@ -2080,6 +2097,7 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &make_step("FIRST_OUTPUT"),
+                setup: &[],
                 mocks: &[],
                 scores: &[],
                 now: 100.0,
@@ -2098,6 +2116,7 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &make_step("SECOND_OUTPUT"),
+                setup: &[],
                 mocks: &[],
                 scores: &[],
                 now: 200.0,
@@ -2262,6 +2281,7 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &steps_bg,
+                setup: &[],
                 mocks: &[],
                 scores: &[],
                 now: 300.0,

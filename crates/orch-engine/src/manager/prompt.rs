@@ -37,8 +37,9 @@ const PREMISE: &str = r#"{"status":"premise_broken","premise_broken":{"premise":
 const REVIEW: &str = "\
 Two earlier attempts at this card, by other models than you, failed at the same gate. What both left is \
 at the end. Do not go on from what they tried. Question what they took for granted:
-- List the premises both relied on: what the card asks, what the acceptance tests mean, the \
-method and the libraries, the environment, the data.
+- List the premises both relied on: what the card asks, what the acceptance tests mean, what the \
+driving proofs expect and which data they start with, the method and the libraries, the \
+environment, the data.
 - Test the most doubtful one yourself, by running or reading something.
 - When you find the root cause and can fix it within this card, fix it there and not at its \
 symptom, and finish as usual.
@@ -256,7 +257,9 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
     if !spec.proofs.is_empty() {
         lines.push(
             "\nDriving proofs the manager will run on your result. The goal above gives \
-             the command of each and what it has to show"
+             the command of each and what it has to show. They run in a fresh copy without data, \
+             after the commands that come before them in their milestone. Never print or change \
+             something only to make one pass: when a right result cannot pass it, say so"
                 .into(),
         );
         lines.extend(spec.proofs.iter().map(bullet));
@@ -588,6 +591,7 @@ mod tests {
         let after = rendered(&left(3, "half"), &both);
         assert!(after.contains("from=handoff>>"));
 
+        assert!(trusted.contains("which data they start with"));
         let ordinary = rendered(&both[1], &[]);
         assert!(!ordinary.contains("Premise review") && !ordinary.contains("premise_broken"));
     }

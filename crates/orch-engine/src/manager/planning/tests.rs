@@ -3360,6 +3360,12 @@ impl Room {
                  WHERE goal_id = 'G2' AND (?1 IS NULL OR milestone = ?1)",
                 [milestone],
             )?;
+            // As the manager does with the last card: only the briefing ends the phase.
+            tx.execute(
+                "UPDATE goals SET state = 'done' WHERE id = 'G2' AND NOT EXISTS \
+                 (SELECT 1 FROM cards WHERE goal_id = 'G2' AND state != 'merged')",
+                [],
+            )?;
             Ok(())
         })?;
         self.clock.0.set(at + 1.0);
