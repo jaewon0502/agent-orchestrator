@@ -1,10 +1,11 @@
 //! Welcome, inspect, bottleneck and keyboard overlays.
 use super::{
-    Maedeup, Page, Source,
+    Maedeup, Page, Source, mapping,
     nuri::{Mood, Nuri},
     review,
     theme::*,
 };
+use crate::{i18n::ScreenText as T, interaction::terminal::select_bypass};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -17,8 +18,9 @@ pub(super) fn draw(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         return welcome(ui, a, b);
     }
     let title = match ui.page {
-        Page::Review => "결정 검토",
-        Page::Bottlenecks => "자원과 병목",
+        Page::Review => T::ReviewPage.text(ui.locale),
+        Page::Bottlenecks => T::BlockersPage.text(ui.locale),
+        Page::Guide if ui.choices.is_some() => T::CmdHelp.text(ui.locale),
         Page::Guide => "조작법",
         Page::NewGoal => "목표 맡기기",
         Page::Exit => "화면 종료",
@@ -28,7 +30,7 @@ pub(super) fn draw(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let h = a.height.min(match ui.page {
         Page::Exit => 9,
         Page::NewGoal => 13,
-        Page::Guide => 26,
+        Page::Guide if ui.choices.is_none() => 26,
         _ => 36,
     });
     let frame = area(a, (a.width - w) / 2, (a.height - h) / 2, w, h);
@@ -44,6 +46,7 @@ pub(super) fn draw(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         Page::Review => review::decision(ui, r, b),
         Page::NewGoal => goal(ui, r, b),
         Page::Bottlenecks => review::bottlenecks(ui, r, b),
+        Page::Guide if ui.choices.is_some() => help(ui, r, b),
         Page::Guide => guide(ui, r, b),
         Page::Exit => {
             let info = if ui.source == Source::Demo {
@@ -78,7 +81,7 @@ fn welcome(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         _ => 12,
     };
     let x = (a.width - w) / 2;
-    let y = (a.height - size - 6) / 2 + 1;
+    let y = a.height.saturating_sub(size + 6) / 2 + 1;
     let center = y + size / 2;
     if ui.prefs.character {
         Nuri {
@@ -172,14 +175,57 @@ fn goal(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     "Enter 목표 추가    Esc 취소"
 }
 
+/// Every key of the operating screen that works on the home, and how to drag over text while the
+/// mouse is on (§26.11, §26.13).
+fn help(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
+    let l = ui.locale;
+    let how = mapping::word(l, select_bypass());
+    let bypass = T::HelpBypass.fill(l, &[("how", &how)]);
+    let mut lines: Vec<Line> = [
+        ("↑ ↓ 1–9", T::HelpPick),
+        ("Enter", T::HelpEnter),
+        ("Tab", T::HelpTab),
+        ("x c d r", T::HelpRow),
+        ("/", T::CmdInput),
+        ("g", T::CmdGoals),
+        ("!", T::HelpStopAll),
+        ("s", T::HelpStop),
+        ("p", T::CmdPause),
+        ("u", T::CmdUndo),
+        ("b", T::CmdSummaries),
+        ("e", T::CmdEvents),
+        ("w", T::CmdMakeup),
+        ("t", T::BlockersPage),
+        ("h", T::HelpMemory),
+        ("o", T::CmdSettings),
+        ("Space", T::HelpMotion),
+        ("PgUp PgDn", T::HelpPages),
+        ("r", T::HelpLog),
+        ("Ctrl+P", T::Palette),
+        ("Ctrl+T", T::CmdMouse),
+        ("Ctrl+E", T::HelpEdit),
+        ("Ctrl+C", T::HelpCtrlC),
+        ("q Ctrl+Q", T::HelpLeave),
+        ("Esc", T::HelpBack),
+    ]
+    .into_iter()
+    .map(|(key, does)| {
+        let key = format!("{key:<11}");
+        Line::from(vec![span(key, GOLD), span(does.text(l), TEXT)])
+    })
+    .collect();
+    lines.push(Line::from(span(bypass, TEXT)));
+    review::body(ui, &ui.help, r, b, lines, false);
+    T::KeysHelp.text(l)
+}
+
 fn guide(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     let keys = [
-        ("o", "1 기본 2 집중 3 여유 4 전체"),
+        ("o", "화면 설정 · 카드, 메모리, 누리 표시 전환"),
         ("↑ ↓", "홈 선택 · 검토와 병목 스크롤"),
         ("← →", "검토 중 이전 결정과 다음 결정"),
         ("PgUp PgDn", "카드 목록 · 긴 설명 이동"),
         ("Enter", "시작 · 검토 · 시연 승인 또는 재개"),
-        ("d / m / n", "카드 · 메모리 · 누리 표시 전환"),
         ("t / Space", "자원과 병목 · 움직임 전환"),
         ("q / Ctrl+C", "종료 확인 · 바로 종료"),
         ("x / d", "시연 검토에서 보류 전환 · 변경 내역"),
@@ -187,7 +233,7 @@ fn guide(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     ];
     let demo = ui.source == Source::Demo;
     let spacing = if r.height >= 20 { 2 } else { 1 };
-    for (i, (key, label)) in keys.iter().take(if demo { 10 } else { 8 }).enumerate() {
+    for (i, (key, label)) in keys.iter().take(if demo { 9 } else { 7 }).enumerate() {
         let y = i as u16 * spacing;
         line(b, r, y, *key, GOLD);
         let label = if !demo && *key == "Enter" {

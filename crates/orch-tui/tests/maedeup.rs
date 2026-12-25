@@ -114,9 +114,29 @@ fn preview_changes_only_on_explicit_keys_and_injected_time() {
     press(&mut ui, Enter);
     assert_eq!(ui.mood(), Mood::Turn);
     let full = draw(&ui, 100, 30);
-    for key in ['d', 'm', 'n'] {
-        press(&mut ui, Char(key));
+    let shown = ui.preferences();
+    let hidden = [
+        Preferences {
+            details: false,
+            ..shown
+        },
+        Preferences {
+            memory: false,
+            ..shown
+        },
+        Preferences {
+            character: false,
+            ..shown
+        },
+    ];
+    for prefs in hidden {
+        ui.set_preferences(prefs);
         assert_ne!(draw(&ui, 100, 30), full);
+        ui.set_preferences(shown);
+        assert_eq!(draw(&ui, 100, 30), full);
+    }
+    // These letters belong to the operating screen; the settings page hides and shows the rest.
+    for key in ['d', 'm', 'n'] {
         press(&mut ui, Char(key));
         assert_eq!(draw(&ui, 100, 30), full);
     }
@@ -361,7 +381,7 @@ fn preferences_change_the_rendered_home_without_losing_decisions() {
     for code in [Char('o'), Char('3'), Char('o')] {
         press(&mut ui, code);
     }
-    assert_ne!(screen(&ui, 100, 30), full);
+    assert_eq!(ui.preferences().density, Density::Roomy);
     for code in [Char('o'), Char('1'), Char('o')] {
         press(&mut ui, code);
     }
@@ -371,6 +391,7 @@ fn preferences_change_the_rendered_home_without_losing_decisions() {
     for code in [Char('o'), Char('4'), Esc] {
         press(&mut ui, code);
     }
+    press(&mut ui, Char('h'));
     let all = ui.preferences();
     let full = screen(&ui, 100, 30);
     assert!(all.timeline && all.legend);
@@ -594,6 +615,7 @@ fn small_home_exposes_card_paging_and_explains_folded_settings() {
     let mid = screen(&ui, 80, 24);
     assert!(mid.contains("진행 단계") && mid.contains("검사  4/7"));
     assert!(!mid.contains("계 수 구 검 증 판 병"));
+    press(&mut ui, Char('h'));
     let full = screen(&ui, 100, 30);
     assert!(full.contains("계획 수락 구현 검사") && full.contains("최댓값 기준"));
     assert_eq!(full.matches("재시도 2/3").count(), 1);
@@ -631,4 +653,29 @@ fn offline_state_inside_a_snapshot_also_invalidates_the_review() {
     assert!(page.contains("연결 대기") && !page.contains("C00014"));
     press(&mut ui, Enter);
     assert_eq!(ui.page(), Page::Home);
+}
+
+/// The keys work while the Korean input mode is on, and typed text stays as it is.
+#[test]
+fn the_pages_answer_to_the_korean_layout() {
+    let mut ui = Maedeup::demo();
+    press(&mut ui, Enter);
+    for (key, page) in [
+        ('ㅅ', Page::Bottlenecks),
+        ('ㅅ', Page::Home),
+        ('ㅐ', Page::Settings),
+        ('ㅐ', Page::Home),
+        ('ㅂ', Page::Exit),
+    ] {
+        press(&mut ui, Char(key));
+        assert_eq!(ui.page(), page, "{key}");
+    }
+    press(&mut ui, Esc);
+    press(&mut ui, Char('/'));
+    assert_eq!(ui.page(), Page::NewGoal);
+    for key in ['ㅂ', 'ㅅ'] {
+        press(&mut ui, Char(key));
+    }
+    press(&mut ui, Enter);
+    assert!(screen(&ui, 100, 30).contains("ㅂㅅ"));
 }

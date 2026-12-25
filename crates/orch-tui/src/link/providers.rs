@@ -5,20 +5,23 @@ use orch_contract::{
     ActionStatus, MessageKey, Scalar, Snapshot, TargetRef, ids::Kind,
 };
 
-// A versioned login row for one CLI must not block another CLI's onboarding.
+// A versioned login row for one CLI must not block another CLI's onboarding, nor the row for one
+// step to unattended mode the other steps.
 // Ambiguous rows still require a versioned request.
 pub(super) fn covers(spec: &ActionSpec, params: &P) -> bool {
-    let P::CredConnect { harness } = params else {
-        return true;
+    let (name, value) = match params {
+        P::CredConnect { harness } => ("harness", harness.as_str()),
+        P::SettingsPromote { step } => ("step", step.as_str()),
+        _ => return true,
     };
-    let mut selectors = spec.params.iter().filter(|p| p.name == "harness");
+    let mut selectors = spec.params.iter().filter(|p| p.name == name);
     let Some(p) = selectors.next() else {
         return true;
     };
     selectors.next().is_some()
         || p.r#type != "choice"
         || p.choices.is_empty()
-        || validate::offers(p, harness)
+        || validate::offers(p, value)
 }
 
 fn selected_harness(s: &Snapshot, r: &ActionRequest, harness: &str) -> bool {
@@ -27,9 +30,14 @@ fn selected_harness(s: &Snapshot, r: &ActionRequest, harness: &str) -> bool {
     if !models::identifier(harness) {
         return false;
     }
-    let Some(id) = &r.item_id else {
-        return r.target.is_none();
-    };
+    match &r.item_id {
+        None => r.target.is_none(),
+        Some(id) => offered(s, r, id, "harness", harness),
+    }
+}
+
+/// Whether the row `id` has one such action and leaves `value` as its choice for `name`.
+fn offered(s: &Snapshot, r: &ActionRequest, id: &str, name: &str, value: &str) -> bool {
     let Some(item) = validate::item(s, id) else {
         return false;
     };
@@ -37,14 +45,14 @@ fn selected_harness(s: &Snapshot, r: &ActionRequest, harness: &str) -> bool {
     let Some(spec) = specs.next() else {
         return false;
     };
-    let mut params = spec.params.iter().filter(|p| p.name == "harness");
+    let mut params = spec.params.iter().filter(|p| p.name == name);
     let Some(param) = params.next() else {
         return false;
     };
     specs.next().is_none()
         && params.next().is_none()
         && param.r#type == "choice"
-        && param.choices.iter().filter(|c| c.value == harness).count() == 1
+        && param.choices.iter().filter(|c| c.value == value).count() == 1
 }
 
 pub(super) fn valid(s: &Snapshot, r: &ActionRequest) -> bool {
@@ -54,7 +62,11 @@ pub(super) fn valid(s: &Snapshot, r: &ActionRequest) -> bool {
     let settings = r.item_id.is_none() && r.target.is_none();
     match &r.params {
         P::CredConnect { harness } => selected_harness(s, r, harness),
-        P::SettingsPromote { .. } => settings,
+        // The settings show every step. A row offers the one that it is about (§26.4).
+        P::SettingsPromote { step } => match &r.item_id {
+            None => settings,
+            Some(id) => r.target.is_none() && offered(s, r, id, "step", step.as_str()),
+        },
         // The current routes need not contain a disabled offering.
         P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
             settings && models::identifier(offering_id)
@@ -188,7 +200,7 @@ fn valid_workflow_reply(op: ActionKind, response: &ActionResponse) -> bool {
         }
         A::HoldOpenWorkspace if response.status == ActionStatus::Done => {
             response.error.is_none()
-                && matches!(&response.result, Some(ActionResult::WorkspacePath { path })
+                && matches!(&response.result, Some(ActionResult::WorkspacePath { path, .. })
                     if path.strip_prefix('/').is_some_and(super::valid_relative_path))
         }
         A::HoldOpenWorkspace => valid_change_reply(response),

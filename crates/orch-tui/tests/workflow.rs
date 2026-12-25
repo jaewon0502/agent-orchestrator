@@ -160,6 +160,37 @@ fn playbook_choice_is_independent_of_automatic_confirmation() {
 }
 
 #[test]
+fn a_hold_stops_the_countdown_of_the_goal_it_names() {
+    let hold = |goal: &str| {
+        request(P::BlueprintHold {
+            goal_id: goal.into(),
+        })
+    };
+    let mut link = connected(MockEngine::load("s1_auto_hold").unwrap());
+    // There is no design yet.
+    assert_eq!(link.act(&hold("G1")), Err(LinkError::InvalidAction));
+    link.client_mut().advance(6.0).unwrap();
+    poll(&mut link);
+    assert!(
+        link.snapshot().unwrap().phase0[0]
+            .countdown_deadline
+            .is_some()
+    );
+    assert_eq!(link.act(&hold("G2")), Err(LinkError::InvalidAction));
+    let mut other = hold("G1");
+    other.target = Some(TargetRef::new(Kind::Goal, "G2").unwrap());
+    assert_eq!(link.act(&other), Err(LinkError::InvalidAction));
+    assert!(link.client_mut().requests().is_empty());
+
+    let reply = link.act(&hold("G1")).unwrap();
+    assert_eq!(reply.status, ActionStatus::Done);
+    poll(&mut link);
+    let session = &link.snapshot().unwrap().phase0[0];
+    assert!(session.countdown_deadline.is_none());
+    assert!(bp(&link).confirmed.is_none());
+}
+
+#[test]
 fn countdown_uses_the_engine_clock_without_sending_an_action() {
     let mut link = connected(MockEngine::load("s1_auto_countdown").unwrap());
     assert_eq!(
@@ -396,6 +427,81 @@ fn whole_goal_undo_requires_a_reviewable_goal_and_a_confirmation() {
         } else {
             assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
             assert!(link.client_mut().requests().is_empty());
+        }
+    }
+}
+
+/// The stop of the Auto countdown names its goal in the parameters (§27.5). An engine can answer
+/// that it took the request or that it is done; the deadline tells what became of it.
+#[test]
+fn a_countdown_is_stopped_only_for_the_goal_it_names() {
+    let auto = |status: ActionStatus| {
+        let path = orch_mock::scenario_dir().join("s1_auto_hold.json");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for response in data["responses"].as_array_mut().unwrap() {
+            if response["match"]["action"] == "blueprint_hold" {
+                response["response"]["status"] = json!(status);
+            }
+        }
+        for at in ["/snapshot/goals", "/snapshot/phase0", "/script"] {
+            let rows = data.pointer_mut(at).unwrap().as_array_mut().unwrap();
+            let other = json!(rows).to_string().replace("\"G1\"", "\"G2\"");
+            rows.extend(serde_json::from_str::<Vec<_>>(&other).unwrap());
+        }
+        let mut link = connected(MockEngine::from_json(&data.to_string()).unwrap());
+        link.client_mut().advance(7.0).unwrap();
+        poll(&mut link);
+        let counting = &link.snapshot().unwrap().phase0;
+        assert_eq!(counting.len(), 2);
+        assert!(counting.iter().all(|p| p.countdown_deadline.is_some()));
+        link
+    };
+    let hold = |goal: &str| {
+        request(P::BlueprintHold {
+            goal_id: goal.into(),
+        })
+    };
+    let goal = |id: &str| Some(TargetRef::new(Kind::Goal, id).unwrap());
+    let shown = displayed(&auto(ActionStatus::Done));
+    let mut other_target = hold("G1");
+    other_target.target = goal("G2");
+    let mut other_revision = hold("G1");
+    other_revision.expect.blueprint = Some(BlueprintRef {
+        goal_id: "G2".into(),
+        ..shown.clone()
+    });
+    let mut old_revision = hold("G1");
+    old_revision.expect.blueprint = Some(BlueprintRef {
+        version: 99,
+        ..shown.clone()
+    });
+    for wrong in [
+        hold("G3"),
+        hold(""),
+        other_target,
+        other_revision,
+        old_revision,
+    ] {
+        let mut link = auto(ActionStatus::Done);
+        assert_eq!(link.act(&wrong), Err(LinkError::InvalidAction), "{wrong:?}");
+        assert!(link.client_mut().requests().is_empty());
+    }
+    let mut review = ready("s1_web");
+    assert_eq!(review.act(&hold("G1")), Err(LinkError::InvalidAction));
+    let mut named = hold("G1");
+    named.target = goal("G1");
+    for status in [ActionStatus::Accepted, ActionStatus::Done] {
+        for right in [&hold("G1"), &named] {
+            let mut link = auto(status);
+            let mut expected = link.snapshot().unwrap().phase0.clone();
+            assert_eq!(link.act(right).unwrap().status, status);
+            poll(&mut link);
+            expected[0].countdown_deadline = None;
+            assert_eq!(link.snapshot().unwrap().phase0, expected);
+            // Only the stop is over: the person still approves this version.
+            let reply = link.confirm_blueprint("enter".into(), &shown).unwrap();
+            assert_eq!(reply.status, ActionStatus::Accepted);
         }
     }
 }

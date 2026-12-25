@@ -802,6 +802,34 @@ fn proof_decisions_reject_unrelated_results() {
 }
 
 #[test]
+fn a_plain_refusal_leaves_a_proof_decision_available_without_replaying_it() {
+    for decision in [Rerun, FixCard] {
+        let mut link = with_decision_reply(
+            decision,
+            json!({"status":"rejected","error":{"code":"refused","message":{"key":"error.refused"}}}),
+        );
+        let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+        let reply = link
+            .decide_proof("first".into(), &row, "b1", decision)
+            .unwrap();
+        assert_eq!(reply.status, ActionStatus::Rejected);
+        assert!(reply.result.is_none());
+        link.poll().unwrap();
+        assert!(link.writable() && link.challenge().is_none());
+        assert_eq!(link.failed_proof_id(&row), Some("b1"));
+        assert_eq!(link.client_mut().requests().len(), 1);
+        // Only an explicit retry is sent, and the engine can still accept it.
+        assert_eq!(
+            link.decide_proof("retry".into(), &row, "b1", decision)
+                .unwrap()
+                .status,
+            ActionStatus::Accepted
+        );
+        assert_eq!(link.client_mut().requests().len(), 2);
+    }
+}
+
+#[test]
 fn a_refused_fix_can_report_violations_without_consuming_the_decision() {
     let mut link = with_decision_reply(
         FixCard,

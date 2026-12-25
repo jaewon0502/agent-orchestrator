@@ -201,7 +201,7 @@ fn exec_has_no_input_stream_and_takes_the_prompt_verbatim() {
 }
 
 #[test]
-fn apps_memories_and_multi_agent_are_disabled_per_invocation() {
+fn apps_and_memories_are_disabled_per_invocation() {
     let launch = ADAPTER.build_launch(&spec()).unwrap();
     assert!(ADAPTER.precheck(&launch).is_empty());
     assert_eq!(
@@ -222,8 +222,6 @@ fn apps_memories_and_multi_agent_are_disabled_per_invocation() {
             "apps",
             "--disable",
             "memories",
-            "--disable",
-            "multi_agent",
             "-",
         ]
     );
@@ -240,7 +238,7 @@ fn apps_memories_and_multi_agent_are_disabled_per_invocation() {
             l.argv.drain(i - 1..=i);
         },
         |l| {
-            let i = at(l, "multi_agent");
+            let i = at(l, "memories");
             l.argv.drain(i - 1..=i);
         },
         // Replaced by another feature.
@@ -534,6 +532,29 @@ fn model_text_cannot_forge_errors_and_usage_does_not_claim_a_served_model() {
 }
 
 #[test]
+fn tool_starts_preserve_the_activity_names_and_inputs_without_restarting_on_update() {
+    // Activity consumes the command as a string and file changes as an array.
+    let changes = json!([{"path": "src/lib.rs", "kind": "update"}]);
+    for (kind, field, input) in [
+        ("command_execution", "command", json!("pytest -q")),
+        ("file_change", "changes", changes),
+    ] {
+        let mut item = json!({"type":kind, "id":"t1"});
+        item[field] = input.clone();
+        let mut line = json!({"type":"item.started", "item":item});
+        let EventBody::ToolUse(tool) = one(&line.to_string()) else {
+            panic!("expected tool start for {kind}");
+        };
+        assert_eq!(tool.id.as_deref(), Some("t1"));
+        assert_eq!(tool.name, kind);
+        assert_eq!(tool.input, input);
+
+        line["type"] = json!("item.updated");
+        assert_eq!(one(&line.to_string()), EventBody::Unknown);
+    }
+}
+
+#[test]
 fn malformed_tool_outcomes_cannot_count_as_success() {
     for kind in ["command_execution", "file_change"] {
         for (mut item, is_error) in [
@@ -639,6 +660,37 @@ fn a_retry_is_distinct_from_a_terminal_refusal() {
             .is_empty()
     );
     assert!(ADAPTER.login_prompt("Please run codex login"));
+}
+
+#[test]
+fn a_retry_notice_is_a_retry_whatever_refusal_it_quotes() {
+    for (refusal, kind) in [
+        (
+            "unexpected status 401 Unauthorized: Unknown error",
+            ErrorKind::Auth,
+        ),
+        (
+            "unexpected status 404 Not Found: Model not found test-model",
+            ErrorKind::ModelNotFound,
+        ),
+    ] {
+        let notice = format!("Reconnecting... 1/5 ({refusal})");
+        let EventBody::ApiRetry(retry) = one(&json!({"type":"error","message":notice}).to_string())
+        else {
+            panic!("{refusal}")
+        };
+        assert_eq!(retry.error_kind, kind, "{refusal}");
+        let nested = json!({"type":"error","error":{"message":notice}}).to_string();
+        assert!(
+            matches!(one(&nested), EventBody::ApiRetry(r) if r.error_kind == kind),
+            "{nested}"
+        );
+        // The same refusal without the notice is still an error.
+        assert!(matches!(
+            one(&json!({"type":"error","message":refusal}).to_string()),
+            EventBody::Error(e) if e.kind == kind
+        ));
+    }
 }
 
 #[test]

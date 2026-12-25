@@ -87,32 +87,37 @@ fn today() -> String {
 
 // A managed worker must see the restricted command and private schema even
 // before stdin is released by the manager's process-group observer.
-fn check_managed_worker(home: &Path, args: &[String]) {
-    let path = args[18].as_str();
-    assert!(
-        args == [
-            "exec",
-            "--json",
-            "--strict-config",
-            "--color",
-            "never",
-            "--sandbox",
-            "workspace-write",
-            "--model",
-            "test-model",
-            "-c",
-            "model_reasoning_effort=\"high\"",
-            "--disable",
-            "apps",
-            "--disable",
-            "memories",
-            "--disable",
-            "multi_agent",
-            "--output-schema",
-            path,
-            "-",
-        ]
-    );
+fn check_managed_worker(home: &Path, args: &[String], plan: bool) {
+    let path = args[args.len() - 2].as_str();
+    let (sandbox, outside_git) = if plan {
+        ("read-only", Some("--skip-git-repo-check"))
+    } else {
+        ("workspace-write", None)
+    };
+    let mut expected = vec![
+        "exec",
+        "--json",
+        "--strict-config",
+        "--color",
+        "never",
+        "--sandbox",
+        sandbox,
+        "--model",
+        "test-model",
+        "-c",
+        "model_reasoning_effort=\"high\"",
+    ];
+    expected.extend(outside_git);
+    expected.extend([
+        "--disable",
+        "apps",
+        "--disable",
+        "memories",
+        "--output-schema",
+        path,
+        "-",
+    ]);
+    assert!(args == expected);
     let file = Path::new(path);
     let dir = file.parent().unwrap();
     assert!(file.is_absolute() && file.file_name().unwrap() == "codex-output-schema.json");
@@ -222,6 +227,18 @@ fn main() {
                     fs::write(home.join("config.toml"), "# changed after output").unwrap();
                     return;
                 }
+                "signed-out" | "broken" => {
+                    eprintln!("WARNING: something else");
+                    eprintln!(
+                        "{}",
+                        if change == "broken" {
+                            "Error loading configuration"
+                        } else {
+                            "Not logged in"
+                        }
+                    );
+                    exit(1);
+                }
                 "reject-after-change" | "hang-after-change" => {
                     fs::write(home.join("config.toml"), "# changed during login").unwrap();
                     if change == "hang-after-change" {
@@ -241,8 +258,9 @@ fn main() {
     }
 
     let expected_prompt = fs::read_to_string(home.join("expect-prompt")).ok();
+    let plan = home.join("expect-plan").exists();
     if expected_prompt.is_some() {
-        check_managed_worker(&home, &args);
+        check_managed_worker(&home, &args, plan);
     }
     if home.join("probe-change").exists() {
         fs::write(home.join("worker-ran"), "").unwrap();
@@ -261,7 +279,8 @@ fn main() {
     }
     let mut mode = String::new();
     std::io::stdin().read_to_string(&mut mode).unwrap();
-    let sandbox = if mode == "judge" {
+    let read_only = mode == "judge" || plan;
+    let sandbox = if read_only {
         "read-only"
     } else {
         "workspace-write"
@@ -274,7 +293,7 @@ fn main() {
     assert_eq!(args.last().unwrap(), "-");
     assert_eq!(
         args.iter().any(|a| a == "--skip-git-repo-check"),
-        mode == "judge"
+        read_only
     );
     assert!(args.windows(2).any(|p| p == ["--sandbox", sandbox]));
     assert!(args.windows(2).any(|p| p == ["--model", "test-model"]));
@@ -282,6 +301,9 @@ fn main() {
         args.windows(2)
             .any(|p| p == ["-c", "model_reasoning_effort=\"high\""])
     );
+    for feature in ["apps", "memories"] {
+        assert!(args.windows(2).any(|p| p == ["--disable", feature]));
+    }
 
     let schema = args.windows(2).find(|pair| pair[0] == "--output-schema");
     if let Some(prompt) = expected_prompt {
@@ -293,9 +315,6 @@ fn main() {
             fs::read_to_string(&pair[1]).unwrap(),
             r#"{"type":"object"}"#
         );
-        for feature in ["apps", "memories", "multi_agent"] {
-            assert!(args.windows(2).any(|p| p == ["--disable", feature]));
-        }
     }
     if mode == "timeout" {
         std::thread::sleep(std::time::Duration::from_secs(30));
@@ -303,6 +322,9 @@ fn main() {
     if matches!(mode.as_str(), "graceful" | "stubborn" | "drift-stubborn") {
         wait_for_signals(&home, mode != "graceful", mode == "drift-stubborn");
         return;
+    }
+    if mode == "not-started" {
+        exit(125);
     }
     if mode == "auth" {
         eprintln!("Not logged in");
@@ -374,6 +396,12 @@ fn main() {
         let meta = format!(
             r#"{{"type":"session_meta","payload":{{"id":"{thread}","model_provider":"{provider}"}}}}"#
         );
+        // A CLI that ran with more rights than its command line gave it.
+        let sandbox = if mode == "wrote" {
+            "workspace-write"
+        } else {
+            sandbox
+        };
         let context = format!(
             r#"{{"type":"turn_context","payload":{{"model":"{model}","approval_policy":"never","sandbox_policy":{{"type":"{sandbox}"}},"effort":"high"}}}}"#
         );
@@ -439,6 +467,16 @@ fn main() {
     }
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
+    if mode == "live" {
+        // Go on only once the caller has heard of this tool: never, if lines come at the end.
+        println!(
+            r#"{{"type":"item.started","item":{{"id":"item_0","type":"command_execution","command":"cargo test"}}}}"#
+        );
+        std::io::stdout().flush().unwrap();
+        while !home.join("heard").exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     if matches!(mode.as_str(), "web-search" | "web-search-eof") {
         // Item shape of `codex exec --json`; the managed config disables this tool.
         let event = r#"{"type":"item.started","item":{"id":"item_0","type":"web_search","query":"example"}}"#;
@@ -478,6 +516,16 @@ fn main() {
     }
     if mode == "terminal" {
         println!(r#"{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}"#);
+    }
+    if mode == "killed" {
+        let own = std::process::id().to_string();
+        let _ = std::process::Command::new("/bin/kill").args(["-9", &own]).status();
+    }
+    if mode == "killed-status" {
+        exit(137);
+    }
+    if mode == "started-then-125" {
+        exit(125);
     }
     if mode == "old-limit" || mode == "limit-then-auth" {
         eprintln!("UsageLimitReached");

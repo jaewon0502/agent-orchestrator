@@ -11,8 +11,10 @@ mod worker;
 pub use launch::{LaunchSpec, LoginLease, Role};
 pub use output::{Report, UntrustedText, Usage};
 pub use rollout::Limit;
-pub use run::{Cancel, Stop, install_turn_supervisor};
+pub use run::{Cancel, PlanTurn, Stop, install_turn_supervisor};
 pub use worker::CodexAdapter;
+
+pub use run::LiveTurn;
 
 /// No raw CLI diagnostics, model output, or local paths in error messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,11 @@ pub enum Failure {
 #[derive(Debug)]
 pub struct RunFailure {
     pub reason: Failure,
+    /// A SIGKILL ended the CLI, and nothing it said explains its end. The task may not be
+    /// at fault (DESIGN.md §5).
+    pub killed: bool,
+    /// The turn supervisor could not start the CLI: no login, quota or token was used.
+    pub not_started: bool,
     /// Counts parsed from stdout's `turn.completed` before refusal, for accounting
     /// only. Never substitute rollout totals or infer that the answer was accepted.
     /// A mid-stream refusal can race with stdout. Only a completion already
@@ -54,6 +61,8 @@ impl From<Failure> for RunFailure {
     fn from(reason: Failure) -> Self {
         Self {
             reason,
+            killed: false,
+            not_started: false,
             usage: None,
             limits: Vec::new(),
             rollout_reports_chatgpt: false,

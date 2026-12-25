@@ -7,7 +7,7 @@ pub(super) fn sample() -> Board {
         status: "정상".into(),
         merged: 7,
         goals: [("G7  팀 캘린더",5,7),("G8  로그인 세션",4,6),("G9  공휴일",2,4)]
-        .map(|(title,merged,total)| Goal{title:title.into(),merged,total}).into(),
+        .map(|(title,merged,total)| Goal{title:title.into(),merged,total,..Goal::default()}).into(),
         jobs: [
             (
                 "C0043",
@@ -61,12 +61,12 @@ pub(super) fn sample() -> Board {
         ]
         .map(|(id, agent, title, stage, issue, detail)| Job {
             id: id.into(),
-            memory_key: None,
             agent: agent.into(),
             title: title.into(),
             stage,
             issue,
             detail: detail.into(),
+            ..Default::default()
         })
         .into(),
         decisions: vec![
@@ -118,6 +118,7 @@ pub(super) fn sample() -> Board {
             name: name.into(),
             used_gib: Some(gib),
             note: note.into(),
+            ..Resource::default()
         })
         .into(),
         blockers: vec![
@@ -147,12 +148,11 @@ impl Maedeup {
             ] {
                 board.jobs.push(Job {
                     id: id.into(),
-                    memory_key: None,
                     agent: agent.into(),
                     title: title.into(),
                     stage,
                     detail: detail.into(),
-                    issue: false,
+                    ..Default::default()
                 });
             }
         }

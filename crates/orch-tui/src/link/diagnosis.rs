@@ -5,7 +5,7 @@ use LinkError::InvalidAction;
 use orch_client::EngineClient;
 use orch_contract::{
     ActionParams as P, ActionResponse, ActionSpec, CardRow, CardState, FailureDiagnosis, HoldBrief,
-    HoldKind, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency,
+    Snapshot, TextOrigin, TodoItem, TodoKind, Urgency,
     ids::{Kind, parse_id},
 };
 use serde_json::json;
@@ -48,8 +48,7 @@ fn held<'s>(s: &'s Snapshot, item: &TodoItem) -> Option<(&'s CardRow, &'s HoldBr
     if !s.goals.iter().any(|g| g.goal_id == card.goal_id) {
         return None;
     }
-    let hold = card.hold.as_ref()?;
-    (hold.hold_kind != HoldKind::OneWay).then_some((card, hold))
+    Some((card, card.hold.as_ref()?))
 }
 
 // The top-level replan action is advertised by the unhold row itself.
@@ -60,7 +59,7 @@ pub(super) fn action_card(params: &P) -> Option<&str> {
         | P::HoldEditCard { card_id, .. }
         | P::HoldSkipCard { card_id }
         | P::HoldOpenWorkspace { card_id }
-        | P::HoldWorkspaceDone { card_id }
+        | P::HoldWorkspaceDone { card_id, .. }
         | P::HoldAskAi { card_id } => Some(card_id),
         _ => None,
     }

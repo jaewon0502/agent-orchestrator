@@ -255,7 +255,8 @@ fn landing_requires_a_separate_confirmation_and_waits_for_engine_events() {
         req.params,
         ActionParams::LandingApply {
             goal_id: "G1".into(),
-            target: LandingTarget::Main
+            target: LandingTarget::Main,
+            branch: None,
         }
     );
     let now = link.snapshot().unwrap().at;
