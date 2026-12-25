@@ -330,6 +330,16 @@ fn only<'a>(spec: &'a ActionSpec, name: &str) -> Option<&'a ChoiceOption> {
 /// What a row's action does, in words. Yes and no to a package are one action with one name, and
 /// only their choice tells them apart.
 pub(super) fn act_name(l: Locale, spec: &ActionSpec) -> String {
+    // The engine has one name for both answers to an external action.
+    if spec.action == Some(ActionKind::Se4Decide)
+        && let Some(choice) = only(spec, "decision")
+    {
+        match choice.value.as_str() {
+            "approve" => return T::Publish.text(l).to_owned(),
+            "reject" => return T::KeepPrivate.text(l).to_owned(),
+            _ => {}
+        }
+    }
     let choice = (spec.action == Some(ActionKind::PackageDecide))
         .then(|| only(spec, "decision"))
         .flatten();
@@ -396,6 +406,10 @@ fn row_params(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> Option<P> {
         },
         (TodoKind::OfferingOff, ActionKind::OfferingEnable) => P::OfferingEnable {
             offering_id: item.route_off.as_ref()?.offering_id.clone(),
+        },
+        (TodoKind::Se4Approval, ActionKind::Se4Decide) => P::Se4Decide {
+            item_id: item.item_id.clone(),
+            decision: value("decision")?,
         },
         (TodoKind::PackageRequest, ActionKind::PackageDecide) => P::PackageDecide {
             request_id: item.package.as_ref()?.request_id.clone(),

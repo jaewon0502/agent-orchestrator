@@ -9,7 +9,7 @@ use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
     GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
-    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Snapshot,
+    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Scalar, Snapshot,
     TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
@@ -146,6 +146,42 @@ fn affected_card(item: &TodoItem) -> Option<&str> {
         })
 }
 
+/// What a landing row says of the draft PR (§25.6): why there is none to choose, or what went
+/// wrong with the last one, and whether it is the latter.
+pub(super) fn draft_pr(item: &TodoItem) -> Option<(T, bool)> {
+    if item.kind != TodoKind::LandingPending {
+        return None;
+    }
+    Some(
+        match item.detail.as_ref()?.text.strip_prefix("draft_pr:")? {
+            "no_remote" => (T::DraftNoRemote, false),
+            "folder_config" => (T::DraftFolderConfig, false),
+            "no_gh" => (T::DraftNoGh, false),
+            "no_login" => (T::DraftNoLogin, false),
+            "no_access" => (T::DraftNoAccess, false),
+            "no_push" => (T::DraftNoPush, false),
+            "one_judge" => (T::DraftOneJudge, false),
+            "changed" => (T::DraftChanged, true),
+            "no_base" => (T::DraftNoBase, true),
+            "branch_taken" => (T::DraftBranchTaken, true),
+            "push_failed" => (T::DraftPushFailed, true),
+            "pr_failed" => (T::DraftPrFailed, true),
+            _ => return None,
+        },
+    )
+}
+
+/// The line of a banner. After an undo one names what is still on the remote, and only its kind
+/// says that it is that.
+pub(super) fn banner_text(l: Locale, banner: &orch_contract::Banner) -> String {
+    match banner.message.args.get("ref") {
+        Some(Scalar::Str(place)) if banner.kind == "landing_remote" => {
+            T::RemoteStays.fill(l, &[("place", &plain(place))])
+        }
+        _ => notice(l, &banner.message),
+    }
+}
+
 /// The CLI whose login is gone and the command that brings it back. The row of a manager that
 /// has no route at all asks about no single CLI.
 fn lost_login(item: &TodoItem) -> Option<(&'static str, &'static str)> {
@@ -277,11 +313,17 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     } else if item.kind == CredentialMissing && item.target.is_none() {
         detail = T::NoRouteLogin.text(snapshot.modes.locale).into();
     }
-    if let Some(text) = &item.detail {
+    // Why a draft PR cannot be chosen is for the page where one chooses. What went wrong with
+    // one that was chosen is news here too.
+    let said = item.detail.as_ref().and_then(|text| match draft_pr(item) {
+        Some((why, failed)) => failed.then(|| why.text(l).to_owned()),
+        None => Some(plain(&text.text)),
+    });
+    if let Some(text) = said {
         if !detail.is_empty() {
             detail.push_str(" · ");
         }
-        detail.push_str(&plain(&text.text));
+        detail.push_str(&text);
     }
     for skip in passed_over(item, snapshot) {
         let why = notice(snapshot.modes.locale, &skip.reason);
@@ -840,7 +882,7 @@ fn banners(snapshot: &Snapshot) -> Vec<Banner> {
     let rows = rows.filter(|b| b.expires_at.is_none_or(|at| at > snapshot.at));
     let summary = |id: &str| id.starts_with("away:") || id.starts_with("morning:");
     let rows = rows.map(|b| Banner {
-        text: notice(snapshot.modes.locale, &b.message),
+        text: banner_text(snapshot.modes.locale, b),
         key: if summary(&b.banner_id) { "b" } else { "" },
         closes: None,
         asks: false,

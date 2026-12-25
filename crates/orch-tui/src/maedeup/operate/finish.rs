@@ -7,11 +7,12 @@ use super::{
     draw::{labelled, list, one_line, one_way_changes},
     evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
+    running,
 };
 use crate::{
     link::briefing,
     maedeup::{
-        mapping::{check, model_name, notice, plain},
+        mapping::{banner_text, check, draft_pr, model_name, notice, plain},
         theme::*,
     },
 };
@@ -42,7 +43,7 @@ pub(super) static PAGE: Module = Module {
     draw,
     keys: |v| match opened(v) {
         Open::Briefing if read(v).is_none() => T::KeysRead,
-        Open::Briefing if landings(v).is_empty() => T::KeysFinished,
+        Open::Briefing if !lands(v) => T::KeysFinished,
         Open::Briefing => T::KeysFinish,
         Open::Evidence(page) => evidence::keys(page),
         Open::Landing | Open::Undo | Open::Copy => T::KeysPick,
@@ -83,6 +84,9 @@ fn seed_only(v: &View) -> bool {
 
 /// A finished goal has this page once its briefing exists. An unread one asks for attention.
 fn claims(v: &View) -> Option<T> {
+    if waiting_push(v).is_some() {
+        return Some(T::WaitDecision);
+    }
     if seed_only(v) {
         let landed = landing_banner(v).map(|_| T::InProgress);
         return if landings(v).is_empty() {
@@ -122,15 +126,28 @@ fn unread<'a>(v: &View<'a>) -> Option<&'a TodoItem> {
     )
 }
 
-/// `2` lands the goal and `x` marks its briefing as read. No other row has a key here.
+/// `2` lands the goal or answers for its push, and `x` marks its briefing as read. No other row
+/// has a key here.
 fn answers(v: &View, item: &TodoItem) -> bool {
     let is = |row: Option<&TodoItem>| row.is_some_and(|r| r.item_id == item.item_id);
-    is(unread(v)) || (is(landing_row(v)) && !landings(v).is_empty())
+    is(unread(v)) || is(waiting_push(v)) || (is(landing_row(v)) && !landings(v).is_empty())
 }
 
 fn landing_row<'a>(v: &View<'a>) -> Option<&'a TodoItem> {
     let goal = TargetRef::new(Kind::Goal, &v.goal.goal_id).ok()?;
     row(v, TodoKind::LandingPending, &goal)
+}
+
+/// Whether `2` has something to choose.
+fn lands(v: &View) -> bool {
+    waiting_push(v).is_some() || !landings(v).is_empty()
+}
+
+/// The draft PR of the goal that everyone could read and that waits for the person's approval.
+/// It is answered in the place of the landing menu.
+fn waiting_push<'a>(v: &View<'a>) -> Option<&'a TodoItem> {
+    let goal = TargetRef::new(Kind::Goal, &v.goal.goal_id).ok()?;
+    row(v, TodoKind::Se4Approval, &goal)
 }
 
 fn goal_banner<'a>(v: &View<'a>) -> Option<&'a Banner> {
@@ -180,6 +197,7 @@ fn content(v: &View) -> Value {
         "cards": [v.goal.cards_merged, v.goal.cards_total],
         "merged": merged,
         "landing": landing_row(v),
+        "push": waiting_push(v),
         "unread": unread(v),
         "banner": goal_banner(v),
         "undone": undone(v),
@@ -219,6 +237,13 @@ fn copies(b: &Briefing) -> Vec<String> {
     let offered = b.actions.iter().filter_map(|a| a.copy.as_ref());
     let proofs = artifacts(b).iter().filter_map(|a| a.command.as_ref());
     all.extend(offered.chain(proofs).map(|c| &c.display));
+    let landing = b.landing.as_ref();
+    let landing = landing.filter(|l| l.target == LandingTarget::DraftPr);
+    all.extend(
+        landing
+            .and_then(|l| l.r#ref.as_ref())
+            .filter(|r| r.starts_with("https://")),
+    );
     let mut kept: Vec<String> = Vec::new();
     for text in all {
         if !text.trim().is_empty() && plain(text) == *text && !kept.contains(text) {
@@ -246,6 +271,8 @@ enum Landing {
     Main,
     /// The branch of the goal.
     Branch,
+    /// A draft PR, from the branch of the goal or from the one that the engine suggests.
+    DraftPr(Option<String>),
     /// The branch that the engine suggests, because somebody moved the one of the goal.
     Other(String),
     /// The moved branch, by its name. It is free again once the person renamed or deleted it.
@@ -261,7 +288,7 @@ fn moved_branch(v: &View, name: &str) -> Option<String> {
     }
 }
 
-/// The destinations the row offers and the engine can carry out. It refuses a draft PR.
+/// The destinations the row offers.
 fn landings(v: &View) -> Vec<Landing> {
     let specs = landing_row(v).into_iter().flat_map(|i| &i.actions);
     let mut all: Vec<_> = specs
@@ -271,6 +298,7 @@ fn landings(v: &View) -> Vec<Landing> {
         .flat_map(|p| &p.choices)
         .filter_map(|c| match c.value.as_str() {
             "branch" => Some(moved_branch(v, "suggest").map_or(Landing::Branch, Landing::Other)),
+            "draft_pr" => Some(Landing::DraftPr(moved_branch(v, "suggest"))),
             "main" => Some(Landing::Main),
             _ => None,
         })
@@ -310,12 +338,25 @@ fn key(v: &View, code: KeyCode) -> Step {
     match (opened(v), code) {
         // Without the briefing the page shows its loss and none of the choices.
         (Open::Landing, Char(_)) if !seed_only(v) && read(v).is_none() => Step::Nothing,
+        (Open::Landing, Char(c)) if let Some(row) = waiting_push(v) => {
+            let decision = match c {
+                '1' => "approve",
+                '2' => "reject",
+                _ => return Step::Nothing,
+            };
+            let params = P::Se4Decide {
+                item_id: row.item_id.clone(),
+                decision: decision.into(),
+            };
+            Step::Send(running::on_row(row, params))
+        }
         (Open::Landing, Char(c @ '1'..='9')) => {
             match (landings(v).into_iter().nth(pick(c)), landing_row(v)) {
                 (Some(to), Some(row)) => {
                     let (target, branch) = match to {
                         Landing::Main => (LandingTarget::Main, None),
                         Landing::Branch => (LandingTarget::Branch, None),
+                        Landing::DraftPr(name) => (LandingTarget::DraftPr, name),
                         // The engine picks another name for a landing that says none.
                         Landing::Other(name) | Landing::Again(name) => {
                             (LandingTarget::Branch, Some(name))
@@ -397,7 +438,7 @@ fn key(v: &View, code: KeyCode) -> Step {
                     Some(bundle) => evidence::open(bundle, v.row),
                     None => Step::Nothing,
                 },
-                Char('2') if !landings(v).is_empty() => Step::Open(LANDING.into()),
+                Char('2') if lands(v) => Step::Open(LANDING.into()),
                 Char('3') if offer(&b, ActionKind::GoalFollowup).is_some() => Step::Compose,
                 Char('4' | 'u') if !undos(v, &b).is_empty() => Step::Open(UNDO.into()),
                 _ => Step::Tell(T::NotNow),
@@ -417,7 +458,7 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
         if let Some(banner) = landing_banner(v) {
             out.push(Line::from(span(notice(l, banner), WHITE)));
         }
-        if !landings(v).is_empty() {
+        if lands(v) {
             landing_lines(v, out);
         }
         return None;
@@ -429,7 +470,7 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
     match opened(v) {
         Open::Landing => {
             landing_lines(v, out);
-            none_left(l, landings(v).is_empty(), out);
+            none_left(l, !lands(v), out);
             None
         }
         Open::Undo => {
@@ -466,6 +507,15 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
 
 fn landing_lines(v: &View, out: &mut Lines) {
     let l = v.locale;
+    if let Some(row) = waiting_push(v) {
+        heading(l, T::PickPush, out);
+        let place = row.detail.as_ref().map(|d| plain(&d.text));
+        let place = format!("  {}", place.unwrap_or_default());
+        out.push(Line::from(span(place, WHITE)));
+        choice(l, 0, T::Publish.text(l), T::EveryoneReads, out);
+        choice(l, 1, T::KeepPrivate.text(l), T::KeepPrivateWhat, out);
+        return;
+    }
     heading(l, T::PickLanding, out);
     let branch = T::LandBranch.text(l);
     for (n, to) in landings(v).iter().enumerate() {
@@ -473,10 +523,26 @@ fn landing_lines(v: &View, out: &mut Lines) {
             Landing::Main => (T::LandMain.text(l).into(), T::LandMainWhat),
             // Only the engine knows which branch it will be. Its question names it.
             Landing::Branch => (branch.into(), T::LandBranchWhat),
+            Landing::DraftPr(name) => {
+                let name = name.iter().map(|name| format!(" · {}", plain(name)));
+                let name = name.fold(T::LandDraft.text(l).to_owned(), |all, n| all + &n);
+                (name, T::LandDraftWhat)
+            }
             Landing::Other(name) => (format!("{branch} · {}", plain(name)), T::LandBranchWhat),
             Landing::Again(name) => (format!("{branch} · {}", plain(name)), T::LandAgainWhat),
         };
         choice(l, n, &name, what, out);
+    }
+    draft_pr_line(v, out);
+}
+
+/// Why no draft PR can be chosen, what went wrong with the last one, or that one waits.
+fn draft_pr_line(v: &View, out: &mut Lines) {
+    let why = landing_row(v).and_then(draft_pr).map(|(why, _)| why);
+    let line = waiting_push(v).map(|_| T::DraftWaits).or(why);
+    if let Some(line) = line {
+        let text = format!("  {}", line.text(v.locale));
+        out.push(Line::from(span(text, GOLD)));
     }
 }
 
@@ -644,6 +710,16 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
             T::NotLanded
         };
         out.push(Line::from(span(format!("  {}", state.text(l)), WHITE)));
+    }
+    // What an undo of this goal left there.
+    let left = format!("remote:{}", v.goal.goal_id);
+    if let Some(left) = v.snapshot.banners.iter().find(|b| b.banner_id == left) {
+        let text = format!("  {}", banner_text(l, left));
+        out.push(Line::from(span(text, TEXT)));
+    }
+    let failed = landing_row(v).and_then(draft_pr).is_some_and(|(_, f)| f);
+    if failed || waiting_push(v).is_some() {
+        draft_pr_line(v, out);
     }
     // Shown for the person to type. The screen runs nothing (§25.6).
     for command in b.actions.iter().filter_map(|a| a.copy.as_ref()) {

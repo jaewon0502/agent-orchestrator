@@ -13,7 +13,8 @@ use crate::maedeup::{
 use crossterm::event::KeyCode;
 use orch_contract::{
     ApprovalMode, ArtifactForm, Blueprint, FieldOrigin, GoalPhase as Phase, GuardrailKind,
-    GuardrailSpec, LandingTarget, LimitPreset, Locale, Phase0Session, Scalar, Snapshot,
+    GuardrailSpec, LandingPlan, LandingTarget, LimitPreset, Locale, Phase0Session, Scalar,
+    Snapshot,
 };
 use ratatui::{style::Color, text::Line};
 use std::{collections::HashMap, time::Instant};
@@ -216,6 +217,22 @@ fn landing(l: Locale, target: LandingTarget) -> &'static str {
     }
 }
 
+/// What the remote means for the landing: that everyone could read a draft PR there, or why none
+/// can be chosen (§25.2).
+fn about_remote(l: Locale, landing: &LandingPlan) -> String {
+    let remote = landing.remote.as_deref().map(plain).unwrap_or_default();
+    let values = [("remote", remote.as_str())];
+    let text = match (landing.target, landing.remote_public) {
+        (LandingTarget::DraftPr, Some(false)) => return String::new(),
+        (LandingTarget::DraftPr, _) => T::PublicRemote.fill(l, &values),
+        _ if landing.available.contains(&LandingTarget::DraftPr) => return String::new(),
+        _ if landing.remote.is_none() => T::NoDraftRemote.text(l).to_owned(),
+        (_, None) => T::NoDraftGh.fill(l, &values),
+        _ => T::NoDraftOther.text(l).to_owned(),
+    };
+    format!(" · {text}")
+}
+
 fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec<Fact> {
     let none = T::None.text(l);
     let mut f = Facts {
@@ -264,9 +281,10 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
         "contracts.work.landing.target",
         |b| &b.contracts.work.landing,
         format!(
-            "{} · {}",
+            "{} · {}{}",
             landing(l, work.landing.target),
-            plain(&work.landing.branch)
+            plain(&work.landing.branch),
+            about_remote(l, &work.landing)
         ),
     );
     f.add(
@@ -626,8 +644,14 @@ impl Operate {
             if f.hard {
                 spans.push(span(format!("  {}", T::HardToUndo.text(l)), RED));
             }
-            // A comparison of two ways is a question that is still open.
-            fold.push(f.hard || f.changed || f.title == T::Arena, spans);
+            // A comparison of two ways is a question that is still open, and a push that
+            // everyone can read is an external action.
+            let landing = &work.landing;
+            let publishes = f.title == T::Landing
+                && landing.target == LandingTarget::DraftPr
+                && landing.remote_public != Some(false);
+            let open = publishes || f.title == T::Arena;
+            fold.push(f.hard || f.changed || open, spans);
         }
 
         fold.push(false, "");
