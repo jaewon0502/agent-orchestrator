@@ -1345,8 +1345,7 @@ pub(super) fn repair_schema() -> String {
     object(json!({"cards": cards_shape(), "commands": list(command)})).to_string()
 }
 
-/// The start of the ids of the commands that a repair puts before the proof `failed`. By it the
-/// next repair of that proof tells them from the optional proofs of the design.
+/// The start of the ids of the commands that a repair puts before the proof `failed`.
 pub(super) fn stored_for(failed: &str) -> String {
     format!("{failed}-data-")
 }
