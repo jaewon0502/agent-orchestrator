@@ -344,6 +344,7 @@ screen_text! {
     OneWayDestroys = "one_way.destructive_data",
     OneWayLicense = "one_way.license",
     OneWayRelease = "one_way.ci_release",
+    OneWayUnread = "one_way.unread",
     Results = "finish.results",
     CardsDone = "finish.cards",
     ChecksPassed = "finish.checks_passed",
