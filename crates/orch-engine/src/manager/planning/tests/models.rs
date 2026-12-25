@@ -167,6 +167,37 @@ fn a_pick_that_leaves_no_other_judge_is_refused_until_the_person_lets_one_model_
     Ok(())
 }
 
+/// The same for a held card that goes on with another model (§25.5).
+#[test]
+fn a_held_card_is_not_sent_to_a_model_that_nobody_else_could_judge() -> Test {
+    let mut room = planned()?;
+    let goal = room.goal.clone();
+    session::launch_goal(&mut room.db, &goal, LaunchMode::Now, 10.0)
+        .map_err(|e| format!("{e:?}"))?;
+    let done = choose(&mut room, &ALL, &[("verify", CRITIC)]);
+    assert_eq!(done.status, ActionStatus::Done);
+    room.db.execute(
+        "UPDATE cards SET state = 'held', hold_kind = 'strikes' WHERE slug = 'add'",
+        [],
+    )?;
+    let card_id: String =
+        (room.db).query_row("SELECT id FROM cards WHERE slug = 'add'", [], |r| r.get(0))?;
+    for (route, want) in [
+        (CRITIC, Some(MessageKey::DisabledSingleJudge)),
+        (OTHER, None),
+    ] {
+        let params = ActionParams::HoldRetryRoute {
+            card_id: card_id.clone(),
+            offering_id: route.to_owned(),
+        };
+        let now = room.clock.now();
+        let asked = answer(&Board::new(), &mut room.db, None, params, now);
+        assert_eq!(why(&asked), want, "{asked:?}");
+        assert_eq!(asked.status == ActionStatus::NeedsConfirm, want.is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn a_goal_without_a_company_plans_with_the_others_and_says_what_it_cannot_have() -> Test {
     let mut room = planned()?;
