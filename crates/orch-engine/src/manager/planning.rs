@@ -426,12 +426,9 @@ impl Planning {
             | WorkerFailure::ModelLimit(..)
             | WorkerFailure::BillingBlocked
             | WorkerFailure::ModelUnavailable => {
-                let workers = applied::routes(conn, "plan")
-                    .map(|c| c.workers)
-                    .unwrap_or_default();
-                orch_store::write(conn, |tx| {
-                    failure.apply_route(tx, used, workers.iter(), now)
-                })?;
+                // All of them: the goal can have a route that a pin of the settings leaves out.
+                let all = applied::routes(conn, "plan").map_or_else(|_| Vec::new(), |c| c.all);
+                orch_store::write(conn, |tx| failure.apply_route(tx, used, all.iter(), now))?;
             }
             WorkerFailure::Transient | WorkerFailure::NotStarted => {}
             // As for a verifier: the failure may repeat, but says nothing about the workers

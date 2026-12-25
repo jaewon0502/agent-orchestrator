@@ -404,6 +404,43 @@ fn a_build_whose_judge_is_out_of_limits_says_so_and_not_that_its_model_is() -> T
     Ok(())
 }
 
+/// A planning call goes by the goal's choice, and so does what its failure switches off.
+#[test]
+fn a_planning_route_of_the_goal_alone_is_switched_off_when_its_model_is_gone() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    reapply(
+        &mut room,
+        &[
+            ("plan", &[CRITIC, OTHER]),
+            ("test", &[WRITER]),
+            ("build", &[CRITIC]),
+            ("verify", &[CRITIC, OTHER]),
+            ("chore", &[CRITIC]),
+        ],
+    )?;
+    let pins = format!("[parser.pins]\nplan = '{CRITIC}'\n");
+    let files: String = (room.db).query_row(
+        "SELECT files FROM policy_snapshots ORDER BY id DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let files: std::collections::BTreeMap<String, String> = serde_json::from_str(&files)?;
+    let folder = apply::tests::folder(&files["hosts.toml"], &files["routes.toml"]);
+    fs::write(folder.path().join("policy.toml"), pins)?;
+    let plan = apply::plan(&room.db, folder.path())?;
+    apply::apply(&mut room.db, folder.path(), &plan.hash, 4.0)?;
+    let done = choose(&mut room, &ALL, &[("plan", OTHER)]);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    let script = Script::default();
+    let gone = Err(WorkerFailure::ModelUnavailable);
+    script.answers.lock().unwrap().push_back(gone);
+    run_until_settled(&room, &script);
+    assert_eq!(script.asked().len(), 1);
+    let off = "SELECT id FROM offerings WHERE disabled = 1";
+    assert_eq!(apply::tests::rows(&room.db, off), [OTHER]);
+    Ok(())
+}
+
 #[test]
 fn a_goal_without_a_company_plans_with_the_others_and_says_what_it_cannot_have() -> Test {
     let mut room = planned()?;
