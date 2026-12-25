@@ -12229,10 +12229,9 @@ mod final_contract {
         assert_eq!(keys(&raise.reasons), [K::SizeLines, K::SizePublicApi]);
         // The places a connected screen draws follow the event.
         let blocked = |st: &Snapshot| st.places[0].blocked_reason.as_ref().map(|m| m.key);
-        assert!(
-            all.iter()
-                .any(|st| blocked(st) == Some(K::PlaceBlockedMemory))
-        );
+        for why in [K::PlaceBlockedMemory, K::PlaceBlockedMemoryGrowth] {
+            assert!(all.iter().any(|st| blocked(st) == Some(why)), "{why:?}");
+        }
         assert_eq!((blocked(start), blocked(&end)), (None, None));
 
         let page: EventPage =
