@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::io::Write as _;
+use std::os::fd::AsRawFd as _;
 use std::thread;
 use std::time::Duration;
 
@@ -214,7 +215,10 @@ fn events(options: &[&str]) -> Option<Reply> {
     let mut last = None;
     loop {
         let rows = match newer(last, ask) {
-            Ok(rows) => rows,
+            Ok(rows) => {
+                last = rows.last().map(|row| row.n).or(last).or(Some(0));
+                rows
+            }
             Err(e) if follow && e.is_busy() => Vec::new(),
             Err(e) => return Some(unread(&e)),
         };
@@ -224,13 +228,23 @@ fn events(options: &[&str]) -> Option<Reply> {
             return Some(Reply::out(0, out));
         }
         let mut to = std::io::stdout();
-        // The reader left.
-        if to.write_all(out.as_bytes()).is_err() || to.flush().is_err() {
+        if to.write_all(out.as_bytes()).is_err() || to.flush().is_err() || left(&to) {
             return Some(Reply::out(0, String::new()));
         }
-        last = rows.last().map(|row| row.n).or(last).or(Some(0));
         thread::sleep(EVERY);
     }
+}
+
+/// Whether nobody reads `to` any more, which a write of nothing does not tell.
+fn left(to: &std::io::Stdout) -> bool {
+    let mut pipe = libc::pollfd {
+        fd: to.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one pollfd that lives over the call.
+    unsafe { libc::poll(&raw mut pipe, 1, 0) };
+    pipe.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
 fn event_json(row: &EventRow) -> String {

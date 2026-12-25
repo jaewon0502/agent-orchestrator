@@ -119,7 +119,8 @@ fn manager(root: &Root, level: &str, answer: fn(&Value) -> Value) -> thread::Joi
     })
 }
 
-/// A fake manager that answers every connection until the test ends, and what it was asked.
+/// A fake manager that answers every connection until the test ends, and what it was asked. An
+/// answer that is a string is the code of an error.
 fn answering(
     root: &Root,
     level: &'static str,
@@ -153,8 +154,8 @@ fn answering(
                 let mut answer = answer.lock().unwrap();
                 seen.lock().unwrap().push(request["args"].clone());
                 let reply = match (*answer)(&request) {
-                    Value::Null => json!({"v": 1, "id": request["id"], "ok": false, "error":
-                        {"code": "not_found", "message": {"key": "error.not_found"}}}),
+                    Value::String(code) => json!({"v": 1, "id": request["id"], "ok": false,
+                        "error": {"code": code, "message": {"key": format!("error.{code}")}}}),
                     result => json!({"v": 1, "id": request["id"], "ok": true, "result": result}),
                 };
                 writeln!(peer.get_mut(), "{reply}").unwrap();
@@ -905,6 +906,55 @@ fn event_page(count: i64, args: &Value) -> Value {
     json!({"rows": rows, "before": (start > 1).then_some(start)})
 }
 
+/// A manager with no room for the first look has not shown that the log is empty.
+#[test]
+fn events_followed_from_a_busy_manager_start_at_the_newest_page() {
+    let root = Root::new();
+    let mut first = true;
+    answering(&root, "operate", move |request| {
+        if std::mem::take(&mut first) {
+            return json!("busy");
+        }
+        event_page(370, &request["args"])
+    });
+    let mut orch = root
+        .command(&["events", "-f", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(orch.stdout.take().unwrap()).lines();
+    let row: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    orch.kill().unwrap();
+    orch.wait().unwrap();
+    assert_eq!(row["n"], 271);
+}
+
+/// `orch events -f | head -1` ends, also when nothing new comes.
+#[test]
+fn following_events_ends_once_nobody_reads_them() {
+    let root = Root::new();
+    answering(&root, "operate", |request| event_page(1, &request["args"]));
+    let mut orch = root
+        .command(&["events", "-f"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = BufReader::new(orch.stdout.take().unwrap());
+    pipe.read_line(&mut String::new()).unwrap();
+    drop(pipe);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ended = loop {
+        let ended = orch.try_wait().unwrap();
+        if ended.is_some() || Instant::now() >= deadline {
+            break ended;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let _ = orch.kill();
+    orch.wait().unwrap();
+    assert_eq!(ended.and_then(|status| status.code()), Some(0));
+}
+
 /// More events than one page between two looks are each printed once, in order.
 #[test]
 fn followed_events_come_once_each_and_in_order() {
@@ -956,7 +1006,7 @@ fn the_log_of_an_attempt_is_printed_whole_or_not_at_all() {
     answering(&root, "operate", |request| {
         let page = &request["args"]["page"];
         if request["args"]["attempt_id"] != "A7" {
-            return Value::Null;
+            return json!("not_found");
         }
         json!({"attempt_id": "A7", "page": page, "pages": 2, "lines": [
             {"text": format!("line {page}"), "origin": "worker", "tainted": true,
