@@ -132,6 +132,8 @@ pub enum WorkerFailure {
     Killed,
     /// The CLI could not be started: nothing ran, so nothing was used either.
     NotStarted,
+    /// No login home of the account is free, or a stop is pending: nothing was tried.
+    SeatBusy,
     LoginRequired,
     ModelUnavailable,
     BillingBlocked,

@@ -423,6 +423,10 @@ impl Planning {
         failure: WorkerFailure,
         now: f64,
     ) -> Result<()> {
+        if failure == WorkerFailure::SeatBusy {
+            // It says nothing about the route, and a turn that ends frees a home.
+            return blocked(conn, "no login home is free for the planning call", now);
+        }
         let faltered = self.faltered.remove(&used.id).unwrap_or(0) + 1;
         match failure {
             WorkerFailure::Transient | WorkerFailure::NotStarted => {
