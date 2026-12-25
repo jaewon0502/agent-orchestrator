@@ -19,6 +19,9 @@ use crate::stacks::Stack;
 /// The most a tool may print.
 const ANSWER_MAX: usize = 64 * 1024 * 1024;
 
+/// What mypy says, as an error, of a project without a file it reads.
+pub(in crate::manager) const NO_SOURCE: &str = "There are no .py[i] files";
+
 /// One thing a tool found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::manager) struct Hit {
@@ -185,7 +188,7 @@ fn read(tool: &str, work: &Path, output: &Output) -> Option<Vec<Hit>> {
             });
             let found = lines(&LINE, &text, &below, (1, 2, 3));
             // It also ends so when there is nothing to read yet.
-            if found.is_empty() && output.exit != 0 && !text.contains("There are no .py[i] files") {
+            if found.is_empty() && output.exit != 0 && !text.contains(NO_SOURCE) {
                 return None;
             }
             found

@@ -863,7 +863,9 @@ fn run_undo_check_item(
             let Some(out) = run_undo_check_command(worktree, project, command, None, cancel) else {
                 return Ok(false);
             };
-            Ok(out.exit_code == 0)
+            // A project whose first file is gone again has nothing wrong.
+            let printed = String::from_utf8_lossy(&out.stderr_tail);
+            Ok(out.exit_code == 0 || printed.contains(local::NO_SOURCE))
         }
         UndoCheckKind::Unsupported => Ok(false),
     }
@@ -5017,6 +5019,38 @@ pub(super) mod tests {
             let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
             let passed = checks.run(wt.path(), RevertCheckScope::TreeChanged);
             assert_eq!(passed.unwrap(), !holds);
+        }
+    }
+
+    /// The seed of a new project can hold no file that mypy reads, and an undo can go back to it.
+    #[test]
+    fn an_undo_back_to_a_project_without_source_passes_its_type_check() {
+        let wt = tempfile::tempdir().unwrap();
+        for (says, passes) in [
+            ("There are no .py[i] files in directory '.'", true),
+            ("mypy: error: unrecognized arguments", false),
+        ] {
+            let checks = ConfiguredUndoChecks {
+                checks: vec![UndoCheckItem {
+                    check_id: "typecheck-mypy".into(),
+                    is_full_only: false,
+                    kind: UndoCheckKind::Guardrail {
+                        command: CommandSpec {
+                            argv: ["/bin/sh", "-c", &format!("echo \"{says}\" >&2; exit 2")]
+                                .map(str::to_owned)
+                                .to_vec(),
+                            cwd: ".".into(),
+                            env: vec![],
+                            timeout_s: 5,
+                            display: "mypy".into(),
+                        },
+                    },
+                }],
+                cache: None,
+                mocks: vec![],
+            };
+            let passed = checks.run(wt.path(), RevertCheckScope::TreeChanged);
+            assert_eq!(passed.unwrap(), passes, "{says}");
         }
     }
 
