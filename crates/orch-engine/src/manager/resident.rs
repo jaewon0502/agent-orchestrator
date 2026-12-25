@@ -696,9 +696,9 @@ fn reply(
     let was_stopped = stopped(conn);
     // A stop pressed meanwhile leaves its file after this, or has its ticket waiting.
     let file = was_stopped.then(|| desk.board().stop_file());
-    let current = ticket.current();
+    let shows_folders = ticket.shows_folders();
     ticket.answer(|req| {
-        if !current && let Some(refused) = unseen_design(conn, req)? {
+        if !shows_folders && let Some(refused) = unseen_design(conn, req)? {
             return Ok(refused);
         }
         desk.board().answer(conn, facts, req, running, now)

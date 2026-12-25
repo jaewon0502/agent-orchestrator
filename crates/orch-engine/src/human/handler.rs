@@ -159,8 +159,9 @@ const WITHDRAWN: u8 = 2;
 /// One action waiting for the manager thread, with the way back to its asker.
 pub struct Ticket {
     request: ActionRequest,
-    /// Whether the screen of the asker has this contract version ([`PeerContext::current`]).
-    current: bool,
+    /// Whether the screen of the asker shows the folders of a design
+    /// ([`PeerContext::shows_folders`]).
+    shows_folders: bool,
     state: Arc<AtomicU8>,
     reply: SyncSender<Result<ActionResponse, WireError>>,
 }
@@ -172,8 +173,8 @@ impl Ticket {
         &self.request
     }
 
-    pub(crate) fn current(&self) -> bool {
-        self.current
+    pub(crate) fn shows_folders(&self) -> bool {
+        self.shows_folders
     }
 
     /// Runs `answer` unless the asker already gave up on it, and sends the result back.
@@ -3648,19 +3649,20 @@ impl EngineHandler {
     fn forward(
         &self,
         req: ActionRequest,
-        current: bool,
+        shows_folders: bool,
         wait: Duration,
     ) -> Option<Result<ActionResponse, WireError>> {
-        self.send(req, current).and_then(|sent| sent.wait(wait))
+        self.send(req, shows_folders)
+            .and_then(|sent| sent.wait(wait))
     }
 
     /// Hands `req` to the manager thread; `None` when no one takes actions any more.
-    fn send(&self, req: ActionRequest, current: bool) -> Option<Sent> {
+    fn send(&self, req: ActionRequest, shows_folders: bool) -> Option<Sent> {
         let (reply, answer) = mpsc::sync_channel(1);
         let state = Arc::new(AtomicU8::new(PENDING));
         let ticket = Ticket {
             request: req,
-            current,
+            shows_folders,
             state: Arc::clone(&state),
             reply,
         };
@@ -3669,7 +3671,7 @@ impl EngineHandler {
     }
 
     /// A request [`Board::take`] let run.
-    fn run(&self, req: ActionRequest, current: bool) -> Result<ActionResponse, WireError> {
+    fn run(&self, req: ActionRequest, shows_folders: bool) -> Result<ActionResponse, WireError> {
         if matches!(req.params, ActionParams::Se4Decide { .. }) {
             return Ok(refused(&req));
         }
@@ -3698,7 +3700,7 @@ impl EngineHandler {
                         .is_ok_and(|m| m.file_type().is_file()),
                     Err(_) => false,
                 };
-                (left, self.send(req, current))
+                (left, self.send(req, shows_folders))
             };
             return match sent.and_then(|sent| sent.wait(self.stop_wait)) {
                 Some(result) => result,
@@ -3717,7 +3719,7 @@ impl EngineHandler {
         }
         let leaving = matches!(req.params, ActionParams::ExitChoice { .. });
         let answer = self
-            .forward(req, current, self.human_wait)
+            .forward(req, shows_folders, self.human_wait)
             .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)));
         if leaving
             && answer
@@ -4644,8 +4646,8 @@ fn resolve_phase0_goal(
     }
 }
 
-/// The answer to a screen of another contract version that agrees to a design in folders, which
-/// it was not sent (DESIGN.md §27.1): its `blueprint_confirm`, or the start of the plan made from
+/// The answer to a screen without folders that agrees to a design in folders, which it was not
+/// sent (DESIGN.md §27.1): its `blueprint_confirm`, or the start of the plan made from
 /// that design. `None` for every other request.
 pub(crate) fn unseen_design(
     conn: &Connection,
@@ -6208,7 +6210,7 @@ impl Handler for EngineHandler {
             req: req.clone(),
             landed: false,
         };
-        let answer = self.run(req, peer.current);
+        let answer = self.run(req, peer.shows_folders);
         self.board.land(run, &landing.req, &answer);
         landing.landed = true;
         answer

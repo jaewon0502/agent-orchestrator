@@ -4,13 +4,19 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 
-use orch_contract::{CONTRACT_VERSION, Check as Checks};
+use orch_contract::{CONTRACT_VERSION, Check as Checks, SCREENS_SHOW_FOLDERS};
 use serde_json::Value;
 
 use super::*;
 use crate::human::server::ServerOptions;
 
 const OLDER: &str = "2.0";
+
+/// What the screens that do not show folders say in `ux_hello`.
+fn without_folders() -> Vec<Option<&'static str>> {
+    let current = (!SCREENS_SHOW_FOLDERS).then_some(Some(CONTRACT_VERSION));
+    [Some(OLDER), None].into_iter().chain(current).collect()
+}
 
 fn check(bp: &mut Blueprint) -> &mut orch_contract::JUnitCheck {
     let mut checks = bp.contracts.verification.checks.iter_mut();
@@ -108,24 +114,32 @@ fn a_design_in_folders_is_confirmed_only_by_a_screen_that_shows_the_folders() ->
     room.moves_to_a_folder()?;
     let enter = room.asks(ActionParams::BlueprintConfirm {});
     // It names the very version and hash, and is refused all the same.
-    for version in [Some(OLDER), None] {
+    for version in without_folders() {
         let answer = answered(&room, &script, version, &enter)?;
         refused(&answer);
         assert_eq!(room.phase(), GoalPhase::Blueprint);
         assert!(room.goal().blueprint.is_some_and(|b| b.confirmed.is_none()));
         let answer = answered(&room, &script, version, &room.query("blueprint"))?;
-        assert_eq!(answer["error"]["code"], "bad_version", "{answer}");
+        // On `bad_version` the client would end its whole session.
+        assert_eq!(answer["error"]["code"], "not_found", "{answer}");
         let answer = answered(&room, &script, version, &room.query("snapshot"))?;
         let session = &answer["result"]["phase0"][0];
         assert_eq!(session["goal_id"], room.goal.as_str());
         assert_eq!(session["blueprint"], Value::Null);
+        let row = &answer["result"]["todo"]["decide_now"][0];
+        assert_eq!(row["target"]["id"], room.goal.as_str());
+        assert_eq!(row["title"]["key"], "error.bad_version");
     }
-    let current = Some(CONTRACT_VERSION);
-    let answer = answered(&room, &script, current, &room.query("blueprint"))?;
-    let checks = &answer["result"]["contracts"]["verification"]["checks"];
-    assert_eq!(checks[1]["cwd"], "web", "{answer}");
-    let answer = answered(&room, &script, current, &enter)?;
-    assert_eq!(answer["result"]["status"], "done", "{answer}");
+    if SCREENS_SHOW_FOLDERS {
+        let current = Some(CONTRACT_VERSION);
+        let answer = answered(&room, &script, current, &room.query("blueprint"))?;
+        let checks = &answer["result"]["contracts"]["verification"]["checks"];
+        assert_eq!(checks[1]["cwd"], "web", "{answer}");
+        let answer = answered(&room, &script, current, &enter)?;
+        assert_eq!(answer["result"]["status"], "done", "{answer}");
+    } else {
+        room.confirm();
+    }
 
     // This engine would run the check at the top, so it prepares nothing.
     run_until_settled(&room, &script);
@@ -160,7 +174,7 @@ fn an_older_screen_confirms_and_starts_a_design_at_the_top_as_before() -> Test {
 }
 
 #[test]
-fn the_plan_of_a_design_in_folders_is_not_started_by_an_older_screen() -> Test {
+fn the_plan_of_a_design_in_folders_is_not_started_by_a_screen_without_them() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
     let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
     run_until_settled(&room, &script);
@@ -174,12 +188,16 @@ fn the_plan_of_a_design_in_folders_is_not_started_by_an_older_screen() -> Test {
         [],
     )?;
     for params in [ActionParams::LaunchNow {}, ActionParams::LaunchSeedOnly {}] {
-        let answer = answered(&room, &script, Some(OLDER), &room.asks(params))?;
-        refused(&answer);
-        assert_eq!(room.phase(), GoalPhase::Launching);
+        let start = room.asks(params);
+        for version in without_folders() {
+            refused(&answered(&room, &script, version, &start)?);
+            assert_eq!(room.phase(), GoalPhase::Launching);
+        }
     }
-    let start = room.asks(ActionParams::LaunchNow {});
-    let answer = answered(&room, &script, Some(CONTRACT_VERSION), &start)?;
-    assert_eq!(answer["result"]["status"], "done", "{answer}");
+    if SCREENS_SHOW_FOLDERS {
+        let start = room.asks(ActionParams::LaunchNow {});
+        let answer = answered(&room, &script, Some(CONTRACT_VERSION), &start)?;
+        assert_eq!(answer["result"]["status"], "done", "{answer}");
+    }
     Ok(())
 }

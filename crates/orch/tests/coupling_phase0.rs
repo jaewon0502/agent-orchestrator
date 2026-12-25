@@ -27,10 +27,11 @@ use std::time::{Duration, Instant};
 use orch_client::{EngineClient as _, SocketAccess, SocketClient, read_snapshot};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResult, ActionSpec, ActionStatus, AnswerChoice,
-    ApprovalMode, AttachmentIn, Blueprint, BlueprintRef, CardKind, CardState, DisplayText,
+    ApprovalMode, AttachmentIn, Blueprint, BlueprintRef, CardKind, CardState, Check, DisplayText,
     EstimateTier, EtaEstimate, Expect, FailureMenu, GoalPhase, LimitSafety, MessageKey, Milestone,
     PlainMessageRef, PlanCard, PlanPreview, PlaybookKind, PrepareProgress, PrepareStep, Question,
-    QuestionOption, QuestionTopic, StepStatus, TargetRef, TextOrigin, WorkZone, ids::Kind,
+    QuestionOption, QuestionTopic, StepStatus, TOP_FOLDER, TargetRef, TextOrigin, WorkZone,
+    ids::Kind,
 };
 use orch_engine::human::handler::{Board, Desk};
 use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions, Stopper};
@@ -185,6 +186,16 @@ fn scenario_blueprint(goal_id: &str, version: i64, overlapping_zones: bool) -> B
     bp.version = version;
     bp.created_at = NOW + 10.0;
     bp.confirmed = None;
+    // The engine sends no screen a design in folders until the screens show them (§27.1).
+    let contracts = &mut bp.contracts;
+    for check in &mut contracts.verification.checks {
+        if let Check::JUnitCheck(check) = check {
+            check.cwd = TOP_FOLDER.into();
+        }
+    }
+    for package in &mut contracts.environment.packages {
+        package.cwd = TOP_FOLDER.into();
+    }
     if overlapping_zones {
         bp.contracts.work.zones = vec![
             WorkZone {
