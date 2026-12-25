@@ -426,9 +426,15 @@ fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
 
 /// Whether Enter on this row lets a change or a package in, so all of the row has to be read.
 pub(super) fn lets_in(item: &TodoItem) -> bool {
-    use ActionKind::{OneWayApprove, PackageDecide};
+    use ActionKind::{HoldAcceptReplan, OneWayApprove, PackageDecide};
     let enter = item.actions.iter().find(|a| a.key == "enter");
-    enter.is_some_and(|a| matches!(a.action, Some(OneWayApprove | PackageDecide)))
+    // A new plan too: only the row says that it asks for less, the question does not.
+    enter.is_some_and(|a| {
+        matches!(
+            a.action,
+            Some(HoldAcceptReplan | OneWayApprove | PackageDecide)
+        )
+    })
 }
 
 /// The page a row's lookup opens.
