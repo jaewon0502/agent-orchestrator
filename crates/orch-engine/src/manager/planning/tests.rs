@@ -257,6 +257,26 @@ impl Room {
         snap.todo.decide_now
     }
 
+    /// What the goal says the manager does for it.
+    fn stage(&self) -> Option<MessageKey> {
+        let facts = EngineFacts::new("run", 1.0);
+        let mut versions = crate::uxview::TodoVersions::new();
+        let now = self.clock.now();
+        let snap = crate::uxview::explained(&self.db, &facts, now, &mut versions).unwrap();
+        let goal = snap.goals.into_iter().find(|g| g.goal_id == self.goal);
+        goal.unwrap().stage.map(|stage| stage.key)
+    }
+
+    /// No account is left for a model call until `until`.
+    fn exhaust(&self, until: f64) -> Test {
+        self.db.execute(
+            "INSERT INTO limit_state(limit_owner, window_name, exhausted_until, updated_at)
+             SELECT DISTINCT limit_owner, '', ?1, 1.0 FROM offerings",
+            [until],
+        )?;
+        Ok(())
+    }
+
     fn rows(&self) -> Vec<TodoKind> {
         self.decide_now().iter().map(|i| i.kind).collect()
     }
@@ -1389,11 +1409,7 @@ fn a_question_a_stop_interrupts_is_asked_by_the_next_manager() -> Test {
 fn a_goal_without_a_free_account_says_why_and_goes_on_when_one_is_back() -> Test {
     let room = Room::new(ApprovalMode::ReviewImportant)?;
     let script = Script::new(&[QUESTIONS]);
-    room.db.execute(
-        "INSERT INTO limit_state(limit_owner, window_name, exhausted_until, updated_at)
-         SELECT DISTINCT limit_owner, '', 500.0, 1.0 FROM offerings",
-        [],
-    )?;
+    room.exhaust(500.0)?;
     // The row, and why each account is passed over and until when.
     let waits = |room: &Room| {
         let rows = room.decide_now();
@@ -3564,6 +3580,55 @@ fn a_repair_adds_cards_to_the_failed_milestone_and_opens_a_done_goal() -> Test {
     prove(&mut room, &script);
     let now = room.proof(Milestone::M1).ok_or("no proof")?;
     assert_eq!(now.artifacts[0].status, "pass");
+    Ok(())
+}
+
+/// The row of the failed proof goes with the person's answer, so something else has to say what
+/// comes of it (§25.1, §27.12).
+#[test]
+fn a_repair_says_that_it_is_planned_or_that_it_waits_for_an_account() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    room.merge(None, 20.0)?;
+    prove(&mut room, &script);
+    let failed = room.proof(Milestone::M1).ok_or("no proof")?;
+    let done = Some(MessageKey::StageMilestoneProofDone);
+    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
+    assert_eq!(room.stage(), done, "that of M3");
+    let fix = ActionParams::ProofFixCard {
+        bundle_id: failed.bundle_id,
+    };
+    assert_eq!(room.decide("r-1", fix).status, ActionStatus::Accepted);
+    assert!(room.rows().is_empty());
+    assert_eq!(room.stage(), Some(MessageKey::StageRepairPlanning));
+
+    room.exhaust(500.0)?;
+    prove(&mut room, &script);
+    assert_eq!(room.stage(), done);
+    let [row] = &room.decide_now()[..] else {
+        return Err("not one row".into());
+    };
+    assert_eq!(row.kind, TodoKind::Phase0Waiting);
+    assert_eq!(row.title.key, MessageKey::TodoPhase0WaitingNoRouteTitle);
+    assert_eq!((row.created_at, row.actions.len()), (21.0, 0));
+    let facts = EngineFacts::new("run", 1.0);
+    let snap = crate::uxview::snapshot(&room.db, &facts, 21.0, &mut Default::default())?;
+    let mut notes = snap.todo.fyi.iter();
+    assert!(notes.any(|i| i.kind == TodoKind::LimitsExhausted));
+
+    script.say(
+        &json!({"cards": [
+            card("repair-test", "test", "M2", "repair-test", true),
+            card("repair", "build", "M2", "repair-test", false),
+        ]})
+        .to_string(),
+    );
+    room.clock.0.set(500.0);
+    prove(&mut room, &script);
+    assert!(room.rows().is_empty() && room.stage() == done);
+    let goal = read::get_goal(&room.db, "G2")?.ok_or("no goal")?;
+    assert_eq!(goal.state, "active", "the repair is under way");
     Ok(())
 }
 

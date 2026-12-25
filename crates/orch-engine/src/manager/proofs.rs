@@ -531,7 +531,7 @@ impl Proofs {
             return Ok(shown);
         }
         self.retry_at.retain(|_, at| *at > now);
-        for goal_id in gate::running_goals(conn, repo)? {
+        for goal_id in gate::running_goals(conn, Some(repo))? {
             for (milestone, steps) in gate::steps(conn, &goal_id)? {
                 if self
                     .retry_at

@@ -428,6 +428,20 @@ fn feedback_adds_tests_and_takes_none_away() -> Test {
     Ok(())
 }
 
+#[test]
+fn feedback_that_waits_for_an_account_says_so() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    let id = room.says("Give the notes colours");
+    room.exhaust(500.0)?;
+    prove(&mut room, &script);
+    assert_eq!(room.became(&id).0, "received");
+    let rows = room.decide_now();
+    let titles: Vec<_> = rows.iter().map(|i| i.title.key).collect();
+    assert_eq!(titles, [MessageKey::TodoPhase0WaitingNoRouteTitle]);
+    Ok(())
+}
+
 /// A criterion of the person's own card file outlives a change of the tests.
 #[test]
 fn feedback_keeps_a_criterion_its_new_tests_do_not_cover() -> Test {
