@@ -1498,6 +1498,57 @@ fn a_goal_whose_first_call_finds_no_login_asks_for_one() -> Test {
     Ok(())
 }
 
+/// A provider that is out for long looks like a passing failure each time (§5).
+#[test]
+fn an_account_that_fails_three_times_in_a_row_gives_way_to_the_next_one() -> Test {
+    let first = "[roles.plan]\nofferings = [";
+    let two = format!("{first}{{ harness = 'agy', route = 'google_plan', model = 'other' }}, ");
+    for routes in [1, 2] {
+        let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+        if routes == 2 {
+            let text = apply::tests::ROUTES.replace(first, &two);
+            let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", &text);
+            let plan = apply::plan(&room.db, policy.path())?;
+            apply::apply(&mut room.db, policy.path(), &plan.hash, 1.0)?;
+        }
+        let used = |room: &Room| -> Test<Vec<String>> {
+            let mut q = room
+                .db
+                .prepare("SELECT offering_id FROM ledger ORDER BY rowid")?;
+            let ids = q.query_map([], |r| r.get(0))?;
+            Ok(ids.collect::<std::result::Result<_, _>>()?)
+        };
+        let script = Script::default();
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        let waits = |room: &Room| {
+            let mut rows = room.decide_now().into_iter();
+            rows.any(|i| i.title.key == MessageKey::TodoPhase0WaitingNoRouteTitle)
+        };
+        for now in [10.0, 71.0, 132.0] {
+            assert!(!waits(&room), "it is only tried again");
+            room.clock.0.set(now);
+            settle(&mut resident);
+        }
+        let asked = used(&room)?;
+        assert_eq!(asked.len(), 3);
+        assert!(asked.iter().all(|id| *id == asked[0]), "{asked:?}");
+        script.say(QUESTIONS);
+        room.clock.0.set(193.0);
+        settle(&mut resident);
+        if routes == 1 {
+            assert!(waits(&room), "nobody is left to ask");
+            assert_eq!(used(&room)?.len(), 3);
+            room.clock.0.set(133.0 + ROUTE_REST_S);
+            settle(&mut resident);
+        } else {
+            assert_ne!(used(&room)?[3], asked[0]);
+        }
+        assert_eq!(room.phase(), GoalPhase::Questioning);
+    }
+    Ok(())
+}
+
 #[test]
 fn two_unreadable_lists_of_questions_are_named_in_the_log() -> Test {
     let room = Room::new(ApprovalMode::ReviewImportant)?;

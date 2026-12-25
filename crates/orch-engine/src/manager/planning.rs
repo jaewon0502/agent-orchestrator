@@ -69,6 +69,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long a route that failed is left out, and how long a goal waits after any failure.
 const ROUTE_REST_S: f64 = 900.0;
 const RETRY_S: f64 = 60.0;
+/// Calls in a row that a route may fail for a passing reason before it rests too.
+const ROUTE_TRIES: u32 = 3;
 /// Failed readings of the person's repository before the goal goes on to where a person sees it.
 const SOURCE_TRIES: u32 = 3;
 
@@ -199,6 +201,8 @@ pub(super) struct Planning {
     retry_at: BTreeMap<String, f64>,
     /// How often in a row the person's repository could not be read, by goal.
     unread: BTreeMap<String, u32>,
+    /// How often in a row a route gave no answer for a passing reason, by offering.
+    faltered: BTreeMap<String, u32>,
     /// Routes left out for a while, by offering: until when, and what a goal that waits for one
     /// says of it.
     resting: BTreeMap<String, (f64, RouteGap)>,
@@ -363,7 +367,10 @@ impl Planning {
         };
         self.unread.remove(&task.goal_id);
         let answer = match reply.answer {
-            Ok(answer) => answer,
+            Ok(answer) => {
+                self.faltered.remove(&task.offering.id);
+                answer
+            }
             // The stop ended the call, and a person lifted it before this step.
             Err(_) if crate::control::full_stop_since(conn, task.since)? => return Ok(true),
             Err(failure) => {
@@ -416,7 +423,15 @@ impl Planning {
         failure: WorkerFailure,
         now: f64,
     ) -> Result<()> {
+        let faltered = self.faltered.remove(&used.id).unwrap_or(0) + 1;
         match failure {
+            WorkerFailure::Transient | WorkerFailure::NotStarted => {
+                self.faltered.insert(used.id.clone(), faltered);
+                if faltered >= ROUTE_TRIES {
+                    let rest = (now + ROUTE_REST_S, RouteGap::NoRoute);
+                    self.resting.insert(used.id.clone(), rest);
+                }
+            }
             WorkerFailure::LimitReached
             | WorkerFailure::LimitUntil(_)
             | WorkerFailure::ModelLimit(..)
@@ -429,7 +444,6 @@ impl Planning {
                     failure.apply_route(tx, used, workers.iter(), now)
                 })?;
             }
-            WorkerFailure::Transient | WorkerFailure::NotStarted => {}
             // As for a verifier: the failure may repeat, but says nothing about the workers
             // on the same route.
             _ => {
