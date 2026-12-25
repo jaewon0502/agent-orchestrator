@@ -189,6 +189,7 @@ messages! {
     ReadAtTerminal = "read_at_terminal",
     ReadFailed = "read_failed",
     GoalRow = "goal_row",
+    GoalLeftOut = "goal_left_out",
     GoalUnknown = "goal_unknown",
     LogGone = "log_gone",
     PolicySame = "policy_same",
