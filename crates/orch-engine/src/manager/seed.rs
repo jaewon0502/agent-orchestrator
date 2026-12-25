@@ -304,6 +304,7 @@ mod tests {
             mocks: &[],
             handoff: None,
             skills: "",
+            decisions: &[],
             review: &[],
             test_after_build: false,
             on_base: orch_contract::BasePolarity::MustFail,

@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use super::super::blind::{section, wrap};
 use super::super::diff_view;
-use super::super::prompt::marker;
+use super::super::prompt::{self, marker};
+use crate::decisions::Decision;
 use crate::phase0::drive::Drive;
 use crate::phase0::proof::metric::{Datasets, PRED_OUT, SEED};
 use crate::phase0::session::attachment_texts;
@@ -277,6 +278,31 @@ skipped, weakened or removed.
 Write both in the language of the card.
 Answer with one JSON object of the given schema and nothing else.
 ";
+
+/// The decisions of the project (§10), for the end of the prompt of a plan. A card that breaks
+/// one is refused at intake or by its checks.
+pub(super) fn decisions(records: &[Decision]) -> String {
+    const DECIDED: &str = "\nThe project decided the following. Plan cards that keep to it: the \
+                           manager refuses a card that may change nothing but forbidden paths, and \
+                           every change to one.\n";
+    const PROPOSED: &str = "\nThe following was proposed and not confirmed. It is for reference.\n";
+    let (proposed, decided): (Vec<_>, Vec<_>) = records.iter().partition(|d| d.proposed);
+    let marker = marker();
+    let mut out = String::new();
+    for (records, intro, label) in [
+        (decided, DECIDED, "decisions"),
+        (proposed, PROPOSED, "proposed-decisions"),
+    ] {
+        if records.is_empty() {
+            continue;
+        }
+        out.push_str(intro);
+        let text = prompt::decisions(&records, true, &marker);
+        let text = section(&text, usize::MAX, &marker);
+        wrap(&mut out, label, &marker, text.lines());
+    }
+    out
+}
 
 /// The question about a held card: its task, how it was held, what its last attempt left for
 /// the next worker, and the change that attempt made.

@@ -18,8 +18,8 @@ use serde_json::json;
 use super::super::engine::{Error, Result};
 use super::super::premise::{self, Wanted};
 use super::{
-    Context, Goal, PLAN_ROUNDS, PlanCall, PlanReply, Planner, Planning, RETRY_S, draft, load,
-    main_paths, malformed, prompt, reason, spent,
+    Context, Goal, PLAN_ROUNDS, PlanCall, PlanReply, Planner, Planning, RETRY_S, decided, draft,
+    load, main_paths, main_tree, malformed, prompt, reason, spent,
 };
 use crate::cards;
 use crate::gitops::Canonical;
@@ -253,6 +253,9 @@ impl Planning {
                     tests.as_deref(),
                     &asked.problems,
                 );
+                // The new cards start from `main`, which can be further than the review.
+                let decided = decided(&call.git, main_tree(&call.git).as_deref(), now);
+                call.prompt.push_str(&decided);
                 let reply = planner.plan(&call);
                 let seen = broken.counterexample.and_then(|c| c.reproduced);
                 (planner, seen, reply)
