@@ -248,16 +248,19 @@ impl Room {
         assert!(matches!(done, ConfirmBlueprintOutcome::Confirmed(_)));
     }
 
-    fn decide_now(&self) -> Vec<orch_contract::TodoItem> {
+    fn seen(&self) -> orch_contract::Snapshot {
         let facts = EngineFacts::new("run", 1.0);
-        let snap = crate::uxview::snapshot(
+        crate::uxview::snapshot(
             &self.db,
             &facts,
             self.clock.now(),
             &mut crate::uxview::TodoVersions::new(),
         )
-        .unwrap();
-        snap.todo.decide_now
+        .unwrap()
+    }
+
+    fn decide_now(&self) -> Vec<orch_contract::TodoItem> {
+        self.seen().todo.decide_now
     }
 
     fn rows(&self) -> Vec<TodoKind> {
@@ -1485,11 +1488,26 @@ fn a_goal_whose_first_call_finds_no_login_asks_for_one() -> Test {
 }
 
 #[test]
-fn two_unreadable_lists_of_questions_are_named_in_the_log() -> Test {
+fn two_unreadable_lists_of_questions_are_told_to_the_person_until_the_goal_runs() -> Test {
     let room = Room::new(ApprovalMode::ReviewImportant)?;
     run_until_settled(&room, &Script::new(&["nonsense", "{}", &design("Notes")]));
     assert_eq!(room.phase(), GoalPhase::Blueprint);
+    assert!(room.goal().blueprint.is_some());
     assert_eq!(room.reasons()?, ["no usable questions"]);
+    let [banner] = &room.seen().banners[..] else {
+        panic!("{:?}", room.seen().banners);
+    };
+    assert_eq!(banner.message.key, MessageKey::Phase0NoQuestions);
+    let goal = Scalar::Str(room.goal.clone());
+    assert_eq!(banner.message.args.get("goal_id"), Some(&goal));
+    room.db.execute("UPDATE goals SET phase = 'running'", [])?;
+    assert!(room.seen().banners.is_empty());
+
+    // A model that has nothing to ask is no news.
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    run_until_settled(&room, &Script::new(&[NO_QUESTIONS, &design("Notes")]));
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+    assert!(room.seen().banners.is_empty());
     Ok(())
 }
 

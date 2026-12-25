@@ -1,5 +1,5 @@
 {
-  "about": "Screen 0 while no account can make the questions: the first guess of the playbook with its reason is there before any model ran, then the session waits with the reason every planning route is passed over and the time the first limit resets, and the waiting row says so in decide-now. When the limit resets the engine goes on by itself, but the model answers nothing usable, so it asks its fixed list of questions and says that once in a banner (DESIGN.md §25.1, §27.7 PlaybookGuess and PlanningWait).",
+  "about": "Screen 0 while no account can make the questions: the first guess of the playbook with its reason is there before any model ran, then the session waits with the reason every planning route is passed over and the time the first limit resets, and the waiting row says so in decide-now. When the limit resets the engine goes on by itself, but the model twice gives questions that cannot be used, so the goal goes on to its design without questions and a banner says so (DESIGN.md §25.1, §27.7 PlaybookGuess and PlanningWait).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -253,7 +253,7 @@
       "event": {
         "kind": "goal_phase",
         "goal_id": "G1",
-        "phase": "questioning",
+        "phase": "blueprint",
         "prev": "intake"
       }
     },
@@ -263,7 +263,7 @@
         "kind": "phase0_update",
         "session": {
           "goal_id": "G1",
-          "phase": "questioning",
+          "phase": "blueprint",
           "input_text": {
             "text": "CSV 내보내기 기능을 추가해 줘",
             "origin": "human",
@@ -284,137 +284,7 @@
             ]
           },
           "approval_mode": "review_important",
-          "questions": [
-            {
-              "question_id": "q1",
-              "topic": "data",
-              "prompt": {
-                "text": "이 작업이 다루는 데이터는 어디에 있나요?",
-                "origin": "engine",
-                "tainted": false,
-                "truncated": false
-              },
-              "options": [
-                {
-                  "n": 1,
-                  "text": {
-                    "text": "지금 있는 데이터를 그대로 씀",
-                    "origin": "engine",
-                    "tainted": false,
-                    "truncated": false
-                  },
-                  "recommended": true
-                },
-                {
-                  "n": 2,
-                  "text": {
-                    "text": "새로 만듦",
-                    "origin": "engine",
-                    "tainted": false,
-                    "truncated": false
-                  },
-                  "recommended": false
-                },
-                {
-                  "n": 3,
-                  "text": {
-                    "text": "외부에서 가져옴",
-                    "origin": "engine",
-                    "tainted": false,
-                    "truncated": false
-                  },
-                  "recommended": false
-                }
-              ],
-              "answer": null
-            },
-            {
-              "question_id": "q2",
-              "topic": "constraint",
-              "prompt": {
-                "text": "바꾸면 안 되는 것이 있나요?",
-                "origin": "engine",
-                "tainted": false,
-                "truncated": false
-              },
-              "options": [
-                {
-                  "n": 1,
-                  "text": {
-                    "text": "지금 동작은 모두 그대로",
-                    "origin": "engine",
-                    "tainted": false,
-                    "truncated": false
-                  },
-                  "recommended": true
-                },
-                {
-                  "n": 2,
-                  "text": {
-                    "text": "공개 API만 그대로",
-                    "origin": "engine",
-                    "tainted": false,
-                    "truncated": false
-                  },
-                  "recommended": false
-                },
-                {
-                  "n": 3,
-                  "text": {
-                    "text": "없음",
-                    "origin": "engine",
-                    "tainted": false,
-                    "truncated": false
-                  },
-                  "recommended": false
-                }
-              ],
-              "answer": null
-            },
-            {
-              "question_id": "q3",
-              "topic": "success_criteria",
-              "prompt": {
-                "text": "무엇을 보면 끝났다고 할까요?",
-                "origin": "engine",
-                "tainted": false,
-                "truncated": false
-              },
-              "options": [
-                {
-                  "n": 1,
-                  "text": {
-                    "text": "새 시험이 통과함",
-                    "origin": "engine",
-                    "tainted": false,
-                    "truncated": false
-                  },
-                  "recommended": true
-                },
-                {
-                  "n": 2,
-                  "text": {
-                    "text": "화면에서 직접 확인함",
-                    "origin": "engine",
-                    "tainted": false,
-                    "truncated": false
-                  },
-                  "recommended": false
-                },
-                {
-                  "n": 3,
-                  "text": {
-                    "text": "둘 다",
-                    "origin": "engine",
-                    "tainted": false,
-                    "truncated": false
-                  },
-                  "recommended": false
-                }
-              ],
-              "answer": null
-            }
-          ],
+          "questions": [],
           "blueprint": null,
           "prepare": null,
           "plan": null,
@@ -457,16 +327,16 @@
       "event": {
         "kind": "banner",
         "banner": {
-          "banner_id": "fixed_questions:G1",
+          "banner_id": "no_questions:G1",
           "kind": "info",
           "message": {
-            "key": "phase0.fixed_questions",
+            "key": "phase0.no_questions",
             "args": {
               "goal_id": "G1"
             },
             "text_args": {}
           },
-          "expires_at": 1765400100.0
+          "expires_at": null
         }
       }
     }

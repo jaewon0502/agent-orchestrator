@@ -9116,7 +9116,7 @@ mod message_refs {
         "brief.banner.*",
         "brief.landing.*",
         "checks.*",
-        "phase0.fixed_questions",
+        "phase0.no_questions",
         "receipt.*",
         "undo.landing_behind",
     ];
@@ -11941,7 +11941,7 @@ mod final_contract {
     }
 
     #[test]
-    fn s0_no_route_waits_says_why_and_goes_on_with_the_fixed_questions() {
+    fn s0_no_route_waits_says_why_and_goes_on_without_questions() {
         let mock = play("s0_no_route_waits");
         let start = &mock.scenario_start().phase0[0];
         let guess = start.playbook_guess.as_ref().expect("the first guess");
@@ -11980,19 +11980,13 @@ mod final_contract {
 
         let end = mock.state();
         let s = &end.phase0[0];
-        assert_eq!((s.phase, &s.waiting), (GoalPhase::Questioning, &None));
-        assert_eq!(s.questions.len(), 3);
-        assert!(
-            s.questions
-                .iter()
-                .all(|q| q.prompt.origin == TextOrigin::Engine),
-            "the fixed list is no model text"
-        );
+        assert_eq!((s.phase, &s.waiting), (GoalPhase::Blueprint, &None));
+        assert!(s.questions.is_empty(), "nobody is asked anything (§25.1)");
         assert!(end.todo.decide_now.is_empty());
         let [banner] = end.banners.as_slice() else {
             panic!("one banner");
         };
-        assert_eq!(banner.message.key, MessageKey::Phase0FixedQuestions);
+        assert_eq!(banner.message.key, MessageKey::Phase0NoQuestions);
     }
 
     #[test]

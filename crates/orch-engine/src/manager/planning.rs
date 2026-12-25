@@ -1131,7 +1131,8 @@ fn take_questions(
                     &[("goal", &s.goal_id), ("repo", cx.repo)],
                     json!({"state": s.phase.as_str(), "reason": "no usable questions"}),
                     now,
-                )
+                )?;
+                drive::mark_unasked(tx, &s.goal_id, now)
             })?;
             Vec::new()
         }
