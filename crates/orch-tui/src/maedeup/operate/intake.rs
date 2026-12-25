@@ -5,16 +5,18 @@
 use super::{
     Draft, Operate, P, Purpose, T,
     attach::{self, Attached},
-    canvas, find,
+    canvas,
+    draw::labelled,
+    find,
     page::{Found, Look, Request},
     running,
     suggest::Suggest,
 };
-use crate::interaction::editor::Editor;
+use crate::{interaction::editor::Editor, maedeup::mapping::plain};
 use orch_client::intent::{self, Intent};
 use orch_contract::{
-    ApprovalMode, EngineState, FolderInfo, FolderKind, GoalPhase, Phase0Session, PlaybookKind,
-    TodoKind,
+    ApprovalMode, EngineState, FolderInfo, FolderKind, GoalPhase, GoalRow, Phase0Session,
+    PlaybookKind, TodoKind,
 };
 use ratatui::crossterm::event::KeyCode;
 use serde_json::json;
@@ -46,6 +48,8 @@ pub(super) struct Compose {
     /// The files the sentence names, as they were read.
     pub files: Vec<Attached>,
     pub suggest: Suggest,
+    /// The goal whose page was open last.
+    open: Option<String>,
 }
 
 impl Compose {
@@ -92,6 +96,9 @@ impl Operate {
             _ => shown.clone(),
         };
         self.compose_in(path, now);
+        if let Some(compose) = &mut self.compose {
+            compose.drafted = true;
+        }
     }
 
     fn compose_in(&mut self, path: String, now: Instant) {
@@ -106,7 +113,7 @@ impl Operate {
         let mode = self
             .snapshot()
             .map_or(ApprovalMode::ReviewImportant, |s| s.modes.approval_default);
-        self.goal = None;
+        let open = self.goal.take();
         self.fetch = None;
         self.result = None;
         self.refusals.clear();
@@ -122,6 +129,7 @@ impl Operate {
             mode,
             files: Vec::new(),
             suggest: Suggest::default(),
+            open,
         });
         self.draft.replace(Some(Draft {
             goal: String::new(),
@@ -193,6 +201,61 @@ impl Operate {
             return self.tell(T::TooLong);
         }
         let unclear = draft.is_some_and(|d| intent::mentions(d.editor.text()));
+        if !self.ask_whose(unclear, now) {
+            self.start_new(unclear, now);
+        }
+    }
+
+    /// While a goal is at work the sentence can be feedback for it (§25.5), so the person says
+    /// which it is. A line that was opened for a certain goal is about that one.
+    fn ask_whose(&mut self, unclear: bool, now: Instant) -> bool {
+        let text = match self.draft.get_mut() {
+            Some(draft) => draft.editor.text().trim().to_owned(),
+            None => return false,
+        };
+        let (Some(s), Some(compose)) = (self.snapshot(), &self.compose) else {
+            return false;
+        };
+        if compose.from.is_some() || compose.drafted {
+            return false;
+        }
+        let l = s.modes.locale;
+        let running = s.goals.iter().filter(|g| g.phase == GoalPhase::Running);
+        let mut goals: Vec<_> = running.collect();
+        let named = intent::goal(&text);
+        // The one that the sentence names, then the one that was open last.
+        goals.sort_by_key(|g| {
+            let id = Some(&g.goal_id);
+            (id != named.as_ref(), id != compose.open.as_ref())
+        });
+        if goals.is_empty() {
+            return false;
+        }
+        let feedback = |g: &&GoalRow| {
+            let (id, title) = (plain(&g.goal_id), labelled(l, &g.title));
+            let answer = T::AsFeedback.fill(l, &[("goal", &id), ("title", &title)]);
+            let params = P::FeedbackSubmit {
+                goal_id: g.goal_id.clone(),
+                text: text.clone(),
+            };
+            let request = Request::about(&g.goal_id, params);
+            (answer, Some(request))
+        };
+        let mut answers: Vec<_> = goals.iter().map(feedback).collect();
+        answers.push((T::AsNewGoal.text(l).to_owned(), None));
+        let notes = [
+            (unclear, T::NoAction),
+            (!compose.files.is_empty(), T::FilesStay),
+        ];
+        let notes = notes.iter().filter(|(on, _)| *on).map(|(_, t)| t.text(l));
+        let detail = notes.collect::<Vec<_>>().join(" ");
+        let detail = Some(detail).filter(|d| !d.is_empty());
+        self.ask_among(T::AskWhose, detail, answers, now);
+        true
+    }
+
+    /// Start the sentence as a new goal in this folder. `unclear` asks first.
+    pub(super) fn start_new(&mut self, unclear: bool, now: Instant) {
         match self.folder().map(|f| f.kind) {
             // What may have been meant as an action starts nothing by itself (§18.1).
             Some(FolderKind::Empty | FolderKind::Git) if unclear => {
