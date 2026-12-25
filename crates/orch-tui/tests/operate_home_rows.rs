@@ -185,3 +185,24 @@ fn a_narrow_window_names_the_keys_of_the_row_or_refuses_them() {
         assert_eq!(seen, named, "{size:?}");
     }
 }
+
+#[test]
+fn a_selected_note_is_not_called_a_decision() {
+    let mut data = scenario("home_running");
+    data["script"] = json!([]);
+    let mut r = Rig::home(&data);
+    r.size = (148, 45);
+    r.settle();
+    assert!(r.draw().contains(ko(T::CueReason)), "{}", r.draw());
+    r.key('4');
+    assert!(r.draw().contains(ko(T::CueNote)), "{}", r.draw());
+    // Nothing waits for an answer once the decisions are gone, and the notes stay.
+    data["snapshot"]["todo"]["decide_now"] = json!([]);
+    let mut r = Rig::home(&data);
+    r.size = (148, 45);
+    r.settle();
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::HomeNoDecision)), "{shown}");
+    assert!(shown.contains(ko(T::CueNote)), "{shown}");
+    assert!(!shown.contains(ko(T::CueReason)), "{shown}");
+}

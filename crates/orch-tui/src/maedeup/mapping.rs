@@ -10,7 +10,7 @@ use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
     GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
     PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Scalar, Snapshot,
-    StopState, TextOrigin, TodoItem, TodoKind, ids::Kind,
+    StopState, TargetRef, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -289,6 +289,11 @@ pub(super) fn files_left_out(flag: &orch_contract::OneWayFlag) -> String {
     more.map_or_else(String::new, |n| format!(" · … +{n}"))
 }
 
+/// A person knows no briefing and no repository by its id.
+fn names_nothing(target: &TargetRef) -> bool {
+    matches!(target.kind, Kind::Briefing | Kind::Repo)
+}
+
 fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     use TodoKind::*;
     let l = snapshot.modes.locale;
@@ -346,11 +351,11 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         title.push_str(&format!(" · {}", plain(&text.text)));
     }
     let name = match (&item.target, item.kind) {
+        (Some(target), _) if names_nothing(target) => String::new(),
         (Some(target), _) => plain(&target.id),
-        // The title says it all.
-        (None, ResumeAll | ResumePause) => String::new(),
         (None, ResumeScope) => stopped_part(item, snapshot),
-        (None, _) => plain(&item.item_id),
+        // The title says it all.
+        (None, _) => String::new(),
     };
     let subject = affected_card(item).map_or_else(|| name.clone(), plain);
     let mut detail = name;
@@ -366,6 +371,12 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
             detail.push_str(" · ");
         }
         detail.push_str(&plain(&text.text));
+    }
+    if let Some(off) = &item.route_off {
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(&notice(l, &off.reason));
     }
     let passed = passed_over(item, snapshot);
     let routes: Vec<_> = passed.iter().map(|skip| &*skip.offering_id).collect();
@@ -825,7 +836,7 @@ fn group_blockers(
                 _ => {}
             }
             blockers[row].push_str(&format!(" · {reason}"));
-        } else if let Some(target) = &item.target {
+        } else if let Some(target) = item.target.as_ref().filter(|t| !names_nothing(t)) {
             blockers.push(format!("{} · {reason}", plain(&target.id)));
         } else if item.kind == TodoKind::ResumeScope {
             blockers.push(format!("{} · {reason}", decision.subject));
@@ -961,7 +972,6 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
     let goals = goal_order(snapshot);
     let mut board = Board {
         run_id: Some(snapshot.run_id.clone()),
-        project: plain(goals.first().map_or(&snapshot.run_id, |g| &g.repo_id)),
         status: status.into(),
         stopped,
         merged: snapshot.counters.merged_today,
@@ -1187,7 +1197,12 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
     let mut rows: Vec<_> = snapshot.places.iter().collect();
     rows.sort_by_key(|p| p.blocked_reason.is_none());
     for p in rows {
-        let name = plain(&p.place);
+        let local = p.kind == "local";
+        let name = if local {
+            T::PlaceHere.text(l).to_owned()
+        } else {
+            plain(&p.place)
+        };
         let blocked = p.blocked_reason.as_ref();
         if let Some(reason) = blocked
             && seen.insert((p.place.as_str(), reason.key))
@@ -1215,6 +1230,7 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
             resources.insert(&p.place, board.resources.len());
             board.resources.push(Resource {
                 name,
+                local,
                 used_gib: None,
                 note,
                 normal,
@@ -1348,7 +1364,8 @@ mod tests {
         let board = project(&snapshot);
         let ids = board.goals.iter().map(|g| &g.title[..2]);
         assert_eq!(ids.collect::<Vec<_>>(), ["G4", "G2", "G3", "G1"]);
-        assert_eq!(board.project, "R-G4");
+        // The id of a repository is no name of a project.
+        assert_eq!(board.project, "");
     }
 
     /// The row has no action of its own (§23.1), so its page says how to get a route.
@@ -1740,7 +1757,7 @@ mod tests {
             board
                 .blockers
                 .iter()
-                .any(|row| row == "local · 메모리 부족")
+                .any(|row| row == "이 컴퓨터 · 메모리 부족")
         );
     }
 
@@ -1797,7 +1814,10 @@ mod tests {
             args: Default::default(),
             text_args: Default::default(),
         });
-        assert_eq!(blockers([admission; 3], &mut snap), ["local · 메모리 부족"]);
+        assert_eq!(
+            blockers([admission; 3], &mut snap),
+            ["이 컴퓨터 · 메모리 부족"]
+        );
     }
 
     #[test]
@@ -1919,6 +1939,46 @@ mod tests {
                 format!("판정에서 같은 지적 2회 · {name}")
             );
         }
+    }
+
+    #[test]
+    fn a_row_shows_no_id_that_only_the_engine_knows() {
+        let plain_message = |key| MessageRef {
+            key,
+            args: Default::default(),
+            text_args: Default::default(),
+        };
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snap = mock.state().clone();
+        let mut row = snap.todo.fyi[0].clone();
+        (row.kind, row.item_id) = (TodoKind::SkillsConfirm, "skills_confirm:scan".into());
+        row.target = None;
+        let shown = decision(&row, &snap);
+        assert_eq!((&*shown.detail, &shown.subject), ("", &shown.title));
+        // A route that went off says why. Its title has the route.
+        (row.kind, row.item_id) = (TodoKind::OfferingOff, "offering_off:claude-build".into());
+        row.route_off = Some(RouteSkip {
+            offering_id: "claude-build".into(),
+            reason: plain_message(MessageKey::RouteSkipLoginNeeded),
+        });
+        assert_eq!(decision(&row, &snap).detail, "로그인 필요");
+        row.route_off = None;
+        for (kind, id) in [(Kind::Briefing, "B1"), (Kind::Repo, "R1")] {
+            row.target = Some(TargetRef {
+                kind,
+                id: id.into(),
+            });
+            assert_eq!(decision(&row, &snap).detail, "");
+            snap.todo.decide_now = vec![row.clone()];
+            let blockers = project(&snap).blockers;
+            assert!(blockers.iter().all(|b| !b.contains(id)), "{blockers:?}");
+        }
+        // The goal is on the screen by its id.
+        row.target = Some(TargetRef {
+            kind: Kind::Goal,
+            id: "G3".into(),
+        });
+        assert_eq!(decision(&row, &snap).detail, "G3");
     }
 
     #[test]

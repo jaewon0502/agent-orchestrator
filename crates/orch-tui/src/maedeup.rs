@@ -136,6 +136,8 @@ impl Decision {
 #[derive(Default, Clone, Debug)]
 struct Resource {
     name: String,
+    /// This computer, and not a host with a name of its own.
+    local: bool,
     used_gib: Option<f64>,
     note: String,
     /// The engine gave a fresh reading of this host and called its memory normal.

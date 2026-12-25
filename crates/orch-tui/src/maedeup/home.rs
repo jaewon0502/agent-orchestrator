@@ -528,6 +528,8 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
                 } else {
                     "승인 후 두 작업이 시작돼요."
                 }
+            } else if d.fyi && ui.source == Source::Snapshot {
+                T::CueNote.text(l)
             } else if ui.source == Source::Snapshot {
                 T::CueReason.text(l)
             } else {
@@ -1029,7 +1031,7 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         let summary = if r.width >= 55 {
             let more = T::MemDetails.text(l);
             format!("{}   ·   {}   ·   {more}", first.name, first.note)
-        } else if data.len() > 1 || first.name != "local" {
+        } else if data.len() > 1 || !first.local {
             format!("{} · {}", first.name, first.note)
         } else {
             first.note.clone()
@@ -1072,7 +1074,7 @@ fn unsure_host(ui: &Maedeup) -> Option<String> {
     }
     let hosts = &ui.board.resources;
     let host = hosts.iter().find(|h| !h.normal)?;
-    if hosts.len() == 1 && host.name == "local" {
+    if hosts.len() == 1 && host.local {
         return Some(T::MemThisHost.fill(ui.locale, &[("note", &host.note)]));
     }
     // A long name must not push out what is said about it.
