@@ -1029,7 +1029,7 @@ impl Engine<'_> {
         if orch_store::user_version(self.conn)? < 4 {
             return Ok(false);
         }
-        let goals = unbriefed_goals(self.conn, self.repo)?;
+        let goals = crate::phase0::gate::unbriefed_goals(self.conn, Some(self.repo))?;
         if goals.is_empty() {
             return Ok(false);
         }
@@ -1084,15 +1084,4 @@ fn dropped_with_its_builds(test: &Card, cards: &[Card]) -> bool {
             c.spec.depends_on.contains(&test.id)
                 && !matches!(c.state, CardState::Merged | CardState::Cancelled)
         })
-}
-
-/// Finished Screen 0 goals of `repo` whose phase is still `running`, i.e. without a
-/// completion briefing.
-fn unbriefed_goals(conn: &Connection, repo: &str) -> std::result::Result<Vec<String>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT g.id FROM goals g JOIN phase0_sessions s ON s.goal_id = g.id \
-         WHERE g.repo_id = ?1 AND g.state = 'done' AND g.phase = 'running' ORDER BY g.id",
-    )?;
-    let rows = stmt.query_map([repo], |r| r.get(0))?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }

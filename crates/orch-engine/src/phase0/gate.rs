@@ -194,6 +194,21 @@ pub(crate) fn failing(conn: &Connection, goal_id: &str) -> Result<Option<ProofBu
     Ok(None)
 }
 
+/// The finished Screen 0 goals of `repo`, or of all, whose phase is still `running`, i.e. without
+/// a completion briefing. A goal from before Screen 0 has that phase too and is just done.
+pub(crate) fn unbriefed_goals(
+    conn: &Connection,
+    repo: Option<&str>,
+) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT g.id FROM goals g JOIN phase0_sessions s ON s.goal_id = g.id \
+         WHERE (?1 IS NULL OR g.repo_id = ?1) AND g.state = 'done' AND g.phase = 'running' \
+         ORDER BY g.id",
+    )?;
+    let rows = stmt.query_map([repo], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Whether proofs still hold back the completion briefing of a goal whose cards are merged.
 pub(crate) fn holds_briefing(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
     if drive::load(conn, goal_id, Step::Fix)?.ask.is_some() || failing(conn, goal_id)?.is_some() {

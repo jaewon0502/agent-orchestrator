@@ -277,6 +277,7 @@ http.server.HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), App).serve
                 state_root: &tmp.path().join("state"),
                 work_dir: &work_dir,
                 steps: &steps,
+                setup: &[],
                 mocks: &[MockBoundary {
                     name: "weather".to_owned(),
                     base_url_env: "WEATHER_URL".to_owned(),

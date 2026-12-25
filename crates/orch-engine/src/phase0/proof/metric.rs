@@ -491,6 +491,7 @@ print('trained')
                     state_root: &self.dir.path().join("state"),
                     work_dir: &tree,
                     steps: std::slice::from_ref(&self.step),
+                    setup: &[],
                     mocks: &[],
                     scores,
                     now: 1.0,

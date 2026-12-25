@@ -214,6 +214,15 @@ fn with_stalls(
         ));
     }
     if has_v4 {
+        // Its cards are done, but it runs until its completion briefing (§25.0): what holds that
+        // back, such as a failed proof, is on the board of a running goal.
+        let unbriefed = crate::phase0::gate::unbriefed_goals(conn, None)?;
+        for goal in goal_rows
+            .iter_mut()
+            .filter(|g| unbriefed.contains(&g.goal_id))
+        {
+            goal.phase = GoalPhase::Running;
+        }
         drop_undone_previews(conn, &mut goal_rows)?;
     }
     let mut accepted = v4::single_judges(conn)?;
