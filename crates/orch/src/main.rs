@@ -510,9 +510,7 @@ fn main() -> ExitCode {
         [cmd, args @ ..] if cmd == "resume" => control("resume", args),
         [cmd] if cmd == "status" => light::status(false).emit(),
         [cmd, opt] if cmd == "status" && opt == "--json" => light::status(true).emit(),
-        [cmd, ..] if script::WORDS.iter().any(|known| cmd == known) => {
-            script::mistaken(&cmd.to_string_lossy()).emit()
-        }
+        [cmd, ..] if script::WORDS.iter().any(|known| cmd == known) => script::run(&args).emit(),
         [cmd] if cmd == "doctor" => placed(|place| entry::doctor(&place).emit()),
         [cmd, args @ ..] if cmd == "login" => login(args),
         [cmd, verb, kind] if cmd == "cred" && verb == "add" => {

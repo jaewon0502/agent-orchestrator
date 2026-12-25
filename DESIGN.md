@@ -1717,7 +1717,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 
 ### 18.1 사람이 치는 명령은 둘 (v4)
 
-사람이 치는 명령은 `orch`와 `orch stop` 둘이다. 나머지 일은 모두 `orch` 홈 화면에서 고르거나 입력 칸에 문장으로 써서 한다. §19.3의 다른 하위 명령은 홈 화면이 부르는 내부 명령으로 남아 스크립트와 시험에 쓰이고, 사람용 안내(README, USAGE)에는 싣지 않는다. 어느 길로 들어와도 같은 코드 경로와 같은 사람 확인(해석 H)을 거치므로 새 권한은 생기지 않는다. 사람용 소켓의 접속 확인(§2.1)도 그대로 적용된다.
+사람이 치는 명령은 `orch`와 `orch stop` 둘이다. 나머지 일은 모두 `orch` 홈 화면에서 고르거나 입력 칸에 문장으로 써서 한다. §19.3의 다른 하위 명령은 홈 화면이 부르는 내부 명령으로 남아 스크립트와 시험에 쓰이고, 사람용 안내(README, USAGE)에는 싣지 않는다. 다만 스크립트가 기댈 수 있게 Rust 판에 있는 명령의 형식과 종료 코드, `--json` 출력은 USAGE 9절에 따로 적는다. 어느 길로 들어와도 같은 코드 경로와 같은 사람 확인(해석 H)을 거치므로 새 권한은 생기지 않는다. 사람용 소켓의 접속 확인(§2.1)도 그대로 적용된다.
 
 | 명령 | 언제 | 단계 |
 |---|---|---|
@@ -1898,7 +1898,7 @@ codex = "app_server"               # Codex(선택)는 "app_server"만
 
 ### 19.3 `orch` CLI 명령 명세
 
-사람이 치는 명령은 `orch`와 `orch stop` 둘뿐이다(표에서 '사람용'). 나머지는 홈 화면이 부르는 내부 명령이고 스크립트와 시험에도 쓴다. 사람용 안내(README, USAGE)에는 싣지 않는다(§18.1).
+사람이 치는 명령은 `orch`와 `orch stop` 둘뿐이다(표에서 '사람용'). 나머지는 홈 화면이 부르는 내부 명령이고 스크립트와 시험에도 쓴다. 사람용 안내(README, USAGE)에는 싣지 않고, Rust 판에 있는 것의 형식과 종료 코드만 USAGE 9절에 적는다(§18.1).
 
 | 명령 | 설명 및 인자 | 사람 확인 | 단계 |
 |---|---|---|---|
@@ -1906,10 +1906,10 @@ codex = "app_server"               # Codex(선택)는 "app_server"만
 | `orch init` | `~/.config/agent-orchestrator/control/` 기본 템플릿과 `~/.local/state/agent-orchestrator/`(0700)를 처음 한 번 만든다. 이미 있으면 덮어쓰지 않는다. 처음 `orch`를 치면 설정 안내가 부른다(§18.1, §19.4) | TTY | P1a |
 | `orch login agy\|codex [--home N \| --status]` | orch 전용 로그인 홈(§6.3)에서 그 CLI의 로그인을 띄운다. 사람이 치고, orch는 아무것도 읽거나 저장하지 않는다. `--status`는 로그인됐는지만 알려 준다(로그인돼 있으면 종료 코드 0) | 로그인은 TTY | P1a |
 | `orch goal add <repo-path-or-id> [--prompt "..." \| --file <md>] [--milestone <m>] [--allow-se4 <spec>...]` | 목표 제출. 미등록 저장소면 자동 등록(공개/자동배포 여부는 원격 확인 + 사용자 확인). `--allow-se4`는 사람 확인 필요 | 기본 없음(`--allow-se4`는 사람 확인) | P1a |
-| `orch goal list \| show <goal-id> \| cancel <goal-id>` | 목표 목록·상세·취소(실행 중 시도 종료 및 대기 카드 취소) | 없음 | P1a |
+| `orch goal list [--json] \| show <goal-id> [--json] \| cancel <goal-id>` | 목표 목록·상세·취소(실행 중 시도 종료 및 대기 카드 취소) | P1a 없음 / Rust 판 `cancel`은 확인(`Enter`) | P1a |
 | `orch card add <goal-id> --file <cards.json>` | 수동 작업 카드 제출(접수 때 §3.2 1~5번 결정적 심사, 수락 테스트를 ref에 고정하기 전 6번 red 확인) | 없음 | P1a |
 | `orch top` / `orch status` | 2초 갱신 대시보드 / 일회성 상태 요약(대기 승인·보류 id 포함) | 없음 | P1a(최소) / P2(전체) |
-| `orch events [-f] [--level warn\|high]` | 관리 프로그램 이벤트 스트림 조회 | 없음 | P1a |
+| `orch events [-f] [--level warn\|high] [--json]` | 관리 프로그램 이벤트 스트림 조회 | 없음 | P1a |
 | `orch log attempt <attempt-id>` / `orch log commander` | 시도별·지휘관 로그 조회(비밀값 마스킹, 제어 문자 청소) | 없음 | P1a / P1b |
 | `orch policy diff \| apply` | 제어 파일 변경분 표시 및 DB 반영(스냅샷 해시 저장) | P1a TTY / Rust 판 확인 모달(`Enter`) | P1a |
 | `orch pause` | 큐 일시정지(새 시도 차단, 실행 중 시도는 유지, 지휘관은 보기·알림만) | 없음 | P1a |
@@ -1932,6 +1932,8 @@ codex = "app_server"               # Codex(선택)는 "app_server"만
 | `orch tmux` | 창 0 지휘관, 1 `orch top`, 2 `orch events -f`, 3+ 시도별 로그(읽기 전용) | 없음 | P2 |
 
 Rust 판의 범위는 이렇다.
+- 있는 것: `orch`, `orch login`, `orch status`, `orch goal list|show|cancel`, `orch events`, `orch log attempt`, `orch policy diff|apply`, `orch pause`, `orch stop`과 `orch resume`(카드·offering·회사 옵션까지), `orch offering enable|disable`, `orch cred add`. 화면과 같은 `orch-client`로 같은 질의와 동작을 보내므로 접속 단계(§2.1)와 사람 확인(§27.5)도 화면과 같다. 확인이 필요한 동작은 그 터미널에서 내용을 보여 주고 `Enter`만 받는다. 터미널이 없으면 아무것도 하지 않고 끝나며, 확인을 건너뛰는 옵션은 두지 않는다.
+- `orch init`은 첫 실행 화면(§23.1)이, `orch goal add`는 `orch "문장"`이 대신한다. `orch unhold`는 보류마다 고를 동작이 여럿이라(§27.5 `hold_*`) 화면과 `orch "L42 보류 풀어 줘"`로 한다. 나머지는 아직 없다.
 - 표에 있는 명령의 첫 낱말로 시작하는데 형식이 맞지 않거나 아직 없는 명령이면 새 목표로 받지 않고 종료 코드 2로 끝난다. 그 낱말로 시작하는 문장은 따옴표로 묶어 쓴다.
 
 ### 19.4 설치, 상주, 원격 호스트 1회 준비 계약

@@ -1,8 +1,25 @@
-//! The commands of DESIGN.md §19.3 for scripts, tests and a terminal without the screen.
+//! The commands of DESIGN.md §19.3 for scripts, tests and a terminal without the screen. They
+//! show what the screens show and send what the screens send, by the same client and with the
+//! same confirmation: one that needs a person's word gets it at a terminal or not at all.
+//! Text of the manager is drawn as [`DisplayText`] leaves it, which no terminal acts on.
 
-use crate::light::{Msg, Reply, line, locale};
+use std::ffi::OsString;
+use std::io::Write as _;
+use std::thread;
+use std::time::Duration;
 
-/// The first words of the commands of §19.3 that a later version runs. Another form
+use orch_client::ClientError;
+use orch_contract::ids::{Kind, parse_id};
+use orch_contract::{
+    ActionParams, DisplayText, EventPage, EventRow, GoalRow, RawLogPage, Snapshot, TodoItem,
+    TodoKind,
+};
+use serde_json::{Value, json};
+
+use crate::entry::{agreed, worded};
+use crate::light::{self, Msg, Reply, exit_code, line, locale, plain, say, why};
+
+/// The first words of the commands of §19.3 that this file or a later version runs. Another form
 /// of one is a mistake, never a goal: a sentence that starts with one goes in quotes.
 pub(crate) const WORDS: [&str; 22] = [
     "approve",
@@ -29,6 +46,275 @@ pub(crate) const WORDS: [&str; 22] = [
     "watch",
 ];
 
-pub(crate) fn mistaken(word: &str) -> Reply {
+/// What `--level` takes: that level and those above it.
+const LEVELS: [&str; 2] = ["warn", "high"];
+
+/// How often `orch events -f` looks for new events, as the screens do.
+const EVERY: Duration = Duration::from_secs(2);
+
+pub(crate) fn run(words: &[OsString]) -> Reply {
+    let words: Vec<_> = words.iter().map(|w| w.to_str().unwrap_or("")).collect();
+    let is = |kind, id| parse_id(id, Some(kind)).is_ok();
+    match words[..] {
+        ["goal", "list"] => goals(false),
+        ["goal", "list", "--json"] => goals(true),
+        ["goal", "show", id] if is(Kind::Goal, id) => goal(id, false),
+        ["goal", "show", id, "--json"] if is(Kind::Goal, id) => goal(id, true),
+        ["goal", "cancel", id] if is(Kind::Goal, id) => {
+            send(ActionParams::GoalCancel { goal_id: id.into() })
+        }
+        ["offering", "enable", id] if !id.is_empty() => send(ActionParams::OfferingEnable {
+            offering_id: id.into(),
+        }),
+        ["offering", "disable", id] if !id.is_empty() => send(ActionParams::OfferingDisable {
+            offering_id: id.into(),
+        }),
+        ["events", ref options @ ..] => events(options).unwrap_or_else(|| mistaken("events")),
+        ["log", "attempt", id] if is(Kind::Attempt, id) => log(id),
+        ["policy", "diff"] => {
+            plan().map_or_else(|said| said, |(_, _, changes)| Reply::out(0, changes))
+        }
+        ["policy", "apply"] => apply(),
+        _ => mistaken(words[0]),
+    }
+}
+
+fn mistaken(word: &str) -> Reply {
     Reply::err(2, line(locale(), Msg::ScriptForm, &[("word", word)]))
+}
+
+fn send(params: ActionParams) -> Reply {
+    light::act(params, None, agreed)
+}
+
+/// The answer to a command that shows something and got nothing.
+fn unread(error: &ClientError) -> Reply {
+    let l = locale();
+    let said = match error {
+        // Without a terminal of a person only the snapshot is shown (§2.1).
+        ClientError::Protocol(_) => line(l, Msg::ReadAtTerminal, &[]),
+        error => line(l, Msg::ReadFailed, &[("why", &say(l, why(error), &[]))]),
+    };
+    Reply::err(exit_code(error), said)
+}
+
+fn board() -> Result<Snapshot, Reply> {
+    orch_client::state_root()
+        .and_then(|root| orch_client::query(&root, "snapshot", &json!({})))
+        .map_err(|e| unread(&e))
+}
+
+/// `text`, on one line.
+fn short(text: &DisplayText) -> String {
+    let more = if text.truncated { "\u{2026}" } else { "" };
+    text.text.replace('\n', " ") + more
+}
+
+/// The contract's name of a state or a level.
+fn wire(name: Value) -> String {
+    name.as_str().unwrap_or("?").to_owned()
+}
+
+fn goal_row(goal: &GoalRow) -> String {
+    let [merged, total] = [goal.cards_merged, goal.cards_total].map(|n| n.to_string());
+    let args = [
+        ("goal", plain(&goal.goal_id)),
+        ("phase", goal.phase.as_str()),
+        ("merged", &merged),
+        ("total", &total),
+        ("title", &short(&goal.title)),
+    ];
+    line(locale(), Msg::GoalRow, &args)
+}
+
+fn goals(json: bool) -> Reply {
+    let view = match board() {
+        Ok(view) => view,
+        Err(reply) => return reply,
+    };
+    if json {
+        let doc = json!({
+            "contract_version": view.contract_version, "at": view.at, "goals": view.goals,
+        });
+        return Reply::out(0, format!("{doc}\n"));
+    }
+    let count = view.goals.len().to_string();
+    let head = line(locale(), Msg::SummaryGoals, &[("count", &count)]);
+    Reply::out(
+        0,
+        head + &view.goals.iter().map(goal_row).collect::<String>(),
+    )
+}
+
+fn goal(id: &str, json: bool) -> Reply {
+    let mut view = match board() {
+        Ok(view) => view,
+        Err(reply) => return reply,
+    };
+    let Some(goal) = view.goals.iter().find(|g| g.goal_id == id) else {
+        return Reply::err(1, line(locale(), Msg::GoalUnknown, &[("goal", id)]));
+    };
+    view.cards.retain(|c| c.goal_id == id);
+    if json {
+        let doc = json!({
+            "contract_version": view.contract_version, "at": view.at, "goal": goal,
+            "cards": view.cards,
+        });
+        return Reply::out(0, format!("{doc}\n"));
+    }
+    let mut out = goal_row(goal);
+    for card in &view.cards {
+        let (id, state) = (plain(&card.card_id), wire(json!(card.state)));
+        out += &format!("  {id} {state}  {}\n", short(&card.title));
+    }
+    Reply::out(0, out)
+}
+
+/// The events after `last`, or the newest page without it, oldest first. `ask` gets the page
+/// before a place in the log.
+fn newer(
+    last: Option<i64>,
+    ask: impl Fn(Option<i64>) -> Result<EventPage, ClientError>,
+) -> Result<Vec<EventRow>, ClientError> {
+    let EventPage {
+        mut rows,
+        mut before,
+    } = ask(None)?;
+    let Some(last) = last else {
+        return Ok(rows);
+    };
+    while before.is_some() && rows.first().is_some_and(|row| row.n > last) {
+        let page = ask(before)?;
+        rows.splice(0..0, page.rows);
+        before = page.before;
+    }
+    rows.retain(|row| row.n > last);
+    Ok(rows)
+}
+
+/// `orch events [-f] [--level warn|high] [--json]`. `None` for any other form.
+fn events(options: &[&str]) -> Option<Reply> {
+    let (mut follow, mut json, mut args) = (false, false, json!({}));
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match *option {
+            "-f" => follow = true,
+            "--json" => json = true,
+            "--level" => args["level"] = json!(options.next().filter(|l| LEVELS.contains(l))?),
+            _ => return None,
+        }
+    }
+    let ask = |before: Option<i64>| {
+        let mut args = args.clone();
+        if let Some(before) = before {
+            args["before"] = json!(before);
+        }
+        orch_client::state_root().and_then(|root| orch_client::query(&root, "events", &args))
+    };
+    let mut last = None;
+    loop {
+        let rows = match newer(last, ask) {
+            Ok(rows) => rows,
+            Err(e) if follow && e.is_busy() => Vec::new(),
+            Err(e) => return Some(unread(&e)),
+        };
+        let shown = if json { event_json } else { event_row };
+        let out: String = rows.iter().map(shown).collect();
+        if !follow {
+            return Some(Reply::out(0, out));
+        }
+        let mut to = std::io::stdout();
+        // The reader left.
+        if to.write_all(out.as_bytes()).is_err() || to.flush().is_err() {
+            return Some(Reply::out(0, String::new()));
+        }
+        last = rows.last().map(|row| row.n).or(last).or(Some(0));
+        thread::sleep(EVERY);
+    }
+}
+
+fn event_json(row: &EventRow) -> String {
+    json!(row).to_string() + "\n"
+}
+
+fn event_row(row: &EventRow) -> String {
+    // The text names a card and what is below it, never the goal.
+    let goal = row.targets.iter().find(|t| t.kind == Kind::Goal);
+    let goal = goal.map_or_else(String::new, |t| format!("{} ", t.id));
+    let (at, level, kind) = (clock(row.at), wire(json!(row.level)), plain(&row.kind));
+    format!("{at}  {level}  {kind}  {goal}{}\n", short(&row.text))
+}
+
+/// `at` on this machine's clock.
+fn clock(at: f64) -> String {
+    #[allow(clippy::cast_possible_truncation)]
+    let t = at.floor() as libc::time_t;
+    // SAFETY: `tm` is a plain C struct that `localtime_r` fills; an all-zero one is valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to live locals; `localtime_r` keeps neither.
+    unsafe { libc::localtime_r(&raw const t, &raw mut tm) };
+    let (month, day) = (tm.tm_mon + 1, tm.tm_mday);
+    let (hour, min, sec) = (tm.tm_hour, tm.tm_min, tm.tm_sec);
+    format!("{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+}
+
+/// `orch log attempt <id>`: every page the manager still has.
+fn log(attempt: &str) -> Reply {
+    let mut out = String::new();
+    let mut page = 0;
+    loop {
+        let args = json!({"attempt_id": attempt, "page": page});
+        let log: Result<RawLogPage, _> =
+            orch_client::state_root().and_then(|root| orch_client::query(&root, "raw_log", &args));
+        let log = match log {
+            Ok(log) => log,
+            Err(ClientError::UnknownQuery(_)) => {
+                let args = [("attempt", attempt)];
+                return Reply::err(1, line(locale(), Msg::LogGone, &args));
+            }
+            Err(e) => return unread(&e),
+        };
+        for text in &log.lines {
+            out += &(short(text) + "\n");
+        }
+        page += 1;
+        if page >= log.pages {
+            return Reply::out(0, out);
+        }
+    }
+}
+
+/// The changed control files that wait for the person (§27.4), with what they change. `Err` says
+/// that nothing waits, or why the files cannot be applied.
+fn plan() -> Result<(ActionParams, TodoItem, String), Reply> {
+    let l = locale();
+    let rows = board()?.todo.decide_now;
+    let Some(row) = rows.into_iter().find(|r| r.kind == TodoKind::ControlApply) else {
+        return Err(Reply::out(0, line(l, Msg::PolicySame, &[])));
+    };
+    if let Some(problems) = &row.violations {
+        let mut said = worded(&row.title) + "\n";
+        for problem in problems {
+            let field = plain(&problem.field_path);
+            said += &format!("  {} \u{b7} {field}\n", worded(&problem.message));
+        }
+        return Err(Reply::err(1, said));
+    }
+    // The hash and what the person reads go together, or nothing can be confirmed.
+    let (Some(changes), Some(plan)) = (&row.detail, &row.control_apply) else {
+        return Err(Reply::err(1, line(l, Msg::PolicyNoPlan, &[])));
+    };
+    let more = if changes.truncated { "\u{2026}" } else { "" };
+    let changes = format!("{}{more}\n", changes.text);
+    let plan_hash = plan.plan_hash.clone();
+    Ok((ActionParams::ControlApply { plan_hash }, row, changes))
+}
+
+fn apply() -> Reply {
+    match plan() {
+        Ok((params, row, changes)) => light::act(params, Some(&row), |asked| {
+            agreed(&format!("{changes}{asked}"))
+        }),
+        Err(reply) => reply,
+    }
 }

@@ -11,6 +11,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -116,6 +117,62 @@ fn manager(root: &Root, level: &str, answer: fn(&Value) -> Value) -> thread::Joi
         writeln!(peer.get_mut(), "{reply}").unwrap();
         request
     })
+}
+
+/// A fake manager that answers every connection until the test ends, and what it was asked.
+fn answering(
+    root: &Root,
+    level: &'static str,
+    answer: impl FnMut(&Value) -> Value + Send + 'static,
+) -> Arc<Mutex<Vec<Value>>> {
+    let dir = root.0.join("sockets/human");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let server = UnixListener::bind(dir.join("orch.sock")).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (seen, answer) = (Arc::clone(&asked), Arc::new(Mutex::new(answer)));
+    thread::spawn(move || {
+        for conn in server.incoming() {
+            let (seen, answer) = (Arc::clone(&seen), Arc::clone(&answer));
+            // The first connection stays open beside those of the queries.
+            thread::spawn(move || {
+                let mut peer = BufReader::new(conn.unwrap());
+                let hello = read(&mut peer);
+                let reply = json!({"v": 1, "id": hello["id"], "ok": true, "result": {
+                    "protocol": 1, "contract_version": CONTRACT_VERSION, "contract_match": true,
+                    "level": level, "reason": "test"}});
+                writeln!(peer.get_mut(), "{reply}").unwrap();
+                let mut line = String::new();
+                if peer.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let mut answer = answer.lock().unwrap();
+                seen.lock().unwrap().push(request["args"].clone());
+                let reply = match (*answer)(&request) {
+                    Value::Null => json!({"v": 1, "id": request["id"], "ok": false, "error":
+                        {"code": "not_found", "message": {"key": "error.not_found"}}}),
+                    result => json!({"v": 1, "id": request["id"], "ok": true, "result": result}),
+                };
+                writeln!(peer.get_mut(), "{reply}").unwrap();
+            });
+        }
+    });
+    asked
+}
+
+fn scenario(text: &str) -> Value {
+    let mut scenario: Value = serde_json::from_str(text).unwrap();
+    let mut view = scenario["snapshot"].take();
+    view["contract_version"] = json!(CONTRACT_VERSION);
+    view
+}
+
+fn said(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap()
 }
 
 fn read(peer: &mut BufReader<UnixStream>) -> Value {
@@ -699,6 +756,223 @@ fn a_command_speaks_the_language_of_the_system() {
     }
 }
 
+/// §19.3: the goals as the screens have them, also for a script without a terminal, which may read
+/// the snapshot and nothing else (§2.1).
+#[test]
+fn the_goals_are_listed_and_shown_with_their_cards() {
+    let view = scenario(include_str!("../../orch-mock/scenarios/home_running.json"));
+    let root = Root::new();
+    let gone = root.command(&["goal", "list"]).output().unwrap();
+    assert_eq!(gone.status.code(), Some(3));
+    assert!(gone.stdout.is_empty() && root.entries().is_empty());
+
+    let shown = view.clone();
+    let asked = answering(&root, "readonly", move |_| shown.clone());
+    let run = |args: &[&str]| {
+        let out = root.command(args).output().unwrap();
+        (out.status.code(), said(out.stdout), said(out.stderr))
+    };
+    let title = view["goals"][0]["title"]["text"].as_str().unwrap();
+    let (code, text, _) = run(&["goal", "list"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        text.contains("G3 running") && text.contains(title),
+        "{text}"
+    );
+    let (code, text, _) = run(&["goal", "list", "--json"]);
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        doc,
+        json!({"contract_version": CONTRACT_VERSION, "at": view["at"], "goals": view["goals"]})
+    );
+    let (code, text, _) = run(&["goal", "show", "G3"]);
+    assert_eq!(code, Some(0));
+    let cards = view["cards"].as_array().unwrap();
+    assert_eq!(text.lines().count(), 1 + cards.len(), "{text}");
+    let (_, text, _) = run(&["goal", "show", "G3", "--json"]);
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(doc["goal"], view["goals"][0]);
+    assert_eq!(doc["cards"].as_array().unwrap().len(), cards.len());
+    let (code, text, why) = run(&["goal", "show", "G9", "--json"]);
+    assert_eq!((code, text.as_str()), (Some(1), ""));
+    assert_eq!(why, ko("goal_unknown", &[("goal", "G9")]) + "\n");
+
+    let sent = asked.lock().unwrap().len();
+    for args in [
+        &["events"][..],
+        &["log", "attempt", "A1"],
+        &["goal", "cancel", "G3"],
+    ] {
+        let (code, text, _) = run(args);
+        assert_eq!((code, text.as_str()), (Some(1), ""), "{args:?}");
+    }
+    // None of them was even asked for.
+    assert_eq!(asked.lock().unwrap().len(), sent);
+}
+
+/// §27.5: what needs a person's word is asked for and then not done where nobody can give it.
+#[test]
+fn what_a_person_confirms_is_not_done_without_a_terminal() {
+    let review = scenario(include_str!(
+        "../../orch-mock/scenarios/control_apply_review.json"
+    ));
+    let row = review["todo"]["decide_now"][0].clone();
+    for (args, params) in [
+        (
+            &["goal", "cancel", "G3"][..],
+            json!({"kind": "goal_cancel", "goal_id": "G3"}),
+        ),
+        (
+            &["offering", "enable", "agy-b"],
+            json!({"kind": "offering_enable", "offering_id": "agy-b"}),
+        ),
+        (
+            &["offering", "disable", "agy-b"],
+            json!({"kind": "offering_disable", "offering_id": "agy-b"}),
+        ),
+        (
+            &["policy", "apply"],
+            json!({"kind": "control_apply", "plan_hash": row["control_apply"]["plan_hash"]}),
+        ),
+    ] {
+        let root = Root::new();
+        let view = review.clone();
+        let asked = answering(&root, "operate", move |request| {
+            if request["op"] == "ux_query" {
+                return view.clone();
+            }
+            json!({"request_id": request["args"]["request_id"], "status": "needs_confirm",
+                "challenge": {"challenge_id": "c1", "op": request["args"]["action"],
+                    "op_label": {"key": "action.control_apply.label"}, "human_only": true,
+                    "expires_at": 9.0}})
+        });
+        let out = root.command(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(said(out.stderr), ko("say_no_terminal", &[]) + "\n");
+        let asked = asked.lock().unwrap();
+        let acts: Vec<_> = asked.iter().filter(|a| a["params"].is_object()).collect();
+        assert_eq!(acts.len(), 1, "{args:?}");
+        assert_eq!(acts[0]["params"], params);
+        // It answers the changes that were read, so others make it stale.
+        if args[0] == "policy" {
+            assert_eq!(acts[0]["item_id"], row["item_id"]);
+            assert_eq!(acts[0]["expect"]["item_version"], row["version"]);
+        }
+    }
+}
+
+#[test]
+fn the_changed_settings_files_are_shown_with_what_is_wrong_in_them() {
+    let review = scenario(include_str!(
+        "../../orch-mock/scenarios/control_apply_review.json"
+    ));
+    let changes = review["todo"]["decide_now"][0]["detail"]["text"].clone();
+    let refused = scenario(include_str!(
+        "../../orch-mock/scenarios/control_apply_refused.json"
+    ));
+    for (view, code, words) in [
+        (review, 0, vec![changes.as_str().unwrap()]),
+        (
+            refused,
+            1,
+            vec!["quota.human_reserve_pct", "roles.build.first"],
+        ),
+        (snapshot(&json!({})), 0, vec![&*ko("policy_same", &[])]),
+    ] {
+        let root = Root::new();
+        answering(&root, "readonly", move |_| view.clone());
+        let out = root.command(&["policy", "diff"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        let text = said(out.stdout) + &said(out.stderr);
+        assert!(words.iter().all(|word| text.contains(word)), "{text}");
+    }
+}
+
+/// The log of `count` events, a page at a time as the engine gives it.
+fn event_page(count: i64, args: &Value) -> Value {
+    let end = args["before"].as_i64().unwrap_or(count + 1);
+    let start = (end - 100).max(1);
+    let rows: Vec<Value> = (start..end)
+        .map(|n| {
+            json!({"n": n, "at": 1.5, "kind": "goal_state", "level": "info",
+                "targets": [{"kind": "G", "id": "G1"}],
+                "text": {"text": format!("state: {n}"), "origin": "worker", "tainted": true,
+                    "truncated": false}})
+        })
+        .collect();
+    json!({"rows": rows, "before": (start > 1).then_some(start)})
+}
+
+/// More events than one page between two looks are each printed once, in order.
+#[test]
+fn followed_events_come_once_each_and_in_order() {
+    let root = Root::new();
+    let mut looks = 0;
+    let asked = answering(&root, "operate", move |request| {
+        let args = &request["args"];
+        looks += i64::from(args["before"].is_null());
+        event_page(if looks == 1 { 120 } else { 370 }, args)
+    });
+    let mut orch = root
+        .command(&["events", "-f", "--level", "warn", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(orch.stdout.take().unwrap()).lines();
+    // The newest page, then all that came since.
+    for n in 21..=370 {
+        let row: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(row["n"], n);
+    }
+    // A look without anything new prints nothing again.
+    let looks = || {
+        let asked = asked.lock().unwrap();
+        assert!(asked.iter().all(|args| args["level"] == "warn"));
+        asked.iter().filter(|args| args["before"].is_null()).count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while looks() < 4 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    orch.kill().unwrap();
+    orch.wait().unwrap();
+    assert!(looks() >= 4 && lines.next().is_none());
+
+    let out = root.command(&["events"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = said(out.stdout);
+    assert_eq!(text.lines().count(), 100);
+    assert!(
+        text.ends_with("  info  goal_state  G1 state: 370\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_log_of_an_attempt_is_printed_whole_or_not_at_all() {
+    let root = Root::new();
+    answering(&root, "operate", |request| {
+        let page = &request["args"]["page"];
+        if request["args"]["attempt_id"] != "A7" {
+            return Value::Null;
+        }
+        json!({"attempt_id": "A7", "page": page, "pages": 2, "lines": [
+            {"text": format!("line {page}"), "origin": "worker", "tainted": true,
+                "truncated": false}]})
+    });
+    let out = root.command(&["log", "attempt", "A7"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(said(out.stdout), "line 0\nline 1\n");
+    let out = root.command(&["log", "attempt", "A8"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        said(out.stderr),
+        ko("log_gone", &[("attempt", "A8")]) + "\n"
+    );
+}
+
 /// The first word of a command makes no sentence: its other forms, and the commands of §19.3
 /// that are not there yet, are mistakes.
 #[test]
@@ -719,7 +993,7 @@ fn another_form_of_a_command_is_a_mistake() {
         let out = root.command(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert_eq!(
-            String::from_utf8(out.stderr).unwrap(),
+            said(out.stderr),
             ko("script_form", &[("word", args[0])]) + "\n"
         );
     }

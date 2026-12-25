@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub(crate) const USAGE: &str = "orch [--mouse | --no-mouse]\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop [--card <id> | --offering <id> | --vendor <name>]\norch pause\norch resume [--card <id> | --offering <id> | --vendor <name>]";
+pub(crate) const USAGE: &str = "orch [--mouse | --no-mouse]\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop [--card <id> | --offering <id> | --vendor <name>]\norch pause\norch resume [--card <id> | --offering <id> | --vendor <name>]\norch goal list [--json]\norch goal show <goal> [--json]\norch goal cancel <goal>\norch events [-f] [--level warn|high] [--json]\norch log attempt <attempt>\norch offering enable|disable <id>\norch policy diff|apply";
 
 /// The language of what is said before any status is read: the system's, which is also what the
 /// settings start with (§32.2).
@@ -178,7 +178,21 @@ messages! {
     CredLoggedIn = "cred_logged_in",
     CredNoLogin = "cred_no_login",
     CredUnchecked = "cred_unchecked",
+    ActAskCancel = "act_ask_cancel",
+    ActAskEnable = "act_ask_enable",
+    ActAskDisable = "act_ask_disable",
+    ActAskApply = "act_ask_apply",
+    ActEnabled = "act_enabled",
+    ActDisabled = "act_disabled",
+    ActApplied = "act_applied",
     ScriptForm = "script_form",
+    ReadAtTerminal = "read_at_terminal",
+    ReadFailed = "read_failed",
+    GoalRow = "goal_row",
+    GoalUnknown = "goal_unknown",
+    LogGone = "log_gone",
+    PolicySame = "policy_same",
+    PolicyNoPlan = "policy_no_plan",
 }
 
 type Catalog = BTreeMap<String, String>;
@@ -324,7 +338,11 @@ fn words(params: &ActionParams) -> (Msg, Msg) {
         P::Pause { .. } => (Msg::ActAskPause, Msg::ActPaused),
         P::Resume { target: None, .. } => (Msg::ActAskResumeAll, Msg::ActResumedAll),
         P::Resume { .. } => (Msg::ActAskResume, Msg::ActResumed),
-        // No sentence and no option names any other action than a release.
+        P::GoalCancel { .. } => (Msg::ActAskCancel, Msg::ActAccepted),
+        P::OfferingEnable { .. } => (Msg::ActAskEnable, Msg::ActEnabled),
+        P::OfferingDisable { .. } => (Msg::ActAskDisable, Msg::ActDisabled),
+        P::ControlApply { .. } => (Msg::ActAskApply, Msg::ActApplied),
+        // No sentence and no command names any other action than a release.
         _ => (Msg::ActAskRelease, Msg::ActReleased),
     }
 }
@@ -338,6 +356,9 @@ fn names(params: &ActionParams) -> [(&'static str, &str); 2] {
             card_id,
             offering_id,
         } => (Some(card_id.as_str()), Some(offering_id.as_str())),
+        P::GoalCancel { goal_id: id }
+        | P::OfferingEnable { offering_id: id }
+        | P::OfferingDisable { offering_id: id } => (Some(id.as_str()), None),
         _ => (None, None),
     };
     [
@@ -444,12 +465,8 @@ fn once(
         // It was not sent, so nothing is left to check.
         Err(ClientError::Incompatible) => Reply::err(1, line(l, Msg::WhyVersion, &[])),
         Err(error) => {
-            let gone = matches!(error, ClientError::Offline(_)) && !error.is_busy();
             let why = say(l, why(&error), &[]);
-            Reply::err(
-                if gone { 3 } else { 1 },
-                line(l, Msg::ActFailed, &[("why", &why)]),
-            )
+            Reply::err(exit_code(&error), line(l, Msg::ActFailed, &[("why", &why)]))
         }
     })
 }
@@ -476,6 +493,12 @@ fn answered(reply: &ActionResponse, done: String, said: [Msg; 3]) -> Reply {
             Reply::err(1, line(l, refused, &[("code", code)]))
         }
     }
+}
+
+/// 3 when no manager answers, else 1.
+pub(crate) fn exit_code(error: &ClientError) -> u8 {
+    let gone = matches!(error, ClientError::Offline(_)) && !error.is_busy();
+    if gone { 3 } else { 1 }
 }
 
 pub(crate) fn why(error: &ClientError) -> Msg {
