@@ -170,12 +170,13 @@ fn event_notice(
     };
     let card = subject("card");
     let (key, arg, level) = match e.kind.as_str() {
-        // The second event of a goal whose briefing failed says so in `briefing`.
-        "goal_state"
-            if policy.notify_on_goal_complete
-                && e.payload["state"] == "done"
-                && e.payload["briefing"].is_null() =>
-        {
+        "goal_state" if policy.notify_on_goal_complete && e.payload["state"] == "done" => {
+            // A goal of Screen 0 still runs after its last merge: it is complete with the event
+            // that says what became of its `briefing`.
+            let briefed = "SELECT goal_id FROM phase0_sessions WHERE goal_id = ?1";
+            if one(briefed, subject("goal"))?.is_some() == e.payload["briefing"].is_null() {
+                return Ok(None);
+            }
             (
                 MessageKey::NotifyGoalDone,
                 ("goal_id", subject("goal")),
@@ -540,6 +541,34 @@ mod tests {
             json!({"state": "done"}),
         );
         assert!(due(&mut conn, &policy, &[], NOW).unwrap().is_empty());
+    }
+
+    /// The last merge does not end a goal of Screen 0: its last proofs run after it, and a repair
+    /// merges once more.
+    #[test]
+    fn a_goal_of_screen_0_is_told_as_complete_with_its_briefing() {
+        let mut conn = db();
+        conn.execute_batch(
+            "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at)
+                 VALUES ('R1', '/tmp/r', '/tmp/r', 'main', 1);
+             INSERT INTO goals (id, repo_id, prompt, state, phase, allowed_effects, created_at,
+                     updated_at)
+                 VALUES ('G1', 'R1', 'demo', 'done', 'running', '[]', 1, 1);
+             INSERT INTO phase0_sessions (goal_id, folder_json, updated_at)
+                 VALUES ('G1', '{}', 1);",
+        )
+        .unwrap();
+        let policy = AlertsPolicy::default();
+        due(&mut conn, &policy, &[], NOW).unwrap();
+        for (payload, told) in [
+            (json!({"state": "done", "cards": 11}), 0),
+            (json!({"state": "done", "cards": 13}), 0),
+            (json!({"state": "done", "briefing": true}), 1),
+        ] {
+            emit(&mut conn, "goal_state", ("goal", "G1"), payload);
+            let notices = due(&mut conn, &policy, &[], NOW).unwrap();
+            assert_eq!(keys(&notices), vec![MessageKey::NotifyGoalDone; told]);
+        }
     }
 
     #[test]

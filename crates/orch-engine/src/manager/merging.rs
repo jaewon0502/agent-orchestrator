@@ -1051,6 +1051,16 @@ impl Engine<'_> {
             ) {
                 Ok(Some(_)) => {
                     crate::estimate::record_goal(self.conn, goal_id, now);
+                    write(self.conn, |tx| {
+                        event(
+                            tx,
+                            "goal_state",
+                            Level::Info,
+                            &[("goal", goal_id), ("repo", self.repo)],
+                            json!({"state":"done","briefing":true}),
+                            now,
+                        )
+                    })?;
                     changed = true;
                 }
                 Ok(None) => {}
