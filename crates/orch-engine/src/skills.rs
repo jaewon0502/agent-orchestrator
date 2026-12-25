@@ -17,7 +17,12 @@ use orch_contract::ids::{Kind, parse_id};
 use orch_contract::{MessageKey, MessageRef, PersonalSkill, SkillSource, SkillState};
 use orch_store::{Connection, StoreError, v4};
 
+use crate::manager::apply::applied_policy;
 use crate::{hex, redact};
+
+mod matcher;
+
+pub(crate) use matcher::{of_card, of_design, of_plan};
 
 /// Maximum bytes read from a single `SKILL.md` file.
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -676,30 +681,35 @@ pub fn set_skill_excluded(
     })
 }
 
-/// Render up to [`MAX_PROMPT_SKILLS`] confirmed, non-host-only skills into a bounded plain-text
-/// worker prompt block (<= [`MAX_PROMPT_SKILLS_BYTES`]) and return `(block, skills_used)` where
-/// `skills_used` lists `(name, sha256)` pairs for `attempts.skills_used` (§24.4).
-///
-/// Re-reads each skill file without following symlinks and verifies its current SHA-256 still
-/// matches `confirmed_sha256` before including it (fail-closed).
+/// Whether the person lets orch read their skill folders and give their skills to workers
+/// (`[skills] auto_scan`).
+pub(crate) fn turned_on(conn: &Connection) -> bool {
+    applied_policy(conn).is_none_or(|p| p.skills.auto_scan)
+}
+
+/// A skill a worker may be given, as its file is now.
+pub(crate) struct Usable {
+    pub name: String,
+    pub sha256: String,
+    pub doc: ParsedSkillDoc,
+}
+
+/// The confirmed skills that work here and still are what the person confirmed, the oldest
+/// first and each name once. None while the person has skills turned off.
 ///
 /// # Errors
 /// Propagates SQLite database errors.
-pub fn render_worker_prompt_block(
-    conn: &Connection,
-    preferred_names: &[&str],
-) -> Result<(String, Vec<(String, String)>), StoreError> {
-    if orch_store::user_version(conn)? < 4 {
-        return Ok((String::new(), Vec::new()));
+pub(crate) fn usable(conn: &Connection) -> Result<Vec<Usable>, StoreError> {
+    if orch_store::user_version(conn)? < 4 || !turned_on(conn) {
+        return Ok(Vec::new());
     }
+    let left_out = applied_policy(conn).map_or_else(Vec::new, |p| p.skills.disabled);
     let mut stmt = conn.prepare(
         "SELECT id, name, path, confirmed_sha256 \
          FROM personal_skills \
          WHERE state = 'confirmed' \
-           AND confirmed_sha256 IS NOT NULL \
            AND sha256 = confirmed_sha256 \
-           AND host_only_hint_json IS NULL \
-         ORDER BY id",
+           AND host_only_hint_json IS NULL",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -709,82 +719,64 @@ pub fn render_worker_prompt_block(
             row.get::<_, String>(3)?,
         ))
     })?;
-    let mut eligible: Vec<(u64, String, String, String)> = Vec::new();
-    for item in rows {
-        let (id, name, path, confirmed_sha) = item?;
-        let num = parse_id(&id, Some(Kind::Skill)).map_or(u64::MAX, |(_, n)| n);
-        eligible.push((num, name, path, confirmed_sha));
-    }
-    eligible.sort_by_key(|(num, name, _, _)| {
-        let pref = if preferred_names.is_empty() {
-            usize::MAX
-        } else {
-            preferred_names
-                .iter()
-                .position(|p| p.eq_ignore_ascii_case(name))
-                .unwrap_or(usize::MAX)
-        };
-        (pref, *num)
-    });
-
-    let mut out = String::new();
-    let mut used = Vec::new();
-    for (_, name, path, confirmed_sha) in eligible {
-        if used.len() >= MAX_PROMPT_SKILLS {
-            break;
-        }
+    let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
+    rows.retain(|(id, ..)| !left_out.contains(id));
+    rows.sort_by_key(|(id, ..)| parse_id(id, Some(Kind::Skill)).map_or(u64::MAX, |(_, n)| n));
+    let mut found: Vec<Usable> = Vec::new();
+    for (_, name, path, confirmed) in rows {
         let Some(bytes) = read_regular_file_bounded(Path::new(&path), MAX_SKILL_FILE_BYTES) else {
             continue;
         };
-        let actual_sha = hex::sha256(&bytes);
-        if actual_sha != confirmed_sha {
-            continue;
-        }
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        if !redact::find(text).is_empty() {
-            continue;
+        if hex::sha256(&bytes) == confirmed
+            && redact::find(text).is_empty()
+            && !found.iter().any(|s| s.name == name)
+        {
+            found.push(Usable {
+                name,
+                sha256: confirmed,
+                doc: parse_skill_markdown(text),
+            });
         }
-        let doc = parse_skill_markdown(text);
+    }
+    Ok(found)
+}
+
+/// `skills` as plain text for a worker's prompt, of at most [`MAX_PROMPT_SKILLS_BYTES`], and
+/// what of them is in it: name and sha256, for `attempts.skills_used` (§24.4).
+pub(crate) fn render(skills: &[&Usable]) -> (String, Vec<String>) {
+    let clean = |text: &str| {
+        let text = strip_controls(text).replace('\t', "    ");
+        redact::redact(&text).trim().to_owned()
+    };
+    let mut out = String::new();
+    let mut used = Vec::new();
+    for skill in skills {
         let mut entry = String::new();
         if out.is_empty() {
             entry.push_str(PROMPT_PRIORITY_HEADER);
-            entry.push_str("\n\n");
-        } else {
-            entry.push_str("\n\n");
         }
-        entry.push_str("### Skill: ");
-        entry.push_str(&strip_controls(&name));
+        entry.push_str("\n\n### Skill: ");
+        entry.push_str(&clean(&skill.name));
         entry.push('\n');
-        if let Some(desc) = doc.description {
-            let clean_desc = redact::redact(&strip_controls(&desc));
-            if !clean_desc.trim().is_empty() {
-                entry.push_str("Description: ");
-                entry.push_str(clean_desc.trim());
-                entry.push('\n');
+        if let Some(about) = &skill.doc.description {
+            entry.push_str(&format!("Description: {}\n", clean(about)));
+        }
+        entry.push_str(&clean(&skill.doc.body));
+        let room = MAX_PROMPT_SKILLS_BYTES - out.len();
+        if entry.len() > room {
+            // The one that fits best is cut rather than left out.
+            if !out.is_empty() {
+                continue;
             }
+            entry.truncate(truncate_utf8_bytes(&entry, room).len());
         }
-        let clean_body = redact::redact(&strip_controls(&doc.body));
-        entry.push_str(clean_body.trim());
-
-        let remaining = MAX_PROMPT_SKILLS_BYTES.saturating_sub(out.len());
-        if remaining == 0 {
-            break;
-        }
-        if entry.len() <= remaining {
-            out.push_str(&entry);
-            used.push((name, actual_sha));
-        } else {
-            let truncated = truncate_utf8_bytes(&entry, remaining);
-            if !truncated.is_empty() && used.is_empty() {
-                out.push_str(truncated);
-                used.push((name, actual_sha));
-            }
-            break;
-        }
+        out.push_str(&entry);
+        used.push(format!("{} {}", skill.name, skill.sha256));
     }
-    Ok((out, used))
+    (out, used)
 }
 
 /// Validate that a catalog satisfies every contract invariant checked by `orch-tui`
@@ -965,9 +957,8 @@ mod tests {
 
         // Worker prompt block includes only non-host-only confirmed skill, strips disallowed
         // frontmatter, and neutralizes !`cmd`.
-        let (block, used) = render_worker_prompt_block(&conn, &[]).unwrap();
-        assert_eq!(used.len(), 1);
-        assert_eq!(used[0].0, "frontend-design");
+        let (block, used) = render(&usable(&conn).unwrap().iter().collect::<Vec<_>>());
+        assert_eq!(used, [format!("frontend-design {}", catalog[0].sha256)]);
         assert!(block.contains(PROMPT_PRIORITY_HEADER));
         assert!(block.contains("Description: Clean UI checklist"));
         assert!(!block.contains("allowed-tools"));
@@ -981,9 +972,8 @@ mod tests {
             "---\nname: frontend-design\ndescription: Updated\n---\nNew body.\n",
         )
         .unwrap();
-        let (block_after_edit, used_after_edit) = render_worker_prompt_block(&conn, &[]).unwrap();
-        assert!(block_after_edit.is_empty());
-        assert!(used_after_edit.is_empty());
+        assert!(usable(&conn).unwrap().is_empty());
+        assert_eq!(render(&[]), (String::new(), Vec::new()));
 
         let after_rescan = sync_skills(&mut conn, &roots, 130.0).unwrap();
         assert_eq!(after_rescan[0].state, SkillState::Changed);
@@ -1058,6 +1048,71 @@ mod tests {
             assert_eq!(row.state, SkillState::Pending.as_str());
             assert_eq!(row.confirmed_sha256, None);
         }
+    }
+
+    #[test]
+    fn at_most_three_skills_go_along_and_no_more_than_fits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".claude/skills");
+        let body = "word ".repeat(2_000);
+        for n in 1..=5 {
+            let about = "Python tests with pytest";
+            let text = format!("---\nname: s{n}\ndescription: {about}\n---\n{body}");
+            write_skill(&root, &format!("s{n}"), &text);
+        }
+        let mut conn = orch_store::open(tmp.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        let found = sync_skills(&mut conn, &[(SkillSource::Claude, root)], 1.0).unwrap();
+        let (ids, hashes): (Vec<_>, Vec<_>) = (found.iter())
+            .map(|s| (s.skill_id.clone(), s.sha256.clone()))
+            .unzip();
+        confirm_skills(&mut conn, &ids, &hashes, 2.0).unwrap();
+
+        let names = |used: &[String]| -> Vec<String> {
+            let name = |s: &String| s.split_once(' ').unwrap().0.to_owned();
+            used.iter().map(name).collect()
+        };
+        let mut spec = crate::model::CardSpec::new(
+            "a",
+            crate::model::CardKind::Test,
+            "Tests",
+            "Write the pytest tests",
+        );
+        spec.owns_paths = vec!["tests/test_a.py".into()];
+        let card = |spec| {
+            let state = orch_contract::CardState::Ready;
+            crate::model::Card::new("C00001", "G1", "R1", "L1", spec, state)
+        };
+        // Three of the five fit the limit of skills, and one of those the limit of bytes.
+        let (text, used) = of_card(&conn, &card(spec)).unwrap();
+        assert_eq!(names(&used), ["s1"]);
+        assert!(text.len() <= MAX_PROMPT_SKILLS_BYTES);
+        let small: Vec<Usable> = (1..=5)
+            .map(|n| Usable {
+                name: format!("s{n}"),
+                sha256: "0".into(),
+                doc: parse_skill_markdown("short"),
+            })
+            .collect();
+        let all: Vec<&Usable> = small.iter().collect();
+        assert_eq!(render(&all).1.len(), 5);
+        let long = Usable {
+            name: "long".into(),
+            sha256: "0".into(),
+            doc: parse_skill_markdown(&"\u{ac00}".repeat(20_000)),
+        };
+        let (text, used) = render(&[&long, &small[0]]);
+        assert!(text.len() <= MAX_PROMPT_SKILLS_BYTES && text.len() > 16_000);
+        assert_eq!(names(&used), ["long"]);
+
+        // A card about something else gets none of them.
+        let other = crate::model::CardSpec::new(
+            "b",
+            crate::model::CardKind::Build,
+            "Colours",
+            "Make the header blue",
+        );
+        assert_eq!(of_card(&conn, &card(other)).unwrap(), Default::default());
     }
 
     #[test]

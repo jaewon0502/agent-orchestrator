@@ -56,6 +56,7 @@ use crate::phase0::proof::{ProofSelector, load_bundle};
 use crate::phase0::seed;
 use crate::phase0::session::{self, LaunchMode, SessionError};
 use crate::router::{Offering, same_model};
+use crate::skills;
 use crate::stacks::{Stack, Tools};
 use crate::state::StatePaths;
 use crate::uxview::{EngineFacts, StepRun};
@@ -1150,6 +1151,7 @@ fn take_blueprint(
     if let Some(last) = &goal.blueprint {
         keep_choices(&mut next, last);
     }
+    name_skills(conn, &mut next)?;
     let mut violations = validate_blueprint(&next);
     if !base.datasets.complete() {
         // Another draft cannot name a script that is not there; the person can add one.
@@ -1162,6 +1164,16 @@ fn take_blueprint(
     // A design that still breaks a rule is shown with it, and cannot be confirmed.
     save_blueprint(conn, &next).map_err(unreadable)?;
     forget(conn, &s.goal_id)
+}
+
+/// Name the person's own skills that this design can use, which nobody asked for (`U12`).
+fn name_skills(conn: &Connection, bp: &mut Blueprint) -> Result<()> {
+    bp.applied_skills = skills::of_design(conn, bp)?;
+    if !bp.applied_skills.is_empty() {
+        let origin = orch_contract::FieldOrigin::AiAuto;
+        bp.field_origins.insert("applied_skills".to_owned(), origin);
+    }
+    Ok(())
 }
 
 /// Where a new design lands by the settings (§32.2 `[landing] default`), and every place it
@@ -1265,6 +1277,7 @@ fn take_cards(
         note_files(conn, &s.goal_id, &tried, now)?;
         let mut plan = draft::preview(&specs, bp, rounds, violations, safety, &tried);
         plan.one_way = one_way(cx.git, &specs);
+        skills::of_plan(conn, bp, &specs, &mut plan)?;
         estimate::plan(conn, &mut plan)?;
         return offer(conn, cx, s, &plan, &specs, now);
     }
@@ -1720,6 +1733,7 @@ pub(crate) fn replace_design(
         Err(violations) => return Ok(Some(Err(violations))),
     };
     keep_choices(&mut next, &last);
+    name_skills(conn, &mut next)?;
     let saved = save_blueprint(conn, &next).map_err(unreadable)?;
     // The person's design takes the place of one still being made.
     orch_store::write(conn, |tx| {
@@ -1760,6 +1774,7 @@ pub(crate) fn replace_cards(
         .map_or(LimitSafety::Unknown, |p| p.limit_safety);
     let mut plan = draft::preview(&specs, bp, rounds, Vec::new(), safety, &tried);
     plan.one_way = one_way(git, &specs);
+    skills::of_plan(conn, bp, &specs, &mut plan)?;
     estimate::plan(conn, &mut plan)?;
     // The person is at the screen and starts it (§25.4 `Enter`).
     session::set_plan_preview_with_specs(conn, goal_id, &plan, Some(&specs), None, None, now)

@@ -264,6 +264,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             full_test: None,
             mocks: &[],
             handoff: None,
+            skills: "",
             test_after_build: false,
             on_base: orch_contract::BasePolarity::MustFail,
             attempt_id: attempt,

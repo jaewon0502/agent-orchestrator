@@ -1000,8 +1000,10 @@ pub(super) fn record_doctor(
     now: f64,
 ) -> std::result::Result<DoctorReport, orch_store::StoreError> {
     let skills = match home {
-        Some(home) => skills::sync_skills(conn, &skills::default_skill_roots(home), now)?,
-        None => skills::list_catalog(conn)?,
+        Some(home) if skills::turned_on(conn) => {
+            skills::sync_skills(conn, &skills::default_skill_roots(home), now)?
+        }
+        _ => skills::list_catalog(conn)?,
     };
     let report = doctor::doctor_report(with_store(conn, found, skills, now)?);
     doctor::save_last_report(conn, &report, now)?;
@@ -1652,6 +1654,29 @@ mod tests {
         register(&p.paths, &empty, &p.guard, 100.0).map_err(|e| format!("{e:?}"))?;
         assert_eq!(rows(&p.paths), 1);
         assert_eq!(fs::read_dir(&empty)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_skill_folders_are_read_unless_the_person_turned_skills_off() -> Test {
+        for (policy, found) in [("", 1), ("[skills]\nauto_scan = false\n", 0)] {
+            let p = place()?;
+            prepare(&p.paths, &p.config).unwrap();
+            let dir = p.config.join("control");
+            let claude = Found {
+                claude: true,
+                ..Found::default()
+            };
+            write_control(&dir, &claude).unwrap();
+            fs::write(dir.join("policy.toml"), policy)?;
+            assert!(apply_first(&p.paths, &dir, 2.0).unwrap());
+            let skill = p.base.join("home/.claude/skills/mine");
+            fs::create_dir_all(&skill)?;
+            fs::write(skill.join("SKILL.md"), "Write short sentences.")?;
+            let home = p.base.join("home");
+            let report = doctor(&p.paths, machine(), Some(&home), 6.0).unwrap();
+            assert_eq!(report.skills.len(), found, "{policy}");
+        }
         Ok(())
     }
 

@@ -303,6 +303,7 @@ mod tests {
             full_test: Some(&criterion("full")),
             mocks: &[],
             handoff: None,
+            skills: "",
             test_after_build: false,
             on_base: orch_contract::BasePolarity::MustFail,
             attempt_id: "A1",

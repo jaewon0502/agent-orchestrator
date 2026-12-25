@@ -20,6 +20,8 @@ pub struct Work<'a> {
     /// The services with a stand-in, for the tests a worker runs itself (§24.2).
     pub mocks: &'a [orch_contract::MockBoundary],
     pub handoff: Option<&'a serde_json::Value>,
+    /// The person's own skills for this card as text; empty for none (§24.4).
+    pub skills: &'a str,
     /// A test card that starts after a build of its goal merged.
     pub test_after_build: bool,
     /// How the tests the card writes go on the base tree (§27.8 rule 11).

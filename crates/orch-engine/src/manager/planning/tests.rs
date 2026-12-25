@@ -4095,6 +4095,31 @@ fn a_requirement_no_card_names_still_reaches_the_worker_and_the_judge() -> Test 
     )?;
     assert!(!specs.contains("notes.json"), "the planner left it out");
 
+    let told = work(&mut room)?;
+    assert!(told.worker[0].contains(KEPT), "{}", told.worker[0]);
+    assert!(told.judge[0].contains(KEPT), "{}", told.judge[0]);
+    Ok(())
+}
+
+/// Write skills in a home of the test, `(folder, about, body)`, and confirm all of them.
+fn confirmed_skills(room: &mut Room, skills: &[(&str, &str, &str)]) -> Test<PathBuf> {
+    let home = room._dir.path().join("home");
+    for (name, about, body) in skills {
+        let folder = home.join(".claude/skills").join(name);
+        fs::create_dir_all(&folder)?;
+        let text = format!("---\nname: {name}\ndescription: {about}\n---\n{body}\n");
+        fs::write(folder.join("SKILL.md"), text)?;
+    }
+    let roots = skills::default_skill_roots(&home);
+    let found = skills::sync_skills(&mut room.db, &roots, 2.0)?;
+    let (ids, hashes): (Vec<_>, Vec<_>) = found.into_iter().map(|s| (s.skill_id, s.sha256)).unzip();
+    let done = skills::confirm_skills(&mut room.db, &ids, &hashes, 3.0)?;
+    assert_eq!(done, skills::ConfirmOutcome::Confirmed(skills.len()));
+    Ok(home.join(".claude/skills"))
+}
+
+/// Run the workers of the goal until one was judged or none starts any more.
+fn work(room: &mut Room) -> Test<Told> {
     let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
     let told = std::cell::RefCell::new(Told {
         tree: with_a_test_file(&git),
@@ -4120,9 +4145,109 @@ fn a_requirement_no_card_names_still_reaches_the_worker_and_the_judge() -> Test 
         }
         engine.tick()?;
     }
-    let told = told.borrow();
-    assert!(told.worker[0].contains(KEPT), "{}", told.worker[0]);
-    assert!(told.judge[0].contains(KEPT), "{}", told.judge[0]);
+    Ok(told.into_inner())
+}
+
+const MY_SKILLS: [(&str, &str, &str); 4] = [
+    (
+        "python-cli",
+        "How I write command programs",
+        "Print errors to stderr.",
+    ),
+    (
+        "python-terminal",
+        "Python terminal output",
+        "Use plain colours.",
+    ),
+    (
+        "react-pages",
+        "React components for web pages",
+        "Use hooks.",
+    ),
+    (
+        "python-release",
+        "Release a Python cli",
+        "Then git push the tag.",
+    ),
+];
+
+/// §24.4: only a confirmed skill that fits and works here goes along, and only to workers.
+#[test]
+fn a_worker_gets_the_confirmed_skills_that_fit_and_the_judge_none() -> Test {
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let folder = confirmed_skills(&mut room, &MY_SKILLS)?;
+    run_until_settled(&room, &script);
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!(bp.applied_skills, ["python-cli", "python-terminal"]);
+    let origin = orch_contract::FieldOrigin::AiAuto;
+    assert_eq!(bp.field_origins.get("applied_skills"), Some(&origin));
+
+    room.confirm();
+    run_until_settled(&room, &script);
+    let plan = room.goal().session.plan.ok_or("no plan")?;
+    for card in &plan.cards {
+        assert_eq!(card.skills.as_ref(), Some(&bp.applied_skills));
+    }
+    session::launch_goal(&mut room.db, &room.goal, LaunchMode::Now, 10.0)
+        .map_err(|e| format!("{e:?}"))?;
+
+    // One was edited after the person confirmed it, and nobody looked again since.
+    let edited = "---\nname: python-terminal\ndescription: Python terminal\n---\nOther.\n";
+    fs::write(folder.join("python-terminal/SKILL.md"), edited)?;
+    let told = work(&mut room)?;
+    assert!(!told.judge.is_empty());
+    for prompt in &told.worker {
+        let (_, skills) = prompt.split_once("\n<<skills-").ok_or("no skills")?;
+        let (skills, rules) = skills.split_once("\n<<end-skills-").ok_or("no end")?;
+        let (_, text) = skills.split_once('\n').ok_or("no text")?;
+        assert!(text.starts_with("Personal skills (advisory): orch rules take precedence"));
+        assert!(text.contains("### Skill: python-cli\n"));
+        assert!(text.contains("Print errors to stderr."));
+        assert!(rules.contains("\nRules\n"), "the rules have the last word");
+        for other in ["Use plain colours.", "Other.", "Use hooks.", "git push"] {
+            assert!(!prompt.contains(other), "{other}");
+        }
+    }
+    assert!(!told.judge.iter().any(|p| p.contains("stderr")));
+    let used: String = room.db.query_row(
+        "SELECT group_concat(DISTINCT skills_used) FROM attempts",
+        [],
+        |r| r.get(0),
+    )?;
+    let hash: String = room.db.query_row(
+        "SELECT sha256 FROM personal_skills WHERE name = 'python-cli'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(used, format!("[\"python-cli {hash}\"]"));
+    Ok(())
+}
+
+#[test]
+fn no_worker_gets_a_skill_the_person_turned_off() -> Test {
+    for policy in [
+        "[skills]\nauto_scan = false\n",
+        "[skills]\ndisabled = [\"K1\", \"K2\"]\n",
+    ] {
+        let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+        let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+        confirmed_skills(&mut room, &MY_SKILLS[..2])?;
+        run_until_settled(&room, &script);
+        room.confirm();
+        run_until_settled(&room, &script);
+        let bp = room.goal().blueprint.ok_or("no design")?;
+        assert_eq!(bp.applied_skills.len(), 2);
+        session::launch_goal(&mut room.db, &room.goal, LaunchMode::Now, 10.0)
+            .map_err(|e| format!("{e:?}"))?;
+        apply_settings(&mut room.db, policy)?;
+        let told = work(&mut room)?;
+        assert!(!told.worker.is_empty(), "{policy}");
+        assert!(
+            !told.worker.iter().any(|p| p.contains("skills-")),
+            "{policy}"
+        );
+    }
     Ok(())
 }
 

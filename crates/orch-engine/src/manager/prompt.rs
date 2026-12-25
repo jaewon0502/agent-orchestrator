@@ -289,6 +289,12 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
     if seeded && !seed_reset.is_empty() {
         append_seed_reset(&mut lines, seed_reset, &marker);
     }
+    if !job.skills.is_empty() {
+        lines.push("\nPersonal skills of the person this work is for".into());
+        lines.push(format!("<<skills-{marker}>>"));
+        lines.push(plain(job.skills));
+        lines.push(format!("<<end-skills-{marker}>>"));
+    }
     lines.extend([
         "\nRules".into(),
         "1. Change only the files allowed above. Write nothing outside the working directory."
@@ -478,6 +484,7 @@ mod tests {
                 full_test: None,
                 mocks: &[],
                 handoff: Some(&handoff),
+                skills: "",
                 test_after_build: false,
                 on_base: BasePolarity::MustFail,
                 attempt_id: "A00001",

@@ -456,6 +456,22 @@ pub fn set_attempt_reported_model(
     Ok(n > 0)
 }
 
+/// Record the personal skills an attempt was started with, each as its name and sha256 (§24.4).
+///
+/// # Errors
+/// A database failure.
+pub fn set_attempt_skills(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    skills: &[String],
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE attempts SET skills_used = ? WHERE id = ?",
+        params![to_json_text(&skills)?, attempt_id],
+    )?;
+    Ok(())
+}
+
 /// Record what of an attempt's change is hard to undo: a list of `OneWayFlag` (§25.5).
 ///
 /// # Errors

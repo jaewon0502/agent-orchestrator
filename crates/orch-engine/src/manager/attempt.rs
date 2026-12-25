@@ -362,6 +362,7 @@ impl Engine<'_> {
         let test_after_build = c.spec.kind == CardKind::Test
             && self.red_base(c, cards, &base).ok().flatten().is_some();
         let on_base = super::planning::on_base(self.conn, c)?;
+        let (skills, skills_used) = crate::skills::of_card(self.conn, c)?;
         if self.interrupted() || !bind(o) || self.interrupted() {
             return Ok(Scheduled::Idle);
         }
@@ -389,6 +390,9 @@ impl Engine<'_> {
                 &json!({"model_vendor":o.model_vendor, "model":o.model}),
                 now,
             )?;
+            if !skills_used.is_empty() {
+                orch_store::v4::set_attempt_skills(tx, &id, &skills_used)?;
+            }
             if let Some(hint_text) = &hint {
                 crate::hold_actions::record_hint_carrier(tx, &c.id, hint_text, &id, now)?;
             }
@@ -413,6 +417,7 @@ impl Engine<'_> {
             full_test,
             mocks: crate::loopback::mocks(self.conn, self.repo)?,
             handoff,
+            skills,
             test_after_build,
             on_base,
             attempt_id: id,
