@@ -5,7 +5,7 @@
 use super::{
     Draft, Operate, P, Purpose, T,
     attach::{self, Attached},
-    find,
+    canvas, find,
     page::{Found, Look, Request},
     running,
 };
@@ -29,6 +29,7 @@ pub(super) const PLAYBOOKS: [(PlaybookKind, T); 5] = [
 ];
 
 pub(super) struct Compose {
+    pub line: canvas::Typing,
     /// The finished goal that this one goes on from (§25.6). Esc leads back to its page.
     pub from: Option<String>,
     /// The engine has opened the draft that goes on from it.
@@ -110,6 +111,7 @@ impl Operate {
         self.notice = None;
         self.scroll.set(0);
         self.compose = Some(Compose {
+            line: canvas::Typing::default(),
             from: None,
             drafted: false,
             start: None,
@@ -172,6 +174,9 @@ impl Operate {
 
     /// Enter on the written sentence.
     pub(super) fn start_goal(&mut self, now: Instant) {
+        if self.only_started() {
+            return self.tell(T::FillFirst);
+        }
         // Only what the screen listed goes out.
         if self.find_files(true) {
             self.repaint(now);

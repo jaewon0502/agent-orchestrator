@@ -303,7 +303,7 @@ fn progress(
     }
 }
 
-fn count(lines: &[Line<'static>], width: u16) -> usize {
+pub(super) fn count(lines: &[Line<'static>], width: u16) -> usize {
     Paragraph::new(lines.to_vec())
         .wrap(Wrap { trim: false })
         .line_count(width)
@@ -313,7 +313,7 @@ fn count(lines: &[Line<'static>], width: u16) -> usize {
 /// column with a character of two columns, as in Korean. The terminal moves such a character to
 /// the next row, which covers what is there or scrolls the whole screen, and in the last row the
 /// next `draw` panics on the cell after the buffer. With the last column left free it fits.
-const fn spare(a: Rect) -> Rect {
+pub(super) const fn spare(a: Rect) -> Rect {
     Rect {
         width: a.width.saturating_sub(1),
         ..a
@@ -364,7 +364,7 @@ fn phase0_stage(phase: Phase) -> T {
     }
 }
 
-fn mode_name(l: Locale, mode: ApprovalMode) -> &'static str {
+pub(super) fn mode_name(l: Locale, mode: ApprovalMode) -> &'static str {
     match mode {
         ApprovalMode::Auto => T::ModeAuto.text(l),
         _ => T::ModeReview.text(l),
@@ -433,7 +433,7 @@ impl Operate {
         false
     }
 
-    fn compose_sheet(&self, l: Locale, compose: &Compose) -> Sheet {
+    pub(super) fn compose_sheet(&self, l: Locale, compose: &Compose) -> Sheet {
         let mut lines = Vec::new();
         violations(l, &self.refusals, &mut lines);
         let mut say = |text: String, color| lines.push(Line::from(span(text, color)));
@@ -689,7 +689,7 @@ impl Operate {
 
     /// What stays in view above the page, on one line of `width`. The page can say something else
     /// below, as after a change, so that its content is old is told here.
-    fn above(&self, l: Locale, width: u16) -> Option<(String, Color)> {
+    pub(super) fn above(&self, l: Locale, width: u16) -> Option<(String, Color)> {
         let warning = self.warning(l);
         if !self.outdated() {
             return warning;
@@ -754,7 +754,7 @@ impl Operate {
 
     /// How many rows the status takes. `room` is what the rest of the screen can spare; four
     /// rows hold every fixed text next to a goal's name on the smallest window.
-    fn status_height(text: &str, width: u16, room: u16) -> u16 {
+    pub(super) fn status_height(text: &str, width: u16, room: u16) -> u16 {
         let rows = Paragraph::new(text).wrap(Wrap { trim: false });
         let width = width.saturating_sub(1);
         rows.line_count(width).clamp(1, room.max(4).into()) as u16
@@ -1089,7 +1089,7 @@ impl Operate {
     }
 
     /// The emergency stop is always the first key named (§26.11). Returns the rows used.
-    fn foot(&self, l: Locale, keys: T, r: Rect, b: &mut Buffer) -> u16 {
+    pub(super) fn foot(&self, l: Locale, keys: T, r: Rect, b: &mut Buffer) -> u16 {
         let keys = if self.asking() || self.dialog.is_some() {
             T::KeysDialog
         } else if self.leaving.is_some() {
@@ -1098,6 +1098,8 @@ impl Operate {
             T::KeysPalette
         } else if self.picking || self.compose.as_ref().is_some_and(|c| c.choosing) {
             T::KeysPick
+        } else if self.compose.as_ref().is_some_and(|c| c.line.unasked) {
+            T::KeysCanvas
         } else if self.compose.is_some() {
             T::KeysGoal
         } else if self.draft.borrow().is_some() {
@@ -1124,7 +1126,7 @@ impl Operate {
     }
 
     /// In `r`, or in the larger `most` if the question or its keys need more.
-    fn draw_modal(&self, l: Locale, r: Rect, most: Rect, b: &mut Buffer) {
+    pub(super) fn draw_modal(&self, l: Locale, r: Rect, most: Rect, b: &mut Buffer) {
         let mut lines = Vec::new();
         let challenge = self.frame.as_ref().and_then(|f| f.challenge());
         if let Some(c) = challenge {
@@ -1190,7 +1192,7 @@ impl Operate {
             .render(spare(inner), b);
     }
 
-    fn draw_draft(&self, l: Locale, r: Rect, b: &mut Buffer) {
+    pub(super) fn draw_draft(&self, l: Locale, r: Rect, b: &mut Buffer) {
         let mut draft = self.draft.borrow_mut();
         let Some(draft) = draft.as_mut() else { return };
         let title = match draft.purpose {
@@ -1283,6 +1285,9 @@ impl Widget for &Operate {
             text.extend(self.status(l).map(|(s, color)| Line::from(span(s, color))));
             let rows = Paragraph::new(text).wrap(Wrap { trim: true });
             rows.render(spare(r), b);
+            return;
+        }
+        if self.draw_canvas(r, b) {
             return;
         }
         if self.goal_page || self.compose.is_some() || !self.over.is_empty() {

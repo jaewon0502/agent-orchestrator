@@ -108,6 +108,22 @@ macro_rules! screen_text {
 }
 
 screen_text! {
+    CanvasHello = "canvas.hello",
+    CanvasAsk = "canvas.ask",
+    CanvasExample = "canvas.example",
+    CanvasStarts = "canvas.starts",
+    StartFeature = "canvas.start.feature",
+    StartBug = "canvas.start.bug",
+    StartTidy = "canvas.start.tidy",
+    FillFeature = "canvas.fill.feature",
+    FillBug = "canvas.fill.bug",
+    FillTidy = "canvas.fill.tidy",
+    FillFirst = "canvas.fill_first",
+    CanvasWaits = "canvas.waits",
+    CanvasNotes = "canvas.notes",
+    LoneKey = "canvas.key",
+    LoneKeyEnter = "canvas.key_enter",
+    KeysCanvas = "keys.canvas",
     LoggedIn = "badge.logged_in",
     LoggedInUnsure = "badge.logged_in_unsure",
     BriefWhat = "brief.what",

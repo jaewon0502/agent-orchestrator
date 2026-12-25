@@ -5,6 +5,7 @@
 //! `terminal::watch` remains the read-only entry; [`open`] is the operating one.
 mod attach;
 mod by_hand;
+mod canvas;
 mod cards;
 mod chip;
 mod commands;
@@ -289,6 +290,10 @@ pub struct Operate {
     marked: Option<String>,
     /// A new goal being written. It takes the place of the goal page.
     compose: Option<intake::Compose>,
+    /// The person left the line that a home without a goal opens with.
+    canvas_closed: bool,
+    /// A key that ran late closed the screen.
+    closed: bool,
     known: known::Known,
     /// The started goal, until the feed has its page.
     started: Option<String>,
@@ -502,6 +507,8 @@ impl Operate {
             events_due: now,
             follow: Cell::new(true),
             compose: None,
+            canvas_closed: false,
+            closed: false,
             known: known::Known::default(),
             started: None,
             at_input: false,
@@ -602,6 +609,11 @@ impl Operate {
             || self.settling.is_some()
             || self.started.is_some()
             || self.picture.is_some()
+    }
+
+    /// Whether a key that ran after a moment closed the screen.
+    pub fn closed(&self) -> bool {
+        self.closed
     }
 
     pub fn connected(&self) -> bool {
@@ -858,6 +870,8 @@ impl Operate {
         self.home
             .set_keys(self.row_keys(), self.card_keys(), self.quick_keys());
         self.follow_settings();
+        self.follow_alone(now);
+        self.keep_canvas(now);
         self.see_rows(now);
         self.follow_events(now);
         self.look_up(now);
@@ -1569,7 +1583,7 @@ impl Operate {
         }
         if modifiers == KeyModifiers::CONTROL && key.code == Char('p') {
             if self.palette.take().is_none() {
-                self.open_palette();
+                self.open_palette(now);
             }
             return false;
         }
@@ -1602,6 +1616,9 @@ impl Operate {
             return false;
         }
         if typing {
+            if let Some(closes) = self.canvas_key(key, now) {
+                return closes;
+            }
             self.type_key(key, literal, now);
             return false;
         }
@@ -1797,12 +1814,16 @@ impl Operate {
             self.leaving = None;
             self.notice = None;
         } else if self.sent.is_none() && self.compose.is_some() {
+            let blank = self.canvas_blank();
             let from = self.compose.as_mut().and_then(|c| c.from.take());
+            self.canvas_closed = true;
             self.close_compose(now);
             if let Some(goal) = from {
                 self.show(goal, now);
             }
-            self.tell(T::Cancelled);
+            if !blank {
+                self.tell(T::Cancelled);
+            }
         } else if self.sent.is_none() {
             self.draft.replace(None);
             self.notice = None;
@@ -2559,9 +2580,6 @@ impl Operate {
         if key.code == Enter && plain && !newline {
             return self.submit(now);
         }
-        if key.code == Tab && plain && self.compose.is_some() {
-            return self.switch_mode(now);
-        }
         let Some(draft) = self.draft.get_mut() else {
             return;
         };
@@ -2712,7 +2730,7 @@ fn run_in(
     loop {
         let now = Instant::now();
         screen.update(now);
-        if screen.left().is_some() {
+        if screen.left().is_some() || screen.closed() {
             break;
         }
         if titles {

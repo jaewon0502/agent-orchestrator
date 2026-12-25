@@ -54,7 +54,7 @@ fn a_small_window_shows_the_mode_and_what_is_left_out() {
                     }
                 }
                 if mode == T::ModeReview {
-                    r.press(KeyCode::Tab);
+                    r.press(KeyCode::BackTab);
                 }
             }
             r.size = SIZES[0];

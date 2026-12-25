@@ -582,7 +582,7 @@ fn the_goal_starts_in_the_mode_on_the_screen() {
         let mut r = Rig::start(&data, 0.0, OPERATE);
         write(&mut r, "x");
         for _ in 0..tabs {
-            r.press(KeyCode::Tab);
+            r.press(KeyCode::BackTab);
             // The new mode has to be on the screen before Enter means it.
             r.enter();
             assert!(r.none_sent());

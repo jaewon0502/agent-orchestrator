@@ -198,6 +198,11 @@ impl Rig {
         if r.screen.open_goal().is_some() {
             r.press(KeyCode::Esc);
         }
+        // Without a goal it opens on the line of a new one.
+        r.draw();
+        if r.screen.cursor().is_some() {
+            r.press(KeyCode::Esc);
+        }
         r.refresh();
         r.settle();
         r

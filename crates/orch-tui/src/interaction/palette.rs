@@ -52,7 +52,7 @@ impl Command {
     }
 }
 
-pub(super) fn shortcut(key: char) -> Option<Command> {
+pub(crate) fn shortcut(key: char) -> Option<Command> {
     COMMANDS.iter().find(|v| v.1 == key).map(|v| v.0)
 }
 
