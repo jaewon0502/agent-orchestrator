@@ -3598,54 +3598,87 @@ fn a_repair_is_taken_after_the_end_to_end_card_was_skipped() -> Test {
     Ok(())
 }
 
-/// No right result can pass a search for a note that nothing stored. The repair adds what stores
-/// it, and not a program that prints the word anyway.
+impl Room {
+    /// Every card merged, and the proof of M2 failed: a search for a note that nothing stored,
+    /// which no right result can pass.
+    fn searching(script: &Script) -> Test<Self> {
+        let mut draft: serde_json::Value = serde_json::from_str(&design("Notes"))?;
+        draft["milestones"][1]["proofs"] = json!([{
+            "path": "success", "argv": ["python", "-m", "notes", "search", "milk"],
+            "stdin": null, "exit_code": 0, "stdout_contains": ["milk"],
+        }]);
+        let mut room = Self::launched_with(script, &draft.to_string())?;
+        fs::write(
+            &room.python,
+            "#!/bin/sh\ncase \"$3\" in\nsearch) grep \"$4\" notes.txt || echo no note ;;\n\
+             add | '') echo \"$4\" >> notes.txt; echo added ;;\n\
+             *) echo \"no command $3\"; exit 2 ;;\nesac\n",
+        )?;
+        room.merge(None, 20.0)?;
+        prove(&mut room, script);
+        assert_eq!(room.rows(), [TodoKind::ProofFailed]);
+        Ok(room)
+    }
+
+    /// The person asks for the repair of the last proof of M2, and the planner gives `answers`.
+    fn repair(&mut self, script: &Script, id: &str, answers: &[serde_json::Value]) -> Test {
+        for answer in answers {
+            script.say(&answer.to_string());
+        }
+        let failed = self.proof(Milestone::M2).ok_or("no proof")?;
+        let fix = ActionParams::ProofFixCard {
+            bundle_id: failed.bundle_id,
+        };
+        assert_eq!(self.decide(id, fix).status, ActionStatus::Accepted);
+        prove(self, script);
+        Ok(())
+    }
+
+    /// The last proof of M2: what it showed of each command.
+    fn searched(&self) -> Test<Vec<(String, String)>> {
+        let proof = self.proof(Milestone::M2).ok_or("no proof")?;
+        let shown = proof.artifacts.into_iter();
+        Ok(shown
+            .map(|a| (a.proof_id.unwrap_or_default(), a.status))
+            .collect())
+    }
+}
+
+/// An answer that repairs a proof with one command.
+fn command(argv: &[&str]) -> serde_json::Value {
+    json!({"cards": [], "commands": [{"argv": argv, "stdin": null}]})
+}
+
+fn said(shown: &[(&str, &str)]) -> Vec<(String, String)> {
+    let owned = |(id, status): &(&str, &str)| ((*id).to_owned(), (*status).to_owned());
+    shown.iter().map(owned).collect()
+}
+
+/// The repair adds what stores the note, and not a program that prints the word anyway.
 #[test]
 fn a_proof_without_its_data_gets_the_command_that_stores_it() -> Test {
-    let proof = |argv: &[&str], says: &str| {
-        json!({"path": "success", "argv": argv, "stdin": null, "exit_code": 0,
-            "stdout_contains": [says]})
-    };
-    let search = proof(&["python", "-m", "notes", "search", "milk"], "milk");
-    let add = proof(&["python", "-m", "notes", "add", "milk"], "added");
-    let mut draft: serde_json::Value = serde_json::from_str(&design("Notes"))?;
-    draft["milestones"][1]["proofs"] = json!([search]);
     let script = Script::default();
-    let mut room = Room::launched_with(&script, &draft.to_string())?;
-    let planned = script.asked().pop().ok_or("no plan")?;
+    let mut room = Room::searching(&script)?;
+    let asked = script.asked();
+    let planned = asked.last().ok_or("no plan")?;
     assert!(planned.contains("depends on every build card that brings one of them"));
-    fs::write(
-        &room.python,
-        "#!/bin/sh\ncase \"$3\" in\nsearch) grep \"$4\" notes.txt || echo no note ;;\n\
-         *) echo \"$4\" >> notes.txt; echo added ;;\nesac\n",
-    )?;
-    room.merge(None, 20.0)?;
-    prove(&mut room, &script);
     let failed = room.proof(Milestone::M2).ok_or("no proof")?;
-    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
     let before = room.goal().blueprint.ok_or("no design")?;
 
-    let both = json!({"cards": [card("repair", "build", "M2", "add-test", false)],
-        "commands": [add]});
-    script.say(&both.to_string());
-    script.say(&json!({"cards": [], "commands": [add]}).to_string());
-    let fix = ActionParams::ProofFixCard {
-        bundle_id: failed.bundle_id.clone(),
-    };
-    assert_eq!(room.decide("r-1", fix).status, ActionStatus::Accepted);
-    prove(&mut room, &script);
+    let add = command(&["python", "-m", "notes", "add", "milk"]);
+    let mut both = add.clone();
+    both["cards"] = json!([card("repair", "build", "M2", "add-test", false)]);
+    // Neither may a command store the note past the product.
+    let past = command(&["sh", "-c", "echo milk > notes.txt"]);
+    room.repair(&script, "r-1", &[both, past, add])?;
     let asked = script.asked();
-    assert!(asked[asked.len() - 2].contains("whose only use is to satisfy a proof"));
-    assert!(asked[asked.len() - 1].contains("cards or commands, not both"));
+    assert!(asked[asked.len() - 3].contains("whose only use is to satisfy a proof"));
+    assert!(asked[asked.len() - 2].contains("cards or commands, not both"));
+    assert!(asked[asked.len() - 1].contains("starts the program that a proof of the design"));
 
+    let shown = said(&[("m2-cli-2", "pass"), ("m2-cli-1", "pass")]);
+    assert_eq!(room.searched()?, shown);
     let now = room.proof(Milestone::M2).ok_or("no proof")?;
-    let shown: Vec<_> = now
-        .artifacts
-        .iter()
-        .map(|a| a.proof_id.as_deref())
-        .collect();
-    assert_eq!(shown, [Some("m2-cli-2"), Some("m2-cli-1")]);
-    assert!(crate::phase0::proof::bundle_gate_passed(&now));
     assert_eq!(now.sha, failed.sha);
     assert!(room.rows().is_empty() && !gate::holds_briefing(&room.db, &room.goal)?);
     let cards: i64 =
@@ -3655,7 +3688,7 @@ fn a_proof_without_its_data_gets_the_command_that_stores_it() -> Test {
             })?;
     assert_eq!(cards, 3, "none was added");
 
-    // The design has one proof more, and is the confirmed one that workers and judges read.
+    // The design has one command more, and is the confirmed one that workers and judges read.
     let mut after = room.goal().blueprint.ok_or("no design")?;
     assert_eq!(after.confirmed, before.confirmed);
     assert_eq!(after.version, before.version + 1);
@@ -3663,6 +3696,64 @@ fn a_proof_without_its_data_gets_the_command_that_stores_it() -> Test {
     let proofs = &mut after.contracts.verification.proofs;
     proofs.retain(|p| p.proof_id != "m2-cli-2");
     assert_eq!(*proofs, before.contracts.verification.proofs);
+    Ok(())
+}
+
+/// The planner guesses the commands. What a wrong one shows is not asked, and the next repair
+/// puts another in its place.
+#[test]
+fn a_wrong_command_before_a_proof_does_not_stay_in_the_way() -> Test {
+    let script = Script::default();
+    let mut room = Room::searching(&script)?;
+    let store = command(&["python", "-m", "notes", "store", "milk"]);
+    room.repair(&script, "r-1", &[store])?;
+    let shown = said(&[("m2-cli-2", "fail"), ("m2-cli-1", "fail")]);
+    assert_eq!(room.searched()?, shown);
+    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
+
+    let mut add = command(&["python3", "-m", "notes", "add", "milk"]);
+    let unknown = json!({"argv": ["python", "-m", "notes", "sync"], "stdin": null});
+    let commands = add["commands"].as_array_mut().ok_or("no commands")?;
+    commands.push(unknown);
+    room.repair(&script, "r-2", &[add])?;
+    let asked = script.asked();
+    let last = asked.last().ok_or("not asked")?;
+    assert!(last.contains("no command store"), "{last}");
+    // The search passes, whatever the useless command beside the right one does.
+    let shown = said(&[
+        ("m2-cli-3", "pass"),
+        ("m2-cli-4", "fail"),
+        ("m2-cli-1", "pass"),
+    ]);
+    assert_eq!(room.searched()?, shown);
+    assert!(room.rows().is_empty() && !gate::holds_briefing(&room.db, &room.goal)?);
+    let design = room.goal().blueprint.ok_or("no design")?;
+    let ids = &design.contracts.work.milestones[1].proofs;
+    assert_eq!(ids, &["m2-cli-3", "m2-cli-4", "m2-cli-1"]);
+    let mut proofs = design.contracts.verification.proofs.iter();
+    assert!(!proofs.any(|p| p.proof_id == "m2-cli-2"));
+    Ok(())
+}
+
+/// A design from before a rule was confirmed without it. No new version of it can be stored, so
+/// the person gets the row back, and the manager goes on.
+#[test]
+fn commands_for_a_design_that_breaks_a_newer_rule_give_the_row_back() -> Test {
+    let script = Script::default();
+    let mut room = Room::searching(&script)?;
+    room.db.execute(
+        "UPDATE blueprints SET contracts_json =
+             json_set(contracts_json, '$.work.milestones[2].proofs', json('[]'))",
+        [],
+    )?;
+    let before = room.goal().blueprint.ok_or("no design")?;
+    let add = command(&["python", "-m", "notes", "add", "milk"]);
+    room.repair(&script, "r-1", &[add.clone(), add.clone(), add])?;
+    let asked = script.asked();
+    let last = asked.last().ok_or("not asked")?;
+    assert!(last.contains("no_success_proof at"), "{last}");
+    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
+    assert_eq!(room.goal().blueprint, Some(before));
     Ok(())
 }
 

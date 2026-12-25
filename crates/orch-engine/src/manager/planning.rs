@@ -1401,7 +1401,13 @@ fn take_fix(
     let problems = match draft::repair(answer, bp, failed.milestone, cx.python) {
         Err(why) => malformed(&why),
         Ok(draft::Repair::Commands(steps)) => {
-            return add_commands(conn, cx, bp, &failed, steps, now);
+            let next = with_commands(bp, &failed, steps, now);
+            // Also a rule that came after the design was confirmed.
+            let violations = validate_blueprint(&next);
+            if violations.is_empty() {
+                return prove_with(conn, cx, &next, &failed, now);
+            }
+            violations.iter().map(hint).collect()
         }
         Ok(draft::Repair::Cards(Err(errors))) => errors.iter().map(reason).collect(),
         Ok(draft::Repair::Cards(Ok(mut specs))) => {
@@ -1440,16 +1446,15 @@ fn take_fix(
     forget(conn, id)
 }
 
-/// Put `steps` before the first proof that failed in `failed`, and prove its milestone again.
-/// The design stays confirmed: no proof that a person saw is changed or left out.
-fn add_commands(
-    conn: &mut Connection,
-    cx: &Context<'_>,
+/// The design `bp` with `steps` before the first proof that failed in `failed`, in the place of
+/// the commands that an earlier repair put there: only those are not required. The design stays
+/// confirmed: no proof that a person saw is changed or left out.
+fn with_commands(
     bp: &Blueprint,
     failed: &ProofBundle,
     steps: Vec<ProofStep>,
     now: f64,
-) -> Result<()> {
+) -> Blueprint {
     let mut next = bp.clone();
     next.version += 1;
     next.hash.clear();
@@ -1462,23 +1467,37 @@ fn add_commands(
     let proofs = &mut next.contracts.verification.proofs;
     let at = proofs.iter().position(|p| Some(&p.proof_id) == first);
     let at = at.unwrap_or_default();
-    proofs.splice(at..at, steps);
+    let kept = proofs[..at].iter().rposition(|p| p.required);
+    let from = kept.map_or(0, |n| n + 1);
+    let old: Vec<_> = proofs.splice(from..at, steps).map(|p| p.proof_id).collect();
     let mut stages = next.contracts.work.milestones.iter_mut();
     if let Some(stage) = stages.find(|m| m.milestone == failed.milestone) {
+        stage.proofs.retain(|id| !old.contains(id));
         let at = stage.proofs.iter().position(|id| Some(id) == first);
         let at = at.unwrap_or_default();
-        stage.proofs.splice(at..at, ids.iter().cloned());
+        stage.proofs.splice(at..at, ids);
     }
-    save_blueprint(conn, &next).map_err(unreadable)?;
+    next
+}
+
+/// Save `next`, whose commands are new, and prove the milestone of `failed` again with it.
+fn prove_with(
+    conn: &mut Connection,
+    cx: &Context<'_>,
+    next: &Blueprint,
+    failed: &ProofBundle,
+    now: f64,
+) -> Result<()> {
+    save_blueprint(conn, next).map_err(unreadable)?;
     orch_store::write(conn, |tx| {
         gate::request_rerun(tx, failed, now)?;
-        drive::clear(tx, &bp.goal_id)?;
+        drive::clear(tx, &next.goal_id)?;
         super::engine::event(
             tx,
             "goal_state",
             crate::events::Level::Info,
-            &[("goal", &bp.goal_id), ("repo", cx.repo)],
-            json!({"state": "running", "reason": "commands added before a failed proof", "proofs": ids}),
+            &[("goal", &next.goal_id), ("repo", cx.repo)],
+            json!({"state": "running", "reason": "commands added before a failed proof"}),
             now,
         )
     })?;

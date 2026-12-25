@@ -13,7 +13,6 @@ use super::super::diff_view;
 use super::super::prompt::marker;
 use crate::phase0::drive::Drive;
 use crate::phase0::proof::metric::{Datasets, PRED_OUT, SEED};
-use crate::phase0::proof::missed;
 use crate::phase0::session::attachment_texts;
 use crate::stacks::Stack;
 
@@ -215,10 +214,11 @@ two happened, and answer with \"cards\" or with \"commands\", the other one empt
 build card. The test card shows the failure the way the proof does, and the build card makes it \
 pass and names the failed proof in \"proofs\".
 - The result is right, and no right result can pass the proof, because nothing in its milestone \
-stores what it shows. \"commands\" are the ones that store it, written like the proofs of the \
-design: \"argv\" is a command without a shell that ends by itself, with its exit code and the \
-texts its output must contain. The manager adds them to the design before the first failed proof and \
-proves the milestone again. Every proof stays as it is.
+stores what it shows. \"commands\" are the ones that store it, as \"argv\" and \"stdin\". Each \
+starts the same program as a proof of the design, tells it to store something and ends by itself. \
+The manager puts them before the first failed proof and proves the milestone again. Every proof \
+stays as it is. A proof whose \"required\" is false is such a command of an earlier repair, and \
+new ones take the place of those right before the failed proof: repeat what is still needed.
 - Never plan output whose only use is to satisfy a proof, such as a search that prints the word it \
 did not find.
 - No card is \"end_to_end\": the goal has that card already. This overrides the rule above.
@@ -407,6 +407,7 @@ fn blueprint(out: &mut String, label: &str, bp: &Blueprint, marker: &str) {
                 "id": p.proof_id,
                 "command": p.command.as_ref().map(|c| &c.display),
                 "expect": p.expect,
+                "required": p.required,
             })).collect::<Vec<_>>(),
     });
     let text = serde_json::to_string_pretty(&text).unwrap_or_default();
@@ -629,7 +630,8 @@ pub(super) fn fix(
     blueprint(&mut out, "design", bp, &marker);
     taken_in(&mut out, taken, &marker);
     for a in &failed.artifacts {
-        if !missed(a) {
+        // Also a command before the proof that did not work.
+        if a.status == "pass" && !a.flaky {
             continue;
         }
         let text = format!(

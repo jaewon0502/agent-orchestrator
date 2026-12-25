@@ -1320,7 +1320,8 @@ pub(super) fn feedback(
 pub(super) enum Repair {
     /// The result is wrong: its cards as [`cards`] reads them.
     Cards(Result<Vec<CardSpec>, Vec<IntakeError>>),
-    /// The result is right: what stores the data that the failed proof shows.
+    /// The result is right: what stores the data that the failed proof shows. Nothing asks what
+    /// these steps show, so that a wrong guess of the planner cannot hold up the milestone.
     Commands(Vec<ProofStep>),
 }
 
@@ -1329,18 +1330,18 @@ pub(super) enum Repair {
 struct RepairDraft {
     cards: Vec<Value>,
     #[serde(default)]
-    commands: Vec<ProofDraft>,
+    commands: Vec<CommandDraft>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandDraft {
+    argv: Vec<String>,
+    stdin: Option<String>,
 }
 
 pub(super) fn repair_schema() -> String {
-    let paths: Vec<_> = ProofPath::ALL.iter().map(|p| p.as_str()).collect();
-    let command = object(json!({
-        "path": choice(&paths),
-        "argv": list(text()),
-        "stdin": optional(text()),
-        "exit_code": {"type": "integer"},
-        "stdout_contains": list(text()),
-    }));
+    let command = object(json!({"argv": list(text()), "stdin": optional(text())}));
     object(json!({"cards": cards_shape(), "commands": list(command)})).to_string()
 }
 
@@ -1353,9 +1354,9 @@ pub(super) fn repair(
 ) -> Result<Repair, Malformed> {
     let draft: RepairDraft = read(answer)?;
     let stack = Stack::designed(bp);
+    let proofs = &bp.contracts.verification.proofs;
     if draft.commands.is_empty() {
         let file = json!({"cards": draft.cards}).to_string();
-        let proofs = &bp.contracts.verification.proofs;
         return Ok(Repair::Cards(cards(&file, stack, proofs)?));
     }
     if !draft.cards.is_empty() {
@@ -1364,22 +1365,63 @@ pub(super) fn repair(
     let python = python
         .to_str()
         .ok_or(Malformed("the interpreter path is not UTF-8"))?;
-    let name = failed.as_str().to_ascii_lowercase();
-    let mut stages = bp.contracts.work.milestones.iter();
-    let known = stages.find(|m| m.milestone == failed);
-    let known = known.map_or(0, |m| m.proofs.len());
+    let name = format!("{}-cli-", failed.as_str().to_ascii_lowercase());
+    let numbers = proofs
+        .iter()
+        .filter_map(|p| p.proof_id.strip_prefix(&name)?.parse::<usize>().ok());
+    let last = numbers.max().unwrap_or(0);
+    let designed: Vec<_> = proofs.iter().filter_map(|p| p.command.as_ref()).collect();
     draft
         .commands
-        .iter()
-        .zip(known + 1..)
-        .map(|(p, n)| {
-            if serves(p) || p.metric.is_some() {
-                return Err(Malformed("a command before a proof ends by itself"));
+        .into_iter()
+        .zip(last + 1..)
+        .map(|(c, n)| {
+            let step = ProofDraft {
+                path: ProofPath::Success,
+                argv: c.argv,
+                stdin: c.stdin,
+                exit_code: 0,
+                stdout_contains: Vec::new(),
+                http: None,
+                metric: None,
+            };
+            let step = proof(&step, &format!("{name}{n}"), stack, python)?;
+            let started = step.command.as_ref().map(program);
+            if !designed.iter().any(|c| Some(program(c)) == started) {
+                return Err(Malformed(
+                    "a command before a proof starts the program that a proof of the design starts",
+                ));
             }
-            proof(p, &format!("{name}-cli-{n}"), stack, python)
+            Ok(ProofStep {
+                required: false,
+                ..step
+            })
         })
         .collect::<Result<_, _>>()
         .map(Repair::Commands)
+}
+
+/// The start of a command that says which program runs, without what the program is told. With a
+/// launcher that is also what it starts, so `python -c` with some code is another program than
+/// `python -m notes`.
+fn program(command: &CommandSpec) -> Vec<&str> {
+    // The manager put its own interpreter in the place of the first word.
+    let first = match command.display.split(' ').next().unwrap_or_default() {
+        "python3" => "python",
+        first => first,
+    };
+    let words = match first {
+        "python" | "node" | "sh" | "bash" => 1,
+        "go" | "cargo" | "npm" | "npx" => 2,
+        _ => return vec![first],
+    };
+    let argv = &command.argv;
+    let mut rest = argv.iter().skip(words);
+    let started = rest.position(|a| a == "--" || !a.starts_with('-'));
+    let end = started.map_or(argv.len(), |n| words + n + 1);
+    std::iter::once(first)
+        .chain(argv[1..end].iter().map(String::as_str))
+        .collect()
 }
 
 /// The cards of a draft, through the same reader as a card file a person writes (§3.1). The
