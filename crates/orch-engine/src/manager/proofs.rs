@@ -28,17 +28,21 @@ use crate::phase0::gate;
 use crate::phase0::proof::metric::Score;
 use crate::phase0::proof::{
     CliProofRunRequest, ProofSelector, bundle_gate_passed, execute_cli_proofs, load_bundle, missed,
-    store_bundle,
+    none_ran, store_bundle,
 };
 use crate::state::StatePaths;
 use crate::uxview::{Count, ProofRun, Shared, Turn};
 
-/// How long a milestone waits after its proofs could not be started at all.
+/// How long a milestone waits after its proofs could not be run at all, and how often in a row
+/// that may happen before a person gets the row.
 const RETRY_S: f64 = 60.0;
+const TRIES: u32 = 3;
 
 struct Task {
     goal_id: String,
     milestone: Milestone,
+    /// What is stored when it cannot be run.
+    none_ran: ProofBundle,
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<std::result::Result<ProofBundle, &'static str>>,
 }
@@ -48,6 +52,8 @@ struct Task {
 pub(super) struct Proofs {
     task: Option<Task>,
     retry_at: BTreeMap<(String, &'static str), f64>,
+    /// How often in a row the proofs of a milestone could not be run.
+    unrun: BTreeMap<(String, &'static str), u32>,
     /// The folders of the M1 previews, made from those proofs.
     previews: Previews,
     /// Where the screens read how far the run is.
@@ -450,6 +456,7 @@ impl Proofs {
         Self {
             task: None,
             retry_at: BTreeMap::new(),
+            unrun: BTreeMap::new(),
             previews: Previews::default(),
             underway,
         }
@@ -486,18 +493,14 @@ impl Proofs {
         if task.cancel.load(Ordering::Relaxed) || !running {
             return Ok(true);
         }
-        match result {
+        let key = (task.goal_id.clone(), task.milestone.as_str());
+        let bundle = match result {
             Ok(bundle) => {
-                store_bundle(conn, &bundle)?;
                 let took = now - bundle.created_at;
                 crate::estimate::record(conn, "proof", None, None, took, now);
-                orch_store::write(conn, |tx| {
-                    gate::clear_rerun(tx, &task.goal_id, task.milestone)
-                })?;
+                bundle
             }
             Err(reason) => {
-                let key = (task.goal_id.clone(), task.milestone.as_str());
-                self.retry_at.insert(key, now + RETRY_S);
                 orch_store::write(conn, |tx| {
                     event(
                         tx,
@@ -508,8 +511,20 @@ impl Proofs {
                         now,
                     )
                 })?;
+                let tries = self.unrun.entry(key.clone()).or_default();
+                *tries += 1;
+                if *tries < TRIES {
+                    self.retry_at.insert(key, now + RETRY_S);
+                    return Ok(true);
+                }
+                task.none_ran
             }
-        }
+        };
+        self.unrun.remove(&key);
+        store_bundle(conn, &bundle)?;
+        orch_store::write(conn, |tx| {
+            gate::clear_rerun(tx, &task.goal_id, task.milestone)
+        })?;
         Ok(true)
     }
 
@@ -542,7 +557,12 @@ impl Proofs {
                 }
                 let sha = match gate::rerun_sha(conn, &goal_id, milestone)? {
                     Some(sha) => sha,
-                    None => git.rev_parse(crate::mergeq::MAIN_REF)?,
+                    // Without the repository the run itself fails, which a person hears of in
+                    // the end.
+                    None => match git.rev_parse(crate::mergeq::MAIN_REF) {
+                        Ok(sha) => sha,
+                        Err(e) => last_merged(conn, repo)?.ok_or(e)?,
+                    },
                 };
                 let cancel = Arc::new(AtomicBool::new(false));
                 let design = gate::design(conn, &goal_id)?;
@@ -562,6 +582,7 @@ impl Proofs {
                     mocks: loopback::mocks(conn, repo)?,
                     now,
                 };
+                let none_ran = none_ran(&job.request(&job.stages[0], Path::new("")));
                 let (git, stop) = (Arc::clone(git), Arc::clone(&cancel));
                 let (goal, underway) = (goal_id.clone(), self.underway.clone());
                 let told = move |done, total| {
@@ -578,6 +599,7 @@ impl Proofs {
                 self.task = Some(Task {
                     goal_id,
                     milestone,
+                    none_ran,
                     cancel,
                     thread,
                 });
@@ -586,6 +608,21 @@ impl Proofs {
         }
         Ok(shown)
     }
+}
+
+/// The commit the last merge left on `main`.
+fn last_merged(conn: &Connection, repo: &str) -> Result<Option<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT candidate_sha FROM merges
+                WHERE repo_id = ?1 AND status = 'merged' AND candidate_sha != ''
+                ORDER BY COALESCE(merged_at, updated_at) DESC, rowid DESC LIMIT 1",
+        )
+        .map_err(orch_store::StoreError::from)?;
+    let mut rows = stmt.query([repo]).map_err(orch_store::StoreError::from)?;
+    let row = rows.next().map_err(orch_store::StoreError::from)?;
+    let sha = row.map(|r| r.get(0)).transpose();
+    Ok(sha.map_err(orch_store::StoreError::from)?)
 }
 
 /// The next bundle id of a milestone, such as `G1-M1-2`. Bundles are never removed.
