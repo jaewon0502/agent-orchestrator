@@ -44,6 +44,7 @@ use crate::human::server::{
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::peercheck::{HumanCheck, PeerLevel};
 use crate::phase0::folder::FolderGuard;
+use crate::phase0::gate;
 use crate::router::Offering;
 use crate::stacks::Tools;
 use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
@@ -1568,7 +1569,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             && !self.proofs.busy()
             && !self.packages.busy()
             && !self.board().is_some_and(Board::checking)
-            && (crate::control::paused(&self.conn)? || !has_active_goal(&self.conn)?);
+            && (crate::control::paused(&self.conn)? || !self.goals_go_on()?);
         if !quiet {
             self.unwatched_since = None;
             self.unwatched = false;
@@ -1578,6 +1579,23 @@ impl<'a, P: Pool> Resident<'a, P> {
         let since = *self.unwatched_since.get_or_insert(now);
         self.unwatched = now - since >= UNWATCHED_END;
         Ok(())
+    }
+
+    /// Whether a goal is active, or its cards are merged and the manager still has its proofs, a
+    /// repair or its briefing to make. One whose failed proof waits for a person does not go on.
+    fn goals_go_on(&self) -> Result<bool> {
+        if has_active_goal(&self.conn)? {
+            return Ok(true);
+        }
+        if orch_store::user_version(&self.conn)? < 4 {
+            return Ok(false);
+        }
+        for goal in gate::unbriefed_goals(&self.conn, Some(&self.repo))? {
+            if gate::goes_on(&self.conn, &goal)? || gate::unwritten(&self.conn, &goal)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Stop admitting work and finish collecting already issued claims.
@@ -3171,9 +3189,12 @@ pub(super) mod tests {
     use crate::gitops::{Git, GitOptions, Run};
     use crate::manager::engine::CARD_READS;
     use crate::manager::ports::{Judge, Review, Verdict};
+    use crate::manager::previews::tests::{blueprint, shows};
     use crate::manager::runtime::ENVIRONMENT_CHECKS;
     use crate::manager::{apply, local};
     use crate::mergeq::MAIN_REF;
+    use crate::phase0::blueprint::save_blueprint;
+    use crate::phase0::proof::{CliProofRunRequest, none_ran, store_bundle};
 
     mod slow_checks;
 
@@ -4271,6 +4292,52 @@ pub(super) mod tests {
         orch_store::write(&mut db, |tx| {
             tx.execute("UPDATE goals SET state = 'done'", [])?;
             Ok(())
+        })?;
+        assert!(ends(&mut resident, Released)?);
+
+        // Its last proofs run after its last merge. One that failed waits for a person, and the
+        // repair they ask for is the manager's again, as is a briefing it could not write.
+        orch_store::write(&mut db, |tx| {
+            tx.execute_batch(
+                "UPDATE goals SET phase = 'running';
+                 UPDATE cards SET state = 'merged', milestone = 'M1';
+                 INSERT INTO phase0_sessions (goal_id, folder_json, updated_at)
+                     VALUES ('G1', '{}', 1);
+                 INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at,
+                         merged_at)
+                     SELECT 'M' || id, repo_id, id, 'merged', 91, 91, 91 FROM cards;",
+            )?;
+            Ok(())
+        })?;
+        let steps = vec![shows()];
+        save_blueprint(&mut db, &blueprint(steps.clone())?).map_err(|e| format!("{e:?}"))?;
+        assert!(!ends(&mut resident, Released)?);
+        let failed = none_ran(&CliProofRunRequest {
+            bundle_id: "G1-M1-1",
+            goal_id: "G1",
+            card_id: None,
+            milestone: orch_contract::Milestone::M1,
+            sha: "abc",
+            playbook: orch_contract::PlaybookKind::Feature,
+            state_root: &paths.root,
+            work_dir: &paths.root,
+            steps: &steps,
+            setup: &[],
+            mocks: &[],
+            scores: &[],
+            now: 92.0,
+        });
+        store_bundle(&mut db, &failed)?;
+        assert!(ends(&mut resident, Released)?);
+        orch_store::write(&mut db, |tx| gate::request_fix(tx, &failed, 93.0))?;
+        assert!(!ends(&mut resident, Released)?);
+        orch_store::write(&mut db, |tx| {
+            crate::phase0::drive::clear(tx, "G1")?;
+            gate::note_unwritten(tx, "G1", 1, 93.0)
+        })?;
+        assert!(!ends(&mut resident, Released)?);
+        orch_store::write(&mut db, |tx| {
+            orch_store::v4::set_goal_phase(tx, "G1", "briefing", 94.0)
         })?;
         assert!(ends(&mut resident, Released)?);
 
