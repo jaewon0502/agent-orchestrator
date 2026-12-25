@@ -316,6 +316,8 @@ pub struct Review<'a> {
     pub rubric: &'a str,
     /// The pinned acceptance tests of the card, which none of its workers may change.
     pub acceptance_paths: &'a [String],
+    /// The decisions that a worker who starts now has to keep to (§10).
+    pub decisions: &'a [Decision],
     /// Set when the one fix of a conditional pass is judged on what it changed.
     pub fix: Option<&'a FixDelta>,
 }

@@ -346,6 +346,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         diff: &diff,
         rubric: "Block a change that breaks the card.",
         acceptance_paths: &[],
+        decisions: &[],
         fix: None,
     };
     assert_eq!(

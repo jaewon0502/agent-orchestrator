@@ -120,6 +120,8 @@ fn an_attempt_is_held_to_the_records_that_held_when_it_started() {
     let first = vec!["0001".to_owned()];
     assert_eq!(f.checker.rechecks.len(), 1);
     assert_eq!(f.checker.against, [first.clone(), first.clone()]);
+    // The judge's rules on a fix ask for those of the attempt that would make it.
+    assert_eq!(f.judge.told, [["0003"]]);
     assert_eq!(f.worker.told, [first, vec!["0003".to_owned()]]);
 }
 

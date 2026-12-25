@@ -19,6 +19,7 @@ use super::readiness::Place;
 use super::rules;
 use super::worker_failure::CONTENT_REFUSED;
 use crate::acceptance::{self, PinError, PinInput};
+use crate::decisions;
 use crate::events::Level;
 use crate::gitops::{EXEC_MODE, FILE_MODE, WIP_PREFIX, content_id};
 use crate::mergeq;
@@ -515,6 +516,8 @@ impl Engine<'_> {
             None => None,
         };
         let (acceptance_paths, _) = goal_inputs(c, cards);
+        // The fix of a conditional pass is a new attempt, held to what `main` says by then.
+        let decisions = decisions::for_attempt(self.git, mergeq::MAIN_REF, self.now(), &c.spec)?;
         let review = Review {
             git: self.git,
             card: c,
@@ -526,6 +529,7 @@ impl Engine<'_> {
             diff: bare_diff.as_deref().unwrap_or(&t.diff),
             rubric: rubric.as_deref().unwrap_or_default(),
             acceptance_paths: &acceptance_paths,
+            decisions: &decisions,
             fix: delta.as_ref(),
         };
         let turn = self.local.map(|checks| checks.underway.judge(&c.id));
