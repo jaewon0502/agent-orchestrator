@@ -11,12 +11,15 @@ use super::blueprint::{BlueprintError, load_blueprint};
 use super::drive::{self, Drive, Step};
 use super::proof::{ProofSelector, bundle_gate_passed, load_bundle};
 
-/// The goals of `repo` whose cards are being worked on or were all merged, before their
-/// completion briefing.
-pub(crate) fn running_goals(conn: &Connection, repo: &str) -> Result<Vec<String>, StoreError> {
+/// The goals of `repo`, or of all, whose cards are being worked on or were all merged, before
+/// their completion briefing.
+pub(crate) fn running_goals(
+    conn: &Connection,
+    repo: Option<&str>,
+) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT g.id FROM goals g JOIN phase0_sessions s ON s.goal_id = g.id \
-         WHERE g.repo_id = ?1 AND g.state IN ('active', 'done') AND g.phase = 'running' \
+         WHERE (?1 IS NULL OR g.repo_id = ?1) AND g.state IN ('active', 'done') AND g.phase = 'running' \
          ORDER BY g.id",
     )?;
     let rows = stmt.query_map([repo], |r| r.get(0))?;

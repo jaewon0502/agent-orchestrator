@@ -511,7 +511,7 @@ impl Planning {
             };
             changed |= self.step(conn, cx, &goal, now)?;
         }
-        for id in gate::running_goals(conn, cx.repo)? {
+        for id in gate::running_goals(conn, Some(cx.repo))? {
             if drive::load(conn, &id, Step::Fix)?.ask.is_none() {
                 continue;
             }

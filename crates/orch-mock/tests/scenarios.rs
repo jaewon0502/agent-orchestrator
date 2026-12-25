@@ -7722,8 +7722,8 @@ mod hold_diagnosis_quality {
         }
     }
 
-    /// Every M1 card of the goal is merged and no `proof_failed` item for its M1 is open: the M1
-    /// preview may be up (§25.5 M1 preview; §26.4: a failed M1 proof stops it).
+    /// Every M1 card of the goal is merged, no `proof_failed` item for its M1 is open and no repair
+    /// of a proof is being planned: the M1 preview may be up (§25.5 M1 preview; §26.4: a failed M1 proof stops it).
     fn m1_preview_due(st: &Snapshot, g: &GoalRow) -> bool {
         let mut m1 = st
             .cards
@@ -7737,7 +7737,8 @@ mod hold_diagnosis_quality {
                     == Some((ids::Kind::Goal, g.goal_id.as_str()))
                 && i.title.args.get("milestone") == Some(&Scalar::Str("M1".into()))
         });
-        merged && !failed
+        let stage = g.stage.as_ref().map(|s| s.key);
+        merged && !failed && stage != Some(MessageKey::StageRepairPlanning)
     }
 
     /// The M1 preview is up exactly when M1 is merged with no failed M1 proof open and the M1 proof
@@ -8743,7 +8744,15 @@ mod hold_diagnosis_quality {
             },
         );
         assert_eq!(r.status, ActionStatus::Accepted);
+        // Until the cards are there the goal says that they are being planned.
+        let planned = mock.sent().iter().any(|e| {
+            matches!(&e.body, UxEventBody::GoalUpsert { goal } if goal
+                .stage
+                .as_ref()
+                .is_some_and(|s| s.key == MessageKey::StageRepairPlanning))
+        });
         let st = mock.state();
+        assert!(planned && st.goals[0].stage.is_none());
         assert!(st.todo.decide_now.is_empty());
         let row = |id: &str| {
             let c = card_of(st, id);
@@ -9204,7 +9213,11 @@ mod message_refs {
         field(
             &["goal", "stage"],
             "GoalRow.stage",
-            &["stage.milestone_proof", "stage.milestone_proof_done"],
+            &[
+                "stage.milestone_proof",
+                "stage.milestone_proof_done",
+                "stage.repair_planning",
+            ],
         ),
         field(&["stage"], "ActivityLine.stage", STAGE),
         field(
