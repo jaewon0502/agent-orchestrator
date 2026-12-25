@@ -235,6 +235,10 @@ fn progress(l: Locale, s: &Phase0Session, limits: &[LimitRow], out: &mut Vec<Lin
             for note in card.notes.iter().flatten() {
                 out.push(Line::from(span(format!("      {}", notice(l, note)), GOLD)));
             }
+            if let Some(skills) = card.skills.as_ref().filter(|s| !s.is_empty()) {
+                let text = format!("      {}: {}", T::Skills.text(l), plain(&skills.join(", ")));
+                out.push(Line::from(span(text, MUTED)));
+            }
         }
     }
     for action in s.failure.iter().flat_map(|menu| &menu.actions) {

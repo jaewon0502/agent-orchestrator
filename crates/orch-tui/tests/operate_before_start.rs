@@ -73,6 +73,22 @@ fn the_plan_shows_the_notes_of_a_card_under_it() {
     assert!(at("README.md") < at("정렬 수락 테스트"), "{shown}");
 }
 
+#[test]
+fn the_plan_names_the_personal_skills_each_card_gets() {
+    let mut data = scenario("s3_plan_facts");
+    let cards = &mut data["script"][0]["event"]["session"]["plan"]["cards"];
+    assert_eq!(cards[0]["skills"], json!(["cli-style"]));
+    cards[2]["skills"] = json!([]);
+    let mut r = Rig::start(&data, 10.0, OPERATE);
+    r.size = (140, 60);
+    let shown = r.draw();
+    let named = format!("{}: cli-style", ko(T::Skills));
+    let (_, first) = shown.split_once("마감일 칸 더하기").unwrap();
+    let (first, rest) = first.split_once("마감일 순 정렬").unwrap();
+    assert!(first.contains(&named), "{shown}");
+    assert!(!rest.contains(&ko(T::Skills).to_owned()), "{shown}");
+}
+
 /// A design whose second version has only just come.
 fn new_page() -> Rig {
     let mut data = scenario("s1_stale_confirm");
