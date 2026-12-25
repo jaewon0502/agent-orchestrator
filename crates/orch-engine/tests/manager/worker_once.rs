@@ -779,6 +779,43 @@ fn one_named_check_durably_records_the_inputs_without_judging_or_merging() {
 }
 
 #[test]
+fn a_change_a_decision_forbids_fails_its_check() {
+    for forbidden in ["notes.txt", "old/**"] {
+        let mut spec = chore(CARD);
+        spec.owns_paths.push("more.txt".into());
+        let f = Registered::with_card(spec);
+        let text = format!(
+            "+++\nscope = [\"*.txt\"]\nforbid_paths = [\"{forbidden}\"]\n+++\n# Leave it\n"
+        );
+        let file = f.git.ls_tree(&one_file(&f.git, "a", text.as_bytes()));
+        let entry = file.unwrap().into_values().next().unwrap();
+        let entries = [("docs/decisions/0001-a.md".into(), entry)].into();
+        let tree = f.git.write_tree(&entries).unwrap();
+        let commit = f.git.commit_for_tree(&tree, None).unwrap();
+        f.git.set_ref(MAIN, &commit).unwrap();
+        assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+        if forbidden != "notes.txt" {
+            assert_eq!(f.check().unwrap(), Turn::Judging);
+            continue;
+        }
+        assert_eq!(f.check().unwrap(), Turn::Retry);
+        assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+        let handoff = read::kv_get(&f.conn, "card:C00001:handoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            handoff["checks"][0]["detail"],
+            "non-executing check failed (decision_path), against decision 0001"
+        );
+        // The snapshots of the running worker said so already.
+        assert_eq!(
+            handoff["scope_violations"],
+            json!([["decision_path", "notes.txt"]])
+        );
+    }
+}
+
+#[test]
 fn check_respects_stops_and_refuses_an_inconsistent_end_mark() {
     let mut f = Registered::new();
     assert_eq!(f.dispatch().unwrap(), Turn::Checking);

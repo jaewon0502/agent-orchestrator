@@ -19,7 +19,7 @@ use super::super::engine::{Error, Result};
 use super::super::premise::{self, Wanted};
 use super::{
     Context, Goal, PLAN_ROUNDS, PlanCall, PlanReply, Planner, Planning, RETRY_S, decided, draft,
-    load, main_paths, main_tree, malformed, prompt, reason, spent,
+    load, main_base, main_tree, malformed, prompt, reason, spent,
 };
 use crate::cards;
 use crate::gitops::Canonical;
@@ -253,7 +253,7 @@ impl Planning {
                     tests.as_deref(),
                     &asked.problems,
                 );
-                // The new cards start from `main`, which can be further than the review.
+                // Intake holds the new cards against the decisions of `main`.
                 let decided = decided(&call.git, main_tree(&call.git).as_deref(), now);
                 call.prompt.push_str(&decided);
                 let reply = planner.plan(&call);
@@ -381,8 +381,8 @@ fn new_plan(
         return Ok(Err(vec![why.to_owned()]));
     }
     let ids: Vec<String> = replaced.into_iter().map(|c| c.id).collect();
-    let paths = main_paths(cx.git);
-    let tried = session::try_intake(conn, &card.goal_id, &specs, &ids, paths.as_deref(), now)
+    let base = main_base(cx.git, now);
+    let tried = session::try_intake(conn, &card.goal_id, &specs, &ids, base.as_ref(), now)
         .map_err(super::refused)?;
     if !tried.ok() {
         return Ok(Err(tried.errors.iter().map(reason).collect()));

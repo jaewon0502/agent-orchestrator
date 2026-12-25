@@ -76,6 +76,7 @@ fn prepare_seed(job: &Work<'_>, seed: &str) -> Result<(String, Vec<String>), Can
     // The manager alone changes these, and may have by now (§9.3, X27).
     let changes = job.git.changes::<&str>(job.start_tree, seed, &[])?;
     globs.extend(nonexec::dependencies(job.git, &changes)?);
+    globs.extend(job.decisions.iter().flat_map(|d| d.forbid_paths.clone()));
     let reset = restore(&mut entries, &start, &globs);
     if reset.is_empty() {
         return Ok((seed.to_owned(), reset));
@@ -282,6 +283,8 @@ mod tests {
         for dir in ["qa/unit", "card", "full"] {
             fs::write(files.join(dir).join("check_x.py"), "changed")?;
         }
+        fs::create_dir(files.join("old"))?;
+        fs::write(files.join("old/a.py"), "forbidden by a decision")?;
         let seed = snapshot()?;
         let criterion = |dir: &str| DoneCriterion {
             runner: "pytest".into(),
@@ -304,7 +307,11 @@ mod tests {
             mocks: &[],
             handoff: None,
             skills: "",
-            decisions: &[],
+            decisions: &[crate::decisions::record(
+                "0001-a.md",
+                "scope = [\"**\"]\nforbid_paths = [\"old/**\"]",
+            )
+            .unwrap()],
             review: &[],
             test_after_build: false,
             on_base: orch_contract::BasePolarity::MustFail,
@@ -332,6 +339,7 @@ mod tests {
             [
                 "card/check_x.py",
                 "full/check_x.py",
+                "old/a.py",
                 "pytest.ini",
                 "qa/unit/check_x.py",
                 "requirements.txt"

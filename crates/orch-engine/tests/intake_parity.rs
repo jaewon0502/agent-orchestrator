@@ -18,7 +18,7 @@ use std::sync::LazyLock;
 use orch_contract::ids::{Kind, format_id};
 use orch_engine::cards::{Code, IntakeError, Why};
 use orch_engine::intake::{
-    self as i, AcceptedCard, BaseTreeProblem, IntakeInput, LineageInfo, Note,
+    self as i, AcceptedCard, Base, BaseTreeProblem, IntakeInput, LineageInfo, Note,
 };
 use orch_engine::model::{
     Acceptance, Card, CardSpec, CardState, DoneCriterion, Effect, Expect, Goal, GoalState,
@@ -249,7 +249,10 @@ fn intake_matches_python() {
             .collect();
         let stored: Vec<Card> = arr(&case["stored"]).iter().map(card_from).collect();
         let lineages: Vec<LineageInfo> = arr(&case["lineages"]).iter().map(lineage_from).collect();
-        let base: Option<Vec<String>> = case["base"].as_array().map(|_| strings(&case["base"]));
+        let base = case["base"].as_array().map(|_| Base {
+            paths: strings(&case["base"]),
+            ..Base::default()
+        });
         let mut next_card = case["issuer"]["C"].as_u64().unwrap();
         let mut next_lineage = case["issuer"]["L"].as_u64().unwrap();
         let mut calls: Vec<String> = Vec::new();
@@ -273,7 +276,7 @@ fn intake_matches_python() {
             existing_cards: &stored,
             lineages: &lineages,
             now: case["now"].as_f64().unwrap(),
-            base_paths: base.as_deref(),
+            base: base.as_ref(),
             repair: false,
         };
         let res = i::intake(&specs, &input, &mut issue);

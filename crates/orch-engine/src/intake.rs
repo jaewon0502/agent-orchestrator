@@ -17,6 +17,7 @@ use std::sync::LazyLock;
 
 use crate::cards::{Code, IntakeError, MAX_CARDS, Why, duplicate_slugs, norm_glob, validate_spec};
 use crate::criteria::strip_params;
+use crate::decisions::{self, Decision};
 use crate::model::{
     Acceptance, Card, CardKind, CardSpec, CardState, Effect, Goal, GoalState, Size,
 };
@@ -754,6 +755,15 @@ impl<F: FnMut(Kind) -> String> IssueId for F {
     }
 }
 
+/// What intake reads of the repo's main.
+#[derive(Clone, Debug, Default)]
+pub struct Base {
+    /// Every file.
+    pub paths: Vec<String>,
+    /// The decision records in force (§10).
+    pub decisions: Vec<Decision>,
+}
+
 /// What intake reads besides the cards.
 pub struct IntakeInput<'a> {
     pub goal: &'a Goal,
@@ -761,8 +771,8 @@ pub struct IntakeInput<'a> {
     pub existing_cards: &'a [Card],
     pub lineages: &'a [LineageInfo],
     pub now: f64,
-    /// Every file of the repo's main tree; `None`: not read, the base-tree checks are skipped.
-    pub base_paths: Option<&'a [String]>,
+    /// `None`: not read, the checks against it are skipped.
+    pub base: Option<&'a Base>,
     /// The cards repair a goal that launched with its end-to-end card. A person may have
     /// skipped that card since, so none is asked for.
     pub repair: bool,
@@ -999,9 +1009,16 @@ pub fn intake(
         &mut raised,
     );
     check_shared_test_card(&cards, &repo_cards, &mut errors);
-    if let Some(base) = input.base_paths {
-        let base: HashSet<&str> = base.iter().map(String::as_str).collect();
-        check_base_tree(&cards, &base, &mut errors, &mut notes);
+    if let Some(base) = input.base {
+        let paths: HashSet<&str> = base.paths.iter().map(String::as_str).collect();
+        check_base_tree(&cards, &paths, &mut errors, &mut notes);
+        for s in specs {
+            let applying = decisions::applying(&base.decisions, s);
+            if let Some(numbers) = decisions::leaving_nothing(&applying, s) {
+                let why = Why::ForbiddenByDecision(numbers);
+                err(&mut errors, Code::Protected, Some(&s.slug), why);
+            }
+        }
     }
 
     // Item 4: exactly one end-to-end acceptance card per goal.

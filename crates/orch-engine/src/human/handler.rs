@@ -3130,12 +3130,23 @@ impl Board {
             .numstat::<&str>(source_tree.unwrap_or(start_tree), &result_tree, &[])
             .map_err(drop)?;
         let rules = hand_over_rules(conn, &card)?;
+        let attempts = orch_store::read::list_attempts_for_card(conn, card_id).map_err(drop)?;
+        let started_at = crate::hold_actions::fix_started_at(ws, &attempts, now);
+        // A record without its base is an older one, and is answered as stale below.
+        let decisions = match ws.get("base_sha").and_then(Value::as_str) {
+            Some(base) => {
+                crate::decisions::for_attempt(&canonical, base, started_at, &rules.card.spec)
+                    .map_err(drop)?
+            }
+            None => Vec::new(),
+        };
         let inspection = crate::manager::checker::inspect(
             &canonical,
             &rules.card.spec,
             start_tree,
             &result_tree,
             &rules.acceptance_paths,
+            &decisions,
             &rules.test_ids,
             rules.full_test.as_ref(),
             None,
