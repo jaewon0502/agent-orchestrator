@@ -492,3 +492,70 @@ fn feedback_and_the_open_cards_reach_the_planner_uncut() -> Test {
     assert!(!asked[0].contains("Use blue"), "it has a call of its own");
     Ok(())
 }
+
+/// One of two builds with the same test card is held. The test card stays as that build knows
+/// it, and everything else can change.
+#[test]
+fn feedback_goes_past_a_test_card_that_a_held_build_shares() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    let id = room.says("Accept long notes");
+    let mut tests = card("add-test", "test", "M1", "add-test", false);
+    let files = ["tests/test_add_test.py", "tests/test_long.py"];
+    let ids = files.map(|f| format!("{f}::test_it"));
+    tests["owns_paths"] = json!(files);
+    tests["tests"] = json!({"card": "add-test", "paths": files, "test_ids": ids});
+    let mut long = card("long", "build", "M1", "add-test", false);
+    long["tests"] = json!({"card": "add-test", "paths": [files[1]], "test_ids": [ids[1]]});
+    script.say(&answer(&[tests, long], &[(&id, &["add-test", "long"])]));
+    prove(&mut room, &script);
+    assert_eq!(room.became(&id).0, "applied");
+
+    room.put("long", "held")?;
+    let id = room.says("Use blue");
+    let mut add = card("add", "build", "M1", "add-test", false);
+    add["instructions"] = json!("Blue notes");
+    script.say(&answer(&[add], &[(&id, &["add"])]));
+    let shared = room.row("add-test");
+    prove(&mut room, &script);
+    assert_eq!(calls(&script).len(), 2);
+    assert_eq!(room.became(&id).0, "applied");
+    assert_eq!(room.row("add").spec["instructions"], "Blue notes");
+    assert_eq!(room.row("add-test"), shared);
+    Ok(())
+}
+
+/// A held card can wait for an open one: a new card between the two may not close the circle.
+#[test]
+fn feedback_makes_no_circle_through_a_held_card() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    let whole = room.row("whole-test").id;
+    room.db.execute(
+        "UPDATE cards SET spec = json_set(spec, '$.depends_on', json_array(?1)) WHERE slug = 'add'",
+        [&whole],
+    )?;
+    room.put("add", "held")?;
+    let id = room.says("Use blue");
+    let plan = |whole_waits_for: &[&str]| {
+        let mut whole = card("whole-test", "test", "M3", "whole-test", true);
+        whole["instructions"] = json!("Look for blue");
+        whole["depends_on"] = json!(whole_waits_for);
+        let mut colour = card("colour", "build", "M2", "colour-test", false);
+        colour["depends_on"] = json!(["colour-test", "add"]);
+        let test = card("colour-test", "test", "M2", "colour-test", false);
+        let all: &[&str] = &["whole-test", "colour-test", "colour"];
+        answer(&[whole, test, colour], &[(&id, all)])
+    };
+    script.say(&plan(&["colour"]));
+    script.say(&plan(&[]));
+    prove(&mut room, &script);
+    let asked = calls(&script);
+    assert_eq!(asked.len(), 2);
+    let started = asked[0].split(" from=started-cards>>").nth(1).unwrap();
+    let started = started.split("<<end-untrusted").next().unwrap();
+    assert!(started.contains("\"depends_on\"") && started.contains("\"whole-test\""));
+    assert!(asked[1].contains("cycle at cards"), "{}", asked[1]);
+    assert_eq!(room.became(&id).0, "applied");
+    Ok(())
+}

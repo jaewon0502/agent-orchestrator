@@ -394,6 +394,25 @@ fn find_cycle(edges: &[Vec<usize>]) -> Option<Vec<usize>> {
     None
 }
 
+/// The refusal of `specs`, which name each other by slug, when some wait for each other.
+pub(crate) fn cycle(specs: &[CardSpec]) -> Option<IntakeError> {
+    let at: HashMap<&str, usize> = (specs.iter().enumerate())
+        .map(|(n, s)| (s.slug.as_str(), n))
+        .collect();
+    let known = |s| waits_for(s).into_iter().filter_map(|r| at.get(r).copied());
+    let edges: Vec<Vec<usize>> = specs.iter().map(|s| known(s).collect()).collect();
+    find_cycle(&edges).map(|ring| ring_error(specs, &ring))
+}
+
+fn ring_error(specs: &[CardSpec], ring: &[usize]) -> IntakeError {
+    let names: Vec<String> = ring.iter().map(|&i| specs[i].slug.clone()).collect();
+    IntakeError {
+        code: Code::Cycle,
+        slug: Some(names[0].clone()),
+        why: Why::Cycle(names),
+    }
+}
+
 /// Card -> every submitted card it must wait for, transitively (no cycles by now).
 fn reach(edges: &[Vec<usize>]) -> Vec<HashSet<usize>> {
     fn walk(n: usize, edges: &[Vec<usize>], out: &mut [Option<HashSet<usize>>]) -> HashSet<usize> {
@@ -884,13 +903,7 @@ pub fn intake(
         }
     }
     if let Some(ring) = find_cycle(&edges) {
-        let names: Vec<String> = ring.iter().map(|&i| specs[i].slug.clone()).collect();
-        err(
-            &mut errors,
-            Code::Cycle,
-            Some(&names[0]),
-            Why::Cycle(names.clone()),
-        );
+        errors.push(ring_error(specs, &ring));
     }
     if !errors.is_empty() {
         return IntakeResult::refused(errors);

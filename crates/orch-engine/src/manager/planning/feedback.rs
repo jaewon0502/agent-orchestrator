@@ -55,11 +55,13 @@ fn cards_of(
 
 fn split(cards: Vec<Card>) -> (Vec<Card>, Vec<Card>) {
     let waits = |c: &Card| matches!(c.state, CardState::Waiting | CardState::Ready);
-    let tests_of = |c: &Card| c.spec.acceptance.as_ref().map(|a| a.card.clone());
-    let builds = cards
-        .iter()
-        .filter(|c| waits(c) && c.spec.kind == CardKind::Build);
-    let tested: HashSet<String> = builds.filter_map(tests_of).collect();
+    let test_card = |c: &Card| c.spec.acceptance.as_ref().map(|a| a.card.clone());
+    let live = |c: &&Card| c.spec.kind == CardKind::Build && c.state != CardState::Cancelled;
+    let (open, fixed): (Vec<_>, Vec<_>) = cards.iter().filter(live).partition(|c| waits(c));
+    let mut tested: HashSet<String> = open.into_iter().filter_map(test_card).collect();
+    for id in fixed.into_iter().filter_map(test_card) {
+        tested.remove(&id);
+    }
     cards.into_iter().partition(|c| {
         let alone = c.spec.kind == CardKind::Test && !c.spec.end_to_end;
         waits(c) && (!alone || tested.contains(&c.id))
@@ -122,7 +124,15 @@ pub(super) fn shown(conn: &Connection, goal_id: &str) -> Result<(Value, Value)> 
         let mut card = whole(c);
         if let Some(fields) = card.as_object_mut() {
             fields.retain(|k, _| {
-                let known = ["slug", "kind", "title", "milestone", "owns_paths", "tests"];
+                let known = [
+                    "slug",
+                    "kind",
+                    "title",
+                    "milestone",
+                    "depends_on",
+                    "owns_paths",
+                    "tests",
+                ];
                 known.contains(&k.as_str())
             });
         }
@@ -367,6 +377,13 @@ fn revise(
     for mut new in changes {
         new.end_to_end = false;
         file.push(new);
+    }
+    // Intake follows the dependencies within one file. Here a held card can lie between two.
+    let own = rest.iter().filter(|c| c.goal_id == goal_id);
+    let all = file.iter().chain(own.map(|c| &c.spec));
+    let all: Vec<CardSpec> = all.map(|s| by_slug(s, &slugs)).collect();
+    if let Some(ring) = intake::cycle(&all) {
+        return Ok(Err(vec![reason(&ring)]));
     }
 
     let unreadable = |_| StoreError::Invalid("unreadable goal or card");
