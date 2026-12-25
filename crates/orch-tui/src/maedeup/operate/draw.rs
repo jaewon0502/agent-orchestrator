@@ -1161,8 +1161,12 @@ impl Operate {
 
     /// The selected row and its version, if its Enter lets a change in.
     fn lets_in(&self) -> Option<(String, i64)> {
-        if self.at_home() || !self.over.is_empty() || !self.open.is_empty() {
+        if self.at_home() || !self.over.is_empty() {
             return None;
+        }
+        if !self.open.is_empty() {
+            let row = running::takes_plan(&self.page()?.1)?;
+            return Some((row.item_id.clone(), row.version));
         }
         let id = self.row_name()?;
         let row = (self.snapshot()?.todo.decide_now.iter()).find(|row| row.item_id == id)?;
