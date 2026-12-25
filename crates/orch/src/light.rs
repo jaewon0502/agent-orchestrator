@@ -178,6 +178,7 @@ messages! {
     CredLoggedIn = "cred_logged_in",
     CredNoLogin = "cred_no_login",
     CredUnchecked = "cred_unchecked",
+    ScriptForm = "script_form",
 }
 
 type Catalog = BTreeMap<String, String>;

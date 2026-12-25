@@ -698,3 +698,29 @@ fn a_command_speaks_the_language_of_the_system() {
         assert_eq!(String::from_utf8(out.stderr).unwrap(), want + "\n");
     }
 }
+
+/// The first word of a command makes no sentence: its other forms, and the commands of §19.3
+/// that are not there yet, are mistakes.
+#[test]
+fn another_form_of_a_command_is_a_mistake() {
+    for args in [
+        &["goal"][..],
+        &["goal", "list", "all"],
+        &["goal", "show", "C00001"],
+        &["events", "--level", "loud"],
+        &["events", "--level"],
+        &["log", "commander"],
+        &["policy", "undo"],
+        &["offering", "disable"],
+        &["card", "add", "G1", "--file", "cards.json"],
+        &["resolve-unknown", "A1"],
+    ] {
+        let root = Root::new();
+        let out = root.command(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            ko("script_form", &[("word", args[0])]) + "\n"
+        );
+    }
+}

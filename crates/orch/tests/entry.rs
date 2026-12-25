@@ -877,6 +877,16 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
         orch.shows(&ko("open_cancelled"));
         assert_eq!(orch.ends().0, 1);
     }
+    // A command that is not there, or not in this form, is no goal (§19.3).
+    for args in [
+        &["goal", "add"][..],
+        &["say", "stop the page"],
+        &["top", "now"],
+    ] {
+        let (code, text) = home.types(args).ends();
+        assert_eq!(code, 2, "{text}");
+        assert!(text.contains(&about("script_form", args[0])), "{text}");
+    }
     let (code, text) = home.types(&["release L7"]).ends();
     assert_eq!(code, 1);
     assert!(text.contains(&about("act_no_hold", "L7")), "{text}");
