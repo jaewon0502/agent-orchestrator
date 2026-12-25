@@ -194,6 +194,7 @@ messages! {
     LogGone = "log_gone",
     PolicySame = "policy_same",
     PolicyNoPlan = "policy_no_plan",
+    PolicyUnread = "policy_unread",
 }
 
 type Catalog = BTreeMap<String, String>;

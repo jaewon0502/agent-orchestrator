@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use orch_contract::{
     DetectReport, DoctorReport, FolderKind, JudgeDiversity, MessageKey, MessageRef, PersonalSkill,
-    RouteProposal,
+    RouteProposal, TodoItem,
 };
 use orch_store::read;
 use orch_store::work::{self, RepoRow};
@@ -929,6 +929,33 @@ pub fn offerings(paths: &StatePaths) -> Result<Vec<Offering>> {
     Ok(apply::applied_config(&conn).map_or_else(Vec::new, |c| c.offerings()))
 }
 
+/// Whether `row`, the `control_apply` row that a manager shows, or none, tells of the control
+/// folder `dir` as it is now. A manager looks at the folder between its steps, so a change shows
+/// a little later. What cannot be compared here counts as shown. It takes no lock.
+#[must_use]
+pub fn shows_control(paths: &StatePaths, dir: &Path, row: Option<&TodoItem>) -> bool {
+    // A manager of another version says neither which plan its row shows nor what is refused.
+    if row.is_some_and(|r| r.control_apply.is_none() && r.violations.is_none()) {
+        return true;
+    }
+    let Ok(conn) = orch_store::open_read_only(paths.db()) else {
+        return true;
+    };
+    match apply::plan(&conn, dir) {
+        Ok(plan) => {
+            let shown = row.and_then(|r| r.control_apply.as_ref());
+            shown.map(|c| &c.plan_hash) == plan.changed.then_some(&plan.hash)
+                && row.is_none_or(|r| r.violations.is_none())
+        }
+        Err(ApplyFailure::Refused(problems)) => {
+            let mut found = apply::refusals(&problems);
+            found.truncate(TodoItem::VIOLATIONS_MAX);
+            row.and_then(|r| r.violations.as_ref()) == Some(&found)
+        }
+        Err(_) => true,
+    }
+}
+
 /// The report of `orch doctor` (§22.4) for what was `found` on the machine, with the limits
 /// seen last and the personal skills under `home`. It is kept for the settings and the
 /// skills are scanned again, unless a manager runs: only it writes then. A check makes no
@@ -1028,6 +1055,8 @@ fn with_store(
 mod tests {
     use super::*;
     use crate::manager::apply;
+    use crate::uxview::{EngineFacts, TodoVersions, snapshot};
+    use orch_contract::TodoKind;
     use std::process::Command;
 
     type Test = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -1150,6 +1179,63 @@ mod tests {
         let plan = apply::plan(&conn, &dir).unwrap();
         apply::apply(&mut conn, &dir, &plan.hash, 100.0).unwrap();
         apply::applied_config(&conn).unwrap()
+    }
+
+    /// §27.4: the row of the look before the last edit tells of other files than there are now.
+    #[test]
+    fn a_control_row_shows_the_files_it_was_made_from() {
+        let p = place().unwrap();
+        prepare(&p.paths, &p.config).unwrap();
+        let dir = p.config.join("control");
+        let claude = Found {
+            claude: true,
+            ..Found::default()
+        };
+        write_control(&dir, &claude).unwrap();
+        applied(&p);
+        let conn = orch_store::open_read_only(p.paths.db()).unwrap();
+        // What a manager that looks now shows.
+        let look = || {
+            let mut facts = EngineFacts::new("run-1", 200.0);
+            match apply::plan(&conn, &dir) {
+                Ok(plan) => facts.note_plan(Some(&plan), 200.0),
+                Err(ApplyFailure::Refused(problems)) => {
+                    facts.note_refusal(&apply::refusals(&problems), 200.0);
+                }
+                Err(e) => panic!("{e}"),
+            }
+            let view = snapshot(&conn, &facts, 200.0, &mut TodoVersions::new()).unwrap();
+            let mut rows = view.todo.decide_now.into_iter();
+            rows.find(|row| row.kind == TodoKind::ControlApply)
+        };
+        let policy = dir.join("policy.toml");
+        let first = fs::read_to_string(&policy).unwrap();
+        let edit = |to: &str| first.replace("human_reserve_pct = 20", to);
+        let states = [
+            first.clone(),
+            edit("human_reserve_pct = 30"),
+            edit("human_reserve_pct = 40"),
+            edit("human_reserve_pct = 'x'"),
+            edit("human_reserve_pct = "),
+        ];
+        let rows = states.each_ref().map(|text| {
+            fs::write(&policy, text).unwrap();
+            look()
+        });
+        for (i, text) in states.iter().enumerate() {
+            fs::write(&policy, text).unwrap();
+            for (j, row) in rows.iter().enumerate() {
+                assert_eq!(
+                    shows_control(&p.paths, &dir, row.as_ref()),
+                    i == j,
+                    "{i} {j}"
+                );
+            }
+        }
+        // A manager of another version says neither the plan nor what is wrong.
+        let mut old = rows[1].clone().unwrap();
+        old.control_apply = None;
+        assert!(shows_control(&p.paths, &dir, Some(&old)));
     }
 
     #[test]
