@@ -222,6 +222,29 @@ fn feedback_no_waiting_card_can_take_is_kept_without_a_call() -> Test {
     Ok(())
 }
 
+/// Its cards are merged, but a failed proof holds its briefing back: the person sees it running and
+/// can write about it.
+#[test]
+fn feedback_on_a_goal_that_waits_for_its_briefing_is_kept() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    room.merge(None, 20.0)?;
+    prove(&mut room, &script);
+    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
+    let id = room.says("This proof is wrong");
+    prove(&mut room, &script);
+    assert!(calls(&script).is_empty());
+    assert_eq!(room.became(&id), ("archived".into(), vec![]));
+    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
+
+    room.db
+        .execute("UPDATE goals SET phase = 'briefing' WHERE id = 'G2'", [])?;
+    let late = crate::feedback::submit_feedback(&mut room.db, GOAL, "And blue", 30.0)?;
+    assert_eq!(late, crate::feedback::SubmitOutcome::GoalNotActive);
+    Ok(())
+}
+
 /// A held card belongs to the person: its test card stays too, and the rest can still change.
 #[test]
 fn feedback_goes_past_a_held_card_and_its_tests() -> Test {
