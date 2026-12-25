@@ -599,7 +599,7 @@ impl Planning {
         }
         let goal = load(conn, goal_id)?;
         match (&goal, feedback::next(conn, goal_id, goal.as_ref())?) {
-            (_, feedback::Next::Wait) => Ok(false),
+            (_, feedback::Next::Wait) => self.route_is_back(conn, goal_id, Step::Feedback, now),
             (Some(goal), feedback::Next::Ask) => self.call(conn, cx, goal, Step::Feedback, now),
             _ => {
                 let waiting = crate::feedback::waiting(conn, goal_id)?;
@@ -615,6 +615,24 @@ impl Planning {
         self.retry_at.contains_key(goal_id)
     }
 
+    /// End the wait of `step` for an account once one is free: what it waits for now is another
+    /// call.
+    fn route_is_back(
+        &self,
+        conn: &mut Connection,
+        goal_id: &str,
+        step: Step,
+        now: f64,
+    ) -> Result<bool> {
+        let mut state = drive::load(conn, goal_id, step)?;
+        if state.wait.is_none() || self.route(conn, now)?.is_err() {
+            return Ok(false);
+        }
+        state.wait = None;
+        orch_store::write(conn, |tx| drive::save(tx, goal_id, &state, now))?;
+        Ok(true)
+    }
+
     /// Start the model call of `step`, when none runs and a route is free.
     fn call(
         &mut self,
@@ -625,7 +643,10 @@ impl Planning {
         now: f64,
     ) -> Result<bool> {
         let s = &goal.session;
-        if self.planner.is_none() || self.waiting(&s.goal_id) {
+        if self.planner.is_none() {
+            return self.route_is_back(conn, &s.goal_id, step, now);
+        }
+        if self.waiting(&s.goal_id) {
             return Ok(false);
         }
         if current(conn, &s.goal_id, step)?.is_none() {
