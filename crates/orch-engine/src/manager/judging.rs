@@ -577,6 +577,10 @@ impl Engine<'_> {
                 Ok(())
             })?;
         }
+        // The person gave the goal up meanwhile: its card ends in a later step (§27.5).
+        if super::cancel::cancelled(self.conn, &c.goal_id)? {
+            return Ok(false);
+        }
         if self.local.is_some() {
             self.refresh_routes()?;
             // A pause lets this review finish: its verdict is kept, and the next step waits.

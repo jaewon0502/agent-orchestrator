@@ -464,17 +464,22 @@ pub(super) fn amendments(
 
 /// The card and the judge of each PASS of the goal that counted: one that can open the merge
 /// gate, on the work of a card that was kept. A PASS on work that was done again afterwards did
-/// not count.
+/// not count. One of the model that built it counts only where the person accepted that for the
+/// goal (§23.1) and no other model let the same work through.
 fn passes(conn: &Connection, goal_id: &str) -> Result<Vec<(String, Run)>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT v.card_id, v.attempt_id, v.verifier_offering, v.served_model, k.value \
          FROM verdicts v JOIN cards c ON c.id = v.card_id \
          LEFT JOIN kv k ON k.key = 'verdict:' || v.id || ':verifier' \
          WHERE c.goal_id = ?1 AND c.state != 'cancelled' AND v.verdict = 'PASS' \
-           AND v.diversity != 'same_model_fresh' \
+           AND (v.diversity != 'same_model_fresh' OR ?2 AND NOT EXISTS ( \
+                SELECT 1 FROM verdicts o WHERE o.card_id = v.card_id \
+                  AND o.attempt_id = v.attempt_id AND o.verdict = 'PASS' \
+                  AND o.diversity != 'same_model_fresh')) \
          ORDER BY v.created_at, v.rowid",
     )?;
-    let rows = stmt.query_map([goal_id], |r| {
+    let one = v4::single_judges(conn)?.contains_key(goal_id);
+    let rows = stmt.query_map((goal_id, one), |r| {
         Ok((
             r.get::<_, String>(0)?,
             Run {

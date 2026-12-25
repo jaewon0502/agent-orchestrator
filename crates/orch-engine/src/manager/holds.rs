@@ -223,7 +223,8 @@ pub(super) fn strike(
     hold_struck(tx, (&card.id, &card.lineage_id), why, n, now)
 }
 
-/// Count a failure without moving a card, and return how many there are in a row now.
+/// Count a failure without moving a card, and return how many there are in a row now. What still
+/// comes in for a goal the person gave up counts against nobody.
 pub(super) fn count(
     tx: &Transaction<'_>,
     card: &Card,
@@ -233,6 +234,9 @@ pub(super) fn count(
     verdict: Option<&str>,
     now: f64,
 ) -> std::result::Result<i64, StoreError> {
+    if super::cancel::cancelled(tx, &card.goal_id)? {
+        return Ok(0);
+    }
     let ids = if card.spec.kind == CardKind::Test && !card.spec.end_to_end {
         rules::test_card_ids(card, cards)
     } else {

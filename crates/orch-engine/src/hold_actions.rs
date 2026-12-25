@@ -660,6 +660,17 @@ pub fn edit_card(
                 "card_json violates CardSpec invariants",
             ));
         }
+        // What intake refuses in a plan, such as a build without its acceptance tests. A card from
+        // before a rule keeps what it has.
+        let had = crate::manager::codec::spec_from_value(&card.spec)
+            .map_or_else(|_| Vec::new(), |old| crate::cards::validate_spec(&old));
+        let broken = crate::cards::validate_spec(&parsed);
+        if broken.iter().any(|e| !had.iter().any(|h| h.code == e.code)) {
+            invalid_err = Some("card_json breaks a rule for cards of its kind");
+            return Err(StoreError::Invalid(
+                "card_json breaks a rule for cards of its kind",
+            ));
+        }
         if whole || patch.contains_key("depends_on") {
             match sync_and_validate_depends_on(tx, &card, &parsed.depends_on)? {
                 Ok(resolved) => {
@@ -2475,6 +2486,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(waits, 0);
+    }
+
+    /// The card stays as it was, held and with its failures.
+    #[test]
+    fn an_edit_cannot_take_what_a_card_of_its_kind_needs() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_test_and_build(&mut conn);
+        conn.execute_batch(
+            r#"UPDATE cards SET state = 'held', hold_kind = 'strikes', spec = json_set(spec,
+                 '$.done_criteria', json('[{"runner":"pytest","argv":["pytest","tests"]}]'))
+               WHERE id = 'C00091';
+               UPDATE lineages SET held = 1, strikes = 3 WHERE id = 'L8';"#,
+        )
+        .unwrap();
+        let seen = |conn: &Connection| {
+            let card = read::get_card(conn, "C00091").unwrap().unwrap();
+            let lineage = read::get_lineage(conn, "L8").unwrap().unwrap();
+            (card.state, card.spec, lineage.held, lineage.strikes)
+        };
+        let before = seen(&conn);
+        for field in ["acceptance", "done_criteria"] {
+            let mut card = before.1.clone();
+            card.as_object_mut().unwrap().remove(field).unwrap();
+            let refused = edit_card(&mut conn, "C00091", &card.to_string(), true, NOW);
+            assert!(
+                matches!(refused, Err(HoldActionError::Invalid(_))),
+                "{field}"
+            );
+            assert_eq!(seen(&conn), before, "{field}");
+        }
+        let empty = r#"{"acceptance":{"card":"C00090","paths":["tests/**"],"test_ids":[]}}"#;
+        assert!(edit_card(&mut conn, "C00091", empty, false, NOW).is_err());
+        assert_eq!(seen(&conn), before);
+        let mut card = before.1.clone();
+        card["instructions"] = json!("Make them pass, slowly.");
+        edit_card(&mut conn, "C00091", &card.to_string(), true, NOW).unwrap();
+        assert_ne!(seen(&conn).0, "held");
     }
 
     #[test]

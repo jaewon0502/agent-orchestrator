@@ -835,9 +835,9 @@ fn tests_on_base(
     };
     let (mut wrong, mut ids) = (0, Vec::new());
     for (path, tests) in written_tests(git, laid.base, &tree, collect)? {
-        let covered = tests
-            .iter()
-            .all(|t| !by_default(t) || cases_of(laid.ran, &path, t).next().is_some());
+        let covered = tests.iter().all(|t| {
+            !(by_default(t) || collect.own_names) || cases_of(laid.ran, &path, t).next().is_some()
+        });
         let alone;
         let runs = if covered {
             laid.ran
@@ -2352,6 +2352,18 @@ mod tests {
         assert_eq!(check(&own, &own, &after(ADDS)), None);
         let why = check(&own, &own, &after(silent.1)).unwrap();
         assert!(why.contains(PASSES_ON_BASE), "{why}");
+
+        // So is a function that they make a test, whatever its name.
+        let names = (
+            "pytest.ini",
+            "[pytest]\npython_functions = test_* check_*\n",
+        );
+        let own = [TODAY, old, names];
+        let quiet = ("test_new.py", "def check_silent():\n    assert True\n");
+        let why = check(&own, &own, &[DONE, old, names, quiet]).unwrap();
+        assert!(why.contains(PASSES_ON_BASE), "{why}");
+        // Without such a setting it is a helper of the file.
+        assert_eq!(check(&today, &today, &[DONE, old, quiet]), None);
 
         // What an earlier build of the goal delivered passes now, and fails without it.
         let merged = [DONE, old];
