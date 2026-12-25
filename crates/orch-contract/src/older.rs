@@ -133,7 +133,7 @@ const LATER_SETTINGS: [&str; 1] = ["memory.max_workers"];
 /// Titles that say more than an older key of the same row or question did. The row matters more
 /// than what the new title adds, so an older peer gets it under the older key, none of which takes
 /// arguments.
-const FORMER_KEYS: [(MessageKey, MessageKey); 7] = [
+const FORMER_KEYS: [(MessageKey, MessageKey); 8] = [
     (MessageKey::OneWayHeld, MessageKey::OneWayWaiting),
     (
         MessageKey::TodoCredentialMissingCliTitle,
@@ -158,6 +158,10 @@ const FORMER_KEYS: [(MessageKey, MessageKey); 7] = [
     (
         MessageKey::RouteSkipInfraRest,
         MessageKey::RouteSkipTurnedOff,
+    ),
+    (
+        MessageKey::PlaceBlockedMemoryGrowth,
+        MessageKey::PlaceBlockedMemory,
     ),
 ];
 
