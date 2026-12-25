@@ -620,51 +620,35 @@ fn run_undo_check_command(
 
     let timeout = Duration::from_secs(command.timeout_s.clamp(1, 300));
     let deadline = Instant::now() + timeout;
-    let mut cut_short = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
-                    cut_short = true;
-                    #[cfg(unix)]
-                    kill_check_group(child_pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
+    // The leader is reaped only at the end: until then its id cannot be another group's.
+    let exited = loop {
+        match local::child_exited(child_pid) {
+            Ok(false) if Instant::now() < deadline && !cancel.load(Ordering::Relaxed) => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => {
-                cut_short = true;
-                #[cfg(unix)]
-                kill_check_group(child_pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
+            found => break found.unwrap_or(false),
         }
     };
-
-    if !cut_short {
-        let grace_deadline = (Instant::now() + Duration::from_millis(200)).min(deadline);
-        let out_closed = out_done_rx
-            .recv_timeout(grace_deadline.saturating_duration_since(Instant::now()))
-            .is_ok();
-        let err_closed = err_done_rx
-            .recv_timeout(grace_deadline.saturating_duration_since(Instant::now()))
-            .is_ok();
-        if !out_closed || !err_closed {
-            // Reap any lingering descendants holding stdout/stderr pipes open.
-            #[cfg(unix)]
-            kill_check_group(child_pid);
-            let _ = out_done_rx.recv_timeout(Duration::from_millis(200));
-            let _ = err_done_rx.recv_timeout(Duration::from_millis(200));
-        }
+    let grace = if exited {
+        (Instant::now() + Duration::from_millis(200)).min(deadline)
     } else {
-        let _ = out_done_rx.recv_timeout(Duration::from_millis(200));
-        let _ = err_done_rx.recv_timeout(Duration::from_millis(200));
+        Instant::now()
+    };
+    let closed = [&out_done_rx, &err_done_rx].map(|done| {
+        done.recv_timeout(grace.saturating_duration_since(Instant::now()))
+            .is_ok()
+    });
+    if !exited || closed != [true; 2] {
+        // Also what the command left behind that holds stdout or stderr open.
+        #[cfg(unix)]
+        kill_check_group(child_pid);
+        for (done, closed) in [&out_done_rx, &err_done_rx].into_iter().zip(closed) {
+            if !closed {
+                let _ = done.recv_timeout(Duration::from_millis(200));
+            }
+        }
     }
+    let status = child.wait().ok().filter(|_| exited);
 
     let status = status?;
     let code = status.code()?;
@@ -4742,6 +4726,44 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(!alive, "grandchild pid {gpid} survived check timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_that_passes_leaves_nothing_of_its_group_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = UndoCheckItem {
+            check_id: "smoke".to_owned(),
+            is_full_only: false,
+            kind: UndoCheckKind::SmokeCli {
+                command: CommandSpec {
+                    argv: ["/bin/sh", "-c", "sleep 600 & echo $! > left.pid; echo done"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                    cwd: ".".to_owned(),
+                    env: Vec::new(),
+                    timeout_s: 60,
+                    display: "leave".to_owned(),
+                },
+                stdin: None,
+                expect_exit: 0,
+                stdout_contains: vec!["done".to_owned()],
+                stdout_json_keys: Vec::new(),
+            },
+        };
+        let never = AtomicBool::new(false);
+        let started = Instant::now();
+        let passed = run_undo_check_item(dir.path(), &Project::default(), &item, &never);
+        assert!(passed.unwrap());
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let left = fs::read_to_string(dir.path().join("left.pid")).unwrap();
+        let left: libc::pid_t = left.trim().parse().unwrap();
+        let gone = (0..80).any(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            // SAFETY: signal 0 checks that the process exists and sends nothing.
+            unsafe { libc::kill(left, 0) != 0 }
+        });
+        assert!(gone, "{left} outlived its check");
     }
 
     #[cfg(unix)]
