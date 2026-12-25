@@ -1,6 +1,6 @@
 //! The slop report reads where worker tokens went and changes nothing.
 
-use orch_store::slop::{Bucket, Spend, cache_read_share, report};
+use orch_store::slop::{Bucket, FarOff, Spend, cache_read_share, far_off, report};
 use orch_store::{Connection, StoreError, migrate, write};
 
 fn db() -> Result<Connection, StoreError> {
@@ -261,5 +261,58 @@ fn the_cache_share_is_of_all_that_was_read() -> Result<(), StoreError> {
         )?;
     }
     assert_eq!(cache_read_share(&db, 10.0)?, Some(0.9));
+    Ok(())
+}
+
+/// §12: thirty done cards of the size say what one costs, whatever paid for them.
+#[test]
+fn a_card_far_over_the_median_of_its_size_is_found() -> Result<(), StoreError> {
+    let db = db()?;
+    let card = |id: &str, size: &str, state: &str, calls: &[i64]| {
+        db.execute(
+            "INSERT INTO cards(id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 created_at, updated_at) \
+             VALUES (?1, 'G1', 'R1', 'L1', ?1, 'build', json_object('size_planned', ?2), ?3, 1, 1)",
+            [id, size, state],
+        )?;
+        db.execute(
+            "INSERT INTO attempts(id, card_id, lineage_id, role, offering_id, host_id, base_sha, \
+                 start_tree, started_at) VALUES ('A' || ?1, ?1, 'L1', 'build', 'o', 'h', '', '', 1)",
+            [id],
+        )?;
+        // The worker's call, then those of its judges. Reading the cache costs next to nothing.
+        for tokens in calls {
+            db.execute(
+                "INSERT INTO ledger(ts, attempt_id, offering_id, tokens_in, tokens_out, \
+                     cache_write_tokens, cache_read_tokens) \
+                 VALUES (1, 'A' || ?1, 'o', ?2 - 2, 1, 1, 900000)",
+                rusqlite::params![id, tokens],
+            )?;
+        }
+        Ok::<_, StoreError>(())
+    };
+    card("now", "small", "running", &[900, 101])?;
+    card("big", "large", "running", &[9000])?;
+    for n in 0..29 {
+        card(&format!("s{n}"), "small", "merged", &[60, 40])?;
+    }
+    // Neither a card that was given up nor one that nothing measured is of the thirty.
+    card("gone", "small", "cancelled", &[5])?;
+    card("none", "small", "merged", &[])?;
+    assert_eq!(far_off(&db, "now")?, None);
+    card("last", "small", "pinned", &[5000])?;
+    let found = FarOff {
+        tokens: 1001.0,
+        usual: 100.0,
+    };
+    assert_eq!(far_off(&db, "now")?, Some(found));
+    assert_eq!(far_off(&db, "s0")?, None);
+    // No other card is of that size.
+    assert_eq!(far_off(&db, "big")?, None);
+    db.execute(
+        "DELETE FROM ledger WHERE attempt_id = 'Anow' AND tokens_in < 200",
+        [],
+    )?;
+    assert_eq!(far_off(&db, "now")?, None);
     Ok(())
 }

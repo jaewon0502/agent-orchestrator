@@ -202,6 +202,7 @@ fn event_notice(
                 Level::Info,
             )
         }
+        "card_cost" => (MessageKey::NotifyCardCost, ("card_id", card), Level::Warn),
         // A rest after infrastructure failures: the other ways a route goes off are rows.
         "offering_disabled" if e.payload["until"].is_number() => {
             return Ok(Some(Notification {
@@ -612,6 +613,17 @@ mod tests {
         let told = due(&mut conn, &policy, &[], NOW).unwrap();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].title.key, MessageKey::NotifyInfraBreaker);
+    }
+
+    #[test]
+    fn a_card_that_costs_far_too_much_is_told() {
+        let mut conn = db();
+        let policy = AlertsPolicy::default();
+        due(&mut conn, &policy, &[], NOW).unwrap();
+        emit(&mut conn, "card_cost", ("card", "C00001"), json!({}));
+        let told = due(&mut conn, &policy, &[], NOW).unwrap();
+        let title = message(MessageKey::NotifyCardCost, &[("card_id", "C00001")]);
+        assert_eq!(told.iter().map(|n| &n.title).collect::<Vec<_>>(), [&title]);
     }
 
     /// The login belongs to the CLI, and each of its routes that runs into it is turned off by
