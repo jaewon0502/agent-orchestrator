@@ -481,7 +481,7 @@ fn a_remote_that_everyone_can_read_waits_for_the_person_also_in_auto() -> Test {
 #[test]
 fn without_a_usable_remote_the_row_says_why() -> Test {
     type Break = fn(&World) -> Test;
-    let cases: [(&str, Break); 9] = [
+    let cases: [(&str, Break); 10] = [
         ("no_remote", |w| {
             git(&w.source, &["remote", "remove", "origin"]);
             Ok(())
@@ -504,6 +504,11 @@ fn without_a_usable_remote_the_row_says_why() -> Test {
         ("folder_config", |w| {
             let lure = format!("touch '{}/lured'; ssh", w.root.display());
             git(&w.source, &["config", "core.sshCommand", &lure]);
+            Ok(())
+        }),
+        // It would get the token of the person's own credential helper.
+        ("folder_config", |w| {
+            git(&w.source, &["config", "http.proxy", "http://127.0.0.1:9"]);
             Ok(())
         }),
         ("no_gh", |w| Ok(fs::remove_file(w.root.join("bin/gh"))?)),

@@ -4,9 +4,10 @@
 //!
 //! Unlike every other git of the manager these run with the person's own environment and
 //! settings, since the credentials are theirs. The folder's settings still name no program for
-//! them: its hooks are off, only `https` and `ssh` are transports, and a folder that sets a
-//! credential helper or an ssh command is refused ([`folder::names_push_program`]). Nothing goes
-//! through a shell, nothing asks at a terminal, and each command has a time limit.
+//! them and lead them nowhere else: its hooks are off, only `https` and `ssh` are transports, and
+//! a folder that sets a credential helper, an ssh command, a proxy or how TLS is checked is
+//! refused ([`folder::steers_push`]). Nothing goes through a shell, nothing asks at a terminal,
+//! and each command has a time limit.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -39,7 +40,7 @@ const GH_NO_LOGIN: i32 = 4;
 pub(crate) enum Why {
     /// No remote on GitHub that is read and written at one place.
     NoRemote,
-    /// The folder's settings name a program that a push would run.
+    /// The folder's settings name a program that a push would run, or lead it elsewhere.
     FolderConfig,
     NoGh,
     NoLogin,
@@ -197,7 +198,7 @@ impl Remote<'_> {
             slug: Some(slug.clone()),
             ..Found::not(Why::FolderConfig)
         };
-        if folder::names_push_program(Path::new(&self.repo.source_path)) != Some(false) {
+        if folder::steers_push(Path::new(&self.repo.source_path)) != Some(false) {
             return found;
         }
         let place = format!("github.com/{slug}");
