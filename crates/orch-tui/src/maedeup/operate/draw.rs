@@ -17,7 +17,7 @@ use crate::{
     input::Focus,
     interaction::editor::Editor,
     maedeup::{
-        mapping::{files_left_out, marked, notice, plain, playbook},
+        mapping::{files_left_out, marked, notice, plain, playbook, worded},
         theme::*,
     },
 };
@@ -74,7 +74,11 @@ pub(super) fn block(locale: Locale, text: &DisplayText, out: &mut Vec<Line<'stat
 }
 
 pub(super) fn label(locale: Locale, msg: &PlainMessageRef) -> String {
-    let Some(parts) = i18n::label(locale, msg) else {
+    let msg = PlainMessageRef {
+        key: msg.key,
+        args: worded(locale, &msg.args),
+    };
+    let Some(parts) = i18n::label(locale, &msg) else {
         return msg.key.as_str().to_owned();
     };
     parts

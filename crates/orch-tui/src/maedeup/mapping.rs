@@ -9,10 +9,10 @@ use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
     GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
-    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Snapshot,
+    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Scalar, Snapshot,
     TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // §27.2: sanitize again at the screen boundary, including identifiers and model fields.
 pub(super) fn plain(value: &str) -> String {
@@ -44,7 +44,11 @@ pub(super) fn marked(value: &str) -> String {
 // Expand only catalog placeholders. Untrusted text remains a labelled, single-line
 // value even when it contains another placeholder or terminal controls.
 pub(super) fn notice(locale: Locale, message: &MessageRef) -> String {
-    let Some(parts) = i18n::message(locale, message) else {
+    let message = MessageRef {
+        args: worded(locale, &message.args),
+        ..message.clone()
+    };
+    let Some(parts) = i18n::message(locale, &message) else {
         return message.key.as_str().to_owned();
     };
     let mut out = String::new();
@@ -64,6 +68,22 @@ pub(super) fn notice(locale: Locale, message: &MessageRef) -> String {
         }
     }
     out
+}
+
+/// The arguments of a message, with words for the checks and the kinds of finding, which the
+/// engine names by its own ids (§26.5).
+pub(super) fn worded(l: Locale, args: &BTreeMap<String, Scalar>) -> BTreeMap<String, Scalar> {
+    let mut args = args.clone();
+    for (name, value) in &mut args {
+        if let Scalar::Str(id) = value {
+            match name.as_str() {
+                "check_id" => *id = check(l, id),
+                "finding" => *id = finding(l, id),
+                _ => {}
+            }
+        }
+    }
+    args
 }
 
 /// The text of a key without arguments.
@@ -95,7 +115,25 @@ pub(super) fn check(l: Locale, id: &str) -> String {
         "red_check" => T::FailsFirst,
         "acceptance" => T::PinnedTests,
         "full_test" => T::WholeTest,
+        "proof" => T::Proofs,
+        "recheck" => T::CheckRecheck,
+        "pin" => T::CheckPin,
         _ => return id.to_owned(),
+    };
+    name.text(l).to_owned()
+}
+
+/// What a judge's finding is about.
+fn finding(l: Locale, kind: &str) -> String {
+    let name = match kind {
+        "spec" => T::FindingSpec,
+        "edge_case" => T::FindingEdgeCase,
+        "regression" => T::FindingRegression,
+        "security" => T::FindingSecurity,
+        "test_manipulation" => T::FindingTests,
+        "secret" => T::FindingSecret,
+        "symptom_patch" => T::FindingSymptom,
+        _ => return kind.to_owned(),
     };
     name.text(l).to_owned()
 }
@@ -1732,6 +1770,56 @@ mod tests {
             (item.kind, item.item_id) = (kind, format!("{}:all", kind.as_str()));
             let row = decision(item, mock.state());
             assert_eq!((&*row.detail, &*row.subject), ("", title));
+        }
+    }
+
+    #[test]
+    fn a_message_names_a_check_and_a_finding_in_words() {
+        let said = |key, args: &[(&str, Scalar)]| {
+            let args = args
+                .iter()
+                .map(|(name, value)| ((*name).into(), value.clone()));
+            let message = MessageRef {
+                key,
+                args: args.collect(),
+                text_args: Default::default(),
+            };
+            notice(Locale::Ko, &message)
+        };
+        for (id, name) in [
+            ("nonexec", T::ChangedFiles.text(Locale::Ko)),
+            ("red_check", T::FailsFirst.text(Locale::Ko)),
+            ("proof", T::Proofs.text(Locale::Ko)),
+            ("recheck", T::CheckRecheck.text(Locale::Ko)),
+            ("pin", T::CheckPin.text(Locale::Ko)),
+            // A check of the person's own plan keeps its name.
+            ("smoke", "smoke"),
+        ] {
+            let id = ("check_id", Scalar::Str(id.into()));
+            assert_eq!(
+                said(MessageKey::PrepareDetailCheckFailed, &[id]),
+                format!("검사에 실패했어요: {name}")
+            );
+        }
+        // The kinds that a judge can give (`FINDING_KINDS` of the engine), and a new one.
+        for (kind, name) in [
+            ("spec", T::FindingSpec.text(Locale::Ko)),
+            ("edge_case", T::FindingEdgeCase.text(Locale::Ko)),
+            ("regression", T::FindingRegression.text(Locale::Ko)),
+            ("security", T::FindingSecurity.text(Locale::Ko)),
+            ("test_manipulation", T::FindingTests.text(Locale::Ko)),
+            ("secret", T::FindingSecret.text(Locale::Ko)),
+            ("symptom_patch", T::FindingSymptom.text(Locale::Ko)),
+            ("other_kind", "other_kind"),
+        ] {
+            let args = [
+                ("finding", Scalar::Str(kind.into())),
+                ("times", Scalar::Int(2)),
+            ];
+            assert_eq!(
+                said(MessageKey::DiagnosisSameGateVerdict, &args),
+                format!("판정에서 같은 지적 2회 · {name}")
+            );
         }
     }
 
