@@ -8967,6 +8967,9 @@ mod hold_diagnosis_quality {
         assert_eq!((hold.hold_kind, hold.strikes), (HoldKind::OneWay, 0));
         let unhold = &held.todo.decide_now[0];
         assert_eq!(unhold.kind, TodoKind::Unhold);
+        // The person who takes it out of the hold sees what they decided about.
+        assert_eq!(unhold.one_way, api.one_way);
+        assert_eq!(unhold.one_way[0].paths_left_out, Some(3));
         assert_eq!(
             keys_of(unhold),
             [
@@ -9074,9 +9077,9 @@ mod message_refs {
     ];
 
     /// `FailureDiagnosis.summary`: last check, last verdict or premise report, diff size (§25.5).
-    /// A hard-to-undo change that was put aside passed them: it waits for the person's word.
+    /// A hard-to-undo change that was put aside passed them: a person holds its merge.
     const SUMMARY: &[&str] = &[
-        "one_way.waiting",
+        "one_way.held",
         "diagnosis.test_failed.*",
         "diagnosis.check.*",
         "diagnosis.blocked.*",

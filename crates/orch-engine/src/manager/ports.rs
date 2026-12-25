@@ -22,6 +22,9 @@ pub struct Work<'a> {
     pub handoff: Option<&'a serde_json::Value>,
     /// The person's own skills for this card as text; empty for none (§24.4).
     pub skills: &'a str,
+    /// A premise review (§25.5 U54): what the two attempts that failed at one gate left.
+    /// Empty for every other attempt.
+    pub review: &'a [serde_json::Value],
     /// A test card that starts after a build of its goal merged.
     pub test_after_build: bool,
     /// How the tests the card writes go on the base tree (§27.8 rule 11).
@@ -159,7 +162,7 @@ pub enum WorkerFailure {
     VerifierError,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WorkResult {
     /// A CLI turn, with validated status (if any) and independent usage evidence.
     Collected(Box<super::cli::Collected>),

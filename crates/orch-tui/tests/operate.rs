@@ -236,6 +236,8 @@ fn a_design_shows_the_exact_command_of_each_proof() {
     let mut r = Rig::start(&data, 7.0, OPERATE);
     assert_eq!(r.phase(), GoalPhase::Blueprint);
     r.size = (110, 90);
+    r.key('s');
+    r.settle();
     let shown = r.draw();
     let at = |text: &str| {
         shown
@@ -442,6 +444,8 @@ fn a_window_too_small_to_read_approves_nothing() {
 fn a_long_page_scrolls_to_its_end_and_back() {
     let mut r = Rig::load("s1_web", 7.0);
     r.size = (60, 18);
+    r.key('s');
+    r.settle();
     let first = r.draw();
     assert!(first.contains(ko(T::MoreBelow)));
     r.press(KeyCode::End);

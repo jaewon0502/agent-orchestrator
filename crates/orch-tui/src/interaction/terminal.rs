@@ -8,6 +8,7 @@ use crossterm::{
         EnableFocusChange, EnableMouseCapture,
     },
     execute,
+    style::Print,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use orch_contract::MessageKey;
@@ -18,7 +19,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -32,6 +33,12 @@ enum Mode {
     FocusReporting(bool),
     Capture(bool),
     ShowCursor,
+    /// Let the terminal remember the title of its tab.
+    KeepTitle,
+    /// How many decisions wait, as the title.
+    Badge(usize),
+    /// The title from before. A terminal that remembers none makes one of its own again.
+    OldTitle,
 }
 
 const RESTORE: [Mode; 6] = [
@@ -56,6 +63,9 @@ fn apply(mode: Mode) -> io::Result<()> {
         Mode::Capture(true) => execute!(stdout(), EnableMouseCapture),
         Mode::Capture(false) => execute!(stdout(), DisableMouseCapture),
         Mode::ShowCursor => execute!(stdout(), Show),
+        Mode::KeepTitle => execute!(stdout(), Print("\x1b[22;0t")),
+        Mode::Badge(n) => execute!(stdout(), Print(format!("\x1b]0;({n}) orch\x07"))),
+        Mode::OldTitle => execute!(stdout(), Print("\x1b]0;\x07\x1b[23;0t")),
     }
 }
 
@@ -64,6 +74,8 @@ fn apply(mode: Mode) -> io::Result<()> {
 pub struct Terminal {
     mouse: bool,
     active: Arc<AtomicBool>,
+    /// The number in the title, or 0 while the title is the terminal's own.
+    badge: Arc<AtomicUsize>,
     apply: Box<dyn FnMut(Mode) -> io::Result<()> + Send>,
 }
 
@@ -74,9 +86,10 @@ impl Terminal {
             return Err(io::Error::other("expected an idle interactive terminal"));
         }
         let guard = Self::start(mouse, apply)?;
-        restore_before_panics(Arc::clone(&guard.active), apply);
-        let active = Arc::clone(&guard.active);
-        restore_before_signals(Some(Box::new(move || take_down(&active, apply))));
+        let (active, badge) = (Arc::clone(&guard.active), Arc::clone(&guard.badge));
+        restore_before_panics(move || take_down(&active, &badge, apply));
+        let (active, badge) = (Arc::clone(&guard.active), Arc::clone(&guard.badge));
+        restore_before_signals(Some(Box::new(move || take_down(&active, &badge, apply))));
         Ok(guard)
     }
 
@@ -87,6 +100,7 @@ impl Terminal {
         let mut guard = Self {
             mouse,
             active: Arc::default(),
+            badge: Arc::default(),
             apply: Box::new(apply),
         };
         guard.resume()?;
@@ -129,6 +143,25 @@ impl Terminal {
         Ok(())
     }
 
+    /// Name the number of waiting decisions in the title of the tab. With none the title is the
+    /// one from before. Only for a terminal that [`takes_title`].
+    pub fn set_badge(&mut self, waiting: usize) -> io::Result<()> {
+        let shown = self.badge.load(Ordering::Relaxed);
+        if shown == waiting || !self.active.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if shown == 0 {
+            (self.apply)(Mode::KeepTitle)?;
+        }
+        // Before the write: a signal in between gives the title back all the same.
+        self.badge.store(waiting, Ordering::Relaxed);
+        (self.apply)(if waiting == 0 {
+            Mode::OldTitle
+        } else {
+            Mode::Badge(waiting)
+        })
+    }
+
     /// Hand off the normal terminal without stopping the independent lease task.
     pub fn safe_suspend<T>(&mut self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         if !self.active.load(Ordering::Relaxed) {
@@ -149,6 +182,9 @@ impl Terminal {
             return Ok(());
         }
         let mut result = Ok(());
+        if self.badge.swap(0, Ordering::Relaxed) > 0 {
+            result = (self.apply)(Mode::OldTitle);
+        }
         for mode in RESTORE {
             result = result.and((self.apply)(mode));
         }
@@ -164,23 +200,24 @@ impl Drop for Terminal {
 }
 
 /// A panic is reported before the guard is dropped. Leaving the alternate screen only then would
-/// take the report with it, so the modes of this thread's screen go first.
-fn restore_before_panics(
-    active: Arc<AtomicBool>,
-    apply: impl Fn(Mode) -> io::Result<()> + Send + Sync + 'static,
-) {
+/// take the report with it, so `restore` runs first for a panic of this thread. It must not panic
+/// itself, or the program aborts without a report.
+pub(crate) fn restore_before_panics(restore: impl Fn() + Send + Sync + 'static) {
     let (owner, report) = (thread::current().id(), panic::take_hook());
     panic::set_hook(Box::new(move |info| {
         if thread::current().id() == owner {
-            take_down(&active, &apply);
+            restore();
         }
         report(info);
     }));
 }
 
 /// Leave the modes of a screen that is up, whatever fails on the way.
-fn take_down(active: &AtomicBool, apply: impl Fn(Mode) -> io::Result<()>) {
+fn take_down(active: &AtomicBool, badge: &AtomicUsize, apply: impl Fn(Mode) -> io::Result<()>) {
     if active.swap(false, Ordering::Relaxed) {
+        if badge.swap(0, Ordering::Relaxed) > 0 {
+            let _ = apply(Mode::OldTitle);
+        }
         for mode in RESTORE {
             let _ = apply(mode);
         }
@@ -253,6 +290,25 @@ pub fn takes_osc52(var: impl Fn(&str) -> Option<String>) -> bool {
             "foot",
         ],
     )
+}
+
+/// Whether this terminal is known to show a title and to keep the escape sequence off the
+/// screen. A text console shows none, and an unknown terminal may print it.
+pub fn takes_title(var: impl Fn(&str) -> Option<String>) -> bool {
+    const KNOWN: [&str; 11] = [
+        "xterm",
+        "screen",
+        "tmux",
+        "rxvt",
+        "alacritty",
+        "foot",
+        "wezterm",
+        "ghostty",
+        "konsole",
+        "vte",
+        "kitty",
+    ];
+    var("TERM").is_some_and(|term| KNOWN.iter().any(|known| term.starts_with(known)))
 }
 
 /// How to drag past the mouse mode in this terminal (§26.13).
@@ -520,10 +576,12 @@ mod tests {
             }
         }));
         let terminal = fake(&trace, 0).unwrap();
-        let events = trace.clone();
-        restore_before_panics(Arc::clone(&terminal.active), move |mode| {
-            events.lock().unwrap().push(mode);
-            Ok(())
+        let (events, active) = (trace.clone(), Arc::clone(&terminal.active));
+        restore_before_panics(move || {
+            take_down(&active, &AtomicUsize::new(0), |mode| {
+                events.lock().unwrap().push(mode);
+                Ok(())
+            });
         });
         // The screen goes on after a panic of a helper.
         let helper = thread::spawn(|| panic!("simulated helper panic"));
@@ -549,8 +607,9 @@ mod tests {
         };
         let print = |mode| writeln!(io::stderr(), "{mode:?}");
         let mut terminal = Terminal::start(true, print).unwrap();
-        let active = Arc::clone(&terminal.active);
-        restore_before_signals(Some(Box::new(move || take_down(&active, print))));
+        let (active, badge) = (Arc::clone(&terminal.active), Arc::clone(&terminal.badge));
+        restore_before_signals(Some(Box::new(move || take_down(&active, &badge, print))));
+        terminal.set_badge(2).unwrap();
         if up == "0" {
             terminal.restore().unwrap();
         }
@@ -565,7 +624,8 @@ mod tests {
             io::{BufRead, BufReader},
             os::unix::process::ExitStatusExt,
         };
-        let restored: Vec<String> = RESTORE.iter().map(|m| format!("{m:?}")).collect();
+        let restored = [&OldTitle].into_iter().chain(&RESTORE);
+        let restored: Vec<String> = restored.map(|m| format!("{m:?}")).collect();
         for (name, number) in [("HUP", 1), ("INT", 2), ("TERM", 15)] {
             for (up, want) in [("1", &restored[..]), ("0", &[])] {
                 let mut child = Command::new(env::current_exe().unwrap())
@@ -615,6 +675,50 @@ mod tests {
         let count = trace.lock().unwrap().len();
         drop(terminal);
         assert_eq!(trace.lock().unwrap().len(), count);
+    }
+
+    #[test]
+    fn the_title_names_what_waits_and_is_given_back() {
+        let trace = Arc::default();
+        let mut terminal = fake(&trace, 0).unwrap();
+        for waiting in [0, 1, 1, 3, 0, 0, 2] {
+            terminal.set_badge(waiting).unwrap();
+        }
+        let titles = [KeepTitle, Badge(1), Badge(3), OldTitle, KeepTitle, Badge(2)];
+        assert_eq!(trace.lock().unwrap()[setup(true).len()..], titles);
+        // Another program gets its own title, and the number comes back after it.
+        trace.lock().unwrap().clear();
+        terminal
+            .safe_suspend(|| {
+                let seen = trace.lock().unwrap().clone();
+                assert_eq!(seen[0], OldTitle);
+                assert_eq!(seen[1..], RESTORE);
+                Ok(())
+            })
+            .unwrap();
+        terminal.set_badge(2).unwrap();
+        assert!(trace.lock().unwrap().ends_with(&[KeepTitle, Badge(2)]));
+        drop(terminal);
+        let given_back = [&[OldTitle][..], &RESTORE].concat();
+        assert!(trace.lock().unwrap().ends_with(&given_back));
+    }
+
+    #[test]
+    fn a_terminal_that_may_print_the_title_gets_none() {
+        let term = |value: Option<&'static str>| {
+            takes_title(move |name| value.filter(|_| name == "TERM").map(str::to_owned))
+        };
+        for known in [
+            "xterm-256color",
+            "tmux-256color",
+            "xterm-kitty",
+            "alacritty",
+        ] {
+            assert!(term(Some(known)), "{known}");
+        }
+        for unknown in [None, Some(""), Some("dumb"), Some("linux"), Some("vt100")] {
+            assert!(!term(unknown), "{unknown:?}");
+        }
     }
 
     #[test]

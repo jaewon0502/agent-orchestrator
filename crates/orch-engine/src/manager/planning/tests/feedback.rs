@@ -8,7 +8,7 @@ const GOAL: &str = "G2";
 
 impl Room {
     /// The person sends `text` about the goal. Gives its receipt.
-    fn says(&mut self, text: &str) -> String {
+    pub(super) fn says(&mut self, text: &str) -> String {
         let params = ActionParams::FeedbackSubmit {
             goal_id: self.goal.clone(),
             text: text.into(),
@@ -18,7 +18,7 @@ impl Room {
         done.receipt.unwrap().receipt_id
     }
 
-    fn became(&self, receipt: &str) -> (String, Vec<String>) {
+    pub(super) fn became(&self, receipt: &str) -> (String, Vec<String>) {
         let all = v4::list_feedbacks(&self.db, GOAL).unwrap();
         let f = all.into_iter().find(|f| f.id == receipt).unwrap();
         (f.state, f.affected_cards)
@@ -51,7 +51,7 @@ impl Room {
     }
 }
 
-fn answer(cards: &[serde_json::Value], taken: &[(&str, &[&str])]) -> String {
+pub(super) fn answer(cards: &[serde_json::Value], taken: &[(&str, &[&str])]) -> String {
     let taken: Vec<_> = taken
         .iter()
         .map(|(id, cards)| json!({"id": id, "cards": cards}))
@@ -60,7 +60,7 @@ fn answer(cards: &[serde_json::Value], taken: &[(&str, &[&str])]) -> String {
 }
 
 /// The calls made for feedback.
-fn calls(script: &Script) -> Vec<String> {
+pub(super) fn calls(script: &Script) -> Vec<String> {
     let mut asked = script.asked();
     asked.retain(|p| p.contains(" from=feedback>>"));
     asked

@@ -1,7 +1,7 @@
 {
-  "about": "Hard-to-undo changes in review mode: a DB migration card and a public API card, tagged by the classifier before they are judged, pass the gate and wait before the merge queue in decide-now with the three-line OneWayFlag (what, why hard to undo, how to undo, plus the judge's note); d shows the diff, Enter approves one into the merge queue with one key, x holds the other as a one_way hold that adds no strike, releasing that hold asks the normal confirm, not the human-only one, and d on it opens the diagnosis for whoever wants the change made another way (DESIGN.md §24.3, §25.5 U57, §26.4, §27.4, §27.5).",
+  "about": "Hard-to-undo changes in review mode: a DB migration card and a public API card, tagged by the classifier before they are judged, pass the gate and wait before the merge queue in decide-now with the three-line OneWayFlag (what, why hard to undo, how to undo, plus the judge's note); d shows the diff, Enter approves one into the merge queue with one key, x holds the other as a one_way hold that adds no strike, the held row keeps the lines with the files left out counted, releasing that hold asks the normal confirm, not the human-only one, and d on it opens the diagnosis for whoever wants the change made another way (DESIGN.md §24.3, §25.5 U57, §26.4, §27.4, §27.5).",
   "snapshot": {
-    "contract_version": "2.0",
+    "contract_version": "current",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -626,7 +626,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "judge_note": null
+              "judge_note": null,
+              "paths_left_out": 3
             }
           ],
           "package": null
@@ -695,12 +696,12 @@
       "strikes": 0,
       "summary": [
         {
-          "key": "one_way.waiting",
+          "key": "one_way.held",
           "args": {},
           "text_args": {}
         },
         {
-          "key": "one_way.waiting",
+          "key": "one_way.held",
           "args": {},
           "text_args": {}
         },
@@ -1197,7 +1198,26 @@
               }
             ],
             "premise_report": null,
-            "one_way": [],
+            "one_way": [
+              {
+                "kind": "public_api",
+                "paths": [
+                  "src/api/routes.py"
+                ],
+                "why": {
+                  "key": "one_way.public_api.why",
+                  "args": {},
+                  "text_args": {}
+                },
+                "undo": {
+                  "key": "one_way.public_api.undo",
+                  "args": {},
+                  "text_args": {}
+                },
+                "judge_note": null,
+                "paths_left_out": 3
+              }
+            ],
             "package": null
           }
         },

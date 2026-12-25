@@ -14,7 +14,7 @@ use orch_store::{Connection, StoreError, work};
 
 use super::codec::{card_from_row, enum_text};
 use super::judging::single::{self, Judged};
-use super::{applied, backpressure, claim, engine, oneway, rules};
+use super::{applied, backpressure, claim, engine, oneway, premise, rules};
 use crate::mergeq;
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::router;
@@ -207,7 +207,7 @@ impl Stall {
             Self::WorkerLimit => StallCode::WorkerLimit,
             Self::MacOff => StallCode::MacOff,
             Self::UndoChecks => StallCode::UndoChecks,
-            Self::OneWayReview => other("one_way_review"),
+            Self::OneWayReview => StallCode::OneWayReview,
             Self::WaitingEnv => StallCode::WaitingEnv,
             Self::Dispatch(why) => match why.as_str() {
                 "environment_check_failed" => StallCode::EnvironmentCheckFailed,
@@ -227,11 +227,8 @@ impl Stall {
             | Self::Behind(id) => Some(id.clone()),
             _ => None,
         };
-        // Its own words name what the contract has none for: a person's word, or the machine.
-        let class = reason.class().unwrap_or(match self {
-            Self::OneWayReview => StallClass::Person,
-            _ => StallClass::Environment,
-        });
+        // Its own words name what the contract has none for: the machine.
+        let class = reason.class().unwrap_or(StallClass::Environment);
         Some(StallReason {
             class,
             reason,
@@ -437,6 +434,9 @@ impl World<'_> {
                 // Ready before the card it needs was undone.
                 if let Some(id) = rules::unmet_dependency(card, cards) {
                     Some(Stall::Dependency(id.to_owned()))
+                } else if let Some(id) = premise::replanned(self.conn, &card.lineage_id)? {
+                    // The card itself moves once its new plan is there.
+                    (id != card.id).then_some(Stall::LineageHeld)
                 } else if lineage_held()? {
                     Some(Stall::LineageHeld)
                 } else if let Some(other) = in_the_way(card, cards) {
@@ -550,6 +550,7 @@ impl World<'_> {
                 return Ok(Some(Stall::MacOff));
             }
             let build = card.spec.kind == CardKind::Build;
+            premise::add_reviewers(self.conn, card, &mut config)?;
             match claim::pinned(self.conn, card)? {
                 Some(id) => config.workers.retain(|o| o.id == id),
                 None => {

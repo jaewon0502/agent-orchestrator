@@ -74,11 +74,14 @@ impl Operate {
             let typed = ctrl_c && !palette.query().text().is_empty();
             self.palette = None;
             if typed {
-                self.open_palette();
+                self.open_palette(now);
             }
             return false;
         }
-        if !over && let Some(draft) = self.draft.get_mut() {
+        if !over
+            && !self.canvas_blank()
+            && let Some(draft) = self.draft.get_mut()
+        {
             if ctrl_c && self.sent.is_none() && !draft.editor.text().is_empty() {
                 draft.editor.clear();
                 self.find_files(false);

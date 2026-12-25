@@ -1,19 +1,20 @@
-//! Screen 1 (DESIGN.md §25.2): the design a person approves. What is hard to undo comes first,
-//! and what the newest version changed is marked.
+//! Screen 1 (DESIGN.md §25.2): the design a person approves. Three lines sum it up. Below them
+//! what is hard to undo comes first, and what the newest version changed is marked. `s` opens and
+//! closes the rest.
 use super::{
     Operate, P, T,
     draw::{block, labelled, list, one_line, one_ways, violations},
     estimate,
 };
 use crate::maedeup::{
-    mapping::{check, notice, plain, proof_kind},
+    mapping::{check, notice, plain, playbook, proof_kind},
     theme::*,
 };
 use orch_contract::{
     ApprovalMode, ArtifactForm, Blueprint, FieldOrigin, GoalPhase as Phase, LandingTarget,
-    LimitPreset, Locale, Phase0Session, PlaybookKind, Scalar, Snapshot,
+    LimitPreset, Locale, Phase0Session, Scalar, Snapshot,
 };
-use ratatui::text::Line;
+use ratatui::{style::Color, text::Line};
 use std::{collections::HashMap, time::Instant};
 
 /// What the screen has seen of a goal before it starts.
@@ -78,6 +79,75 @@ struct Fact {
     /// Expensive to change once code stands on it (`U57`).
     hard: bool,
     changed: bool,
+}
+
+/// The part of a page that `s` opens and closes. Nothing that the person has to decide about is
+/// in it.
+pub(super) struct Fold<'a> {
+    pub out: &'a mut Vec<Line<'static>>,
+    pub open: bool,
+    pub hidden: usize,
+}
+
+impl Fold<'_> {
+    /// `stays`: the line is always in view.
+    pub fn push(&mut self, stays: bool, line: impl Into<Line<'static>>) {
+        if stays || self.open {
+            self.out.push(line.into());
+        } else {
+            self.hidden += 1;
+        }
+    }
+
+    /// What `s` does now. The closed commands that this computer will run are counted.
+    pub fn end(self, l: Locale, commands: usize) {
+        let mut text = match (self.open, self.hidden) {
+            (true, _) => T::BriefLess.text(l).to_owned(),
+            (false, 0) => return,
+            (false, n) => T::BriefMore.fill(l, &[("n", &n.to_string())]),
+        };
+        if commands > 0 && !self.open {
+            let commands = T::BriefCommands.fill(l, &[("n", &commands.to_string())]);
+            text = format!("{text} · {commands}");
+        }
+        self.out.push(Line::from(span(text, GOLD)));
+    }
+}
+
+/// What, where and within which limits, in three lines (§25.2, §25.4).
+pub(super) fn brief(
+    l: Locale,
+    what: String,
+    scope: String,
+    (limits, color): (String, Color),
+    out: &mut Vec<Line<'static>>,
+) {
+    for (title, text, color) in [
+        (T::BriefWhat, what, WHITE),
+        (T::BriefScope, scope, WHITE),
+        (T::BriefLimits, limits, color),
+    ] {
+        let title = span(format!("{}  ", title.text(l)), MUTED);
+        out.push(Line::from(vec![title, span(text, color)]));
+    }
+}
+
+/// The parts of the project that a design touches. One without parts names its first milestone.
+pub(super) fn scope(l: Locale, bp: &Blueprint) -> String {
+    let work = &bp.contracts.work;
+    let first = work.milestones.first();
+    let first = first.map_or_else(|| T::NotGiven.text(l).into(), |m| labelled(l, &m.goal));
+    list(work.zones.iter().map(|z| labelled(l, &z.name)), &first)
+}
+
+/// The person's own share of the limits, and the time set for the goal.
+fn reserve(l: Locale, bp: &Blueprint) -> String {
+    let limits = &bp.contracts.work.limits;
+    let share = format!("{}%", limits.human_reserve_pct);
+    match limits.time_box_min {
+        Some(minutes) => format!("{share} · {} {minutes}", T::TimeBox.text(l)),
+        None => share,
+    }
 }
 
 /// The values of a design, next to the version it replaced.
@@ -175,14 +245,7 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
     );
     f.hard_to_undo(!env.packages.is_empty());
     f.add(T::Form, "form", |b| (b.form, &b.form_label), form(l, bp));
-    let kind = match bp.playbook {
-        PlaybookKind::Feature => T::Feature.text(l),
-        PlaybookKind::Prototype => T::Prototype.text(l),
-        PlaybookKind::Bugfix => T::Bugfix.text(l),
-        PlaybookKind::Hillclimb => T::Hillclimb.text(l),
-        PlaybookKind::Gardening => T::Gardening.text(l),
-        _ => bp.playbook.as_str(),
-    };
+    let kind = playbook(l, bp.playbook);
     f.add(
         T::Playbook,
         "playbook",
@@ -203,15 +266,11 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
             plain(&work.landing.branch)
         ),
     );
-    let mut limits = format!("{}%", work.limits.human_reserve_pct);
-    if let Some(minutes) = work.limits.time_box_min {
-        limits = format!("{limits} · {} {minutes}", T::TimeBox.text(l));
-    }
     f.add(
         T::Reserve,
         "contracts.work.limits.preset",
         |b| &b.contracts.work.limits,
-        limits,
+        reserve(l, bp),
     );
     let spec = &bp.contracts.verification;
     let mut checks: Vec<String> = Vec::new();
@@ -383,21 +442,35 @@ impl Operate {
     }
 
     pub(super) fn draw_design(&self, l: Locale, bp: &Blueprint, out: &mut Vec<Line<'static>>) {
-        violations(l, &bp.violations, out);
-        one_ways(l, bp.one_way.as_deref(), out);
-        if self.hand.keeps(&bp.goal_id) {
-            out.push(Line::from(span(T::HandKept.text(l), GOLD)));
-        }
         let before = self.history.before(bp);
         let rows = facts(l, bp, before);
         let work = &bp.contracts.work;
         let old = before.map(|b| (&b.summary, &b.contracts.work.milestones));
         let new_part = |known: Option<bool>| if known == Some(false) { "● " } else { "" };
-        let mut say = |title: String, text: String, color| {
-            out.push(Line::from(vec![
-                span(format!("{title}  "), MUTED),
-                span(text, color),
-            ]));
+        let limits = self.snapshot().map_or(&[][..], |s| &s.limits);
+        let limits = estimate::limits(l, limits);
+        let mut eta = estimate::duration(l, &bp.eta);
+        if bp.eta.provisional {
+            eta = format!("{eta} · {}", T::Provisional.text(l));
+        }
+        let kind = playbook(l, bp.playbook);
+        let what = format!("{kind} · {}", labelled(l, &bp.summary.headline));
+        let own = format!("{} {}", T::Reserve.text(l), reserve(l, bp));
+        let own = (format!("{own} · {limits}"), WHITE);
+        brief(l, what, scope(l, bp), own, out);
+        out.push(Line::default());
+        violations(l, &bp.violations, out);
+        if self.hand.keeps(&bp.goal_id) {
+            out.push(Line::from(span(T::HandKept.text(l), GOLD)));
+        }
+
+        let mut fold = Fold {
+            out,
+            open: self.details,
+            hidden: 0,
+        };
+        let say = |title: String, text: String, color| {
+            Line::from(vec![span(format!("{title}  "), MUTED), span(text, color)])
         };
 
         let decided = bp.field_origins.values();
@@ -407,30 +480,22 @@ impl Operate {
         if hard > 0 {
             count = format!("{count} · {} {hard}", T::HardToUndo.text(l));
         }
-        say(T::AiCount.text(l).into(), count, TEXT);
+        fold.push(true, say(T::AiCount.text(l).into(), count, TEXT));
         if let Some(before) = before {
             let changed = rows.iter().filter(|f| f.changed).count();
             let title = T::ChangedParts.text(l);
             let text = format!("v{} → v{} · {changed}", before.version, bp.version);
-            say(format!("● {title}"), text, GOLD);
+            fold.push(true, say(format!("● {title}"), text, GOLD));
         }
+        one_ways(l, bp.one_way.as_deref(), fold.out);
         let goals = self.snapshot().into_iter().flat_map(|s| &s.goals);
         if let Some(goal) = goals.into_iter().find(|g| g.goal_id == bp.goal_id) {
             let share = goal.verify_share.target * 100.0;
             let text = format!("{} {share:.0}%", T::ShareTarget.text(l));
-            say(T::VerifyShare.text(l).into(), text, TEXT);
+            fold.push(false, say(T::VerifyShare.text(l).into(), text, TEXT));
         }
-        let mut eta = estimate::duration(l, &bp.eta);
-        if bp.eta.provisional {
-            eta = format!("{eta} · {}", T::Provisional.text(l));
-        }
-        say(T::Estimate.text(l).into(), eta, TEXT);
-        let limits = self.snapshot().map_or(&[][..], |s| &s.limits);
-        say(
-            T::LimitLine.text(l).into(),
-            estimate::limits(l, limits),
-            TEXT,
-        );
+        fold.push(false, say(T::Estimate.text(l).into(), eta, TEXT));
+        fold.push(false, say(T::LimitLine.text(l).into(), limits, TEXT));
         for f in rows {
             let mark = if f.changed { "● " } else { "" };
             let color = if f.changed { GOLD } else { TEXT };
@@ -450,35 +515,51 @@ impl Operate {
             if f.hard {
                 spans.push(span(format!("  {}", T::HardToUndo.text(l)), RED));
             }
-            out.push(Line::from(spans));
+            // A comparison of two ways is a question that is still open.
+            fold.push(f.hard || f.changed || f.title == T::Arena, spans);
         }
 
-        out.push(Line::default());
-        out.push(Line::from(span(labelled(l, &bp.summary.headline), WHITE)));
+        fold.push(false, "");
+        let headline = labelled(l, &bp.summary.headline);
+        fold.push(false, span(headline, WHITE));
         for section in &bp.summary.sections {
             let mark = new_part(old.map(|(summary, _)| summary.sections.contains(section)));
             let title = format!("{mark}{}", labelled(l, &section.title));
-            out.push(Line::from(span(title, GEMINI)));
-            block(l, &section.body, out);
+            fold.push(!mark.is_empty(), span(title, GEMINI));
+            let mut body = Vec::new();
+            block(l, &section.body, &mut body);
+            body.into_iter()
+                .for_each(|line| fold.push(!mark.is_empty(), line));
         }
+        let mut commands = 0;
+        let proofs = &bp.contracts.verification.proofs;
+        let old_proofs = before.map(|b| &b.contracts.verification.proofs);
         for m in &work.milestones {
+            let steps = m.proofs.iter();
+            let steps = steps.filter_map(|id| proofs.iter().find(|p| p.proof_id == *id));
+            let steps: Vec<_> = steps
+                .map(|p| (p, new_part(old_proofs.map(|old| old.contains(p)))))
+                .collect();
             let mark = new_part(old.map(|(_, milestones)| milestones.contains(m)));
-            out.push(Line::from(vec![
+            let goal = vec![
                 span(format!("{mark}{}  ", m.milestone.as_str()), GEMINI),
                 span(labelled(l, &m.goal), TEXT),
-            ]));
+            ];
+            let stays = !mark.is_empty() || steps.iter().any(|(_, mark)| !mark.is_empty());
+            fold.push(stays, goal);
             // The program runs these on this computer, so what a person confirms is the command.
-            let proofs = &bp.contracts.verification.proofs;
-            let steps = m.proofs.iter();
-            for p in steps.filter_map(|id| proofs.iter().find(|p| p.proof_id == *id)) {
-                let mut text = format!("    {}", proof_kind(l, p.kind));
+            for (p, mark) in steps {
+                let mut text = format!("    {mark}{}", proof_kind(l, p.kind));
                 let command = p.command.as_ref().map(|c| &c.display);
+                commands += usize::from(command.is_some() && mark.is_empty());
                 for part in [command, p.stdin.as_ref()].into_iter().flatten() {
                     text.push_str(" · ");
                     text.push_str(&one_line(part));
                 }
-                out.push(Line::from(span(text, MUTED)));
+                let color = if mark.is_empty() { MUTED } else { GOLD };
+                fold.push(!mark.is_empty(), span(text, color));
             }
         }
+        fold.end(l, commands);
     }
 }

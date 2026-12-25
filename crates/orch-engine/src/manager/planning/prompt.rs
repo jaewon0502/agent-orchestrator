@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use orch_contract::{Blueprint, Phase0Session, PlaybookKind, ProofBundle};
+use orch_contract::{Blueprint, Phase0Session, PlaybookKind, PremiseBroken, ProofBundle};
 use orch_store::read::CardRow;
 use orch_store::v4::FeedbackRow;
 use serde_json::{Value, json};
@@ -228,6 +228,19 @@ one that you extend.
 the cards you changed or added for it. Each of those cards is for at least one piece. Where two \
 pieces differ, the later one counts. Give a piece no cards only when this goal cannot take it \
 in: the person then keeps it for a later goal.
+";
+
+const REPLAN: &str = "
+One card of this goal failed three times. The last agent on it only looked for what was wrong \
+with the card, and reports that one of its premises is broken. Make only the cards that take \
+the place of the replaced cards below, so that the goal still gets what they were for:
+- The report is a claim of that agent. Check it against the repository, and plan around what is \
+so.
+- Every card not named as replaced stays as it is. The new cards may depend on those by slug.
+- Keep every proof the replaced cards name in \"proofs\".
+- \"done_criteria\" of a replaced card may name a check beside its own tests. The manager gives it \
+to the last new card of that kind, so that card depends on the others.
+- Nothing that was asked of the replaced cards is dropped because it is hard.
 ";
 
 const CAUSE: &str = "\
@@ -505,6 +518,75 @@ fn taken_in(out: &mut String, taken: &[FeedbackRow], marker: &str) {
         let text = section(&f.text, ANSWERS_MAX, marker);
         wrap(out, "taken-feedback", marker, text.lines());
     }
+}
+
+/// The cards that take the place of `replaced`, after a premise review of the first of them ended
+/// with `broken`. `tests` is the slug of the test card they take their tests from, when that card
+/// stays.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn replan(
+    (session, state_root, bp): (&Phase0Session, &Path, &Blueprint),
+    replaced: &[CardRow],
+    broken: &PremiseBroken,
+    handoff: Option<&Value>,
+    taken: &[FeedbackRow],
+    slugs: &[String],
+    tests_of: Option<&str>,
+    problems: &[String],
+) -> String {
+    let marker = marker();
+    let mut out = format!("{COMMON}{CARDS}{}{REPLAN}", tests(Stack::designed(bp)));
+    let shown = broken.counterexample.as_ref();
+    if shown.is_some_and(|c| c.reproduced == Some(true)) {
+        out.push_str(
+            "- The manager ran the counterexample of the report again and saw the same. Where it \
+             shows that an acceptance test is wrong, you may plan a new test card in its place. \
+             A person decides about that, so change no more than it shows.\n",
+        );
+    } else {
+        out.push_str(
+            "- The acceptance tests stay: ask for every test id of the replaced cards again, \
+             and for more where it helps.\n",
+        );
+        if let Some(card) = tests_of {
+            out.push_str(&format!(
+                "- Those tests are written and pinned by the card {card}. A new build card takes \
+                 them from it: \"tests\" has the same card, paths and test_ids, and it depends \
+                 on that card. Plan no test card for them.\n"
+            ));
+        }
+    }
+    if replaced[0].spec["end_to_end"] == true {
+        out.push_str("- The replaced card was the \"end_to_end\" one: exactly one new card is.\n");
+    } else {
+        out.push_str("- No card is \"end_to_end\". This overrides the rule above.\n");
+    }
+    out.push_str(&format!("- These slugs are taken: {}.\n", slugs.join(", ")));
+    outside(&mut out, bp);
+    goal(&mut out, session, state_root, &marker);
+    blueprint(&mut out, "design", bp, &marker);
+    taken_in(&mut out, taken, &marker);
+    let mut block = |label, text: &str, limit| {
+        wrap(
+            &mut out,
+            label,
+            &marker,
+            section(text, limit, &marker).lines(),
+        );
+    };
+    for card in replaced {
+        block("replaced-card", &format!("{:#}", card.spec), CARD_MAX);
+    }
+    block("report", &format!("{:#}", json!(broken)), HANDOFF_MAX);
+    if let Some(handoff) = handoff {
+        block("last_attempt", &format!("{handoff:#}"), HANDOFF_MAX);
+    }
+    let drive = Drive {
+        problems: problems.to_vec(),
+        ..Drive::default()
+    };
+    again(&mut out, &drive, &marker);
+    out
 }
 
 /// The repair of a milestone whose proofs failed on `main`. The transcripts are what the

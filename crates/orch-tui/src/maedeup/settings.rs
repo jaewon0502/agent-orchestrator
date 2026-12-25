@@ -173,12 +173,13 @@ impl Preferences {
         data.to_string()
     }
 
-    /// Allow partial versioned layouts. Invalid input never changes a live view.
-    pub fn from_json(input: &str) -> Result<Self, T> {
+    /// Allow partial versioned layouts. Invalid input never changes a live view. The error is what
+    /// is wrong and, for its `{key}`, the entry it is about.
+    pub fn from_json(input: &str) -> Result<Self, (T, &'static str)> {
         let mut fields: serde_json::Map<String, Value> =
-            serde_json::from_str(input).map_err(|_| T::LookBadJson)?;
+            serde_json::from_str(input).map_err(|_| (T::LookBadJson, ""))?;
         if fields.remove("version").and_then(|v| v.as_u64()) != Some(1) {
-            return Err(T::LookBadVersion);
+            return Err((T::LookBadVersion, ""));
         }
         let mut prefs = Self::default();
         if let Some(value) = fields.remove("density") {
@@ -186,16 +187,16 @@ impl Preferences {
                 Some("auto") => Density::Auto,
                 Some("compact") => Density::Compact,
                 Some("roomy") => Density::Roomy,
-                _ => return Err(T::LookBadDensity),
+                _ => return Err((T::LookBadDensity, "")),
             };
         }
         for s in prefs.switches() {
             if let Some(value) = fields.remove(s.key) {
-                *s.value = value.as_bool().ok_or(T::LookBadSwitch)?;
+                *s.value = value.as_bool().ok_or((T::LookBadSwitch, s.key))?;
             }
         }
         if !fields.is_empty() {
-            return Err(T::LookBadField);
+            return Err((T::LookBadField, ""));
         }
         Ok(prefs)
     }
@@ -422,6 +423,10 @@ mod tests {
         ] {
             assert!(Preferences::from_json(bad).is_err());
         }
+        assert_eq!(
+            Preferences::from_json(r#"{"version":1,"legend":"on"}"#),
+            Err((T::LookBadSwitch, "legend"))
+        );
     }
 
     #[test]

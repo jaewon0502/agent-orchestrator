@@ -59,6 +59,8 @@ struct Board {
     /// What happened without the person, the recovery of a goal first (§26.6).
     banners: Vec<Banner>,
     facts: Option<facts::Facts>,
+    /// The memory of a place runs short.
+    pressure: bool,
 }
 #[derive(Default, Clone, Debug)]
 struct Banner {
@@ -67,6 +69,8 @@ struct Banner {
     key: &'static str,
     /// What it is about, for one that a key closes on this screen alone.
     closes: Option<String>,
+    /// The question about desktop notifications, which its keys answer.
+    asks: bool,
 }
 #[derive(Default, Clone, Debug)]
 struct Goal {
@@ -81,6 +85,8 @@ struct Goal {
     step: Option<String>,
     /// How long the rest of it takes.
     left: Option<String>,
+    /// How many cards are at each step, and the same in fewer words. Empty while none is under way.
+    pipe: Vec<String>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -220,6 +226,13 @@ pub struct Maedeup {
     on_cards: bool,
     /// The selected card. It can have left the table since.
     card: Option<String>,
+    /// Whether the person unfolded or folded the memory panel. Without a choice it opens while
+    /// memory runs short.
+    memory_open: Option<bool>,
+    /// How many CLIs are logged in, and of how many that is not known.
+    logins: Option<(usize, usize)>,
+    /// The question whether the person wants desktop notifications, while it is open.
+    alerts: Option<Banner>,
     /// Where the last drawing put each row and card.
     hits: RefCell<Vec<(Rect, Hit)>>,
 }
@@ -258,6 +271,9 @@ impl Maedeup {
             closed: None,
             on_cards: false,
             card: None,
+            memory_open: None,
+            logins: None,
+            alerts: None,
             hits: RefCell::default(),
         }
     }
@@ -436,7 +452,8 @@ impl Maedeup {
 
     fn banners(&self) -> impl Iterator<Item = &Banner> {
         let open = |b: &&Banner| b.closes.is_none() || b.closes != self.closed;
-        self.board.banners.iter().filter(open)
+        // What happened comes before the question.
+        self.board.banners.iter().filter(open).chain(&self.alerts)
     }
 
     /// What the banner that `x` closes is about.
@@ -447,6 +464,10 @@ impl Maedeup {
     /// Close it on this screen. Nothing changes in the engine.
     fn close_banner(&mut self) {
         self.closed = self.closable().cloned();
+    }
+
+    fn memory_unfolded(&self) -> bool {
+        self.memory_open.unwrap_or(self.board.pressure)
     }
 
     fn can_choose(&self, d: &Decision) -> bool {
@@ -488,6 +509,10 @@ impl Maedeup {
             let same = |d: &Decision| d.identity.as_ref().is_some_and(|(own, _)| own == id);
             board.decisions.iter().position(same)
         });
+        if board.pressure != self.board.pressure {
+            // What the person chose was about the memory as it was then.
+            self.memory_open = None;
+        }
         self.board = board;
         if !same_run || self.card.is_none() {
             self.card = self.board.jobs.first().map(|j| j.id.clone());
@@ -753,6 +778,9 @@ impl Maedeup {
                 let expand = !self.show_diff;
                 self.reset_scroll();
                 self.show_diff = expand;
+            }
+            Char('h') if self.page == Home && self.prefs.memory => {
+                self.memory_open = Some(!self.memory_unfolded());
             }
             Char('x') if self.page == Home && self.closable().is_some() => self.close_banner(),
             Char('x') if self.page == Review && self.source == Source::Demo => {

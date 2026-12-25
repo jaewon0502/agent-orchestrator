@@ -14,7 +14,7 @@ use ratatui::{
 };
 use std::time::Instant;
 
-fn name(command: Command) -> T {
+pub(super) fn name(command: Command) -> T {
     match command {
         Command::StopMenu => T::CmdStop,
         Command::PauseResume => T::CmdPause,
@@ -35,7 +35,10 @@ fn name(command: Command) -> T {
 }
 
 impl Operate {
-    pub(super) fn open_palette(&mut self) {
+    pub(super) fn open_palette(&mut self, now: Instant) {
+        if self.canvas_blank() {
+            self.close_compose(now);
+        }
         if self.draft.get_mut().is_some() {
             return self.tell(T::PaletteBusy);
         }

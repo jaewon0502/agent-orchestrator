@@ -27,6 +27,107 @@ fn designs(edit: impl Fn(&mut Value, &mut Value)) -> Rig {
     Rig::start(&data, 7.0, OPERATE)
 }
 
+/// `s` opened the rest of the page.
+fn unfolded(r: &mut Rig) -> String {
+    r.key('s');
+    r.settle();
+    r.draw()
+}
+
+#[test]
+fn three_lines_begin_the_design_and_the_plan_and_s_opens_the_rest() {
+    let design = Rig::load("s1_web", 7.0);
+    let plan = Rig::load("s3_plan_facts", 12.0);
+    for (mut r, folded) in [
+        (
+            design,
+            vec![T::Guardrails, T::Proofs, T::Checks, T::Estimate],
+        ),
+        (plan, vec![T::ToDemo, T::ToDone]),
+    ] {
+        let shown = r.draw();
+        let at = |text: T| shown.lines().position(|l| l.trim().starts_with(ko(text)));
+        let brief = [T::BriefWhat, T::BriefScope, T::BriefLimits].map(at);
+        let first = brief[0].unwrap_or_else(|| panic!("{shown}"));
+        assert_eq!(brief, [first, first + 1, first + 2].map(Some), "{shown}");
+        let titled = |shown: &str, text: T| {
+            let title = format!("{}  ", ko(text));
+            shown.lines().any(|l| l.trim().starts_with(&title))
+        };
+        for text in &folded {
+            assert!(!titled(&shown, *text), "{text:?}\n{shown}");
+        }
+        assert!(shown.contains("s 펼치기"), "{shown}");
+
+        // The same key on the Korean layout.
+        r.key('ㄴ');
+        r.settle();
+        let open = r.draw();
+        for text in &folded {
+            assert!(titled(&open, *text), "{text:?}\n{open}");
+        }
+        r.key('s');
+        r.settle();
+        let again = r.draw();
+        assert!(folded.iter().all(|text| !titled(&again, *text)), "{again}");
+        assert!(r.none_sent());
+    }
+}
+
+/// Folding may hide no decision, no rule that is broken and nothing that is hard to undo.
+#[test]
+fn what_needs_the_person_is_never_folded() {
+    let flag = json!([{
+        "kind": "db_migration", "paths": ["migrations/0004.sql"],
+        "why": {"key": "one_way.db_migration.why", "args": {}, "text_args": {}},
+        "undo": {"key": "one_way.db_migration.undo", "args": {}, "text_args": {}},
+        "judge_note": null
+    }]);
+    let arena = scenario("s3_arena")["snapshot"]["phase0"][0]["blueprint"]["arena"].clone();
+    let mut r = designs(|v1, _| {
+        v1["one_way"] = flag.clone();
+        v1["arena"] = arena.clone();
+    });
+    let shown = r.draw();
+    assert!(shown.contains("migrations/0004.sql"), "{shown}");
+    assert!(shown.contains("지도 그리기 라이브러리") && shown.contains("MapLibre"));
+    assert!(
+        rows(&shown, T::HardToUndo)
+            .iter()
+            .any(|l| l.contains("python"))
+    );
+
+    let mut r = Rig::load("s1_violations", 7.0);
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::Violations)), "{shown}");
+
+    let mut data = scenario("s3_plan_facts");
+    let text = data.to_string();
+    assert!(text.contains("plan.note."), "the scenario has notes");
+    data["script"][0]["event"]["session"]["plan"]["one_way"] = flag;
+    let mut r = Rig::start(&data, 12.0, OPERATE);
+    let folded = r.draw();
+    let open = unfolded(&mut r);
+    assert!(folded.contains("migrations/0004.sql"), "{folded}");
+    // Every note of the open plan is on the folded one too.
+    let notes = |shown: &str| {
+        let notes = shown.lines().filter(|l| l.starts_with("       "));
+        notes.filter(|l| !l.trim().is_empty()).count()
+    };
+    assert!(notes(&folded) > 0, "{folded}");
+    assert_eq!(notes(&folded), notes(&open), "{folded}\n{open}");
+}
+
+/// The commands of the proofs run on this computer, so the closed part names them.
+#[test]
+fn a_closed_design_says_that_it_holds_commands() {
+    let mut r = Rig::load("s1_ml", 7.0);
+    let shown = r.draw();
+    let commands = ko(T::BriefCommands).split('{').next().unwrap();
+    assert!(rows(&shown, T::BriefWhat).len() == 1);
+    assert!(shown.contains(commands), "{shown}");
+}
+
 #[test]
 fn what_is_hard_to_undo_comes_first_unless_the_person_chose_it() {
     for chosen in [false, true] {
@@ -35,7 +136,7 @@ fn what_is_hard_to_undo_comes_first_unless_the_person_chose_it() {
                 v1["field_origins"]["contracts.environment.toolchains"] = json!("human");
             }
         });
-        let shown = r.draw();
+        let shown = unfolded(&mut r);
         let marked = rows(&shown, T::HardToUndo);
         if chosen {
             assert!(marked.is_empty(), "{shown}");
@@ -52,19 +153,19 @@ fn what_is_hard_to_undo_comes_first_unless_the_person_chose_it() {
 #[test]
 fn the_design_names_its_form_its_states_and_the_share_for_checking() {
     let mut r = Rig::load("s1_web", 7.0);
-    let shown = r.draw();
+    let shown = unfolded(&mut r);
     assert!(rows(&shown, T::Form)[0].contains(ko(T::FormWeb)));
     assert!(rows(&shown, T::States)[0].contains("empty, loading, results, error"));
     assert!(rows(&shown, T::Transitions)[0].contains("empty→loading"));
     assert!(rows(&shown, T::VerifyShare)[0].contains("70%"));
     // A design without states does not mention them.
-    let shown = Rig::load("s1_cli", 7.0).draw();
+    let shown = unfolded(&mut Rig::load("s1_cli", 7.0));
     assert!(rows(&shown, T::States).is_empty() && rows(&shown, T::Transitions).is_empty());
 }
 
 #[test]
 fn checks_and_proofs_have_names_and_stand_once() {
-    let shown = designs(|bp, _| {
+    let mut r = designs(|bp, _| {
         let spec = &mut bp["contracts"]["verification"];
         spec["m1_checks"] = json!(["full_test", "lint"]);
         spec["full_test"] = json!(["full_test"]);
@@ -76,8 +177,8 @@ fn checks_and_proofs_have_names_and_stand_once() {
                 "required": true})
         };
         spec["proofs"] = json!([proof("success"), proof("error")]);
-    })
-    .draw();
+    });
+    let shown = unfolded(&mut r);
     let checks = rows(&shown, T::Checks)[0];
     assert_eq!(checks.matches(ko(T::WholeTest)).count(), 1, "{checks}");
     assert!(
@@ -108,6 +209,51 @@ fn a_new_version_marks_the_values_it_changed() {
     assert!(marked[1].contains(ko(T::Landing)) && marked[2].contains("0%"));
     // The new section of the person's summary; the old one stays plain.
     assert!(marked[3].contains("입출력"));
+}
+
+/// Enter approves what the page shows, so a rewritten text and another command are on it before
+/// `s` is pressed.
+#[test]
+fn a_new_version_folds_no_text_and_no_command_that_it_changed() {
+    let ml = scenario("s1_ml");
+    let proofs =
+        ml["script"][0]["event"]["session"]["blueprint"]["contracts"]["verification"]["proofs"]
+            .clone();
+    let (mut metric, mut limits) = (proofs[0].clone(), proofs[1].clone());
+    metric["command"]["display"] = json!("run the metric");
+    limits["command"]["display"] = json!("run the limits");
+    let ids = json!([metric["proof_id"], limits["proof_id"]]);
+    let set = |bp: &mut Value, metric: &Value| {
+        bp["contracts"]["verification"]["proofs"] = json!([metric, limits]);
+        bp["contracts"]["work"]["milestones"][0]["proofs"] = ids.clone();
+    };
+    let mut other = metric.clone();
+    other["command"]["display"] = json!("run something else");
+    let mut r = designs(|v1, v2| {
+        set(v1, &metric);
+        set(v2, &other);
+        v2["summary"]["sections"][0]["body"]["text"] = json!("todo remove");
+    });
+    let commands = |n: &str| ko_with(T::BriefCommands, &[("n", n)]);
+    let shown = r.draw();
+    assert!(!shown.contains("todo add") && !shown.contains("run the metric"));
+    assert!(shown.contains(&commands("2")), "{shown}");
+    r.advance(20.0);
+    r.until_shown("v2");
+    let shown = r.draw();
+    for text in [
+        "● [모델] 사용 예시",
+        "todo remove",
+        "M1  [모델] M1 demo",
+        "SQLite",
+    ] {
+        assert!(shown.contains(text), "{text}\n{shown}");
+    }
+    let run = shown.lines().find(|l| l.contains("run something else"));
+    assert!(run.is_some_and(|l| l.contains('●')), "{shown}");
+    // What stayed the same is still closed, and counted.
+    assert!(!shown.contains("run the limits") && !shown.contains("M2 extend"));
+    assert!(shown.contains(&commands("1")), "{shown}");
 }
 
 #[test]
@@ -444,7 +590,7 @@ fn a_text_about_a_design_that_was_approved_meanwhile_says_so() {
 fn the_design_and_the_plan_say_how_long_they_take_and_what_is_left_of_the_limits() {
     // Without a record on this computer there is a size but no time.
     let mut r = Rig::load("s1_web", 7.0);
-    let shown = r.draw();
+    let shown = unfolded(&mut r);
     let line = rows(&shown, T::Estimate)[0];
     assert!(line.contains(ko(T::TierMedium)) && line.contains(ko(T::FirstTime)));
     assert!(line.contains(ko(T::Provisional)));
@@ -457,6 +603,7 @@ fn the_design_and_the_plan_say_how_long_they_take_and_what_is_left_of_the_limits
     plan["m1_eta"]["max_s"] = json!(1470);
     plan["limit_safety"] = json!("may_spill_api");
     let mut r = Rig::start(&data, 12.0, OPERATE);
+    // The three lines at the top have all of it already.
     let shown = r.draw();
     let demo = format!("15~25 {}", ko(T::Mins));
     assert!(rows(&shown, T::ToDemo)[0].contains(&demo), "{shown}");

@@ -9,7 +9,7 @@ use orch_contract::{
 };
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::atomic::Ordering::SeqCst;
 
 /// The home of a folder without goals.
@@ -137,10 +137,8 @@ fn a_confirmed_full_stop_goes_out_once() {
     }
 }
 
-/// A stop for a repository that changed outside orch: the question shows what changed, and the
-/// request names the row that showed it, so the engine can tell when it changed again (§27.4).
-#[test]
-fn a_sentence_that_resumes_shows_what_changed_and_names_its_row() {
+/// A sentence that resumes, sent to a repository that changed outside orch.
+fn repo_changed(responses: Value) -> Rig {
     let mut data = scenario("home_running");
     let changed = scenario("home_repo_changed");
     data["queries"]["folder"] = scenario("s0_plain_folder")["queries"]["folder"].clone();
@@ -153,13 +151,42 @@ fn a_sentence_that_resumes_shows_what_changed_and_names_its_row() {
         .as_array_mut()
         .unwrap();
     rows.push(row);
-    data["responses"] = json!([{"match": {"action": "resume"},
-        "response": {"request_id": "", "status": "done"}}]);
+    data["responses"] = responses;
     let mut r = Rig::start(&data, 0.0, OPERATE);
     r.press(KeyCode::Esc);
     r.settle();
     write(&mut r, "재개해 줘");
     r.enter();
+    r
+}
+
+/// The engine asks once more before it lifts such a stop. Its question answered, the page of the
+/// new goal is gone and the home takes the keys again.
+#[test]
+fn a_sentence_whose_action_the_engine_asks_about_leaves_no_page_behind() {
+    let mut r = repo_changed(scenario("home_repo_changed")["responses"].clone());
+    r.settle();
+    r.enter();
+    r.until("the question", |r| r.sent().len() == 1 && !r.screen.busy());
+    r.settle();
+    r.enter();
+    r.until("the answer", |r| r.sent().len() == 2 && !r.screen.busy());
+    assert_eq!(r.kinds(), [ActionKind::Resume, ActionKind::Confirm]);
+    r.settle();
+    let shown = r.draw();
+    assert!(!shown.contains(ko(T::AskGoal)), "{shown}");
+    r.key('o');
+    r.settle();
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::Settings)), "{shown}");
+}
+
+/// A stop for a repository that changed outside orch: the question shows what changed, and the
+/// request names the row that showed it, so the engine can tell when it changed again (§27.4).
+#[test]
+fn a_sentence_that_resumes_shows_what_changed_and_names_its_row() {
+    let mut r = repo_changed(json!([{"match": {"action": "resume"},
+        "response": {"request_id": "", "status": "done"}}]));
     let shown = r.draw();
     assert!(shown.contains(ko(T::AskResumeRepo)), "{shown}");
     assert!(shown.contains("hooks: added pre-push"), "{shown}");
@@ -582,7 +609,7 @@ fn the_goal_starts_in_the_mode_on_the_screen() {
         let mut r = Rig::start(&data, 0.0, OPERATE);
         write(&mut r, "x");
         for _ in 0..tabs {
-            r.press(KeyCode::Tab);
+            r.press(KeyCode::BackTab);
             // The new mode has to be on the screen before Enter means it.
             r.enter();
             assert!(r.none_sent());

@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionSpec, ChoiceOption, CommandSpec, ConfirmNeed, ConfirmState,
-    ControlApplyRef, DisplayText, GoalPhase, GoalRow, Level, MessageKey, MessageRef, ParamSpec,
-    Phase0Session, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle, ProofFailedRef,
-    Scalar, TargetRef, TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
+    ControlApplyRef, DisplayText, GoalPhase, GoalRow, Level, MessageKey, MessageRef, OneWayFlag,
+    ParamSpec, Phase0Session, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle,
+    ProofFailedRef, Scalar, TargetRef, TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
@@ -92,8 +92,8 @@ pub(super) struct HoldRow<'a> {
     /// The cards the row stands for, `card` first, when they are held for the same cause.
     pub covers: Vec<String>,
     pub blocked: bool,
-    /// The person put its hard-to-undo change aside.
-    pub one_way: bool,
+    /// The hard-to-undo change that the person put aside.
+    pub one_way: Option<Vec<OneWayFlag>>,
     pub strikes: i64,
     pub premise_report: Option<PremiseReport>,
     /// Why the person's own fix was not taken, as a code.
@@ -761,16 +761,19 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         ("card", Scalar::Str(card.id.clone())),
         ("lineage_id", Scalar::Str(card.lineage_id.clone())),
     ];
-    let key = if hold.one_way {
+    let key = if hold.one_way.is_some() {
         MessageKey::TodoUnholdOneWayTitle
     } else if hold.blocked {
         MessageKey::TodoUnholdBlockedTitle
     } else {
         args.push(("strikes", Scalar::Int(hold.strikes)));
-        MessageKey::TodoUnholdTitle
+        match &hold.premise_report {
+            Some(_) => MessageKey::TodoUnholdPremiseTitle,
+            None => MessageKey::TodoUnholdTitle,
+        }
     };
     let lineage = shown(&card.slug, TextOrigin::Model);
-    let mut actions = if hold.one_way {
+    let mut actions = if hold.one_way.is_some() {
         let params = ActionParams::OneWayApprove {
             card_id: card.id.clone(),
         };
@@ -793,17 +796,21 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         .as_ref()
         .is_some_and(|p| p.replan.is_some())
     {
-        actions.push(ActionSpec {
-            action: Some(ActionKind::HoldAcceptReplan),
-            query: None,
-            copy: None,
-            key: "r".to_owned(),
-            label: plain(MessageKey::ActionHoldAcceptReplanLabel),
-            human_only: true,
-            needs_confirm: true,
-            destructive: false,
-            params: Vec::new(),
-        });
+        actions = vec![diagnosis("d")];
+        actions.insert(
+            0,
+            ActionSpec {
+                action: Some(ActionKind::HoldAcceptReplan),
+                query: None,
+                copy: None,
+                key: "enter".to_owned(),
+                label: plain(MessageKey::ActionHoldAcceptReplanLabel),
+                human_only: true,
+                needs_confirm: true,
+                destructive: false,
+                params: Vec::new(),
+            },
+        );
     }
     let mut item = row(
         item_id(TodoKind::Unhold, &card.id),
@@ -815,6 +822,8 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         actions,
     );
     item.premise_report = hold.premise_report.clone();
+    // What the person decides about does not change with the key they pressed.
+    item.one_way = hold.one_way.clone().unwrap_or_default();
     item.detail = hold
         .refused
         .as_ref()

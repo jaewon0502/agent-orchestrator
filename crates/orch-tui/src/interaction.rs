@@ -18,8 +18,8 @@ use editor::{Editor, MAX_BYTES, Viewport};
 use mouse::{Mouse, Rect};
 use orch_client::EngineClient;
 use orch_contract::{ActionSpec, TerminalInfo, TodoItem};
-pub(crate) use palette::MISSING_PAGES;
 pub use palette::{Command, Palette};
+pub(crate) use palette::{MISSING_PAGES, shortcut};
 use std::{
     io,
     time::{Duration, Instant},

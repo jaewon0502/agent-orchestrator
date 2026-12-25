@@ -793,6 +793,47 @@ fn a_note_longer_than_a_hint_may_be_is_refused_before_anything_is_asked() {
     assert_eq!(say("d-2", max), ActionStatus::NeedsConfirm);
 }
 
+/// The key of "done" in the diagnosis of the held card.
+fn done_key(db: &Db) -> String {
+    let report = uxview::diagnosis::load_diagnosis(&db.conn, CARD, None, None, Vec::new());
+    let actions = report.unwrap().unwrap().actions;
+    let key = |of| actions.iter().find(|a| a.action == Some(of)).unwrap();
+    assert_eq!(key(ActionKind::HoldOpenWorkspace).key, "4");
+    key(ActionKind::HoldWorkspaceDone).key.clone()
+}
+
+/// "The state changed" would be untrue, and would send the person to look for a change.
+#[test]
+fn done_has_its_key_and_is_taken_only_while_the_folder_is_open() {
+    let mut db = Db::new("running");
+    held_card(&mut db);
+    let done = || ActionParams::HoldWorkspaceDone {
+        card_id: CARD.into(),
+        note: None,
+    };
+    let refused = |db: &mut Db, id: &str| {
+        let r = db.act(id, done(), None);
+        assert_eq!(r.status, ActionStatus::Rejected, "{r:?}");
+        r.error.unwrap().message.key
+    };
+    assert_eq!(done_key(&db), "4");
+    let told = refused(&mut db, "d-1");
+    assert_eq!(told, MessageKey::HoldWorkspaceNoChanges);
+
+    let folder = open_folder(&mut db, "o-1");
+    assert_eq!(done_key(&db), "6");
+    // One that was not taken leaves the folder open.
+    hand_in_refused(&mut db, "d-2");
+    assert_eq!(done_key(&db), "6");
+    fs::write(folder.join("app.txt"), "person\n").unwrap();
+    hand_back(&mut db, "d-3");
+
+    hold_again(&db);
+    assert_eq!(done_key(&db), "4");
+    let told = refused(&mut db, "d-4");
+    assert_eq!(told, MessageKey::HoldWorkspaceNoChanges);
+}
+
 #[test]
 fn a_folder_handed_in_as_it_was_opened_is_not_a_persons_fix() {
     let mut db = Db::new("running");

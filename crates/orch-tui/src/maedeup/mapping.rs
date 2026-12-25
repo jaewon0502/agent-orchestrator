@@ -9,8 +9,8 @@ use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
     GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
-    PackageChange, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Snapshot, TextOrigin,
-    TodoItem, TodoKind, ids::Kind,
+    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Snapshot,
+    TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -193,6 +193,12 @@ pub(super) fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
     }
 }
 
+/// The engine names only the first files of a change, which would look like all of them.
+pub(super) fn files_left_out(flag: &orch_contract::OneWayFlag) -> String {
+    let more = flag.paths_left_out.filter(|n| *n > 0);
+    more.map_or_else(String::new, |n| format!(" · … +{n}"))
+}
+
 fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     use TodoKind::*;
     let l = snapshot.modes.locale;
@@ -283,7 +289,8 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
                 .iter()
                 .map(|v| plain(v))
                 .collect::<Vec<_>>()
-                .join(" · "),
+                .join(" · ")
+                + &files_left_out(flag),
         ));
         fields.push((T::FieldRisk.text(l), notice(l, &flag.why)));
         fields.push((T::FieldUndo.text(l), notice(l, &flag.undo)));
@@ -537,8 +544,13 @@ fn told<'a>(
         // Nothing is in its way, which explains nothing.
         ("order", "next_step") => return None,
         ("environment", "waiting_env") if card.state == CardState::WaitingEnv => return None,
-        // The stage of the card says it.
-        ("person", "one_way_review") => return None,
+        // Where the card has a stage, that says it.
+        ("person", "one_way_review") => {
+            if card.activity.as_ref().is_some_and(|a| a.stage.is_some()) {
+                return None;
+            }
+            T::StallOneWay
+        }
         ("implementation", "held_strikes") => T::HeldStrikes,
         ("environment", "held_infra") => T::HeldInfra,
         ("order", "held_overlap") => T::HeldOverlap,
@@ -813,6 +825,7 @@ fn recovery(snapshot: &Snapshot) -> Option<Banner> {
             recovery.cause,
             recovery.goal_ids.join(" ")
         )),
+        asks: false,
     })
 }
 
@@ -824,6 +837,7 @@ fn banners(snapshot: &Snapshot) -> Vec<Banner> {
         text: notice(snapshot.modes.locale, &b.message),
         key: if summary(&b.banner_id) { "b" } else { "" },
         closes: None,
+        asks: false,
     });
     recovery(snapshot).into_iter().chain(rows).collect()
 }
@@ -876,6 +890,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
                 flags: goal_flags(g, snapshot),
                 step: (g.stage.as_ref().map(|stage| notice(l, stage))).or_else(|| milestone(g)),
                 left: g.eta.as_ref().and_then(|eta| left(l, eta)),
+                pipe: pipeline(g, snapshot),
             })
             .collect(),
         decisions: todos
@@ -893,6 +908,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
             .collect(),
         banners: banners(snapshot),
         facts: Some(Facts::new(snapshot)),
+        pressure: snapshot.places.iter().any(presses),
         ..Board::default()
     };
     group_blockers(&mut board, &todos, snapshot, engine_blocked);
@@ -920,6 +936,42 @@ fn goal_flags(goal: &GoalRow, snapshot: &Snapshot) -> Vec<Badge> {
         flags.push((T::BadgeMetricOpen.text(l).into(), GOLD));
     }
     flags
+}
+
+/// Where the cards of a goal are: at work, before the judge, waiting for the person, and merged.
+/// The second text leaves the merged ones out, which the count of the row has too.
+fn pipeline(goal: &GoalRow, s: &Snapshot) -> Vec<String> {
+    let l = s.modes.locale;
+    let rows = &s.todo.decide_now;
+    let asks = |c: &CardRow| {
+        rows.iter().any(|row| {
+            affected_card(row) == Some(c.card_id.as_str())
+                || row.covers.iter().flatten().any(|id| *id == c.card_id)
+        })
+    };
+    let [mut build, mut judge, mut you] = [0; 3];
+    for card in s.cards.iter().filter(|c| c.goal_id == goal.goal_id) {
+        match card.state {
+            _ if asks(card) => you += 1,
+            CardState::Running | CardState::Checking | CardState::RedCheck => build += 1,
+            CardState::Judging => judge += 1,
+            _ => {}
+        }
+    }
+    let part = |text: T, n: i64| text.fill(l, &[("n", &n.to_string())]);
+    let parts = [
+        (T::PipeBuild, build),
+        (T::PipeJudge, judge),
+        (T::PipeYou, you),
+    ];
+    let parts: Vec<_> = parts.into_iter().filter(|(_, n)| *n > 0).collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let parts: Vec<_> = parts.into_iter().map(|(text, n)| part(text, n)).collect();
+    let short = parts.join(" · ");
+    let merged = part(T::PipeMerged, goal.cards_merged);
+    vec![format!("{short} ⇢ {merged}"), short]
 }
 
 /// The milestone the goal works on: the first that is not merged yet, else the last one.
@@ -1078,6 +1130,17 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
     }
     let first = usize::from(engine_blocked);
     board.blockers.splice(first..first, places);
+}
+
+/// Whether the last reading of this place says that its memory runs short.
+fn presses(place: &PlaceRow) -> bool {
+    let blocked = place.blocked_reason.as_ref().map(|why| why.key);
+    blocked == Some(MessageKey::PlaceBlockedMemory)
+        || blocked != Some(MessageKey::PlaceBlockedStaleSample)
+            && matches!(
+                place.pressure.as_deref(),
+                Some("warning" | "warn" | "critical")
+            )
 }
 
 fn host_memory(l: Locale, free_gib: Option<f64>, pressure: Option<&str>) -> String {
@@ -1533,6 +1596,7 @@ mod tests {
             },
             judge_note: None,
             approval: None,
+            paths_left_out: Some(3),
         }];
         snap.places[0].blocked_reason = Some(MessageRef {
             key: MessageKey::PlaceBlockedLimit,
@@ -1545,6 +1609,7 @@ mod tests {
         ] {
             snap.modes.locale = locale;
             let d = decision(&snap.todo.decide_now[0], &snap);
+            assert_eq!(d.fields[0].1, "file · … +3");
             let risk = &d.fields[1].1;
             assert!(
                 risk.contains(why) && risk.contains("{field_to}") && risk.contains("next"),

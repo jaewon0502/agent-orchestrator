@@ -165,21 +165,22 @@ fn a_key_never_reaches_the_hold_of_the_goal_that_was_left() {
     r.arrive(DONE);
     // The same key has a meaning here: the follow-up of the goal on the screen.
     r.key('3');
-    r.idle();
-    let sent = r.sent();
-    assert_eq!(r.kinds(), [ActionKind::GoalFollowup]);
-    assert!(matches!(&sent[0].params, P::GoalFollowup { goal_id } if goal_id == DONE));
+    r.settle();
+    assert!(r.draw().contains(ko(T::AskGoal)));
+    assert!(r.sent().is_empty());
+    r.press(KeyCode::Esc);
+    assert_eq!(r.screen.open_goal(), Some(DONE));
 
     // Back on the first goal its diagnosis is closed, and is read again before it is answered.
     r.go_to(HELD);
     r.key('3');
     r.settle();
-    assert_eq!(r.sent().len(), 1);
+    assert!(r.sent().is_empty());
     r.diagnose();
     r.key('3');
     r.asked();
     let sent = r.sent();
-    assert!(sent.len() == 2 && skip(&sent[1]), "{sent:?}");
+    assert!(sent.len() == 1 && skip(&sent[0]), "{sent:?}");
 }
 
 #[test]

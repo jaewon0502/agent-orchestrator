@@ -25,7 +25,7 @@ use orch_contract::{
 };
 use orch_store::{Connection, StoreError, v4};
 
-use crate::clean::strip_controls;
+use crate::clean::{clean_text, strip_controls};
 use crate::diff::valid_relative_path;
 use crate::loopback::Stubs;
 use crate::manager::envcache::{Cache, Project};
@@ -747,7 +747,7 @@ fn run_round(
         .prefix("orch-proof-run-")
         .tempdir()?;
     let stubs = Stubs::start(req.mocks, req.work_dir)?;
-    let round = Round::new(req, scratch.path(), &stubs)?;
+    let round = Round::new(req.state_root, req.work_dir, scratch.path(), &stubs)?;
     Ok(req
         .steps
         .iter()
@@ -771,6 +771,42 @@ fn run_round(
             result
         })
         .collect())
+}
+
+/// Whether `cmd` prints every line of `observed` again in the tree in `work_dir`, however it
+/// ends, on each of two runs as those of a proof (§27.14 `Counterexample`).
+///
+/// # Errors
+/// An I/O error while the tree is copied.
+pub(crate) fn reproduces(
+    (state_root, work_dir): (&Path, &Path),
+    cmd: &CommandSpec,
+    observed: &str,
+    mocks: &[MockBoundary],
+    stopped: &dyn Fn() -> bool,
+) -> std::io::Result<bool> {
+    let expect = orch_contract::ProofExpect {
+        http: Vec::new(),
+        dom: Vec::new(),
+        exit_code: None,
+        stdout_contains: Vec::new(),
+        metric_check: None,
+        limits: None,
+    };
+    let mut wanted = observed.lines().map(str::trim).filter(|l| !l.is_empty());
+    for _ in 0..CLI_PROOF_RERUNS {
+        let scratch = tempfile::Builder::new()
+            .prefix("orch-proof-run-")
+            .tempdir()?;
+        let stubs = Stubs::start(mocks, work_dir)?;
+        let round = Round::new(state_root, work_dir, scratch.path(), &stubs)?;
+        let run = run_one_cli_step(&round, cmd, None, &expect, MAX_CLI_TIMEOUT_S, stopped);
+        let printed = clean_text(&redact(&format!("{}\n{}", run.stdout, run.stderr)));
+        if run.timed_out || !wanted.clone().all(|line| printed.contains(line)) {
+            return Ok(false);
+        }
+    }
+    Ok(wanted.next().is_some())
 }
 
 /// Copy the folder `from` to the new folder `to`: files with their modes, links as links.
@@ -870,17 +906,22 @@ struct Round {
 }
 
 impl Round {
-    /// A copy of the tree of `req` in the empty folder `scratch`.
-    fn new(req: &CliProofRunRequest<'_>, scratch: &Path, stubs: &Stubs) -> std::io::Result<Self> {
+    /// A copy of the tree in `work_dir` in the empty folder `scratch`.
+    fn new(
+        state_root: &Path,
+        work_dir: &Path,
+        scratch: &Path,
+        stubs: &Stubs,
+    ) -> std::io::Result<Self> {
         let round = Self {
             tree: scratch.join("tree"),
             home: scratch.join("home"),
             tmp: scratch.join("tmp"),
-            project: Cache::of(&StatePaths::new(req.state_root))
-                .project(req.work_dir)
+            project: Cache::of(&StatePaths::new(state_root))
+                .project(work_dir)
                 .with_stubs(stubs),
         };
-        copy_tree(req.work_dir, &round.tree)?;
+        copy_tree(work_dir, &round.tree)?;
         round.project.attach(&round.tree)?;
         fs::create_dir(&round.home)?;
         fs::create_dir(&round.tmp)?;

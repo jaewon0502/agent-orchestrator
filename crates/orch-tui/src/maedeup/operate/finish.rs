@@ -4,7 +4,7 @@
 //! again whenever the goal changes or a menu opens, so a choice names what is true now.
 use super::{
     P, T,
-    draw::{label, labelled, list, one_line, one_way},
+    draw::{labelled, list, one_line, one_way_changes},
     evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
 };
@@ -16,10 +16,9 @@ use crate::{
     },
 };
 use orch_contract::{
-    ActionKind, ActionResult, ActionSpec, Banner, Briefing, CardRow, CardState, GoalPhase as Phase,
-    HoldKind, LandingStateKind, LandingTarget, Locale, MessageKey, MessageRef, ModelInfo,
-    NoteSeverity, OutputBlock, PlainMessageRef, ProofArtifact, Scalar, TargetRef, TodoItem,
-    TodoKind, ids::Kind,
+    ActionKind, ActionSpec, Banner, Briefing, CardRow, CardState, GoalPhase as Phase, HoldKind,
+    LandingStateKind, LandingTarget, Locale, MessageKey, MessageRef, ModelInfo, NoteSeverity,
+    OutputBlock, ProofArtifact, Scalar, TargetRef, TodoItem, TodoKind, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -43,6 +42,7 @@ pub(super) static PAGE: Module = Module {
     draw,
     keys: |v| match opened(v) {
         Open::Briefing if read(v).is_none() => T::KeysRead,
+        Open::Briefing if landings(v).is_empty() => T::KeysFinished,
         Open::Briefing => T::KeysFinish,
         Open::Evidence(page) => evidence::keys(page),
         Open::Landing | Open::Undo | Open::Copy => T::KeysPick,
@@ -185,16 +185,7 @@ fn content(v: &View) -> Value {
         "undone": undone(v),
         "found": v.json(),
         "failed": v.failed,
-        "follow_up": follow_up(v),
     })
-}
-
-/// The goal that the last request of this page opened.
-fn follow_up<'a>(v: &View<'a>) -> Option<&'a str> {
-    match v.result? {
-        ActionResult::Goal { goal_id } => Some(goal_id),
-        _ => None,
-    }
 }
 
 fn query(v: &View) -> Option<Look> {
@@ -324,8 +315,11 @@ fn key(v: &View, code: KeyCode) -> Step {
                 (Some(to), Some(row)) => {
                     let (target, branch) = match to {
                         Landing::Main => (LandingTarget::Main, None),
-                        Landing::Branch | Landing::Again(_) => (LandingTarget::Branch, None),
-                        Landing::Other(name) => (LandingTarget::Branch, Some(name)),
+                        Landing::Branch => (LandingTarget::Branch, None),
+                        // The engine picks another name for a landing that says none.
+                        Landing::Other(name) | Landing::Again(name) => {
+                            (LandingTarget::Branch, Some(name))
+                        }
                     };
                     let mut request = Request::about(
                         &v.goal.goal_id,
@@ -404,9 +398,7 @@ fn key(v: &View, code: KeyCode) -> Step {
                     None => Step::Nothing,
                 },
                 Char('2') if !landings(v).is_empty() => Step::Open(LANDING.into()),
-                Char('3') if offer(&b, ActionKind::GoalFollowup).is_some() => Step::Send(Box::new(
-                    Request::about(&v.goal.goal_id, P::GoalFollowup { goal_id }),
-                )),
+                Char('3') if offer(&b, ActionKind::GoalFollowup).is_some() => Step::Compose,
                 Char('4' | 'u') if !undos(v, &b).is_empty() => Step::Open(UNDO.into()),
                 _ => Step::Tell(T::NotNow),
             }
@@ -468,17 +460,7 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
             none_left(l, all.is_empty(), out);
             None
         }
-        _ => {
-            if let Some(goal) = follow_up(v) {
-                let name = PlainMessageRef {
-                    key: MessageKey::ActionGoalFollowupLabel,
-                    args: Default::default(),
-                };
-                let text = format!("{} · {}", label(l, &name), plain(goal));
-                out.push(Line::from(span(text, WHITE)));
-            }
-            briefing_lines(v, &b, out)
-        }
+        _ => briefing_lines(v, &b, out),
     }
 }
 
@@ -557,9 +539,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         // The engine may not have looked (§25.6), so an empty list is no promise.
         not_given(l, out);
     } else {
-        for flag in &b.one_way {
-            one_way(l, flag, Some(v.snapshot.at), out);
-        }
+        one_way_changes(l, b, v.snapshot.at, out);
     }
     results(l, b, &undone(v), out);
     outputs(l, b, out);
@@ -870,6 +850,7 @@ mod tests {
                 locale: Locale::Ko,
                 row: 0,
                 row_shown: true,
+                row_read: true,
                 open: None,
                 found: None,
                 failed: false,

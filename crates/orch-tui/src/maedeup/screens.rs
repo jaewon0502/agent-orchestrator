@@ -196,6 +196,7 @@ fn help(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
         ("e", T::CmdEvents),
         ("w", T::CmdMakeup),
         ("t", T::BlockersPage),
+        ("h", T::HelpMemory),
         ("o", T::CmdSettings),
         ("Space", T::HelpMotion),
         ("PgUp PgDn", T::HelpPages),

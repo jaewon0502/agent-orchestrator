@@ -5,13 +5,7 @@ use super::{
 };
 use crate::i18n::ScreenText as T;
 use orch_contract::Locale;
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    style::{Color, Style},
-    text::Line,
-    widgets::Widget,
-};
+use ratatui::{buffer::Buffer, layout::Rect, style::Style, text::Line, widgets::Widget};
 use std::iter::once;
 
 pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
@@ -64,7 +58,8 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         line(b, a, 3, text(T::HomeOffline), WHITE);
         line(b, a, 5, text(T::HomeHidden), MUTED);
         if p.memory && !ui.local.is_empty() {
-            let rows = a.height.saturating_sub(8).min(3);
+            let most = if ui.memory_unfolded() { 3 } else { 1 };
+            let rows = a.height.saturating_sub(8).min(most);
             if rows > 0 {
                 resources(ui, area(a, 1, 7, a.width - 2, rows), b);
             }
@@ -79,7 +74,7 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     if let Some(facts) = &data.facts {
         let r = area(a, 1, 1, a.width - 2, plan.facts);
         if plan.facts > 0 {
-            row(b, r, 0, facts.badges(r.width));
+            row(b, r, 0, facts.badges(l, r.width, ui.logins));
         }
         if plan.facts > 1 {
             clipped(b, r, 1, &facts.makeup(r.width), MUTED);
@@ -89,6 +84,9 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     let body = area(a, 1, top, a.width - 2, a.height - top - bottom);
     for (i, banner) in ui.banners().take(plan.banners.into()).enumerate() {
         let r = area(a, 1, 1 + plan.facts + i as u16, a.width - 2, 1);
+        if banner.asks {
+            ui.named.borrow_mut().push("y");
+        }
         let key = match banner.key {
             "" => Line::default(),
             key => Line::from(span(format!(" · {key}"), WHITE)),
@@ -344,7 +342,8 @@ fn held_mark(ui: &Maedeup, item: &super::Decision) -> String {
     }
 }
 
-fn goal(l: Locale, b: &mut Buffer, r: Rect, goal: &Goal) {
+/// `pipe`: where the cards of the goal are, if it belongs in this row.
+fn goal(l: Locale, b: &mut Buffer, r: Rect, goal: &Goal, pipe: &[String]) {
     // One state fits: what stopped the goal, else what it waits for, else its stage. The count
     // already tells a goal that simply runs.
     let state = goal.states.get(1).or(goal.states.first());
@@ -378,7 +377,9 @@ fn goal(l: Locale, b: &mut Buffer, r: Rect, goal: &Goal) {
         .flags
         .iter()
         .map(|(text, color)| (text.as_str(), *color));
+    let pipe = pipe.iter().find(|pipe| width(pipe) <= most);
     let mut chips = Line::default();
+    chips.extend(pipe.map(|pipe| span(pipe.as_str(), TEXT)));
     for (text, color) in once((goal.playbook, CODEX)).chain(flags) {
         let chip = span(text, color);
         let gap = usize::from(!chips.spans.is_empty());
@@ -548,21 +549,28 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         clipped(b, r, 3, cue, TEXT);
     }
     if tracks > 0 {
-        for (i, g) in data
-            .goals
-            .iter()
-            .take(usize::from((a.height - y).min(3)))
-            .enumerate()
-        {
-            goal(
-                l,
-                b,
-                area(a, a.width - tracks + 1, y + i as u16, tracks - 2, 1),
-                g,
-            );
+        let r = area(a, a.width - tracks + 1, y, tracks - 2, a.height);
+        let shown = data.goals.len().min(usize::from(r.height.min(3)));
+        // The rows that no goal needs, each for the cards of one.
+        let mut spare = usize::from(r.height) - shown;
+        let mut at = 0;
+        for g in &data.goals[..shown] {
+            let below = spare > 0 && !g.pipe.is_empty();
+            let inline = if below { &[][..] } else { &g.pipe };
+            goal(l, b, area(r, 0, at, r.width, 1), g, inline);
+            at += 1;
+            if below {
+                let r = area(r, 2, at, r.width, 1);
+                let fits = |pipe: &&String| Line::from(pipe.as_str()).width() <= r.width.into();
+                let pipe = g.pipe.iter().find(fits).unwrap_or(&g.pipe[1]);
+                clipped(b, r, 0, pipe, MUTED);
+                at += 1;
+                spare -= 1;
+            }
         }
     } else if goals && a.height >= 3 {
-        goal(l, b, area(r, 0, r.height - 1, r.width, 1), &data.goals[0]);
+        let g = &data.goals[0];
+        goal(l, b, area(r, 0, r.height - 1, r.width, 1), g, &g.pipe);
     }
 }
 
@@ -607,10 +615,12 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let mark = chip(badge_text, GOLD);
     let x = mark.width() as u16 + 1;
     let age_width = (Line::from(item.age.as_str()).width() as u16 + 1).min(14);
-    b.set_style(
-        area(r, 0, 0, r.width, r.height.min(3)),
-        Style::new().bg(Color::from_u32(0x211e16)),
-    );
+    if !ui.cards_focused() {
+        b.set_style(
+            area(r, 0, 0, r.width, r.height.min(3)),
+            Style::new().bg(SELECTED),
+        );
+    }
     ui.hits
         .borrow_mut()
         .push((area(r, 0, 0, r.width, 3), Hit::Row(ui.selected)));
@@ -797,15 +807,17 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
         ui.hits
             .borrow_mut()
             .push((area(inner, 0, y, w, 1), Hit::Card(j.id.clone())));
-        if j.issue {
-            b.set_style(
-                area(inner, 0, y, w, 1),
-                Style::new().bg(Color::from_u32(0x20161f)),
-            );
-        }
         let paint =
             |b: &mut Buffer, x, width, s: &str, c| clipped(b, area(inner, x, y, width, 1), 0, s, c);
         let picked = focused && ui.card.as_ref() == Some(&j.id);
+        if picked {
+            b.set_style(area(inner, 0, y, w, 1), Style::new().bg(SELECTED));
+        }
+        if j.issue {
+            // In place of the frame, or in the margin of the home without one.
+            let x = if framed { a.x } else { a.x - 1 };
+            line(b, Rect::new(x, inner.y + y, 1, 1), 0, "┃", RED);
+        }
         let color = match (picked, j.issue) {
             (true, _) => WHITE,
             (_, true) => RED,

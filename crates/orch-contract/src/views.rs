@@ -1021,6 +1021,10 @@ pub struct Briefing {
     /// Worst first, at most [`Briefing::JUDGE_NOTES_MAX`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_notes: Option<Vec<JudgeNote>>,
+    /// How many more hard-to-undo changes there are than `one_way` names. `None` writes no key:
+    /// it names all of them, or the engine that made the briefing did not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_way_left_out: Option<i64>,
 }
 
 impl Briefing {

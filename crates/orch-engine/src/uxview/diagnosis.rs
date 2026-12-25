@@ -51,6 +51,8 @@ pub struct DiagnosisInputs {
     pub routes: Vec<RouteOption>,
     pub blocked_dependents: i64,
     pub premise_report: Option<PremiseReport>,
+    /// The person opened the work folder of the card and has not handed it back.
+    pub folder_open: bool,
 }
 
 /// Build a contract [`RouteOption`] for `(offering_id, vendor)`.
@@ -191,11 +193,13 @@ fn check_failed(stage: &str, times: Scalar) -> MessageRef {
 }
 
 /// Build the typed recovery action menu for a held card (`hold_three_strikes.json`,
-/// `s4_premise_review.json`, DESIGN.md §27.5).
+/// `s4_premise_review.json`, DESIGN.md §27.5). Handing the folder back follows opening it: until
+/// then both have the key `4`, and with `folder_open` it has one of its own (§25.5).
 #[must_use]
 pub fn diagnosis_actions(
     routes: &[RouteOption],
     premise_report: Option<&PremiseReport>,
+    folder_open: bool,
 ) -> Vec<ActionSpec> {
     let mut actions = Vec::new();
     if premise_report.is_some_and(|p| p.replan.is_some()) {
@@ -300,7 +304,7 @@ pub fn diagnosis_actions(
         action: Some(ActionKind::HoldWorkspaceDone),
         query: None,
         copy: None,
-        key: "4".to_owned(),
+        key: if folder_open { "6" } else { "4" }.to_owned(),
         label: plain(MessageKey::ActionHoldWorkspaceDoneLabel),
         human_only: true,
         needs_confirm: true,
@@ -337,7 +341,11 @@ pub fn failure_diagnosis(inputs: DiagnosisInputs) -> FailureDiagnosis {
         .collect();
     let (recommended_route, recommended_reason) = recommend_route(&inputs.routes, &inputs.attempts);
     let same_gate = detect_same_gate(&inputs.attempts, &inputs.verdict_finding_kinds);
-    let actions = diagnosis_actions(&inputs.routes, inputs.premise_report.as_ref());
+    let actions = diagnosis_actions(
+        &inputs.routes,
+        inputs.premise_report.as_ref(),
+        inputs.folder_open,
+    );
 
     FailureDiagnosis {
         card_id: inputs.card_id,
@@ -850,6 +858,74 @@ struct LoadedAttempt {
     premise: Option<PremiseReport>,
 }
 
+/// The attempt a counted failure is of, among all of its card.
+pub(crate) struct Struck {
+    card: CardRow,
+    attempts: Vec<AttemptRow>,
+    at: usize,
+}
+
+impl Struck {
+    pub(crate) fn attempt(&self) -> &AttemptRow {
+        &self.attempts[self.at]
+    }
+}
+
+pub(crate) fn struck(
+    conn: &Connection,
+    strike: &work::StrikeRow,
+) -> Result<Option<Struck>, StoreError> {
+    let Some(id) = &strike.card_id else {
+        return Ok(None);
+    };
+    let Some(card) = read::get_card(conn, id)? else {
+        return Ok(None);
+    };
+    let attempts = read::list_attempts_for_card(conn, id)?;
+    // A strike counted at merge names no attempt: it is of the last one started before it.
+    let at = attempts.iter().rposition(|a| match &strike.attempt_id {
+        Some(id) => a.id == *id,
+        None => a.started_at <= strike.created_at,
+    });
+    Ok(at.map(|at| Struck { card, attempts, at }))
+}
+
+/// Whether two counted failures stopped at one gate (§25.5 U54): the same check and test, or a
+/// judge's findings of one kind.
+pub(crate) fn same_gate(conn: &Connection, a: &Struck, b: &Struck) -> Result<bool, StoreError> {
+    let mut briefs = Vec::new();
+    let mut kinds = BTreeMap::new();
+    let mut reasons = Vec::new();
+    for s in [a, b] {
+        let none = HashMap::new();
+        let loaded = load_attempt(conn, &s.card, &s.attempts, s.at, &none, &[], true)?;
+        if let Some(kind) = loaded.verdict.and_then(|v| v.finding_kind) {
+            kinds.insert(loaded.brief.attempt_id.clone(), kind);
+        }
+        briefs.push(loaded.brief);
+        reasons.push(loaded.log);
+    }
+    // One stage runs many rules, and only the reason names the one that failed.
+    let one_rule = briefs[0].check_stage.as_deref() != Some("nonexec") || reasons[0] == reasons[1];
+    Ok(one_rule && detect_same_gate(&briefs, &kinds).is_some())
+}
+
+/// The model that made an attempt.
+pub(crate) fn attempt_model(
+    conn: &Connection,
+    attempt: &AttemptRow,
+) -> Result<ModelInfo, StoreError> {
+    let (_, reported, _) = load_attempt_v4_meta(conn, &attempt.id, true);
+    let offerings = load_offerings_map(conn)?;
+    Ok(model_info_for_attempt(
+        &attempt.offering_id,
+        offerings.get(&attempt.offering_id),
+        reported,
+        attempt.served_model.clone(),
+        &[],
+    ))
+}
+
 /// Attempt `i` of the attempts of `card`, oldest first.
 fn load_attempt(
     conn: &Connection,
@@ -1002,11 +1078,8 @@ pub fn load_diagnosis(
             fallback_base_short = Some(row.base_sha.chars().take(7).collect::<String>());
         }
         let loaded = load_attempt(conn, &card, &raw_attempts, i, &offerings, &routes, has_v4)?;
-        if let Some(p) = loaded.premise
-            && p.card_id == card_id
-        {
-            premise_report = Some(p);
-        }
+        // Only of the last attempt: a later failure has another reason (§27.4).
+        premise_report = loaded.premise.filter(|p| p.card_id == card_id);
         if let Some(v) = &loaded.verdict {
             if let Some(kind) = &v.finding_kind {
                 verdict_finding_kinds.insert(row.id.clone(), kind.clone());
@@ -1022,21 +1095,15 @@ pub fn load_diagnosis(
     if attempts.is_empty()
         && hold_kind == HoldKind::Strikes
         && let Some(strike) = work::open_strikes(conn, &card.lineage_id)?.pop()
-        && let Some(struck) = &strike.card_id
-        && let Some(struck) = read::get_card(conn, struck)?
+        && let Some(struck) = struck(conn, &strike)?
     {
-        let rows = read::list_attempts_for_card(conn, &struck.id)?;
-        if let Some(i) = rows.iter().rposition(|a| match &strike.attempt_id {
-            Some(id) => a.id == *id,
-            None => a.started_at <= strike.created_at,
-        }) {
-            let loaded = load_attempt(conn, &struck, &rows, i, &offerings, &routes, has_v4)?;
-            if let Some(v) = &loaded.verdict {
-                add_verdict(v);
-            }
-            log_tail = loaded.log;
-            lineage_cause = Some((i64::try_from(i + 1).unwrap_or(i64::MAX), loaded.brief));
+        let Struck { card, attempts, at } = struck;
+        let loaded = load_attempt(conn, &card, &attempts, at, &offerings, &routes, has_v4)?;
+        if let Some(v) = &loaded.verdict {
+            add_verdict(v);
         }
+        log_tail = loaded.log;
+        lineage_cause = Some((i64::try_from(at + 1).unwrap_or(i64::MAX), loaded.brief));
     }
 
     // What is wrong with the card itself is no failure of an attempt, so no other line says it.
@@ -1091,6 +1158,7 @@ pub fn load_diagnosis(
         routes,
         blocked_dependents: blocked,
         premise_report,
+        folder_open: crate::hold_actions::folder_open(conn, card_id)?,
     });
     report.cause_ask = crate::cause_ask::load(conn, card_id)?;
     if dependency_skipped {
@@ -1272,7 +1340,7 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
     // True of every hold. For a strike that no other message explains, the log has the reason.
     let on_hold = || {
         if hold_kind == HoldKind::OneWay {
-            return msg(MessageKey::OneWayWaiting, &[], Vec::new());
+            return msg(MessageKey::OneWayHeld, &[], Vec::new());
         }
         msg(
             MessageKey::BriefItemUnhold,
@@ -1319,7 +1387,7 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
         }
     };
 
-    let line2 = if inputs.premise_report.is_some() {
+    let line2 = if let Some(report) = &inputs.premise_report {
         let premise_num = attempts
             .iter()
             .enumerate()
@@ -1329,7 +1397,11 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
                 i64::try_from(idx + 1).unwrap_or(i64::MAX)
             });
         msg(
-            MessageKey::PremiseReport,
+            if report.weakens_acceptance {
+                MessageKey::PremiseReportWeakens
+            } else {
+                MessageKey::PremiseReport
+            },
             &[("attempt", Scalar::Int(premise_num))],
             Vec::new(),
         )
@@ -1461,6 +1533,7 @@ mod tests {
             routes: expected.routes.clone(),
             blocked_dependents: expected.blocked_dependents,
             premise_report: expected.premise_report.clone(),
+            folder_open: false,
         });
 
         assert!(valid_diagnosis(&built));
@@ -1562,6 +1635,7 @@ mod tests {
             routes: expected.routes.clone(),
             blocked_dependents: expected.blocked_dependents,
             premise_report: expected.premise_report.clone(),
+            folder_open: false,
         });
 
         assert!(valid_diagnosis(&built));
@@ -1602,6 +1676,7 @@ mod tests {
             routes: expected.routes.clone(),
             blocked_dependents: expected.blocked_dependents,
             premise_report: expected.premise_report.clone(),
+            folder_open: false,
         });
 
         assert!(valid_diagnosis(&built));

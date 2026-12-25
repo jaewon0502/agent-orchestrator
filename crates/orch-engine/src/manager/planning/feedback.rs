@@ -13,6 +13,7 @@ use orch_store::{Connection, StoreError, Transaction, read, work};
 use serde_json::{Value, json};
 
 use super::super::engine::{Result, event, hold_overlap, insert_batch, test_ids};
+use super::super::premise;
 use super::{Context, Goal, PLAN_ROUNDS, draft, main_paths, malformed, note, reason};
 use crate::events::Level;
 use crate::feedback::{self, TransitionOutcome};
@@ -34,7 +35,7 @@ type Checked<T> = std::result::Result<std::result::Result<T, Vec<String>>, Store
 /// What happens next to the feedback that waits on a goal.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Next {
-    /// The goal has not started.
+    /// The goal has not started, or new cards are being planned for it.
     Wait,
     Ask,
     /// No card is left that could take it in: it is kept for a later goal.
@@ -42,7 +43,8 @@ pub(super) enum Next {
 }
 
 /// The cards of the goal: the ones that have not started and may change, and the others. A test
-/// card with a held build stays as that build knows it.
+/// card with a held build stays as that build knows it, and a card that a new plan takes the
+/// place of stays as that plan knows it.
 fn cards_of(
     conn: &Connection,
     goal_id: &str,
@@ -50,11 +52,13 @@ fn cards_of(
     let goal = read::get_goal(conn, goal_id)?.ok_or(StoreError::Invalid("missing_goal"))?;
     let mut cards = session::stored(conn, &goal)?.0;
     cards.retain(|c| c.goal_id == goal_id && c.state != CardState::Cancelled);
-    Ok(split(cards))
+    Ok(split(cards, &premise::replaced(conn, goal_id)?))
 }
 
-fn split(cards: Vec<Card>) -> (Vec<Card>, Vec<Card>) {
-    let waits = |c: &Card| matches!(c.state, CardState::Waiting | CardState::Ready);
+fn split(cards: Vec<Card>, replaced: &HashSet<String>) -> (Vec<Card>, Vec<Card>) {
+    let waits = |c: &Card| {
+        matches!(c.state, CardState::Waiting | CardState::Ready) && !replaced.contains(&c.id)
+    };
     let test_card = |c: &Card| c.spec.acceptance.as_ref().map(|a| a.card.clone());
     let live = |c: &&Card| c.spec.kind == CardKind::Build && c.state != CardState::Cancelled;
     let (open, fixed): (Vec<_>, Vec<_>) = cards.iter().filter(live).partition(|c| waits(c));
@@ -71,6 +75,10 @@ fn split(cards: Vec<Card>) -> (Vec<Card>, Vec<Card>) {
 pub(super) fn next(conn: &Connection, goal_id: &str, goal: Option<&Goal>) -> Result<Next> {
     let active = read::get_goal(conn, goal_id)?.is_some_and(|g| g.state == "active");
     if active && goal.is_some_and(|g| g.session.phase != GoalPhase::Running) {
+        return Ok(Next::Wait);
+    }
+    // The cards of a plan that is being made can take it in once they are there.
+    if premise::plans_go_on(conn, |c| c.goal_id == goal_id)? {
         return Ok(Next::Wait);
     }
     let takes = active
@@ -341,7 +349,7 @@ fn revise(
     let (cards, mut lineages) = session::stored(tx, &row)?;
     let slugs = slugs(cards.iter());
     let (own, others): (Vec<_>, Vec<_>) = cards.into_iter().partition(|c| c.goal_id == goal_id);
-    let (before, mut rest) = split(own);
+    let (before, mut rest) = split(own, &premise::replaced(tx, goal_id)?);
     rest.extend(others);
 
     let mut problems = Vec::new();

@@ -392,7 +392,7 @@ pub(super) fn one_way(
     goal_id: Option<&str>,
     from: f64,
     to: f64,
-) -> Result<Vec<OneWayFlag>, StoreError> {
+) -> Result<(Vec<OneWayFlag>, Option<i64>), StoreError> {
     let mut stmt = conn.prepare(
         "SELECT c.id FROM cards c WHERE c.state = 'merged' AND (?1 IS NULL OR c.goal_id = ?1) \
            AND (?1 IS NOT NULL OR EXISTS (SELECT 1 FROM merges m WHERE m.card_id = c.id \
@@ -410,8 +410,9 @@ pub(super) fn one_way(
     }
     // Stable: the cards of one kind keep their order.
     flags.sort_by_key(|f| f.kind);
+    let left_out = flags.len().saturating_sub(OneWayFlag::LIST_MAX);
     flags.truncate(OneWayFlag::LIST_MAX);
-    Ok(flags)
+    Ok((flags, i64::try_from(left_out).ok().filter(|n| *n > 0)))
 }
 
 /// What changed on the way from what was asked (§25.6): the held cards a person edited, skipped
@@ -454,7 +455,7 @@ pub(super) fn amendments(
                 .and_then(|id| TargetRef::new(Kind::Attempt, id).ok())
                 .into_iter()
                 .collect(),
-            decided_by,
+            decided_by: change["by"].as_str().unwrap_or(&decided_by).to_owned(),
         });
     }
     out.sort_by_key(|a| a.kind != "weaken");
@@ -1044,6 +1045,27 @@ mod tests {
                 usage("gemini-pro", "google", (1, 1), false),
             ]
         );
+    }
+
+    #[test]
+    fn a_briefing_counts_the_hard_to_undo_changes_it_does_not_name() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00001", "claude-sonnet", None);
+        let flag = serde_json::json!({
+            "kind": "license", "paths": ["LICENSE"], "judge_note": null,
+            "why": {"key": "one_way.license.why"}, "undo": {"key": "one_way.license.undo"},
+        });
+        for (n, left_out) in [(20, None), (22, Some(2))] {
+            let flags = serde_json::Value::Array(vec![flag.clone(); n]).to_string();
+            conn.execute(
+                "UPDATE attempts SET one_way_json = ?1, result_tree = 't', outcome = 'succeeded'",
+                [flags],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM briefings", []).unwrap();
+            let told = goal_done(&mut conn);
+            assert_eq!((told.one_way.len(), told.one_way_left_out), (20, left_out));
+        }
     }
 
     #[test]

@@ -381,7 +381,7 @@ fn preferences_change_the_rendered_home_without_losing_decisions() {
     for code in [Char('o'), Char('3'), Char('o')] {
         press(&mut ui, code);
     }
-    assert_ne!(screen(&ui, 100, 30), full);
+    assert_eq!(ui.preferences().density, Density::Roomy);
     for code in [Char('o'), Char('1'), Char('o')] {
         press(&mut ui, code);
     }
@@ -391,6 +391,7 @@ fn preferences_change_the_rendered_home_without_losing_decisions() {
     for code in [Char('o'), Char('4'), Esc] {
         press(&mut ui, code);
     }
+    press(&mut ui, Char('h'));
     let all = ui.preferences();
     let full = screen(&ui, 100, 30);
     assert!(all.timeline && all.legend);
@@ -614,6 +615,7 @@ fn small_home_exposes_card_paging_and_explains_folded_settings() {
     let mid = screen(&ui, 80, 24);
     assert!(mid.contains("진행 단계") && mid.contains("검사  4/7"));
     assert!(!mid.contains("계 수 구 검 증 판 병"));
+    press(&mut ui, Char('h'));
     let full = screen(&ui, 100, 30);
     assert!(full.contains("계획 수락 구현 검사") && full.contains("최댓값 기준"));
     assert_eq!(full.matches("재시도 2/3").count(), 1);

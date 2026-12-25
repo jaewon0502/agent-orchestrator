@@ -310,6 +310,7 @@ impl Engine<'_> {
             changed: false,
             claims: Value::Null,
             package: None,
+            premise: None,
             at: now,
         };
         write(self.conn, |tx| {

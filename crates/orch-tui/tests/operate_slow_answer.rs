@@ -247,8 +247,11 @@ fn folder_lookups(r: &Rig) -> usize {
 fn a_late_lookup_is_shown_as_failed_and_asked_again_only_by_the_person() {
     let mut data = scenario("s0_plain_folder");
     data["queries"]["folder"]["kind"] = serde_json::json!("git");
-    let mut r = Rig::start(&data, 0.0, OPERATE);
+    // The line of a new goal opens with the connection, and looks at the folder at once.
+    let mut r = Rig::opening(&data, 0.0, OPERATE, true);
     *r.wire.slow.lock().unwrap() = Some("folder");
+    r.wire.down.store(false, SeqCst);
+    r.until("a connection", |r| r.screen.connected());
     r.key('/');
     r.key('x');
     r.until_shown(ko(T::LoadFailed));

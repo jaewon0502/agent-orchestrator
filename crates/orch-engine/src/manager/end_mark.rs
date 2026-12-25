@@ -1,7 +1,7 @@
 //! DN-15: persist the classification before applying it. A restart can finish
 //! the same attempt without running its worker or counting a failure twice.
 
-use orch_contract::Outcome;
+use orch_contract::{AttemptMode, Outcome, PremiseBroken};
 use orch_store::work::{self, Finish, Usage};
 use orch_store::{Connection, StoreError, Transaction, read, write::kv_set};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,9 @@ pub(super) struct EndMark {
     /// The package change a blocked worker asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<MissingDependency>,
+    /// What a premise review found to be wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premise: Option<PremiseBroken>,
     pub at: f64,
 }
 
@@ -66,7 +69,8 @@ pub(super) fn priced(mut used: Usage<'_>, paid: bool) -> Usage<'_> {
     used
 }
 
-/// §12: one ledger row per run, however it ended, with the card's kind as its role.
+/// §12: one ledger row per run, however it ended. Its role is the card's kind, or that of the
+/// review the run was.
 pub(super) fn charge(
     tx: &Transaction<'_>,
     a: &read::AttemptRow,
@@ -82,7 +86,10 @@ pub(super) fn charge(
     };
     let id = work::ledger_append(tx, &row, now)?;
     if orch_store::user_version(tx)? >= 4 {
-        orch_store::v4::set_ledger_role_tag(tx, id, Some(&a.role))?;
+        let review = orch_store::v4::get_attempt_v4_fields(tx, &a.id)?
+            .is_some_and(|f| f.mode == AttemptMode::PremiseReview.as_str());
+        let role = if review { "premise" } else { &a.role };
+        orch_store::v4::set_ledger_role_tag(tx, id, Some(role))?;
     }
     Ok(())
 }
@@ -260,15 +267,11 @@ impl EndMark {
                 now,
             )
         } else {
-            strike(
-                tx,
-                c,
-                cards,
-                reason.as_deref().unwrap_or_default(),
-                Some(id),
-                None,
-                now,
-            )
+            let why = reason.as_deref().unwrap_or_default();
+            match &self.premise {
+                Some(said) => super::premise::broken(tx, c, cards, id, said, why, now),
+                None => strike(tx, c, cards, why, Some(id), None, now),
+            }
         }
     }
 

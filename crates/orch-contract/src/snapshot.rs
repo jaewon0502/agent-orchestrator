@@ -398,9 +398,16 @@ pub struct OneWayFlag {
     /// approved nor as waiting. Added after the contract was fixed (§27.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<ConfirmInfo>,
+    /// How many more files are in the change than `paths` names. `None` writes no key: `paths`
+    /// names every file, or the engine that found the change did not count. Added after the
+    /// contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths_left_out: Option<i64>,
 }
 
 impl OneWayFlag {
+    /// The most `paths`; `paths_left_out` counts the rest.
+    pub const PATHS_MAX: usize = 20;
     /// The most flags of one list, the most important first.
     pub const LIST_MAX: usize = 20;
 }

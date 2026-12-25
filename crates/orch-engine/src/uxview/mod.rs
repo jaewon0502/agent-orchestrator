@@ -28,6 +28,7 @@ mod underway;
 pub use feed::{Catchup, Feed, HEARTBEAT_S, RING};
 pub(crate) use settings::message;
 pub use snapshot::{RECENT_MERGED, SnapshotError, explained, snapshot};
+pub(crate) use stage::reviewing;
 pub use todo::TodoVersions;
 pub use underway::{Count, ProofRun, Review, Underway};
 pub(crate) use underway::{Shared, StepRun, Turn};

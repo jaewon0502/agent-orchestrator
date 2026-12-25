@@ -23,10 +23,12 @@ use serde_json::{Value, json};
 
 use crate::cards::{Code, IntakeError, Why, norm_glob, parse_cards};
 use crate::clean::clean_text;
+use crate::criteria::{DoneCriterion, Expect};
 use crate::diff::valid_relative_path;
 use crate::hold_actions::MAX_HINT_CHARS;
 use crate::intake::{IntakeResult, Note};
 use crate::loopback::{valid_mock, valid_route};
+use crate::manager::codec::criterion_value;
 use crate::manager::worker_status::{MissingDependency, versions};
 use crate::model::CardSpec;
 use crate::phase0::blueprint::lands_alone;
@@ -1343,15 +1345,7 @@ pub(super) fn cards(
             if let Some(t) = &c.tests {
                 card["acceptance"] =
                     json!({"card": t.card, "paths": t.paths, "test_ids": t.test_ids});
-                let files = match stack {
-                    Stack::Pytest => pytest_args(t)?,
-                    _ => t.paths.clone(),
-                };
-                let mut criteria = vec![json!({
-                    "runner": stack.runner(),
-                    "argv": stack.on_files(&files),
-                    "expect": {"tests_min": t.test_ids.len().max(1), "failed": 0, "skipped": 0},
-                })];
+                let mut criteria = vec![criterion_value(&own_tests(stack, &t.paths, &t.test_ids)?)];
                 criteria.extend(c.proofs.iter().map(|id| json!({"proof": id})));
                 card["done_criteria"] = json!(criteria);
             }
@@ -1379,18 +1373,39 @@ pub(super) fn cards(
     }))
 }
 
+/// The check the engine writes for a card with tests: the runner on their files.
+pub(super) fn own_tests(
+    stack: Stack,
+    paths: &[String],
+    test_ids: &[String],
+) -> Result<DoneCriterion, Malformed> {
+    let files = match stack {
+        Stack::Pytest => pytest_args(paths, test_ids)?,
+        _ => paths.to_vec(),
+    };
+    Ok(DoneCriterion {
+        runner: stack.runner().to_owned(),
+        argv: stack.on_files(&files),
+        expect: Expect {
+            tests_min: test_ids.len().max(1) as i64,
+            failed: 0,
+            skipped: 0,
+        },
+    })
+}
+
 /// The files and folders pytest is given for a card's test paths. Those may also be globs and
 /// the data files a test reads, and one argument pytest cannot collect stops its whole run.
-fn pytest_args(tests: &TestsDraft) -> Result<Vec<String>, Malformed> {
+fn pytest_args(paths: &[String], test_ids: &[String]) -> Result<Vec<String>, Malformed> {
     let mut args = Vec::new();
-    for path in &tests.paths {
+    for path in paths {
         let folder = protected::literal_prefix(path);
         if protected::is_literal(path) {
             args.extend(path.ends_with(".py").then(|| path.clone()));
         } else if norm_glob(path) == format!("{folder}/**") {
             args.push(folder);
         } else {
-            let files = tests.test_ids.iter().filter_map(|id| id.split("::").next());
+            let files = test_ids.iter().filter_map(|id| id.split("::").next());
             let named = files.filter(|f| protected::glob_match(f, path, true));
             args.extend(named.map(str::to_owned));
         }

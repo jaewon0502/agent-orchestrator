@@ -2805,6 +2805,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 continue;
             }
             let mut config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            super::premise::add_reviewers(&self.conn, card, &mut config)?;
             // The policy's memory mode and number of workers reach the shed controller even
             // while this card waits: the next step's measurement uses them.
             self.places.follow(&config);
@@ -3040,7 +3041,8 @@ impl<'a, P: Pool> Resident<'a, P> {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .start_attempt(&id, &card.id, None);
-                        self.live.start(&card.id, &id, self.clock.now());
+                        let stage = crate::uxview::reviewing(&self.conn, &id)?;
+                        self.live.start(&card.id, &id, stage, self.clock.now());
                     }
                     self.running.insert(id, running);
                 }

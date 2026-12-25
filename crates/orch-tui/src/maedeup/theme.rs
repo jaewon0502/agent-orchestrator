@@ -12,6 +12,8 @@ use ratatui::{
 
 pub(super) const BG: Color = Color::from_u32(0x0b0f17);
 pub(super) const PANEL: Color = Color::from_u32(0x111724);
+/// Behind the one row that the keys act on.
+pub(super) const SELECTED: Color = Color::from_u32(0x211e16);
 pub(super) const EDGE: Color = Color::from_u32(0x384359);
 pub(super) const MUTED: Color = Color::from_u32(0x9aa6ba);
 pub(super) const TEXT: Color = Color::from_u32(0xd7dce5);

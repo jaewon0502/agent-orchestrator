@@ -1238,10 +1238,12 @@ pub enum MessageKey {
     ViolationNoSuccessProof,
     #[serde(rename = "route.skip.infra_rest")]
     RouteSkipInfraRest,
+    #[serde(rename = "one_way.held")]
+    OneWayHeld,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 611] = [
+    pub const ALL: [MessageKey; 612] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1853,6 +1855,7 @@ impl MessageKey {
         MessageKey::UndoRefusedMainMoved,
         MessageKey::ViolationNoSuccessProof,
         MessageKey::RouteSkipInfraRest,
+        MessageKey::OneWayHeld,
     ];
 
     /// The JSON value.
@@ -2529,6 +2532,7 @@ impl MessageKey {
             MessageKey::UndoRefusedMainMoved => "undo.refused.main_moved",
             MessageKey::ViolationNoSuccessProof => "violation.no_success_proof",
             MessageKey::RouteSkipInfraRest => "route.skip.infra_rest",
+            MessageKey::OneWayHeld => "one_way.held",
         }
     }
 
@@ -3181,6 +3185,7 @@ impl MessageKey {
             MessageKey::UndoRefusedMainMoved => &[],
             MessageKey::ViolationNoSuccessProof => &["milestone"],
             MessageKey::RouteSkipInfraRest => &[],
+            MessageKey::OneWayHeld => &[],
         }
     }
 
@@ -3800,6 +3805,7 @@ impl MessageKey {
             MessageKey::UndoRefusedMainMoved => &[],
             MessageKey::ViolationNoSuccessProof => &[],
             MessageKey::RouteSkipInfraRest => &[],
+            MessageKey::OneWayHeld => &[],
         }
     }
 }

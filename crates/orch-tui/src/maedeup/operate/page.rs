@@ -26,6 +26,9 @@ pub(super) struct View<'a> {
     pub row: usize,
     /// Whether the person sees which row is selected. Paging can move it out of view.
     pub row_shown: bool,
+    /// Whether all of the selected row was on the screen, if its Enter lets a change in. True for
+    /// any other row.
+    pub row_read: bool,
     /// The item that [`Step::Open`] opened. It may have left the snapshot since.
     pub open: Option<&'a str>,
     /// The answer to [`Module::query`]. An old one stays until the next arrives.
@@ -140,7 +143,11 @@ pub(super) enum Step {
         one_line: bool,
         /// Drop the text when [`Module::content`] changes. `false` if it is about the goal alone.
         pinned: bool,
+        /// Enter on an empty line sends too.
+        optional: bool,
     },
+    /// Write the sentence of another goal. Nothing is made before it goes out.
+    Compose,
     /// The input line about exactly this content, as a pinned [`Step::Write`], with `text` in it
     /// for the person to change. It does not go out as it is.
     Edit {
@@ -162,6 +169,8 @@ pub(super) enum Step {
     Reload,
     /// Bring the selected row back into view instead of acting on it unseen.
     ShowRow,
+    /// Show the rest of the selected row instead of letting in what was not read.
+    ReadOn,
     /// Open a page that belongs to no goal. Esc returns to this one.
     Over(over::Page),
 }

@@ -26,6 +26,7 @@ use crate::manager::judging::JUDGES_PASSED;
 use crate::manager::worker_failure::CONTENT_REFUSED;
 use crate::model::CardSpec;
 use crate::phase0::plan_cards::{self, DepsFault};
+use crate::phase0::session;
 
 /// Maximum character length accepted for a human retry hint (matches `ActionSpec` `max_len: 2000`).
 pub const MAX_HINT_CHARS: usize = 2_000;
@@ -699,9 +700,9 @@ pub fn edit_card(
 /// DESIGN.md §25.5 U54, §26.4).
 ///
 /// Requires a valid stored [`PremiseReport`] with a non-empty, violation-free, acyclic
-/// [`PlanPreview`] on the held card's latest premise-review attempt. In one transaction, cancels
-/// the superseded held card, materializes the validated replacement cards with resolved
-/// `card_deps`, preserves the original lineage's recorded strike count, and emits `"unheld"`.
+/// [`PlanPreview`] on the held card's last attempt. In one transaction, cancels the superseded
+/// held card, materializes the validated replacement cards with resolved `card_deps`, preserves
+/// the original lineage's recorded strike count, and emits `"unheld"`.
 ///
 /// # Errors
 /// Returns [`HoldActionError::Invalid`] on malformed `card_id`, non-finite `now`, schema < 4, or
@@ -722,67 +723,167 @@ pub fn accept_replan(
             "accept_replan requires schema version 4",
         ));
     }
-    let mut invalid_err: Option<&'static str> = None;
-    let mut emit_err: Option<EmitError> = None;
-    let res = orch_store::write(conn, |tx| {
+    // The refusals of `replace` are the caller's to read, not trouble of the database.
+    orch_store::write(conn, |tx| {
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
-        let (plan, attempt, weakens) = match load_valid_premise_replan(tx, &card)? {
-            Ok(found) => found,
-            Err(reason) => {
-                invalid_err = Some(reason);
-                return Err(StoreError::Invalid(reason));
-            }
-        };
-        let created_ids = match materialize_replan_cards(tx, &card, &plan, now)? {
-            Ok(ids) => ids,
-            Err(reason) => {
-                invalid_err = Some(reason);
-                return Err(StoreError::Invalid(reason));
-            }
-        };
-        if let Err(reason) = rewire_dependents(tx, &card, &created_ids, now)? {
-            invalid_err = Some(reason);
-            return Err(StoreError::Invalid(reason));
-        }
-        kv_set(
-            tx,
-            &replan_kv_key(card_id),
-            &json!({ "at": now, "replacement_card_ids": created_ids }),
-            now,
-        )?;
-        let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
-        // §25.5 U54: preserve the original lineage's strike history when accepting a replan.
-        let along = clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
-        let tests = spec_of(&card).map(|s| tests_of(&s)).unwrap_or_default();
-        let kind = if weakens { "weaken" } else { "neutral" };
-        reopen_goal(tx, &card.goal_id, now)?;
-        emit_unheld(
-            tx,
-            &card,
-            "accept_replan",
-            json!({
-                "replacement_card_ids": created_ids,
-                "change": {"kind": kind, "tests": tests, "attempt": attempt},
-            }),
-            &along,
-            now,
-            &mut emit_err,
-        )?;
+        replace(tx, &card, "human", now)?;
         Ok(HoldActionOutcome::Applied {
             card_id: card.id,
             lineage_id: card.lineage_id,
             next_state: "cancelled".to_owned(),
         })
-    });
-    if let Some(msg) = invalid_err {
-        return Err(HoldActionError::Invalid(msg));
+    })
+    .map_err(|err| match err {
+        StoreError::Invalid(reason) => HoldActionError::Invalid(reason),
+        err => err.into(),
+    })
+}
+
+/// Put the new plan of its last premise review in the place of `card`, whether a person accepts
+/// it or Auto takes it (`by`). Returns why it cannot be as [`StoreError::Invalid`], and then the
+/// transaction must be given up.
+pub(crate) fn replace(
+    tx: &Transaction<'_>,
+    card: &read::CardRow,
+    by: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    let (plan, attempt, weakens) =
+        load_valid_premise_replan(tx, card)?.map_err(StoreError::Invalid)?;
+    let replaced = replaced_with(tx, card)?;
+    for gone in &replaced {
+        if !work::unhold_card(tx, &gone.id, Some("cancelled"), now)? {
+            work::set_card_state(tx, &gone.id, "cancelled", None, now)?;
+        }
     }
-    if let Some(err) = emit_err {
-        return Err(err.into());
+    // §25.5 U54: preserve the original lineage's strike history when accepting a replan. The
+    // hold goes first, or intake would hold the new cards with it.
+    let along = clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
+    let created_ids = match load_replan_specs(tx, &attempt)? {
+        Some(specs) => {
+            session::take_replan(tx, &card.goal_id, &plan, &specs, &card.lineage_id, now)?
+        }
+        None => materialize_replan_cards(tx, card, &plan, now)?.map_err(StoreError::Invalid)?,
+    };
+    for gone in &replaced {
+        rewire_dependents(tx, gone, &created_ids, now)?.map_err(StoreError::Invalid)?;
+        // The model a person picked for a card is their pick for what takes its place.
+        for id in &created_ids {
+            tx.execute(
+                "UPDATE cards SET pinned_offering = old.pinned_offering \
+                 FROM (SELECT pinned_offering, kind FROM cards WHERE id = ?1) AS old \
+                 WHERE cards.id = ?2 AND cards.kind = old.kind \
+                   AND old.pinned_offering IS NOT NULL",
+                [&gone.id, id],
+            )?;
+        }
     }
-    res.map_err(Into::into)
+    kv_set(
+        tx,
+        &replan_kv_key(&card.id),
+        &json!({ "at": now, "replacement_card_ids": created_ids }),
+        now,
+    )?;
+    let tests = spec_of(card).map(|s| tests_of(&s)).unwrap_or_default();
+    let kind = if weakens { "weaken" } else { "neutral" };
+    reopen_goal(tx, &card.goal_id, now)?;
+    let mut emit_err = None;
+    emit_unheld(
+        tx,
+        card,
+        "accept_replan",
+        json!({
+            "replacement_card_ids": created_ids,
+            "change": {"kind": kind, "tests": tests, "attempt": attempt, "by": by},
+        }),
+        &along,
+        now,
+        &mut emit_err,
+    )
+}
+
+/// The cards a new plan for `card` takes the place of: the card, and for a test card the builds
+/// that were to pass its tests.
+pub(crate) fn replaced_with(
+    conn: &Connection,
+    card: &read::CardRow,
+) -> Result<Vec<read::CardRow>, StoreError> {
+    let filter = read::CardFilter {
+        goal_id: Some(&card.goal_id),
+        ..read::CardFilter::default()
+    };
+    let mut all = vec![card.clone()];
+    if card.kind == "test" {
+        all.extend(read::list_cards(conn, filter)?.into_iter().filter(|c| {
+            c.kind == "build"
+                && !work::TERMINAL_CARD_STATES.contains(&c.state.as_str())
+                && c.spec["acceptance"]["card"] == card.id.as_str()
+        }));
+    }
+    Ok(all)
+}
+
+/// Whether `specs` no longer ask for every test and driving proof of the cards `replaced`
+/// (§25.5 U54): one is gone, or a pinned test would be written again.
+pub(crate) fn weakens(
+    conn: &Connection,
+    replaced: &[read::CardRow],
+    specs: &[CardSpec],
+) -> Result<bool, StoreError> {
+    for card in replaced {
+        let Some(old) = spec_of(card) else {
+            return Ok(true);
+        };
+        let gone = |p: &String| !specs.iter().any(|s| s.proofs.contains(p));
+        if card.acceptance_ref.is_some() || old.proofs.iter().any(gone) {
+            return Ok(true);
+        }
+        let Some(tests) = &old.acceptance else {
+            continue;
+        };
+        // The card with the tests stays, so they are the same tests only when they are its.
+        let stays = match replaced.iter().any(|c| c.id == tests.card) {
+            true => None,
+            false => read::get_card(conn, &tests.card)?,
+        };
+        let asked = |id: &String| {
+            let mut new = specs.iter().filter_map(|s| s.acceptance.as_ref());
+            new.any(|a| {
+                let same = |t: &read::CardRow| a.card == t.id || a.card == t.slug;
+                a.test_ids.contains(id) && stays.as_ref().is_none_or(same)
+            })
+        };
+        if !tests.test_ids.iter().all(asked) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn replan_specs_key(attempt: &str) -> String {
+    format!("attempt:{attempt}:replan_cards")
+}
+
+/// Keep the card file of the new plan a review led to. Its report has only a preview, and cards
+/// made from that alone could not be checked.
+pub(crate) fn save_replan_specs(
+    tx: &Transaction<'_>,
+    attempt: &str,
+    specs: &[CardSpec],
+    now: f64,
+) -> Result<(), StoreError> {
+    let cards = specs.iter().map(crate::manager::codec::spec_to_value);
+    kv_set(tx, &replan_specs_key(attempt), &cards.collect(), now)
+}
+
+fn load_replan_specs(
+    conn: &Connection,
+    attempt: &str,
+) -> Result<Option<Vec<CardSpec>>, StoreError> {
+    let stored = read::kv_get(conn, &replan_specs_key(attempt))?;
+    session::specs_from(stored)
 }
 
 /// Skip a held card (`ActionParams::HoldSkipCard`), moving it to `"cancelled"` and unholding its
@@ -918,6 +1019,15 @@ pub fn record_workspace_opened_with_tree(
         })
     })
     .map_err(Into::into)
+}
+
+/// Whether the person has a work folder of this card that they opened and did not hand back.
+///
+/// # Errors
+/// Propagates SQLite errors.
+pub fn folder_open(conn: &Connection, card_id: &str) -> Result<bool, StoreError> {
+    let ws = read::kv_get(conn, &workspace_kv_key(card_id))?;
+    Ok(ws.is_some_and(|ws| ws["path"].is_string() && ws["completed_at"].is_null()))
 }
 
 /// Keep with the open workspace of `card_id` why the fix in it was not taken, as a code. The
@@ -1430,33 +1540,28 @@ fn clear_lineage_hold_preserving_strikes(
     Ok(along)
 }
 
-/// The new plan of the card's latest premise review, the attempt that reviewed it and whether
+/// The report of `card_id`'s last attempt, when that was a premise review that ended with one.
+pub(crate) fn premise_report(
+    conn: &Connection,
+    card_id: &str,
+) -> Result<Option<PremiseReport>, StoreError> {
+    let Some(last) = read::list_attempts_for_card(conn, card_id)?.pop() else {
+        return Ok(None);
+    };
+    let premise = v4::get_attempt_v4_fields(conn, &last.id)?.and_then(|f| f.premise);
+    let report = premise.and_then(|p| serde_json::from_value::<PremiseReport>(p).ok());
+    Ok(report.filter(|r| r.card_id == card_id))
+}
+
+/// The new plan of the premise review `card` ended with, the attempt that reviewed it and whether
 /// the plan weakens the acceptance.
 fn load_valid_premise_replan(
     tx: &Transaction<'_>,
     card: &orch_store::read::CardRow,
 ) -> Result<Result<(PlanPreview, String, bool), &'static str>, StoreError> {
-    let raw: Option<String> = {
-        let mut stmt = tx.prepare(
-            "SELECT premise_json FROM attempts \
-             WHERE card_id = ?1 AND premise_json IS NOT NULL \
-             ORDER BY started_at DESC, id DESC LIMIT 1",
-        )?;
-        let mut rows = stmt.query([&card.id])?;
-        match rows.next()? {
-            Some(row) => row.get(0)?,
-            None => None,
-        }
-    };
-    let Some(raw) = raw else {
+    let Some(report) = premise_report(tx, &card.id)? else {
         return Ok(Err("no premise replan available for card"));
     };
-    let Ok(report) = serde_json::from_str::<PremiseReport>(&raw) else {
-        return Ok(Err("corrupt premise_json on attempt"));
-    };
-    if report.card_id != card.id {
-        return Ok(Err("premise report card_id mismatch"));
-    }
     let Some(plan) = report.replan else {
         return Ok(Err("premise report contains no replan"));
     };
@@ -1469,7 +1574,7 @@ fn load_valid_premise_replan(
     Ok(Ok((plan, report.attempt_id, report.weakens_acceptance)))
 }
 
-fn spec_of(card: &read::CardRow) -> Option<CardSpec> {
+pub(crate) fn spec_of(card: &read::CardRow) -> Option<CardSpec> {
     crate::manager::codec::spec_from_value(&card.spec).ok()
 }
 
@@ -1641,15 +1746,11 @@ fn materialize_replan_cards(
         }));
     }
 
-    let zone_owns = match crate::phase0::session::resolve_confirmed_zone_owns(
-        tx,
-        &replaced.goal_id,
-        &plan.cards,
-        false,
-    )? {
-        Ok(map) => map,
-        Err(reason) => return Ok(Err(reason)),
-    };
+    let zone_owns =
+        match session::resolve_confirmed_zone_owns(tx, &replaced.goal_id, &plan.cards, false)? {
+            Ok(map) => map,
+            Err(reason) => return Ok(Err(reason)),
+        };
 
     let issued_ids = plan
         .cards

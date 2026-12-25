@@ -280,7 +280,7 @@ fn take(
     }
     let scratch = tempfile::Builder::new().prefix("orch-metric-").tempdir()?;
     let stubs = Stubs::start(req.mocks, req.work_dir)?;
-    let round = Round::new(req, scratch.path(), &stubs)?;
+    let round = Round::new(req.state_root, req.work_dir, scratch.path(), &stubs)?;
     let failed = |last, scoring| {
         Ok(Some(Taken {
             last,

@@ -1,10 +1,11 @@
 //! Drawing for the operating screen. Every text from outside keeps its source label and loses
 //! its control characters; keys and targets never come from what is drawn here.
 use super::{
-    Numbered, Operate, Purpose, T,
+    Numbered, Operate, Purpose, Reading, T,
     attach::Body,
     cards::About,
     chip::Folded,
+    design::{self, Fold},
     estimate, find, first_page,
     intake::{Compose, PLAYBOOKS, draft},
     mouse::cells,
@@ -16,15 +17,15 @@ use crate::{
     input::Focus,
     interaction::editor::Editor,
     maedeup::{
-        mapping::{marked, notice, plain, playbook},
+        mapping::{files_left_out, marked, notice, plain, playbook},
         theme::*,
     },
 };
 use orch_contract::{
-    ActionKind, AnswerChoice, ApprovalMode, DisplayText, EngineState, FolderKind,
+    ActionKind, AnswerChoice, ApprovalMode, Briefing, DisplayText, EngineState, FolderKind,
     GoalPhase as Phase, LeaseState, LimitRow, Locale, MessageKey, MessageRef, OneWayFlag,
-    Phase0Session, PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode, Scalar,
-    StepStatus, Violation,
+    OneWayKind, Phase0Session, PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode,
+    Scalar, StepStatus, Violation,
 };
 use ratatui::{
     buffer::Buffer,
@@ -41,10 +42,13 @@ const MIN: (u16, u16) = (48, 15);
 /// From this width on, the work of a card stands beside the home (§26, §26.3).
 const BESIDE: u16 = 120;
 
+/// A text on one line: `plain` takes line breaks out, which would join the words around them.
 pub(super) fn labelled(locale: Locale, text: &DisplayText) -> String {
     let more = if text.truncated { "…" } else { "" };
     let source = source_label(locale, text.origin);
-    format!("[{source}] {}{more}", plain(&text.text))
+    let rows = text.text.lines().filter(|row| !row.trim().is_empty());
+    let text = rows.map(plain).collect::<Vec<_>>().join(" ");
+    format!("[{source}] {text}{more}")
 }
 
 /// Keep the author's line breaks, each line cleaned on its own.
@@ -189,56 +193,106 @@ fn route_wait(l: Locale, wait: &PlanningWait, out: &mut Vec<Line<'static>>) {
     }
 }
 
-fn progress(l: Locale, s: &Phase0Session, limits: &[LimitRow], out: &mut Vec<Line<'static>>) {
-    if let Some(prepare) = &s.prepare {
-        for (step, status) in &prepare.steps {
-            let name = match step {
-                PrepareStep::Canonical => T::StepCanonical.text(l),
-                PrepareStep::SeedTree => T::StepSeedTree.text(l),
-                PrepareStep::Environment => T::StepEnvironment.text(l),
-                PrepareStep::Baseline => T::StepBaseline.text(l),
-                PrepareStep::SeedCommit => T::StepSeedCommit.text(l),
-                PrepareStep::FolderLand => T::StepFolderLand.text(l),
-                _ => step.as_str(),
-            };
-            let (mark, color) = match status {
-                StepStatus::Ok => ("✓", GEMINI),
-                StepStatus::Running => ("…", GOLD),
-                StepStatus::Failed => ("✗", RED),
-                StepStatus::Skipped => ("–", MUTED),
-                _ => ("·", MUTED),
-            };
-            out.push(Line::from(span(format!("{mark} {name}"), color)));
-        }
-        if let Some(detail) = &prepare.failed_detail {
-            out.push(Line::from(span(notice(l, detail), RED)));
-        }
-        if let Some(detail) = &prepare.skipped_detail {
-            out.push(Line::from(span(notice(l, detail), MUTED)));
-        }
-        for row in &prepare.log_tail {
-            block(l, row, out);
-        }
+/// What was made ready for the goal, step by step.
+fn prepared(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+    let Some(prepare) = &s.prepare else { return };
+    for (step, status) in &prepare.steps {
+        let name = match step {
+            PrepareStep::Canonical => T::StepCanonical.text(l),
+            PrepareStep::SeedTree => T::StepSeedTree.text(l),
+            PrepareStep::Environment => T::StepEnvironment.text(l),
+            PrepareStep::Baseline => T::StepBaseline.text(l),
+            PrepareStep::SeedCommit => T::StepSeedCommit.text(l),
+            PrepareStep::FolderLand => T::StepFolderLand.text(l),
+            _ => step.as_str(),
+        };
+        let (mark, color) = match status {
+            StepStatus::Ok => ("✓", GEMINI),
+            StepStatus::Running => ("…", GOLD),
+            StepStatus::Failed => ("✗", RED),
+            StepStatus::Skipped => ("–", MUTED),
+            _ => ("·", MUTED),
+        };
+        out.push(Line::from(span(format!("{mark} {name}"), color)));
+    }
+    if let Some(detail) = &prepare.failed_detail {
+        out.push(Line::from(span(notice(l, detail), RED)));
+    }
+    if let Some(detail) = &prepare.skipped_detail {
+        out.push(Line::from(span(notice(l, detail), MUTED)));
+    }
+    for row in &prepare.log_tail {
+        block(l, row, out);
+    }
+}
+
+fn progress(
+    l: Locale,
+    s: &Phase0Session,
+    limits: &[LimitRow],
+    details: bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    // Before it can start the plan is only a list of what is wrong with it.
+    let starts = s.phase == Phase::Launching;
+    if !starts || s.plan.is_none() {
+        prepared(l, s, out);
     }
     if let Some(plan) = &s.plan {
+        let estimates = estimate::plan(l, plan, limits);
+        if starts {
+            let [(demo, to_demo, _), (done, to_done, _), (_, limits, color)] = &estimates;
+            let mut what = vec![T::BriefCards.fill(l, &[("n", &plan.cards.len().to_string())])];
+            what.push(format!("{} {to_demo}", demo.text(l)));
+            what.push(format!("{} {to_done}", done.text(l)));
+            let first = plan.cards.iter().map(|c| c.milestone).min();
+            let first = plan.cards.iter().filter(|c| Some(c.milestone) == first);
+            let scope = match &s.blueprint {
+                Some(bp) => {
+                    what.insert(0, playbook(l, bp.playbook).to_owned());
+                    design::scope(l, bp)
+                }
+                None => list(first.map(|c| labelled(l, &c.title)), T::None.text(l)),
+            };
+            design::brief(l, what.join(" · "), scope, (limits.clone(), *color), out);
+            out.push(Line::default());
+        }
         violations(l, &plan.violations, out);
         one_ways(l, plan.one_way.as_deref(), out);
-        for (title, text, color) in estimate::plan(l, plan, limits) {
+        let mut fold = Fold {
+            out,
+            open: details || !starts,
+            hidden: 0,
+        };
+        for (title, text, color) in estimates {
             let title = span(format!("{}  ", title.text(l)), MUTED);
-            out.push(Line::from(vec![title, span(text, color)]));
+            fold.push(false, vec![title, span(text, color)]);
         }
         for card in &plan.cards {
-            out.push(Line::from(vec![
+            // What the engine noticed about a card may need the person.
+            let notes = card.notes.as_deref().unwrap_or_default();
+            let title = vec![
                 span(format!("{}  ", card.milestone.as_str()), GEMINI),
                 span(labelled(l, &card.title), TEXT),
-            ]));
-            for note in card.notes.iter().flatten() {
-                out.push(Line::from(span(format!("      {}", notice(l, note)), GOLD)));
+            ];
+            fold.push(!notes.is_empty(), title);
+            for note in notes {
+                fold.push(true, span(format!("      {}", notice(l, note)), GOLD));
             }
             if let Some(skills) = card.skills.as_ref().filter(|s| !s.is_empty()) {
                 let text = format!("      {}: {}", T::Skills.text(l), plain(&skills.join(", ")));
-                out.push(Line::from(span(text, MUTED)));
+                fold.push(false, span(text, MUTED));
             }
+        }
+        if starts {
+            let failed = s
+                .prepare
+                .as_ref()
+                .is_some_and(|p| p.failed_detail.is_some());
+            let mut done = Vec::new();
+            prepared(l, s, &mut done);
+            done.into_iter().for_each(|line| fold.push(failed, line));
+            fold.end(l, 0);
         }
     }
     for action in s.failure.iter().flat_map(|menu| &menu.actions) {
@@ -258,6 +312,21 @@ fn progress(l: Locale, s: &Phase0Session, limits: &[LimitRow], out: &mut Vec<Lin
     }
 }
 
+/// What a hard-to-undo change is about. `None` for a kind that this version does not know.
+fn kind_name(kind: OneWayKind) -> Option<T> {
+    Some(match kind {
+        OneWayKind::DbMigration => T::OneWayDb,
+        OneWayKind::PublicApi => T::OneWayApi,
+        OneWayKind::DependencyMajor => T::OneWayDependency,
+        OneWayKind::DataFormat => T::OneWayFormat,
+        OneWayKind::AuthPermission => T::OneWayAccess,
+        OneWayKind::DestructiveData => T::OneWayDestroys,
+        OneWayKind::License => T::OneWayLicense,
+        OneWayKind::CiRelease => T::OneWayRelease,
+        _ => return None,
+    })
+}
+
 /// One change that is hard to undo: why it is, the files it is in and the way back, and with
 /// `now` when the person let it in. An approval that is not there is not known (§27.3).
 pub(super) fn one_way(
@@ -266,13 +335,15 @@ pub(super) fn one_way(
     now: Option<f64>,
     out: &mut Vec<Line<'static>>,
 ) {
-    out.push(Line::from(span(
-        format!("  {}", notice(l, &flag.why)),
-        GOLD,
-    )));
+    let why = notice(l, &flag.why);
+    let why = match kind_name(flag.kind) {
+        Some(kind) => format!("  {} · {why}", kind.text(l)),
+        None => format!("  {why}"),
+    };
+    out.push(Line::from(span(why, GOLD)));
     let mut say = |text: String| out.push(Line::from(span(format!("    {text}"), TEXT)));
     if !flag.paths.is_empty() {
-        say(plain(&flag.paths.join(", ")));
+        say(plain(&flag.paths.join(", ")) + &files_left_out(flag));
     }
     say(notice(l, &flag.undo));
     if let Some(note) = &flag.judge_note {
@@ -282,6 +353,16 @@ pub(super) fn one_way(
     if let (Some(now), Some(approval)) = (now, approval) {
         let ago = ago(l, now - approval.at);
         say(T::OneWayApproved.fill(l, &[("ago", &ago)]));
+    }
+}
+
+/// The hard-to-undo changes of a briefing, and how many more there are than it names.
+pub(super) fn one_way_changes(l: Locale, b: &Briefing, now: f64, out: &mut Vec<Line<'static>>) {
+    for flag in &b.one_way {
+        one_way(l, flag, Some(now), out);
+    }
+    if let Some(more) = b.one_way_left_out.filter(|n| *n > 0) {
+        out.push(Line::from(span(format!("  … +{more}"), GOLD)));
     }
 }
 
@@ -297,7 +378,7 @@ pub(super) fn one_ways(l: Locale, flags: Option<&[OneWayFlag]>, out: &mut Vec<Li
     }
 }
 
-fn count(lines: &[Line<'static>], width: u16) -> usize {
+pub(super) fn count(lines: &[Line<'static>], width: u16) -> usize {
     Paragraph::new(lines.to_vec())
         .wrap(Wrap { trim: false })
         .line_count(width)
@@ -307,7 +388,7 @@ fn count(lines: &[Line<'static>], width: u16) -> usize {
 /// column with a character of two columns, as in Korean. The terminal moves such a character to
 /// the next row, which covers what is there or scrolls the whole screen, and in the last row the
 /// next `draw` panics on the cell after the buffer. With the last column left free it fits.
-const fn spare(a: Rect) -> Rect {
+pub(super) const fn spare(a: Rect) -> Rect {
     Rect {
         width: a.width.saturating_sub(1),
         ..a
@@ -358,7 +439,7 @@ fn phase0_stage(phase: Phase) -> T {
     }
 }
 
-fn mode_name(l: Locale, mode: ApprovalMode) -> &'static str {
+pub(super) fn mode_name(l: Locale, mode: ApprovalMode) -> &'static str {
     match mode {
         ApprovalMode::Auto => T::ModeAuto.text(l),
         _ => T::ModeReview.text(l),
@@ -427,7 +508,7 @@ impl Operate {
         false
     }
 
-    fn compose_sheet(&self, l: Locale, compose: &Compose) -> Sheet {
+    pub(super) fn compose_sheet(&self, l: Locale, compose: &Compose) -> Sheet {
         let mut lines = Vec::new();
         violations(l, &self.refusals, &mut lines);
         let mut say = |text: String, color| lines.push(Line::from(span(text, color)));
@@ -593,7 +674,7 @@ impl Operate {
                     lines.push(Line::from(span(T::CardsKept.text(l), GOLD)));
                 }
                 let limits = self.snapshot().map_or(&[][..], |s| &s.limits);
-                progress(l, s, limits, &mut lines);
+                progress(l, s, limits, self.details, &mut lines);
             }
         }
         Sheet {
@@ -683,7 +764,7 @@ impl Operate {
 
     /// What stays in view above the page, on one line of `width`. The page can say something else
     /// below, as after a change, so that its content is old is told here.
-    fn above(&self, l: Locale, width: u16) -> Option<(String, Color)> {
+    pub(super) fn above(&self, l: Locale, width: u16) -> Option<(String, Color)> {
         let warning = self.warning(l);
         if !self.outdated() {
             return warning;
@@ -748,7 +829,7 @@ impl Operate {
 
     /// How many rows the status takes. `room` is what the rest of the screen can spare; four
     /// rows hold every fixed text next to a goal's name on the smallest window.
-    fn status_height(text: &str, width: u16, room: u16) -> u16 {
+    pub(super) fn status_height(text: &str, width: u16, room: u16) -> u16 {
         let rows = Paragraph::new(text).wrap(Wrap { trim: false });
         let width = width.saturating_sub(1);
         rows.line_count(width).clamp(1, room.max(4).into()) as u16
@@ -1016,6 +1097,14 @@ impl Operate {
                 .min(top)
                 .clamp(base, end.max(base));
         }
+        self.row_read.set(true);
+        if let Some(focus) = focus {
+            let text = || {
+                let spans = lines[focus.0..focus.1].iter().flat_map(|line| &line.spans);
+                spans.map(|s| s.content.as_ref()).collect()
+            };
+            offset = self.follow_reading(rows(focus), text, body.width, height, offset);
+        }
         self.unseen.borrow_mut().retain(|answer| {
             !answers.iter().any(|(shown, at)| {
                 let (top, bottom) = rows(*at);
@@ -1070,6 +1159,60 @@ impl Operate {
         self.painted.set(self.frame.is_some());
     }
 
+    /// The selected row and its version, if its Enter lets a change in.
+    fn lets_in(&self) -> Option<(String, i64)> {
+        if self.at_home() || !self.over.is_empty() || !self.open.is_empty() {
+            return None;
+        }
+        let id = self.row_name()?;
+        let row = (self.snapshot()?.todo.decide_now.iter()).find(|row| row.item_id == id)?;
+        running::lets_in(row).then_some((id, row.version))
+    }
+
+    /// Note how much of the selected row this drawing shows, and go on in it when Enter asked for
+    /// the rest. Returns the first line of the page to show.
+    fn follow_reading(
+        &self,
+        (top, bottom): (usize, usize),
+        text: impl Fn() -> String,
+        width: u16,
+        height: usize,
+        mut offset: usize,
+    ) -> usize {
+        let on = self.read_on.take();
+        let Some(of) = self.lets_in() else {
+            return offset;
+        };
+        let text = text();
+        let mut reading = self.reading.borrow_mut();
+        let known = reading
+            .take()
+            .filter(|r| r.of == of && r.text == text && r.width == width);
+        let upto = known.map_or(0, |r| r.upto);
+        if on {
+            // One line of the last part stays, so that the reader finds the place.
+            let next = top + upto.saturating_sub(usize::from(height > 2));
+            offset = next.min(bottom.saturating_sub(height)).max(top);
+        }
+        let hidden = self.asking()
+            || self.dialog.is_some()
+            || self.leaving.is_some()
+            || self.palette.is_some();
+        let upto = if hidden || offset > top + upto {
+            upto
+        } else {
+            upto.max((offset + height).min(bottom).saturating_sub(top))
+        };
+        self.row_read.set(upto >= bottom - top);
+        *reading = Some(Reading {
+            of,
+            text,
+            width,
+            upto,
+        });
+        offset
+    }
+
     /// Whether the next key is a command or a letter (§26.8).
     fn focus_mark(&self, l: Locale) -> Span<'static> {
         let asks = self.asking() || self.dialog.is_some() || self.leaving.is_some();
@@ -1083,7 +1226,7 @@ impl Operate {
     }
 
     /// The emergency stop is always the first key named (§26.11). Returns the rows used.
-    fn foot(&self, l: Locale, keys: T, r: Rect, b: &mut Buffer) -> u16 {
+    pub(super) fn foot(&self, l: Locale, keys: T, r: Rect, b: &mut Buffer) -> u16 {
         let keys = if self.asking() || self.dialog.is_some() {
             T::KeysDialog
         } else if self.leaving.is_some() {
@@ -1092,6 +1235,8 @@ impl Operate {
             T::KeysPalette
         } else if self.picking || self.compose.as_ref().is_some_and(|c| c.choosing) {
             T::KeysPick
+        } else if self.compose.as_ref().is_some_and(|c| c.line.unasked) {
+            T::KeysCanvas
         } else if self.compose.is_some() {
             T::KeysGoal
         } else if self.draft.borrow().is_some() {
@@ -1118,13 +1263,13 @@ impl Operate {
     }
 
     /// In `r`, or in the larger `most` if the question or its keys need more.
-    fn draw_modal(&self, l: Locale, r: Rect, most: Rect, b: &mut Buffer) {
+    pub(super) fn draw_modal(&self, l: Locale, r: Rect, most: Rect, b: &mut Buffer) {
         let mut lines = Vec::new();
         let challenge = self.frame.as_ref().and_then(|f| f.challenge());
         if let Some(c) = challenge {
             lines.push(Line::from(span(notice(l, &c.op_label), WHITE)));
-            if let Some(route) = &self.route {
-                lines.push(Line::from(span(route.clone(), TEXT)));
+            if let Some(named) = &self.named {
+                lines.push(Line::from(span(named.clone(), TEXT)));
             }
             if c.human_only {
                 lines.push(Line::from(badge(T::HumanOnly.text(l), GOLD)));
@@ -1184,7 +1329,7 @@ impl Operate {
             .render(spare(inner), b);
     }
 
-    fn draw_draft(&self, l: Locale, r: Rect, b: &mut Buffer) {
+    pub(super) fn draw_draft(&self, l: Locale, r: Rect, b: &mut Buffer) {
         let mut draft = self.draft.borrow_mut();
         let Some(draft) = draft.as_mut() else { return };
         let title = match draft.purpose {
@@ -1277,6 +1422,9 @@ impl Widget for &Operate {
             text.extend(self.status(l).map(|(s, color)| Line::from(span(s, color))));
             let rows = Paragraph::new(text).wrap(Wrap { trim: true });
             rows.render(spare(r), b);
+            return;
+        }
+        if self.draw_canvas(r, b) {
             return;
         }
         if self.goal_page || self.compose.is_some() || !self.over.is_empty() {

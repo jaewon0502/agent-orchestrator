@@ -183,3 +183,62 @@ fn the_briefing_says_who_let_a_change_in_only_when_it_is_known() {
         assert_eq!(page.contains(said), known, "{page}");
     }
 }
+
+#[test]
+fn a_change_put_aside_still_says_what_it_is_and_how_many_files_are_not_named() {
+    let mut data = scenario("s4_one_way_review");
+    let item = &mut data["script"][0]["event"]["item"];
+    item["one_way"][0]["paths_left_out"] = json!(7);
+    let flags = item["one_way"].clone();
+    item["kind"] = json!("unhold");
+    item["item_id"] = json!("unhold:C00016");
+    item["title"] = json!({
+        "key": "todo.unhold.one_way.title",
+        "args": {"card": "C00016", "lineage_id": "L16"},
+        "text_args": {"lineage": {
+            "text": "due", "origin": "model", "tainted": true, "truncated": false
+        }}
+    });
+    assert!(flags[0]["why"].is_object());
+    let mut r = Rig::start(&data, ASKED, OPERATE);
+    r.size = (110, 80);
+    if r.screen.open_goal().is_none() {
+        r.key('g');
+    }
+    r.until_shown(ko(T::DecideNow));
+    r.settle();
+    let shown = r.draw();
+    for part in [
+        "migrations/0004_add_due_date.sql",
+        " · … +7",
+        "데이터베이스 구조가 바뀌면",
+        "필요하면 백업에서 복원",
+    ] {
+        assert!(shown.contains(part), "no {part}:\n{shown}");
+    }
+}
+
+#[test]
+fn a_briefing_says_how_many_such_changes_it_does_not_name() {
+    let mut data = scenario("s5_requirements");
+    fn mark(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                if map.contains_key("briefing_id") && map.contains_key("one_way") {
+                    map.insert("one_way_left_out".into(), json!(4));
+                }
+                map.values_mut().for_each(mark);
+            }
+            Value::Array(items) => items.iter_mut().for_each(mark),
+            _ => {}
+        }
+    }
+    mark(&mut data);
+    let mut r = Rig::start(&data, 35.0, OPERATE);
+    r.size = (110, 120);
+    if r.screen.open_goal().is_none() {
+        r.key('g');
+    }
+    r.until_shown(ko(T::Results));
+    r.until_shown("  … +4");
+}

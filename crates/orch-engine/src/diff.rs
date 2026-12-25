@@ -18,7 +18,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread::{self, JoinHandle};
 
-use orch_contract::{DiffFile, DiffView, DisplayText, TextOrigin};
+use orch_contract::{CardKind, DiffFile, DiffView, DisplayText, TextOrigin};
 use orch_store::read::{self, CardRow};
 use orch_store::{Connection, StoreError};
 
@@ -261,6 +261,7 @@ pub fn diff_view_with_limits(
 /// Name the cards of `goal_id` whose merges changed each file of `view`, and their kinds
 /// (§27.10 `DiffFile`). The tests of a pinned test card reach main with the build they are for.
 /// A file that none of these merges changed keeps no answer, and an undone merge counts nowhere.
+/// The files of test and chore cards then come first.
 ///
 /// # Errors
 /// A database failure, or [`DiffError`] when git fails.
@@ -326,6 +327,10 @@ pub fn name_cards(
         file.card_ids = Some(ids.map(|c| c.id.clone()).collect());
         file.card_kinds = Some(kinds);
     }
+    // What the checks rest on is read first (§25.6). The others keep their order.
+    let first = |kind: &CardKind| matches!(kind, CardKind::Test | CardKind::Chore);
+    view.files
+        .sort_by_key(|f| !f.card_kinds.iter().flatten().any(first));
     Ok(())
 }
 
@@ -1206,5 +1211,51 @@ mod tests {
         assert_eq!(of("30 \u{e9}.txt"), ["C30"]);
         let first: Vec<String> = (1..=DiffFile::CARDS_MAX).map(|n| format!("C{n}")).collect();
         assert_eq!(of("all.txt"), first);
+    }
+
+    #[test]
+    fn the_files_of_test_and_chore_cards_come_first() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let mut db = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut db).unwrap();
+        db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        let head = |path: &str| {
+            fs::write(repo.join(path), "x\n").unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-m", "work"]);
+            git(repo, &["rev-parse", "HEAD"])
+        };
+        let first = head("start.txt");
+        let mut base = first.clone();
+        let cards = [
+            ("a.rs", "build"),
+            ("b.rs", "plan"),
+            ("c.toml", "chore"),
+            ("d.rs", "build"),
+            ("e_test.rs", "test"),
+        ];
+        for (n, (path, kind)) in (1..).zip(cards) {
+            let sha = head(path);
+            db.execute(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 created_at, updated_at) VALUES ('C' || ?1, 'G1', 'R1', 'L1', ?1, ?2, '{}', \
+                 'merged', ?1, ?1)",
+                (n, kind),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, expected_old_sha, \
+                 candidate_sha, enqueued_at, updated_at, merged_at) \
+                 VALUES ('M' || ?1, 'R1', 'C' || ?1, 'merged', ?2, ?3, ?1, ?1, ?1)",
+                (n, &base, &sha),
+            )
+            .unwrap();
+            base = sha;
+        }
+        let mut view = diff_view(repo, &first, &base, None).unwrap();
+        name_cards(&db, repo, "G1", &mut view).unwrap();
+        let paths: Vec<&str> = view.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["c.toml", "e_test.rs", "a.rs", "b.rs", "d.rs"]);
     }
 }

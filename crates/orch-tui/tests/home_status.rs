@@ -40,8 +40,15 @@ fn home(s: &Snapshot) -> Maedeup {
     ui
 }
 
+/// The memory panel with all that it says, whatever the memory is like.
+fn unfold(ui: &mut Maedeup) {
+    if !screen(ui, SIZES[0]).contains("┌ 메모리") {
+        press(ui, 'h');
+    }
+}
+
 /// The home with two workers of these readings.
-fn measured(s: &Snapshot, mib: [Option<u64>; 2]) -> Maedeup {
+fn workers(s: &Snapshot, mib: [Option<u64>; 2]) -> Maedeup {
     let mut ui = home(s);
     let samples = ["C", "X"].into_iter().zip(mib);
     ui.set_local_memory(
@@ -52,6 +59,13 @@ fn measured(s: &Snapshot, mib: [Option<u64>; 2]) -> Maedeup {
             })
             .collect(),
     );
+    ui
+}
+
+/// The same with its memory panel open.
+fn measured(s: &Snapshot, mib: [Option<u64>; 2]) -> Maedeup {
+    let mut ui = workers(s, mib);
+    unfold(&mut ui);
     ui
 }
 
@@ -205,4 +219,108 @@ fn a_narrow_home_keeps_the_count_of_readings_and_the_largest_one() {
     // Enough rows for the panel, and too few columns for its whole title.
     let page = screen(&ui, (48, 50));
     assert!(memory(&page).contains("여유 미상 · 실측 1/2"), "{page}");
+}
+
+fn press(ui: &mut Maedeup, c: char) {
+    assert!(!ui.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+}
+
+#[test]
+fn the_memory_row_unfolds_only_while_memory_runs_short_or_the_person_asks() {
+    const PANEL: &str = "┌ 메모리";
+    let size = SIZES[0];
+    let (calm, short) = (running(), host(Some("critical"), Some(0.5), false));
+    let two = [Some(32), Some(16)];
+    let mut ui = workers(&calm, two);
+    assert!(!screen(&ui, size).contains(PANEL));
+    // `h`, and the same key on the Korean layout.
+    for key in ['h', 'ㅗ'] {
+        press(&mut ui, key);
+        assert!(screen(&ui, size).contains(PANEL));
+        press(&mut ui, key);
+        assert!(!screen(&ui, size).contains(PANEL));
+    }
+    ui.refresh(Some(&short));
+    assert!(screen(&ui, size).contains(PANEL));
+    // The person may fold it, and the next shortage opens it again.
+    press(&mut ui, 'h');
+    assert!(!screen(&ui, size).contains(PANEL));
+    ui.refresh(Some(&short));
+    assert!(!screen(&ui, size).contains(PANEL));
+    ui.refresh(Some(&calm));
+    assert!(!screen(&ui, size).contains(PANEL));
+    ui.refresh(Some(&short));
+    assert!(screen(&ui, size).contains(PANEL));
+    // What is not known is no shortage: the row says so.
+    for s in [
+        host(None, None, false),
+        host(Some("critical"), Some(0.5), true),
+    ] {
+        assert!(!screen(&workers(&s, two), size).contains(PANEL));
+    }
+}
+
+/// The rows of the home that have the background of a selection, and the colour behind them.
+fn lit(ui: &Maedeup, (w, h): (u16, u16)) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| f.render_widget(ui, f.area())).unwrap();
+    let buffer = term.backend().buffer();
+    let plain = [0x0b0f17, 0x111724].map(ratatui::style::Color::from_u32);
+    let row = |y| {
+        let cells = (0..w).map(|x| &buffer[(x, y)]);
+        // A badge has a colour of its own behind its words.
+        let lit = cells.clone().filter(|c| !plain.contains(&c.bg)).count();
+        let text: String = cells.map(|c| c.symbol()).collect();
+        (lit > usize::from(w) / 2).then_some(text)
+    };
+    (0..h).filter_map(row).collect()
+}
+
+#[test]
+fn only_the_selected_row_has_a_background_and_a_failing_card_has_a_red_edge() {
+    let s = running();
+    let ui = home(&s);
+    // The three lines of the first decision, and none of the cards that are held.
+    let shown = lit(&ui, (120, 40));
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    assert!(shown[2].contains("C00019"), "{shown:?}");
+
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| f.render_widget(&ui, f.area())).unwrap();
+    let buffer = term.backend().buffer();
+    let red = ratatui::style::Color::from_u32(0xff6675);
+    let mut edges = 0;
+    for y in 0..40 {
+        let bars = (1..119).filter(|&x| buffer[(x, y)].symbol() == "┃" && buffer[(x, y)].fg == red);
+        for x in bars {
+            // The id and the state of the same card are red too.
+            assert_eq!(buffer[(x + 2, y)].symbol(), "C");
+            assert_eq!(buffer[(x + 2, y)].fg, red);
+            edges += 1;
+        }
+    }
+    // Two held cards and one that waits for its environment.
+    assert_eq!(edges, 3);
+}
+
+#[test]
+fn the_goal_row_says_where_its_cards_are() {
+    let s = running();
+    // C00017 asks for a package while it runs, so it waits for the person like the two holds.
+    for size in [(160, 50), (120, 40), (80, 24)] {
+        let page = screen(&home(&s), size);
+        assert!(page.contains("구현 5 · 내 차례 3"), "{size:?}\n{page}");
+    }
+    assert!(screen(&home(&s), (160, 50)).contains("⇢ 병합 1"));
+    // A finished goal has nothing on its way.
+    let mut done = s.clone();
+    for card in &mut done.cards {
+        card.state = orch_contract::CardState::Merged;
+    }
+    done.todo.decide_now.clear();
+    let page = screen(&home(&done), (120, 40));
+    assert!(
+        !page.contains("구현") && !page.contains("내 차례"),
+        "{page}"
+    );
 }

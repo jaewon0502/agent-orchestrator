@@ -63,7 +63,7 @@ use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_attempt_id};
 use crate::hold_actions::{
     EnableOutcome, HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS,
-    WorkspaceSource, accept_replan, complete_workspace_fix_with_tree, edit_card,
+    WorkspaceSource, accept_replan, complete_workspace_fix_with_tree, edit_card, folder_open,
     record_workspace_opened_with_tree, refuse_workspace, retry_group, retry_with_hint,
     retry_with_route, skip_card, workspace_kv_key,
 };
@@ -1265,6 +1265,8 @@ impl Board {
                 .is_some_and(|card| oneway::held(&card)),
             _ => false,
         };
+        // Read here first, so that a database that cannot be read asks nothing.
+        one_way_change(conn, &req.params).map_err(|()| WireError::new(ErrorCode::Internal))?;
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
             let admitted = lock(&self.gate).admit(
                 req,
@@ -1285,7 +1287,9 @@ impl Board {
                             },
                             releases_one_way_hold: releases_one_way,
                         },
-                        about: repository.filter(|_| accepts),
+                        about: repository
+                            .filter(|_| accepts)
+                            .or_else(|| one_way_change(conn, &original.params).ok().flatten()),
                     }
                 },
                 now,
@@ -2665,21 +2669,8 @@ impl Board {
                 if orch_store::user_version(conn).map_err(drop)? < 4 {
                     return Ok(Some(bad_request_response(req)));
                 }
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT premise_json FROM attempts \
-                         WHERE card_id = ?1 AND premise_json IS NOT NULL \
-                         ORDER BY started_at DESC, rowid DESC LIMIT 1",
-                        [card_id],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                    .flatten();
-                let has_replan = raw
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<orch_contract::PremiseReport>(s).ok())
-                    .is_some_and(|p| p.card_id == card_id && p.replan.is_some());
-                if !has_replan {
+                let report = crate::hold_actions::premise_report(conn, card_id).map_err(drop)?;
+                if report.is_none_or(|p| p.replan.is_none()) {
                     return Ok(Some(bad_request_response(req)));
                 }
             }
@@ -2688,12 +2679,12 @@ impl Board {
             } if note.chars().count() > ActionParams::WORKSPACE_NOTE_MAX_CHARS => {
                 return Ok(Some(bad_request_response(req)));
             }
+            // Nothing changed on the screen: there is no folder with a fix in it yet.
             ActionParams::HoldWorkspaceDone { .. }
-                if orch_store::read::kv_get(conn, &workspace_kv_key(card_id))
-                    .map_err(drop)?
-                    .is_none() =>
+                if !folder_open(conn, card_id).map_err(drop)? =>
             {
-                return Ok(Some(crate::control::stale(req.request_id.clone())));
+                let why = message(MessageKey::HoldWorkspaceNoChanges);
+                return Ok(Some(refused_for(req, ErrorCode::Conflict, why)));
             }
             _ => {}
         }
@@ -3825,6 +3816,17 @@ fn one_way_card_id(params: &ActionParams) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+/// What `one_way_approve` lets in: the attempt and what is hard to undo in it. By the time the
+/// person confirms, the card can have another attempt, or main can have moved so that the same one
+/// does more. They were shown neither.
+fn one_way_change(conn: &Connection, params: &ActionParams) -> Result<Option<Value>, ()> {
+    let ActionParams::OneWayApprove { card_id } = params else {
+        return Ok(None);
+    };
+    let last = orch_store::v4::last_one_way(conn, card_id).map_err(drop)?;
+    Ok(last.map(|(attempt, flags)| serde_json::json!([attempt, flags])))
 }
 
 /// `one_way_approve` and `one_way_hold` (§25.5): the person's word on a hard-to-undo change.
@@ -9176,6 +9178,7 @@ mod tests {
             trusted_base: None,
             amendments: Vec::new(),
             one_way: Vec::new(),
+            one_way_left_out: None,
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share: orch_contract::VerifyShare {

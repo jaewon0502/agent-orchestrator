@@ -61,6 +61,8 @@ fn built_in_questions_say_that_they_are_built_in() {
 fn the_plan_shows_the_notes_of_a_card_under_it() {
     let mut r = Rig::load("s3_plan_facts", 10.0);
     r.size = (140, 60);
+    r.key('s');
+    r.settle();
     let shown = r.draw();
     let lines: Vec<_> = shown.lines().map(str::trim).collect();
     let at = |text: &str| {
@@ -268,6 +270,8 @@ fn nothing_is_said_about_a_plan_without_notes() {
     }
     let mut r = Rig::start(&data, 10.0, OPERATE);
     r.size = (140, 60);
+    r.key('s');
+    r.settle();
     let shown = r.draw();
     assert!(shown.contains("정렬 수락 테스트") && !shown.contains("README.md"));
 }

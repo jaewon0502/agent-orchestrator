@@ -29,6 +29,7 @@ pub fn one_way_flag() -> OneWayFlag {
         undo: message_ref(),
         judge_note: Some(DisplayText::new("t", TextOrigin::Model)),
         approval: Some(confirm_info()),
+        paths_left_out: Some(1),
     }
 }
 
@@ -1672,6 +1673,7 @@ pub fn briefing() -> Briefing {
         verify_share: verify_share(),
         requirements: Some(vec![requirement_result()]),
         judge_notes: Some(vec![judge_note()]),
+        one_way_left_out: Some(1),
     }
 }
 
@@ -2666,7 +2668,7 @@ pub fn check_every_type() {
     super::checks::check_enum::<Locale>(&Locale::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<PlaybookKind>(&PlaybookKind::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<OneWayKind>(&OneWayKind::ALL.map(|v| (v, v.as_str())));
-    super::checks::check_struct::<OneWayFlag>(&one_way_flag(), &["approval"]);
+    super::checks::check_struct::<OneWayFlag>(&one_way_flag(), &["approval", "paths_left_out"]);
     super::checks::check_struct::<Modes>(&modes(), &[]);
     super::checks::check_struct::<StopState>(&stop_state(), &[]);
     super::checks::check_struct::<EngineHealth>(&engine_health(), &[]);
@@ -2937,7 +2939,10 @@ pub fn check_every_type() {
     super::checks::check_struct::<RequirementResult>(&requirement_result(), &[]);
     super::checks::check_enum::<NoteSeverity>(&NoteSeverity::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<JudgeNote>(&judge_note(), &[]);
-    super::checks::check_struct::<Briefing>(&briefing(), &["requirements", "judge_notes"]);
+    super::checks::check_struct::<Briefing>(
+        &briefing(),
+        &["requirements", "judge_notes", "one_way_left_out"],
+    );
     super::checks::check_struct::<AttemptBrief>(&attempt_brief(), &["failed_tests_left_out"]);
     super::checks::check_struct::<DiffFile>(&diff_file(), &["card_ids", "card_kinds"]);
     super::checks::check_struct::<DiffView>(&diff_view(), &[]);
