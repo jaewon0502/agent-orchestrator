@@ -9,8 +9,8 @@ use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
     GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
-    PackageChange, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Snapshot, TextOrigin,
-    TodoItem, TodoKind, ids::Kind,
+    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Snapshot,
+    TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -872,6 +872,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
                 flags: goal_flags(g, snapshot),
                 step: (g.stage.as_ref().map(|stage| notice(l, stage))).or_else(|| milestone(g)),
                 left: g.eta.as_ref().and_then(|eta| left(l, eta)),
+                pipe: pipeline(g, snapshot),
             })
             .collect(),
         decisions: todos
@@ -889,6 +890,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
             .collect(),
         banners: banners(snapshot),
         facts: Some(Facts::new(snapshot)),
+        pressure: snapshot.places.iter().any(presses),
         ..Board::default()
     };
     group_blockers(&mut board, &todos, snapshot, engine_blocked);
@@ -916,6 +918,42 @@ fn goal_flags(goal: &GoalRow, snapshot: &Snapshot) -> Vec<Badge> {
         flags.push((T::BadgeMetricOpen.text(l).into(), GOLD));
     }
     flags
+}
+
+/// Where the cards of a goal are: at work, before the judge, waiting for the person, and merged.
+/// The second text leaves the merged ones out, which the count of the row has too.
+fn pipeline(goal: &GoalRow, s: &Snapshot) -> Vec<String> {
+    let l = s.modes.locale;
+    let rows = &s.todo.decide_now;
+    let asks = |c: &CardRow| {
+        rows.iter().any(|row| {
+            affected_card(row) == Some(c.card_id.as_str())
+                || row.covers.iter().flatten().any(|id| *id == c.card_id)
+        })
+    };
+    let [mut build, mut judge, mut you] = [0; 3];
+    for card in s.cards.iter().filter(|c| c.goal_id == goal.goal_id) {
+        match card.state {
+            _ if asks(card) => you += 1,
+            CardState::Running | CardState::Checking | CardState::RedCheck => build += 1,
+            CardState::Judging => judge += 1,
+            _ => {}
+        }
+    }
+    let part = |text: T, n: i64| text.fill(l, &[("n", &n.to_string())]);
+    let parts = [
+        (T::PipeBuild, build),
+        (T::PipeJudge, judge),
+        (T::PipeYou, you),
+    ];
+    let parts: Vec<_> = parts.into_iter().filter(|(_, n)| *n > 0).collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let parts: Vec<_> = parts.into_iter().map(|(text, n)| part(text, n)).collect();
+    let short = parts.join(" · ");
+    let merged = part(T::PipeMerged, goal.cards_merged);
+    vec![format!("{short} ⇢ {merged}"), short]
 }
 
 /// The milestone the goal works on: the first that is not merged yet, else the last one.
@@ -1074,6 +1112,17 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
     }
     let first = usize::from(engine_blocked);
     board.blockers.splice(first..first, places);
+}
+
+/// Whether the last reading of this place says that its memory runs short.
+fn presses(place: &PlaceRow) -> bool {
+    let blocked = place.blocked_reason.as_ref().map(|why| why.key);
+    blocked == Some(MessageKey::PlaceBlockedMemory)
+        || blocked != Some(MessageKey::PlaceBlockedStaleSample)
+            && matches!(
+                place.pressure.as_deref(),
+                Some("warning" | "warn" | "critical")
+            )
 }
 
 fn host_memory(l: Locale, free_gib: Option<f64>, pressure: Option<&str>) -> String {

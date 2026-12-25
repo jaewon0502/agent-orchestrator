@@ -108,6 +108,11 @@ macro_rules! screen_text {
 }
 
 screen_text! {
+    HelpMemory = "help.memory",
+    PipeBuild = "pipe.build",
+    PipeJudge = "pipe.judge",
+    PipeYou = "pipe.you",
+    PipeMerged = "pipe.merged",
     ViewOnly = "run.view_only",
     NoAsk = "run.no_ask",
     YouDecide = "run.you_decide",

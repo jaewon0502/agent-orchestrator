@@ -24,10 +24,13 @@ impl Layout {
             ui.prefs,
             height,
             ui.board.stopped,
-            ui.board.decisions.len(),
-            ui.board.jobs.len(),
-            ui.banners().count(),
+            [
+                ui.board.decisions.len(),
+                ui.board.jobs.len(),
+                ui.banners().count(),
+            ],
             ui.board.facts.is_some(),
+            ui.memory_unfolded(),
         )
     }
 
@@ -35,10 +38,9 @@ impl Layout {
         p: Preferences,
         height: u16,
         stopped: bool,
-        decisions: usize,
-        jobs: usize,
-        banners: usize,
+        [decisions, jobs, banners]: [usize; 3],
         facts: bool,
+        unfolded: bool,
     ) -> Self {
         let compact = p.density == Density::Compact;
         let roomy = p.density == Density::Roomy;
@@ -129,17 +131,15 @@ impl Layout {
             plan.legend = p.legend && take(1) > 0;
             plan.visible += take(jobs.min(7) - plan.visible);
         }
-        if !compact {
-            if p.expanded && decisions > 1 {
-                plan.decision += take((decisions - 1).min(2) as u16);
-            }
-            if p.memory {
-                let n = take(2);
-                if n == 2 {
-                    plan.memory = 3;
-                } else {
-                    padding += n;
-                }
+        if !compact && p.expanded && decisions > 1 {
+            plan.decision += take((decisions - 1).min(2) as u16);
+        }
+        if p.memory && unfolded {
+            let n = take(2);
+            if n == 2 {
+                plan.memory = 3;
+            } else {
+                padding += n;
             }
         }
         plan.visible += take(jobs - plan.visible);
@@ -182,7 +182,7 @@ mod tests {
     use super::*;
     #[test]
     fn every_layout_preserves_or_gains_rows_as_height_grows() {
-        for bits in 0u8..128 {
+        for bits in 0u16..256 {
             for density in [Density::Auto, Density::Compact, Density::Roomy] {
                 let p = Preferences {
                     character: bits & 1 != 0,
@@ -196,6 +196,7 @@ mod tests {
                     ..Preferences::default()
                 };
                 let stopped = bits & 64 != 0;
+                let unfolded = bits & 128 != 0;
                 for jobs in [1, 3, 7, 10, 50, 200] {
                     for (decisions, banners, facts) in [
                         (0, 0, true),
@@ -206,7 +207,14 @@ mod tests {
                     ] {
                         let mut previous = 0;
                         for h in 9..14 {
-                            let q = Layout::new(p, h, stopped, decisions, jobs, banners, facts);
+                            let q = Layout::new(
+                                p,
+                                h,
+                                stopped,
+                                [decisions, jobs, banners],
+                                facts,
+                                unfolded,
+                            );
                             assert!(q.visible >= previous, "{p:?} at {h}");
                             let table = q.visible + u16::from(q.visible > 0);
                             let fixed = 2 + q.banners + u16::from(p.blockers || stopped);
@@ -216,7 +224,14 @@ mod tests {
                             previous = q.visible;
                         }
                         for h in 14..=70 {
-                            let q = Layout::new(p, h, stopped, decisions, jobs, banners, facts);
+                            let q = Layout::new(
+                                p,
+                                h,
+                                stopped,
+                                [decisions, jobs, banners],
+                                facts,
+                                unfolded,
+                            );
                             assert!(
                                 q.visible >= previous && usize::from(q.visible) <= jobs,
                                 "{p:?} at {h}"

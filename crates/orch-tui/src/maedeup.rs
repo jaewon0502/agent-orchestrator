@@ -59,6 +59,8 @@ struct Board {
     /// What happened without the person, the recovery of a goal first (§26.6).
     banners: Vec<Banner>,
     facts: Option<facts::Facts>,
+    /// The memory of a place runs short.
+    pressure: bool,
 }
 #[derive(Default, Clone, Debug)]
 struct Banner {
@@ -81,6 +83,8 @@ struct Goal {
     step: Option<String>,
     /// How long the rest of it takes.
     left: Option<String>,
+    /// How many cards are at each step, and the same in fewer words. Empty while none is under way.
+    pipe: Vec<String>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -220,6 +224,9 @@ pub struct Maedeup {
     on_cards: bool,
     /// The selected card. It can have left the table since.
     card: Option<String>,
+    /// Whether the person unfolded or folded the memory panel. Without a choice it opens while
+    /// memory runs short.
+    memory_open: Option<bool>,
     /// Where the last drawing put each row and card.
     hits: RefCell<Vec<(Rect, Hit)>>,
 }
@@ -258,6 +265,7 @@ impl Maedeup {
             closed: None,
             on_cards: false,
             card: None,
+            memory_open: None,
             hits: RefCell::default(),
         }
     }
@@ -449,6 +457,10 @@ impl Maedeup {
         self.closed = self.closable().cloned();
     }
 
+    fn memory_unfolded(&self) -> bool {
+        self.memory_open.unwrap_or(self.board.pressure)
+    }
+
     fn can_choose(&self, d: &Decision) -> bool {
         self.choices
             .as_ref()
@@ -488,6 +500,10 @@ impl Maedeup {
             let same = |d: &Decision| d.identity.as_ref().is_some_and(|(own, _)| own == id);
             board.decisions.iter().position(same)
         });
+        if board.pressure != self.board.pressure {
+            // What the person chose was about the memory as it was then.
+            self.memory_open = None;
+        }
         self.board = board;
         if !same_run || self.card.is_none() {
             self.card = self.board.jobs.first().map(|j| j.id.clone());
@@ -753,6 +769,9 @@ impl Maedeup {
                 let expand = !self.show_diff;
                 self.reset_scroll();
                 self.show_diff = expand;
+            }
+            Char('h') if self.page == Home && self.prefs.memory => {
+                self.memory_open = Some(!self.memory_unfolded());
             }
             Char('x') if self.page == Home && self.closable().is_some() => self.close_banner(),
             Char('x') if self.page == Review && self.source == Source::Demo => {
