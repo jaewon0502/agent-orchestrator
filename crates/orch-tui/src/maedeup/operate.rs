@@ -429,6 +429,11 @@ impl Ahead {
         }
     }
 
+    /// Whether the person may still be typing the text of which a part was dropped.
+    fn goes_on(&self, now: Instant) -> bool {
+        self.typed && now.saturating_duration_since(self.at) <= 2 * SETTLE
+    }
+
     /// Whether the person means the key: no word has the same letter three times in a row.
     fn insists(&mut self, code: KeyCode, passed: Duration) -> bool {
         let (last, times) = self.row;
@@ -1741,6 +1746,14 @@ impl Operate {
             }
             if self.home.names("y") && matches!(code, Char('y' | 'n')) {
                 self.answer_alerts(code == Char('y'), now);
+                return false;
+            }
+            if self.began_early(code) {
+                self.ahead = Some(Ahead {
+                    typed: true,
+                    ..Ahead::new(KeyCode::Null, now)
+                });
+                self.drop_typed();
                 return false;
             }
             if self.home.page() == HomePage::Home

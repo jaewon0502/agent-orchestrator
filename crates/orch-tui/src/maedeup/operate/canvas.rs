@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     input::{Focus, dubeolsik},
-    interaction::{Command, shortcut},
+    interaction::{Command, paste, shortcut},
     link::ForegroundFrame,
     maedeup::{
         facts::{self, Facts},
@@ -85,7 +85,19 @@ fn needs_enter(key: char) -> bool {
     matches!(key, 'p' | 'q') || start(key).is_some()
 }
 
+/// Whether this letter is no key of any home, so that a sentence began with it.
+fn only_text(key: char) -> bool {
+    let other = matches!(key, ' ' | '/' | 'g' | 'h' | 'x' | '1'..='9');
+    !other && meaning(key).is_none() && paste::printable(key)
+}
+
 impl Operate {
+    /// Whether this key began a sentence before the engine said if this home has a line for it.
+    pub(super) fn began_early(&self, code: KeyCode) -> bool {
+        let home = matches!(self.home.page(), HomePage::Home | HomePage::Welcome);
+        self.frame.is_none() && home && matches!(code, KeyCode::Char(c) if only_text(c))
+    }
+
     /// Open the line on a home without a goal, and take it away again where it does not belong. A
     /// line with text on it stays.
     pub(super) fn keep_canvas(&mut self, now: Instant) {
@@ -105,6 +117,10 @@ impl Operate {
         let over = self.goal_page || !self.over.is_empty() || self.palette.is_some();
         let asks = self.asking() || self.dialog.is_some() || self.leaving.is_some();
         if !fits || !home || over || asks || self.canvas_closed || self.busy() {
+            return;
+        }
+        // The beginning of this text is gone, so its rest is no sentence.
+        if self.ahead.as_ref().is_some_and(|a| a.goes_on(now)) {
             return;
         }
         let told = self.notice.take();
