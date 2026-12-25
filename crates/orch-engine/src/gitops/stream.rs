@@ -246,10 +246,10 @@ fn read_tail(f: &mut File) -> Vec<u8> {
 mod tests {
     use std::fs;
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
 
     use super::super::runner::GitOptions;
     use super::*;
+    use crate::test_program::install;
 
     fn kept(stderr: &[u8]) -> String {
         GitError::new(Vec::new(), 1, stderr, None).stderr_tail
@@ -332,17 +332,15 @@ mod tests {
         let file = tmp.path().join("stderr");
         fs::write(&file, &stderr).unwrap();
         let fake = tmp.path().join("git");
-        fs::write(
+        install(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\
                  if [ \"$last\" = version ]; then echo 'git version 2.45.0'; exit 0; fi\n\
                  cat '{}' >&2\nexit 3\n",
                 file.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let opts = GitOptions {
             binary: Some(fake),
             ..GitOptions::default()
@@ -367,15 +365,13 @@ mod tests {
     fn stream_env_replaces_a_runner_variable_and_adds_its_own() {
         let tmp = tempfile::tempdir().unwrap();
         let fake = tmp.path().join("git");
-        fs::write(
+        install(
             &fake,
             "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\
              if [ \"$last\" = version ]; then echo 'git version 2.45.0'; exit 0; fi\n\
              printf '%s|%s|%s|%s' \"$GIT_PAGER\" \"${GIT_ALLOW_PROTOCOL-unset}\" \
              \"${ORCH_STREAM_ONLY-unset}\" \"$LC_ALL\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let opts = GitOptions {
             binary: Some(fake),
             ..GitOptions::default()

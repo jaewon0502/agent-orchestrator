@@ -389,7 +389,11 @@
             "at": 1765400280.0,
             "verb": "checking",
             "object": null,
-            "stage": null,
+            "stage": {
+              "key": "stage.checking",
+              "args": {},
+              "text_args": {}
+            },
             "idle_s": 0,
             "tool_calls": 0
           },
@@ -739,7 +743,11 @@
             "at": 1765400580.0,
             "verb": "checking",
             "object": null,
-            "stage": null,
+            "stage": {
+              "key": "stage.checking",
+              "args": {},
+              "text_args": {}
+            },
             "idle_s": 0,
             "tool_calls": 0
           },
@@ -1091,7 +1099,11 @@
             "at": 1765400880.0,
             "verb": "checking",
             "object": null,
-            "stage": null,
+            "stage": {
+              "key": "stage.checking",
+              "args": {},
+              "text_args": {}
+            },
             "idle_s": 0,
             "tool_calls": 0
           },

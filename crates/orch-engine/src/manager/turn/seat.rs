@@ -9,7 +9,9 @@ use super::{Drift, LoginRequired, Transient, WorkerFailure};
 use crate::manager::runtime::owned;
 use crate::state::StatePaths;
 
-pub(super) struct Seat {
+/// One numbered login home of agy, held so that one process at a time uses it.
+#[derive(Debug)]
+pub(in crate::manager) struct Seat {
     pub path: PathBuf,
     identity: (u64, u64),
     lock: File,
@@ -24,6 +26,10 @@ fn identity(path: &Path, directory: bool) -> Result<(u64, u64), WorkerFailure> {
 }
 
 impl Seat {
+    /// Holds home `number`; `None` while another process has it.
+    ///
+    /// # Errors
+    /// A home that is missing or not private, or one that changed meanwhile.
     pub fn acquire(paths: &StatePaths, number: u8) -> Result<Option<Self>, WorkerFailure> {
         let root = paths.root.join("agy-homes");
         if !owned(&paths.root, true) || !owned(&root, true) || !(1..=8).contains(&number) {
@@ -54,6 +60,10 @@ impl Seat {
         Ok(Some(seat))
     }
 
+    /// Whether the home and its lock are still those that were taken.
+    ///
+    /// # Errors
+    /// They were swapped.
     // A home or lock that changed under the lease breaks the worker and
     // judge memory separation. Report drift, never a missing login, which
     // would only ask for a new login or move on to the next seat.

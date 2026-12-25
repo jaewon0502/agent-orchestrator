@@ -93,3 +93,12 @@ def test_find_test_files_skips_hidden_dirs_only_below_the_search_root(tp, tmp_pa
         (repo / rel).write_text("")
     monkeypatch.setattr(tp, "REPO", repo.resolve())
     assert tp.find_test_files([str(repo / "tests")]) == ["tests/e2e/test_b.py", "tests/test_a.py"]
+
+
+def test_reading_a_crates_file_that_is_not_listed_is_refused() -> None:
+    """The list is what lets CI skip this suite (tests/conftest.py)."""
+    (REPO / "crates" / "orch" / "src" / "workers.rs").read_text(encoding="utf-8")
+    with pytest.raises(RuntimeError, match="python-suite-crates-inputs"):
+        (REPO / "crates" / "orch" / "Cargo.toml").read_text(encoding="utf-8")
+    with pytest.raises(RuntimeError, match="python-suite-crates-inputs"):
+        list((REPO / "crates").iterdir())

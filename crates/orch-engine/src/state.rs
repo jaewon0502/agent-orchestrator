@@ -149,9 +149,40 @@ impl StatePaths {
         self.root.join("sockets").join("worker").join("wrk.sock")
     }
 
+    /// The scoring scripts and the holdouts of metrics, which no worker is given (§8.7). The
+    /// person puts them there.
+    #[must_use]
+    pub fn datasets(&self) -> PathBuf {
+        self.root.join("datasets")
+    }
+
     #[must_use]
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
+    }
+
+    /// The folder of what can be made again (§24.2): the system's place for such files, and
+    /// for a state root of its own a folder in that root.
+    #[must_use]
+    pub fn cache(&self) -> PathBuf {
+        self.cache_in(
+            std::env::home_dir().as_deref(),
+            std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        )
+    }
+
+    fn cache_in(&self, home: Option<&Path>, xdg: Option<PathBuf>) -> PathBuf {
+        let usual = home.filter(|h| self.root == h.join(".local/state/agent-orchestrator"));
+        let Some(home) = usual else {
+            return self.root.join("cache");
+        };
+        let base = if cfg!(target_os = "macos") {
+            home.join("Library/Caches")
+        } else {
+            xdg.filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home.join(".cache"))
+        };
+        base.join("agent-orchestrator")
     }
 }
 
@@ -228,6 +259,21 @@ impl ManagerLock {
         Ok(guard)
     }
 
+    /// Whether nobody holds the lock at `path`. The file is not written.
+    #[must_use]
+    pub fn free(path: &Path) -> bool {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) => return e.kind() == io::ErrorKind::NotFound,
+        };
+        // SAFETY: `file` owns a valid descriptor for the call, and closing it lets go again.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
+    }
+
     /// The open lock file, for a caller that must keep it out of child processes (it is
     /// already close-on-exec).
     #[must_use]
@@ -264,10 +310,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_usual_state_root_caches_in_the_systems_place() {
+        let home = Path::new("/home/ada");
+        let usual = StatePaths::new("/home/ada/.local/state/agent-orchestrator");
+        let xdg = Some(PathBuf::from("/caches"));
+        let place = if cfg!(target_os = "macos") {
+            "/home/ada/Library/Caches/agent-orchestrator"
+        } else {
+            "/caches/agent-orchestrator"
+        };
+        assert_eq!(usual.cache_in(Some(home), xdg.clone()), Path::new(place));
+        let own = StatePaths::new("/tmp/orch");
+        assert_eq!(own.cache_in(Some(home), xdg), Path::new("/tmp/orch/cache"));
+    }
+
+    #[test]
     fn the_second_lock_is_refused_until_the_first_drops() {
         let tmp = tempfile::tempdir().unwrap();
         let p = StatePaths::new(tmp.path());
+        assert!(ManagerLock::free(&p.manager_lock()));
         let first = ManagerLock::acquire(&p.manager_lock(), 41).unwrap();
+        assert!(!ManagerLock::free(&p.manager_lock()));
         assert!(matches!(
             ManagerLock::acquire(&p.manager_lock(), 42),
             Err(LockError::Held)
@@ -280,6 +343,7 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         drop(first);
+        assert!(ManagerLock::free(&p.manager_lock()));
         let _second = ManagerLock::acquire(&p.manager_lock(), 42).unwrap();
         assert_eq!(std::fs::read_to_string(p.manager_lock()).unwrap(), "42\n");
     }

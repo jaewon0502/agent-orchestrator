@@ -4,8 +4,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use orch_engine::criteria::{DoneCriterion, Expect};
-use orch_engine::manager::ports::LiveJudge;
+use orch_engine::manager::ports::{FixDelta, LiveJudge};
 use orch_engine::manager::runtime::{Finish, check_local, finish_once, worker_with_environment};
+use orch_engine::problem_codes::{
+    JUDGE_DIFF_UNREAD, JUDGE_FIX_ON_FIXED_PATHS, JUDGE_FIX_OUTSIDE_OWNS, JUDGE_PASS_WITH_HIGH,
+};
+use orch_harness::event::Problem;
+use serde_json::Value;
 
 use super::*;
 
@@ -71,10 +76,12 @@ impl LiveJudge for ReviewScript {
         if job.card.spec.kind == CardKind::Build {
             assert!(!String::from_utf8_lossy(job.diff).contains("test_calc.py"));
         }
-        Ok(Verdict {
-            pass: self.verdict.ok_or(WorkerFailure::Transient)?,
-            served_model: Some("other-model".into()),
-        })
+        let value = if self.verdict.ok_or(WorkerFailure::Transient)? {
+            VerdictValue::Pass
+        } else {
+            VerdictValue::Fail
+        };
+        Ok(Verdict::new(value, Some("other-model".into())))
     }
 
     fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
@@ -100,6 +107,18 @@ fn review_usage() -> orch_engine::manager::cli::Usage {
         output: 4,
         cache_read: 0,
         cache_write: 0,
+        usd_micros: None,
+        past_limit: None,
+    }
+}
+
+/// Keeps the rubric it was given and never answers.
+struct Reads(String);
+
+impl LiveJudge for Reads {
+    fn try_judge(&mut self, job: Review<'_>, _summary: &str) -> Result<Verdict, WorkerFailure> {
+        job.rubric.clone_into(&mut self.0);
+        Err(WorkerFailure::Transient)
     }
 }
 
@@ -162,9 +181,30 @@ impl LiveJudge for Measured {
     }
 }
 
+/// The person pauses the queue while the verifier works.
+struct PausedMeanwhile(ReviewScript, orch_store::Connection);
+
+impl LiveJudge for PausedMeanwhile {
+    fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+        let changed = orch_store::write(&mut self.1, |tx| {
+            Ok(orch_engine::control::pause(tx, 5.0).unwrap())
+        });
+        assert!(changed.unwrap());
+        self.0.try_judge(job, summary)
+    }
+
+    fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
+        self.0.details()
+    }
+
+    fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
+        self.0.spend()
+    }
+}
+
 fn judge_runs(f: &Registered) -> Vec<(String, i64)> {
     f.conn
-        .prepare("SELECT offering_id, tokens_in FROM ledger WHERE attempt_id IS NULL")
+        .prepare("SELECT offering_id, tokens_in FROM ledger WHERE role_tag = 'verify'")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
@@ -274,6 +314,18 @@ fn red_pin_build_acceptance_and_exact_candidate_recheck_reach_main() {
         [&build], |r| r.get(0)
     ).unwrap();
     assert_eq!(checked_tree, f.git.tree_of(&merged).unwrap());
+    // Each check keeps what ran in it, which the briefing names (DESIGN.md §27.10).
+    let ran = |card: &str| -> String {
+        f.conn
+            .query_row(
+                "SELECT report ->> '$.ran' FROM check_results WHERE card_id=? AND outcome='pass'",
+                [card],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(ran(CARD), r#"["nonexec","red_check"]"#);
+    assert_eq!(ran(SIBLING), r#"["nonexec","acceptance"]"#);
     assert_eq!(rechecks(&f), 0);
     assert_eq!(reused(&f), vec![build]);
     assert_eq!(
@@ -281,6 +333,160 @@ fn red_pin_build_acceptance_and_exact_candidate_recheck_reach_main() {
         "done"
     );
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+/// A second test card and build of the same goal, added once the first pair can merge.
+fn second_pair(f: &mut Registered, ids: &[&str]) {
+    let mut criterion = criterion();
+    criterion.argv[1] = "test_more.py".into();
+    criterion.expect.tests_min = i64::try_from(ids.len()).unwrap();
+    let mut test = CardSpec::new("C00003", CardKind::Test, "More tests", "Specify more");
+    test.size_planned = Size::Standard;
+    test.owns_paths = vec!["test_more.py".into()];
+    test.done_criteria.push(criterion.clone());
+    let mut build = CardSpec::new("C00004", CardKind::Build, "More", "Implement more");
+    build.size_planned = Size::Standard;
+    build.owns_paths = vec!["more.py".into()];
+    build.acceptance = Some(Acceptance {
+        card: "C00003".into(),
+        paths: test.owns_paths.clone(),
+        test_ids: ids.iter().map(|id| format!("test_more.py::{id}")).collect(),
+    });
+    build.done_criteria.push(criterion);
+    orch_store::write(&mut f.conn, |tx| {
+        for (id, spec) in [("C00003", &test), ("C00004", &build)] {
+            work::insert_cards(
+                tx,
+                &[work::NewCard {
+                    id,
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: &spec.slug,
+                    kind: kind_str(spec.kind),
+                    spec: &spec_to_value(spec),
+                    depends_on: &spec.depends_on,
+                    state: "waiting",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: None,
+                }],
+                Fixed.now(),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The first build of the goal merges, then a test card asks for `tests`. Returns how its
+/// check ended.
+fn a_test_card_after_a_merged_build(python: &Path, ids: &[&str], tests: &'static str) -> Turn {
+    let mut f = pair();
+    second_pair(&mut f, ids);
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    let code = "def add(a, b):\n    return a + b\n";
+    for (card, file, content, end) in [
+        (CARD, "test_calc.py", TEST, Turn::Pinned),
+        (SIBLING, "calc.py", code, Turn::Merged),
+    ] {
+        assert_eq!(
+            local_worker(&f, python, card, Action::Change(file, content, false)).unwrap(),
+            Turn::Checking
+        );
+        assert_eq!(finish(&f, python, card, &mut judge).unwrap(), end);
+    }
+    assert_eq!(
+        local_worker(
+            &f,
+            python,
+            "C00003",
+            Action::Change("test_more.py", tests, false)
+        )
+        .unwrap(),
+        Turn::Checking
+    );
+    let id = attempt(&f, "C00003");
+    check_local(&f.paths, "R1", "C00003", &id, python).unwrap()
+}
+
+#[test]
+fn a_test_an_earlier_build_of_the_goal_already_satisfies_does_not_fail_the_red_check() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    // `test_sum` passes since the first build merged and fails without it. `test_twice` is
+    // what the second build has to make pass.
+    let mixed = "def test_sum():\n    from calc import add\n    assert add(1, 1) == 2\n\n\
+                 def test_twice():\n    from more import twice\n    assert twice(2) == 4\n";
+    assert_eq!(
+        a_test_card_after_a_merged_build(&python, &["test_sum", "test_twice"], mixed),
+        Turn::Judging
+    );
+    // A test that passes with and without the build asserts nothing.
+    let vacuous = "def test_sum():\n    assert True\n\n\
+                   def test_twice():\n    from more import twice\n    assert twice(2) == 4\n";
+    assert_ne!(
+        a_test_card_after_a_merged_build(&python, &["test_sum", "test_twice"], vacuous),
+        Turn::Judging
+    );
+    // With every test passing already, nothing is left for the second build.
+    let done = "def test_sum():\n    from calc import add\n    assert add(1, 1) == 2\n";
+    assert_ne!(
+        a_test_card_after_a_merged_build(&python, &["test_sum"], done),
+        Turn::Judging
+    );
+}
+
+/// A pause lets what already runs finish (§11.2), so the verdict that was paid for stays.
+#[test]
+fn a_pause_during_a_review_keeps_its_verdict_and_merges_nothing() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let start = f.git.rev_parse(MAIN).unwrap();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let script = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    let mut judge = PausedMeanwhile(script, orch_store::open(f.paths.db()).unwrap());
+    let _ = finish(&f, &python, CARD, &mut judge);
+    assert_eq!(judge.0.calls, 1);
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(
+        read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+        "judging"
+    );
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), start, "nothing merges");
+}
+
+#[test]
+fn the_judge_of_a_bug_fix_is_told_to_refuse_a_patch_over_the_symptom() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let mut judge = Reads(String::new());
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    assert_eq!(judge.0, RUBRIC);
+    f.conn
+        .execute("UPDATE goals SET playbook = 'bugfix'", [])
+        .unwrap();
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    let added = judge.0.strip_prefix(RUBRIC).unwrap();
+    assert!(added.contains("증상"), "{added}");
 }
 
 #[test]
@@ -334,9 +540,11 @@ fn verifier_transport_failure_is_retryable_and_a_real_rejection_strikes_once() {
         serde_json::json!(["add ignores b"])
     );
     assert_eq!(h["last_outcome"]["outcome"], "verifier_fail");
-    // §12: each verifier run whose CLI started has a ledger row with no attempt; the
-    // first run never started.
+    // §12: each verifier run whose CLI started has a ledger row; the first run never started.
     assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 30)]);
+    // It counts in the verify share of the goal whose card it judged (§27.3).
+    let spent = orch_store::v4::ledger_tokens_by_role(&f.conn, "G1").unwrap();
+    assert!(spent[&Some("verify".to_owned())] >= 30, "{spent:?}");
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), start);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.calls.get(), 1);
@@ -662,34 +870,222 @@ fn reused(f: &Registered) -> Vec<String> {
         .collect()
 }
 
-struct Unread(usize);
+/// A verifier that gives its answers in turn and keeps the diffs it was shown.
+#[derive(Default)]
+struct Answers {
+    next: std::collections::VecDeque<(VerdictValue, &'static [&'static str])>,
+    diffs: Vec<String>,
+    fixes: Vec<Option<FixDelta>>,
+}
 
-impl LiveJudge for Unread {
-    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
-        self.0 += 1;
-        Err(WorkerFailure::Unverified)
+impl Answers {
+    fn new(next: &[(VerdictValue, &'static [&'static str])]) -> Self {
+        Self {
+            next: next.iter().copied().collect(),
+            ..Self::default()
+        }
     }
 }
 
+fn note() -> Value {
+    serde_json::json!({"text":"name the writer","severity":"medium","path":"notes.txt:1"})
+}
+
+impl LiveJudge for Answers {
+    fn try_judge(&mut self, job: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        self.diffs
+            .push(String::from_utf8(job.diff.to_vec()).unwrap());
+        self.fixes.push(job.fix.cloned());
+        let (value, codes) = self.next.pop_front().expect("unexpected judgment");
+        Ok(Verdict {
+            problems: codes
+                .iter()
+                .map(|c| Problem::new(*c, "notes.txt"))
+                .collect(),
+            ..Verdict::new(value, Some("other-model".into()))
+        })
+    }
+
+    fn details(&self) -> (Vec<Value>, Vec<String>) {
+        (vec![note()], Vec::new())
+    }
+}
+
+const CONDITIONAL: (VerdictValue, &[&str]) = (VerdictValue::PassConditional, &[]);
+
+fn state(f: &Registered) -> String {
+    read::get_card(&f.conn, CARD).unwrap().unwrap().state
+}
+
 #[test]
-fn an_unverified_pass_holds_the_card_without_a_strike() {
+fn a_conditional_pass_gets_one_fix_that_is_judged_on_what_it_changed() {
     let Some(python) = pytest::python() else {
         return;
     };
     let f = Registered::new();
+    let mut judge = Answers::new(&[CONDITIONAL, (VerdictValue::Pass, &[])]);
     assert_eq!(f.dispatch().unwrap(), Turn::Checking);
-    let mut judge = Unread(0);
-    let _ = finish(&f, &python, CARD, &mut judge);
-    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
-    assert_eq!(card.state, "held");
-    assert_eq!(card.hold_kind.as_deref(), Some("infra"));
-    assert_eq!(judge.0, 1);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.verdict, "PASS_CONDITIONAL");
+    assert_eq!(verdict.findings, [note()]);
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
-    assert!(
-        work::latest_verdict_for_card(&f.conn, CARD)
-            .unwrap()
-            .is_none()
+
+    let fix = Action::Fix("notes.txt", "draft\n", "draft by Kim\n");
+    assert_eq!(f.run(WRITER, fix, &mut available).unwrap(), Turn::Checking);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
+    assert!(judge.fixes[0].is_none());
+    let delta = judge.fixes[1].as_ref().unwrap();
+    assert_eq!(delta.changed, ["notes.txt"]);
+    assert_eq!(delta.list.len(), 1);
+    assert_eq!(delta.list[0]["id"], 1);
+    assert_eq!(delta.list[0]["path"], "notes.txt:1");
+    let diff = std::str::from_utf8(&delta.diff).unwrap();
+    assert!(diff.contains("\n-draft\n+draft by Kim\n"), "{diff}");
+    // The verdict itself is about the whole change.
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert!(!judge.diffs[1].contains("\n-draft\n"));
+    assert_eq!(
+        verdict.content_id.as_deref(),
+        Some(orch_engine::gitops::content_id(judge.diffs[1].as_bytes()).as_str())
     );
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+/// An outage does not use the one fix up: the next worker starts from the judged tree too, and
+/// has the numbered findings.
+#[test]
+fn a_fix_an_outage_ended_is_made_again_from_the_same_list() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let mut judge = Answers::new(&[CONDITIONAL, (VerdictValue::Pass, &[])]);
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+    let handoff = || {
+        read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+            .unwrap()
+            .unwrap()
+    };
+    let told = handoff();
+    assert_eq!(
+        f.run(WRITER, Action::Retry, &mut available).unwrap(),
+        Turn::Retry
+    );
+    assert_eq!(handoff()["attempt"], 2);
+    for name in ["fix_list", "last_verdict"] {
+        assert_eq!(handoff()[name], told[name], "{name}");
+    }
+    let mut conn = Connection::open(f.paths.db()).unwrap();
+    orch_store::write(&mut conn, |tx| {
+        work::save_card_retry(tx, CARD, &work::CardRetry::default(), Fixed.now())
+    })
+    .unwrap();
+
+    let fix = Action::Fix("notes.txt", "draft\n", "draft by Kim\n");
+    assert_eq!(f.run(WRITER, fix, &mut available).unwrap(), Turn::Checking);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
+    assert_eq!(judge.fixes[1].as_ref().unwrap().list.len(), 1);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn a_fix_that_does_not_settle_the_findings_counts_once() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let settled = Action::Fix("notes.txt", "draft\n", "draft by Kim\n");
+    let nothing = Action::Fix("notes.txt", "draft\n", "draft\n");
+    let elsewhere = Action::Change("other.txt", "by Kim\n", false);
+    for (fix, turn, judged) in [
+        (settled, Turn::Checking, 2),
+        (nothing, Turn::Retry, 1),
+        (elsewhere, Turn::Checking, 1),
+    ] {
+        let f = Registered::new();
+        let mut judge = Answers::new(&[CONDITIONAL, CONDITIONAL]);
+        assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+        assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+        assert_eq!(f.run(WRITER, fix, &mut available).unwrap(), turn);
+        if turn == Turn::Checking {
+            assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+        }
+        assert_eq!(judge.diffs.len(), judged);
+        assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+        assert_eq!(state(&f), "ready");
+    }
+}
+
+#[test]
+fn a_conditional_pass_on_files_no_worker_may_change_holds_the_card() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let mut judge = Answers::new(&[(VerdictValue::PassConditional, &[JUDGE_FIX_ON_FIXED_PATHS])]);
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Held);
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(hold.kind.as_deref(), Some("card_problem"));
+    assert_eq!(hold.facts.unwrap()["code"], JUDGE_FIX_ON_FIXED_PATHS);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_answer_keeps_its_findings_and_the_second_one_holds_the_card() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for (code, kind) in [
+        (&[JUDGE_DIFF_UNREAD], "infra"),
+        (&[JUDGE_PASS_WITH_HIGH], "infra"),
+        (&[JUDGE_FIX_OUTSIDE_OWNS], "card_problem"),
+    ] {
+        let mut f = Registered::new();
+        let base = one_file(&f.git, "notes.txt", b"one\ntwo\nthree\n");
+        f.git
+            .set_ref(MAIN, &f.git.commit_for_tree(&base, None).unwrap())
+            .unwrap();
+        let change = Action::Change("notes.txt", "one\ntwo\nTHREE\n", false);
+        assert_eq!(
+            f.run(WRITER, change, &mut available).unwrap(),
+            Turn::Checking
+        );
+        let mut judge = Answers::new(&[(VerdictValue::Error, code), (VerdictValue::Error, code)]);
+        let _ = finish(&f, &python, CARD, &mut judge);
+        assert_eq!(state(&f), "judging");
+        let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (verdict.verdict.as_str(), verdict.findings),
+            ("ERROR", vec![note()])
+        );
+
+        // Another judge gets the change, not the one that just answered.
+        let _ = finish(&f, &python, CARD, &mut judge);
+        assert_eq!(judge.diffs.len(), 1);
+        let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+        assert!(retry.judge_excluded.contains_key(CRITIC));
+        orch_store::write(&mut f.conn, |tx| {
+            work::save_card_retry(tx, CARD, &work::CardRetry::default(), Fixed.now())
+        })
+        .unwrap();
+        let _ = finish(&f, &python, CARD, &mut judge);
+        let shown = judge.diffs[1].contains("\n two\n");
+        assert!(judge.diffs[0].contains("\n two\n"));
+        assert_eq!(shown, code[0] != JUDGE_DIFF_UNREAD, "{}", judge.diffs[1]);
+        assert_eq!(state(&f), "held");
+        let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+        assert_eq!(hold.kind.as_deref(), Some(kind));
+        assert_eq!(hold.facts.unwrap()["code"], code[0]);
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    }
 }
 
 /// A snapshot without the default rubric is not one `orch policy apply` writes: the policy
@@ -721,45 +1117,11 @@ fn a_snapshot_without_the_default_rubric_gives_no_routes() {
     let f = Registered::new();
     assert_eq!(f.dispatch().unwrap(), Turn::Checking);
     apply_files(&f.conn, "", 2, false);
-    let mut judge = Unread(0);
+    let mut judge = Answers::default();
     unavailable(finish(&f, &python, CARD, &mut judge));
-    assert_eq!(judge.0, 0);
+    assert!(judge.diffs.is_empty());
     assert_eq!(f.calls.get(), 1);
     assert_eq!(state(&f), "checking");
-    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
-    assert!(
-        work::latest_verdict_for_card(&f.conn, CARD)
-            .unwrap()
-            .is_none()
-    );
-}
-
-struct Contradicted(usize);
-
-impl LiveJudge for Contradicted {
-    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
-        self.0 += 1;
-        Err(WorkerFailure::PassWithHigh)
-    }
-}
-
-#[test]
-fn a_pass_with_a_high_finding_is_judged_again_and_held_on_the_second() {
-    let Some(python) = pytest::python() else {
-        return;
-    };
-    let f = Registered::new();
-    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
-    let mut judge = Contradicted(0);
-    let _ = finish(&f, &python, CARD, &mut judge);
-    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
-    assert_eq!(judge.0, 1);
-    assert_eq!(card.state, "judging");
-    let _ = finish(&f, &python, CARD, &mut judge);
-    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
-    assert_eq!(judge.0, 2);
-    assert_eq!(card.state, "held");
-    assert_eq!(card.hold_kind.as_deref(), Some("infra"));
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
     assert!(
         work::latest_verdict_for_card(&f.conn, CARD)
@@ -815,6 +1177,7 @@ fn a_context_change_needs_a_second_named_turn_on_the_rebuilt_candidate() {
     let mut judge = Judges {
         results: [pass(), pass()].into(),
         concurrent_main: Some(newer.clone()),
+        ..Judges::default()
     };
     assert_eq!(f.dispatch().unwrap(), Turn::Checking);
     assert_eq!(
@@ -909,7 +1272,7 @@ fn a_started_verifier_run_has_one_ledger_row_and_an_unstarted_one_none() {
         f.conn
             .prepare(
                 "SELECT offering_id, tokens_in, tokens_out + cache_read_tokens + cache_write_tokens,
-                 duration_s IS NOT NULL FROM ledger WHERE attempt_id IS NULL ORDER BY id",
+                 duration_s IS NOT NULL FROM ledger WHERE role_tag = 'verify' ORDER BY id",
             )
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -927,7 +1290,7 @@ fn a_started_verifier_run_has_one_ledger_row_and_an_unstarted_one_none() {
     assert!(finish(&f, &python, CARD, &mut unstarted).is_err());
     assert!(rows(&f).is_empty());
     // judging.py `_record_judge_run`: a CLI that started and never answered still has one
-    // 0-token row, with its duration and no attempt, for each run.
+    // 0-token row, with its duration, for each run.
     let mut judge = Silent(0);
     assert!(finish(&f, &python, CARD, &mut judge).is_err());
     assert_eq!(rows(&f), vec![silent.clone()]);
@@ -947,4 +1310,268 @@ fn a_started_verifier_run_has_one_ledger_row_and_an_unstarted_one_none() {
         rows(&f),
         vec![silent.clone(), silent, (CRITIC.to_owned(), 30, 4, true)]
     );
+}
+
+/// The handoff the next worker of the build card reads.
+fn build_handoff(f: &Registered) -> Value {
+    read::kv_get(&f.conn, &format!("card:{SIBLING}:handoff"))
+        .unwrap()
+        .unwrap()
+}
+
+/// The test card pinned, on a main that has the given extra files.
+fn pinned(python: &Path, more: &[(&str, &str)], full: bool) -> Registered {
+    let mut f = pair();
+    add_to_main(&f, more);
+    if full {
+        orch_store::write(&mut f.conn, |tx| {
+            kv_set(
+                tx,
+                "repo:R1:full_test",
+                &json!({"runner":"pytest","argv":["pytest","-q"]}),
+                Fixed.now(),
+            )
+        })
+        .unwrap();
+    }
+    let test = Action::Change("test_calc.py", TEST, false);
+    assert_eq!(
+        local_worker(&f, python, CARD, test).unwrap(),
+        Turn::Checking
+    );
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    assert_eq!(finish(&f, python, CARD, &mut judge).unwrap(), Turn::Pinned);
+    f
+}
+
+fn add_to_main(f: &Registered, files: &[(&str, &str)]) {
+    for (name, body) in files {
+        let main = f.git.rev_parse(MAIN).unwrap();
+        let over = one_file(&f.git, name, body.as_bytes());
+        let tree = f
+            .git
+            .overlay(&f.git.tree_of(&main).unwrap(), &over, &[*name])
+            .unwrap();
+        let next = f.git.commit_for_tree(&tree, Some(&main)).unwrap();
+        f.git.set_ref(MAIN, &next).unwrap();
+    }
+}
+
+/// Right for the acceptance test, wrong for two zeros.
+const BREAKS_ZERO: &str = "def add(a, b):\n    return a + b if a else 999\n";
+const ZERO: &str = "from calc import add\n\ndef test_zero():\n    assert add(0, 0) == 0\n";
+
+#[test]
+fn the_next_worker_is_told_which_required_test_failed() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    // The change would break test_zero too, but the full suite never runs: nothing says so.
+    let f = pinned(&python, &[("test_zero.py", ZERO)], true);
+    let wrong = "def add(a, b):\n    return 999\n";
+    let code = Action::Change("calc.py", wrong, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, code).unwrap(),
+        Turn::Checking
+    );
+    let build = attempt(&f, SIBLING);
+    check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap();
+    let check = &build_handoff(&f)["checks"][0];
+    assert_eq!(
+        check["failed"],
+        json!(["test_calc.py::test_add"]),
+        "{check}"
+    );
+    // So is the person who looks at the card.
+    let facts = orch_engine::uxview::EngineFacts::new("run", 1.0);
+    let mut versions = orch_engine::uxview::TodoVersions::new();
+    let now = Fixed.now();
+    let shown = orch_engine::uxview::explained(&f.conn, &facts, now, &mut versions).unwrap();
+    let card = shown.cards.iter().find(|c| c.card_id == SIBLING).unwrap();
+    let said = card.activity.clone().unwrap().stage.unwrap();
+    assert_eq!(
+        said.key,
+        orch_contract::MessageKey::DiagnosisTestFailedAcceptance
+    );
+    assert_eq!(said.text_args["failed_test"].text, "test_calc.py::test_add");
+    let told = Action::Told(&["from=handoff", "\"failed\": ["]);
+    local_worker(&f, &python, SIBLING, told).unwrap();
+}
+
+#[test]
+fn a_recheck_names_the_base_test_that_the_merge_would_break() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[], true);
+    let code = Action::Change("calc.py", BREAKS_ZERO, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, code).unwrap(),
+        Turn::Checking
+    );
+    let build = attempt(&f, SIBLING);
+    assert_eq!(
+        check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap(),
+        Turn::Judging
+    );
+    // Main moves before the merge: it now has a test that passes there and not with the change.
+    add_to_main(&f, &[("test_zero.py", ZERO)]);
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    finish(&f, &python, SIBLING, &mut judge).unwrap();
+    let check = &build_handoff(&f)["checks"][0];
+    assert_eq!(check["at"], "recheck before merge", "{check}");
+    assert_eq!(
+        check["failed"],
+        json!(["test_zero.py::test_zero"]),
+        "{check}"
+    );
+}
+
+#[test]
+fn an_attempt_check_names_the_base_test_that_the_change_broke() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[("test_zero.py", ZERO)], true);
+    let code = Action::Change("calc.py", BREAKS_ZERO, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, code).unwrap(),
+        Turn::Checking
+    );
+    let build = attempt(&f, SIBLING);
+    check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap();
+    let check = &build_handoff(&f)["checks"][0];
+    assert_eq!(check["stage"], "full_test", "{check}");
+    assert_eq!(
+        check["failed"],
+        json!(["test_zero.py::test_zero"]),
+        "{check}"
+    );
+}
+
+#[test]
+fn a_failed_check_keeps_twenty_names_and_the_number_of_the_others() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let many: String = (0..23)
+        .map(|n| format!("def test_{n}():\n    assert add(0, 0) == 0\n\n"))
+        .collect();
+    let many = format!("from calc import add\n\n{many}");
+    let f = pinned(&python, &[("test_many.py", &many)], true);
+    let code = Action::Change("calc.py", BREAKS_ZERO, false);
+    local_worker(&f, &python, SIBLING, code).unwrap();
+    let build = attempt(&f, SIBLING);
+    check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap();
+    let (named, left_out): (i64, i64) = f
+        .conn
+        .query_row(
+            "SELECT json_array_length(report, '$.failed_tests'),
+                json_extract(report, '$.failed_tests_left_out')
+                FROM check_results WHERE attempt_id = ? AND outcome = 'fail'",
+            [&build],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((named, left_out), (20, 3));
+}
+
+/// What the handoff says of tests that a file which did not load kept from running.
+fn not_run_for_a_load_error(check: &Value) {
+    assert_eq!(
+        check["not_run"],
+        json!(["test_calc.py::test_add"]),
+        "{check}"
+    );
+    assert_eq!(
+        check["not_run_why"], "A test file could not be loaded, so not every test ran.",
+        "{check}"
+    );
+    assert!(
+        check["failed"].is_null() && check["not_red"].is_null(),
+        "{check}"
+    );
+}
+
+#[test]
+fn tests_that_a_broken_import_kept_from_running_are_not_called_failed() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[], false);
+    let renamed = "def plus(a, b):\n    return a + b\n";
+    let code = Action::Change("calc.py", renamed, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, code).unwrap(),
+        Turn::Checking
+    );
+    let build = attempt(&f, SIBLING);
+    check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap();
+    not_run_for_a_load_error(&build_handoff(&f)["checks"][0]);
+}
+
+/// The handoff check of a test card whose file, naming its own id, holds `source`.
+fn red_checked(source: &'static str) -> Option<Value> {
+    let python = pytest::python()?;
+    let f = pair();
+    // A test card names its own ids, as the planner writes them.
+    let own = json!({"card":CARD,"paths":["test_calc.py"],"test_ids":["test_calc.py::test_add"]});
+    f.conn
+        .execute(
+            "UPDATE cards SET spec = json_set(spec, '$.acceptance', json(?1)) WHERE id = ?2",
+            (own.to_string(), CARD),
+        )
+        .unwrap();
+    let test = Action::Change("test_calc.py", source, false);
+    assert_eq!(
+        local_worker(&f, &python, CARD, test).unwrap(),
+        Turn::Checking
+    );
+    let id = attempt(&f, CARD);
+    check_local(&f.paths, "R1", CARD, &id, &python).unwrap();
+    let handoff = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(handoff["checks"][0]["stage"], "red_check", "{handoff}");
+    // How many tests were refused because they pass without the work, for the briefing.
+    let counted: i64 = f
+        .conn
+        .query_row(
+            "SELECT json_array_length(payload, '$.false_tests') FROM events
+                WHERE kind = 'check_failed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(counted, i64::from(source.contains("assert True")));
+    Some(handoff["checks"][0].clone())
+}
+
+#[test]
+fn a_red_check_on_a_file_that_does_not_load_says_that_its_tests_did_not_run() {
+    let missing = "from not_written_yet import x\n\ndef test_add():\n    assert x\n";
+    if let Some(check) = red_checked(missing) {
+        not_run_for_a_load_error(&check);
+    }
+}
+
+#[test]
+fn a_red_check_names_a_test_that_passed_before_the_work() {
+    if let Some(check) = red_checked("def test_add():\n    assert True\n") {
+        assert_eq!(
+            check["not_red"],
+            json!(["test_calc.py::test_add"]),
+            "{check}"
+        );
+        assert!(
+            check["not_run"].is_null() && check["not_run_why"].is_null(),
+            "{check}"
+        );
+    }
 }

@@ -83,6 +83,7 @@ impl Rng {
 
 const B62: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
+/// No unfinished "\x1b]": the reference drops all that follows one, and the engine keeps it.
 fn piece(rng: &mut Rng) -> String {
     match rng.below(12) {
         0 => format!("ghp_{}", rng.run(B62, 36)),
@@ -93,7 +94,6 @@ fn piece(rng: &mut Rng) -> String {
             "\x1b[0m",
             "\x1b]0;title\x07",
             "\x1b]x\x1b\\",
-            "\x1b]open",
             "\x1bM",
             "\x1b[",
             "\x1b",

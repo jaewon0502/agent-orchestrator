@@ -41,7 +41,8 @@ impl Drop for Scratch {
 fn only_explicit_phase_commands_access_state() {
     let d = Scratch::new();
     for (args, code) in [
-        (vec![], 0),
+        // DESIGN.md §22.4: the status without a terminal, 4 without an installation.
+        (vec![], 4),
         (vec!["--help"], 0),
         (vec!["__manager"], 2),
         (vec!["__manager", "--resident-local", "R1"], 2),

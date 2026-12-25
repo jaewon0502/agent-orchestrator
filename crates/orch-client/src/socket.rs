@@ -85,7 +85,7 @@ pub(crate) fn status_snapshot(path: &Path) -> Result<Option<Snapshot>, ClientErr
     snapshot(&mut stream, &hello, deadline).map(Some)
 }
 
-pub(crate) fn stop(
+pub(crate) fn act(
     path: &Path,
     request: &orch_contract::ActionRequest,
 ) -> Result<orch_contract::ActionResponse, ClientError> {

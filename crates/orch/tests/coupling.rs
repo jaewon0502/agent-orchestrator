@@ -10,7 +10,26 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use orch_engine::manager::ports::WorkResult;
 use orch_engine::manager::resident::Groups;
+use orch_engine::manager::turn::deadline;
+
+/// Every turn of this test process runs under the orch binary's own deadline, as the turns of
+/// a real manager do.
+fn keep_deadlines() {
+    deadline::install(env!("CARGO_BIN_EXE_orch").into());
+    let _ = orch_adapter_codex::install_turn_supervisor(deadline::wrap);
+}
+
+/// How a run ended. A CLI that `started` has its row in the ledger, however its turn ended: a
+/// collected turn says itself what it used, and of any other the group tells the watch that
+/// it runs.
+fn ending(result: WorkResult, started: bool) -> WorkResult {
+    let (ended, facts) = result.split();
+    let booked = facts.usage.is_some() || matches!(ended, WorkResult::Collected(_));
+    assert_eq!(booked, started, "{ended:?}");
+    ended
+}
 
 /// Runs `run` while another thread notes every process group `groups` holds, and returns
 /// what `run` returned with the groups seen. The watch ends with `run`, also when `run`

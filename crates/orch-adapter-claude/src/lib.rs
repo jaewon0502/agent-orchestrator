@@ -5,6 +5,8 @@ mod launch;
 mod output;
 mod permissions;
 
+pub use output::signed_out;
+
 use std::hash::{BuildHasher, RandomState};
 
 use orch_harness::{

@@ -25,7 +25,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::criteria::{self, Refused};
-use crate::model::{Acceptance, CardKind, CardSpec, DoneCriterion, Effect, Expect, Runner, Size};
+use crate::model::{Acceptance, CardKind, CardSpec, DoneCriterion, Effect, Expect, Size};
+use crate::phase0::proof::valid_id;
 use crate::pyjson::{self, Json, JsonError};
 use crate::pystr::py_strip;
 use crate::{casefold, redact};
@@ -40,10 +41,6 @@ pub const LIST_MAX: usize = 64;
 pub const ARGV_MAX: usize = 64;
 pub const ARG_MAX_CHARS: usize = 1000;
 pub const PATH_MAX_CHARS: usize = 400;
-
-/// Worker runner classes the manager can place a card in now (§7.1). P1a-DEFAULT (owner
-/// decision 2026-12-07, DN-05): the Mac R1 only; R2 worker placement comes with P1c.
-pub const WORKER_RUNNERS: &[Runner] = &[Runner::R1];
 
 /// Python's `re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")`: `$` also matches before a
 /// final newline.
@@ -121,13 +118,12 @@ pub enum Code {
     Effect,
     Se3,
     Se4,
-    Placement,
     ContextMissing,
     NewStdlib,
 }
 
 impl Code {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 45] = [
         Self::Json,
         Self::Shape,
         Self::EmptyFile,
@@ -171,7 +167,6 @@ impl Code {
         Self::Effect,
         Self::Se3,
         Self::Se4,
-        Self::Placement,
         Self::ContextMissing,
         Self::NewStdlib,
     ];
@@ -222,7 +217,6 @@ impl Code {
             Self::Effect => "effect_not_allowed",
             Self::Se3 => "effect_se3",
             Self::Se4 => "effect_se4",
-            Self::Placement => "no_runner_for_card",
             Self::ContextMissing => "context_missing",
             Self::NewStdlib => "new_stdlib_module",
         }
@@ -307,6 +301,11 @@ pub enum Why {
     AcceptanceCardNotText,
     CriteriaNotArray,
     CriterionNotObject,
+    /// A `{"proof": …}` entry with something else, or without an id.
+    ProofNotId,
+    ProofOnKind(CardKind),
+    /// The design has no such proof.
+    UnknownProof(String),
     CriterionRunnerNotText,
     CriterionArgvNotList,
     ExpectNotObject,
@@ -413,9 +412,63 @@ pub enum Why {
     EndToEndDuplicate(Vec<String>),
     Se4,
     Se3,
-    Placement(Placement),
     /// The effect is above the goal's permission.
     EffectAboveGoal(Effect),
+}
+
+impl Why {
+    /// The names and paths of the card file that the rule found, for the person who can change
+    /// them. `None` when the code says all there is: what a JSON reader says of a broken file is
+    /// a sentence in English, not a name in it.
+    #[must_use]
+    pub fn found(&self) -> Option<String> {
+        Some(match self {
+            Self::DuplicateKey(one)
+            | Self::ManagerField(one)
+            | Self::UnknownKey(_, one)
+            | Self::BadPath(_, one, _)
+            | Self::UnknownRunner(one)
+            | Self::Prefix(one)
+            | Self::OutsidePath(one)
+            | Self::GoalClosed(one)
+            | Self::DependencyMissing(one)
+            | Self::DependencyCancelled(one)
+            | Self::AcceptanceCardMissing(one)
+            | Self::AcceptanceCardNotTest(one)
+            | Self::AcceptanceCardCancelled(one)
+            | Self::OwnIdUnclaimed(one)
+            | Self::OnlyTestFiles(one)
+            | Self::TestOwnsOutside(one)
+            | Self::AcceptanceOutsideOwns(one)
+            | Self::ControlFile(one)
+            | Self::ProtectedFile(one, _)
+            | Self::HijackFile(one)
+            | Self::RunnerModule(one)
+            | Self::ContextMissing(one)
+            | Self::NewStdlib(one) => one.clone(),
+            Self::MissingKey(field)
+            | Self::NotText(field)
+            | Self::NotTextList(field)
+            | Self::NotBool(field)
+            | Self::EmptyText(field)
+            | Self::TooLong(field, _)
+            | Self::BadText(field, _)
+            | Self::Secret(field)
+            | Self::TooManyItems(field)
+            | Self::RepeatedPath(field) => (*field).to_owned(),
+            Self::OwnsAcceptance(a, b)
+            | Self::OtherAcceptance(a, b)
+            | Self::AcceptanceOutsideTestCard(a, b) => format!("{a}, {b}"),
+            Self::OwnPathUnclaimed(name, ids) | Self::OwnIdOnlyCases(name, ids) => {
+                format!("{name}: {}", ids.join(", "))
+            }
+            Self::SharedTestCard(glob, other, its) => format!("{glob}, {other}: {its}"),
+            Self::OwnsOverlap(a, b, of_a, of_b) => format!("{a}: {of_a}, {b}: {of_b}"),
+            Self::Cycle(slugs) => slugs.join(" -> "),
+            Self::EndToEndDuplicate(cards) => cards.join(", "),
+            _ => return None,
+        })
+    }
 }
 
 /// One refusal. `slug` names the card (`#n` when it has no valid slug), `None` the file.
@@ -432,40 +485,6 @@ fn ie(code: Code, slug: Option<&str>, why: Why) -> IntakeError {
         slug: slug.map(str::to_owned),
         why,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Runner class (§6.1, §7.1)
-
-/// The lowest runner class a worker card may run in: R2 for `untrusted_inputs` and for
-/// SE2 and above; R1 otherwise (SE0 worker cards run in R1 like SE1).
-#[must_use]
-pub fn runner_for(spec: &CardSpec) -> Runner {
-    if spec.untrusted_inputs || spec.effect_request.rank() >= Effect::Se2.rank() {
-        Runner::R2
-    } else {
-        Runner::R1
-    }
-}
-
-/// Why no worker runner the manager has can take the card (DN-05).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Placement {
-    pub need: Runner,
-    pub effect: Effect,
-    pub untrusted_inputs: bool,
-}
-
-/// `None` when one of `runners` can take the card. Intake refuses a card that has a
-/// [`Placement`]; the scheduler holds one stored before this rule.
-#[must_use]
-pub fn placement_problem(spec: &CardSpec, runners: &[Runner]) -> Option<Placement> {
-    let need = runner_for(spec);
-    (!runners.contains(&need)).then_some(Placement {
-        need,
-        effect: spec.effect_request,
-        untrusted_inputs: spec.untrusted_inputs,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -486,7 +505,7 @@ pub const RUNNER_PREFIXES: &[(&str, &[&[&str]])] = &[
     ("vitest", &[&["vitest"], &["npx", "vitest"]]),
     ("jest", &[&["jest"], &["npx", "jest"]]),
     ("go", &[&["go", "test"], &["gotestsum"]]),
-    ("cargo", &[&["cargo", "nextest"]]),
+    ("cargo", &[&["cargo", "nextest"], &["cargo", "test"]]),
 ];
 
 /// The prefixes of a runner the reference knows.
@@ -864,8 +883,12 @@ pub fn validate_spec(spec: &CardSpec) -> Vec<IntakeError> {
             err(Code::NoTestIds, Why::EndToEndNeedsTests);
         }
     }
-    if spec.done_criteria.len() > LIST_MAX {
+    if spec.done_criteria.len() + spec.proofs.len() > LIST_MAX {
         err(Code::Shape, Why::TooManyCriteria);
+    }
+    // A test card's own result has nothing of the product, and a plan card changes none of it.
+    if !spec.proofs.is_empty() && !matches!(kind, CardKind::Build | CardKind::Chore) {
+        err(Code::KindField, Why::ProofOnKind(kind));
     }
     for crit in &spec.done_criteria {
         for (code, why) in criterion_problems(crit, kind) {
@@ -917,8 +940,8 @@ pub(crate) fn criterion_problems(crit: &DoneCriterion, kind: CardKind) -> Vec<(C
         }
     }
     // The same check R2 makes at run time, so a card is never accepted and then refused.
-    match criteria::inject_junit(crit, "/out/intake-dry-run.xml") {
-        Ok(_) => {}
+    match criteria::checked(crit) {
+        Ok(()) => {}
         Err(r @ Refused::Invalid(_)) => out.push((Code::Argv, Why::Junit(r))),
         Err(r) => out.push((Code::Runner, Why::Junit(r))),
     }
@@ -1187,10 +1210,22 @@ fn parse_one(obj: &Json, index: usize, col: &mut Collector) -> Option<CardSpec> 
     match obj.get("done_criteria") {
         None | Some(Json::Null) => {}
         Some(Json::Array(items)) => {
-            spec.done_criteria = items
-                .iter()
-                .filter_map(|c| parse_criterion(c, label, col))
-                .collect();
+            for item in items {
+                if let Json::Object(fields) = item
+                    && fields.iter().any(|(k, _)| k == "proof")
+                {
+                    match &fields[..] {
+                        [(_, Json::Str(id))] if valid_id(id) => {
+                            if !spec.proofs.contains(id) {
+                                spec.proofs.push(id.clone());
+                            }
+                        }
+                        _ => col.add(Code::Type, label, Why::ProofNotId),
+                    }
+                } else {
+                    spec.done_criteria.extend(parse_criterion(item, label, col));
+                }
+            }
         }
         Some(_) => col.add(Code::Type, label, Why::CriteriaNotArray),
     }
@@ -1368,6 +1403,30 @@ mod tests {
             errs.iter()
                 .any(|e| e.code == Code::Argv && matches!(e.why, Why::Junit(Refused::Invalid(_))))
         );
+    }
+
+    #[test]
+    fn a_proof_of_the_design_is_named_once_by_a_card_with_a_product() {
+        let read = |kind: &str, criteria: &str| {
+            parse_cards(&format!(
+                r#"[{{"slug":"a","kind":"{kind}","title":"t","instructions":"i",
+                "owns_paths":["x"],"done_criteria":[
+                    {{"runner":"pytest","argv":["pytest","tests/a.py"]}},{criteria}]}}]"#
+            ))
+        };
+        let proof = r#"{"proof":"m1-cli-1"}"#;
+        let twice = format!("{proof},{proof}");
+        let spec = read("chore", &twice).unwrap().remove(0);
+        assert_eq!(spec.proofs, ["m1-cli-1"]);
+        assert_eq!(spec.done_criteria.len(), 1);
+        for (kind, criteria, why) in [
+            ("plan", proof, Why::ProofOnKind(CardKind::Plan)),
+            ("chore", r#"{"proof":" "}"#, Why::ProofNotId),
+            ("chore", r#"{"proof":"a","argv":[]}"#, Why::ProofNotId),
+        ] {
+            let errs = read(kind, criteria).unwrap_err();
+            assert!(errs.iter().any(|e| e.why == why), "{criteria}: {errs:?}");
+        }
     }
 
     #[test]

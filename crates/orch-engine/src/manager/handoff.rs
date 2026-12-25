@@ -9,16 +9,18 @@ use orch_store::{
 };
 use serde_json::{Value, json};
 
+use super::checker::Tests;
 use super::codec::enum_text;
 use super::end_mark::EndMark;
 use super::engine::{Engine, Result, key};
 use super::worker_status::clean_text;
-use crate::gitops::WIP_PREFIX;
-use crate::model::Card;
+use crate::criteria::DoneCriterion;
+use crate::gitops::{NumStat, WIP_PREFIX, glob_text};
+use crate::model::{Card, CardKind};
 use crate::pystr::py_prefix;
 use crate::redact::{redact, redact_obj};
 
-/// Caps on verifier text carried to the next attempt (as the reference's fix list).
+/// Caps on verifier text carried to the next attempt.
 const FINDINGS_MAX: usize = 20;
 const FINDING_MAX_CHARS: usize = 1000;
 const REPRO_MAX: usize = 5;
@@ -26,6 +28,16 @@ const REPRO_MAX: usize = 5;
 const HISTORY_MAX: usize = 3;
 const HISTORY_TEXT_CHARS: usize = 200;
 const HISTORY_FINDINGS: usize = 2;
+/// Caps on one entry of `checks`: the reason, and the required test ids and commands.
+const DETAIL_MAX_CHARS: usize = 1000;
+const NAMES_MAX: usize = 20;
+const NAME_MAX_CHARS: usize = 200;
+/// Why required tests did not run, in the manager's own words.
+const NOT_LOADED: &str = "A test file could not be loaded, so not every test ran.";
+/// `last_outcome.reason` of a fix a person made by hand.
+const HAND_BACK: &str = "A person changed the files by hand and handed them in.";
+/// `checks[].at` of the re-check just before a merge; the other is the attempt's own check.
+pub(super) const RECHECK: &str = "recheck before merge";
 
 /// Told to the next worker after its result was dropped for a leak (§6.4, §10).
 const LEAK_HANDOFF: &str = "Secret-shaped text appeared in the output or the changed files, \
@@ -34,6 +46,37 @@ so the result was dropped. Do not print secret-shaped strings or write them to f
 pub(super) struct Handoff {
     key: String,
     data: Value,
+    /// What a failed check would have run, kept until the failure is known.
+    attempt: String,
+    card_commands: Vec<String>,
+    full_command: Option<String>,
+    required: Vec<String>,
+    /// What this attempt's failed check said about tests.
+    failing: Tests,
+    /// `check` was called: `save` looks up whether this attempt's check failed.
+    checked: bool,
+}
+
+/// One failed check as the next worker reads it. The reason and the names are cleaned
+/// here and redacted with the rest of the handoff.
+pub(super) struct Failed<'a> {
+    pub at: &'a str,
+    /// "implementation", "card_or_test" or "environment".
+    pub cause: &'a str,
+    pub stage: Option<&'a str>,
+    pub failures: usize,
+    pub detail: &'a str,
+    /// The tree the worker submitted: what tells a repeated change from a new one.
+    pub tree: Option<&'a str>,
+    /// What it says about tests. A red check's at fault did not fail as they had to.
+    pub tests: &'a Tests,
+}
+
+fn command(c: &DoneCriterion) -> String {
+    clean_text(&redact(&c.argv.join(" ")))
+        .chars()
+        .take(DETAIL_MAX_CHARS)
+        .collect()
 }
 
 /// `usd_est` as the reference writes it: four decimals, or "0" when not known. A cost that
@@ -57,12 +100,80 @@ fn summary(prev: &Value) -> Value {
         .as_array()
         .map(|items| items.iter().take(HISTORY_FINDINGS).map(short).collect())
         .unwrap_or_default();
-    json!({
+    let mut line = json!({
         "attempt":prev["attempt"], "outcome":prev["last_outcome"]["outcome"],
         "reason":short(&prev["last_outcome"]["reason"]),
         "verdict":prev["last_verdict"]["verdict"], "findings":findings,
         "check_report":short(&prev["check_report"]),
-    })
+    });
+    if prev["human_change"].is_object() {
+        line["human_change"] = prev["human_change"].clone();
+    }
+    line
+}
+
+/// The names of tests as they are kept: no secret, and none too long.
+pub(super) fn names(ids: &[String]) -> Vec<String> {
+    let name = |id: &String| {
+        clean_text(&redact(id))
+            .chars()
+            .take(NAME_MAX_CHARS)
+            .collect()
+    };
+    ids.iter().map(name).collect()
+}
+
+/// A person handed back the card's last attempt, made by hand (§25.5). The stored handoff
+/// told of the attempts before it in the words of their workers and judges. The next worker
+/// gets what git counts in the person's change and the person's own `note` instead, and no
+/// snapshot from before it.
+pub(crate) fn hand_back(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    change: &[NumStat],
+    note: Option<&str>,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let n = read::list_attempts_for_card(tx, card_id)?.len();
+    let paths: Vec<Value> = change
+        .iter()
+        .take(NAMES_MAX)
+        .map(|s| {
+            let path: String = clean_text(&glob_text(&s.path))
+                .chars()
+                .take(NAME_MAX_CHARS)
+                .collect();
+            json!({"path":path, "added":s.added, "deleted":s.deleted})
+        })
+        .collect();
+    let mut stats = json!({
+        "files":change.len(),
+        "added":change.iter().filter_map(|s| s.added).sum::<u64>(),
+        "deleted":change.iter().filter_map(|s| s.deleted).sum::<u64>(),
+        "paths":paths,
+    });
+    if change.len() > NAMES_MAX {
+        stats["paths_left_out"] = json!(change.len() - NAMES_MAX);
+    }
+    if let Some(note) = note {
+        stats["note"] = json!(note);
+    }
+    let data = json!({
+        "card":card_id, "attempt":n, "human_change":stats,
+        "last_outcome":{"outcome":"succeeded", "reason":HAND_BACK},
+    });
+    kv_set(
+        tx,
+        &format!("card:{card_id}:handoff"),
+        &redact_obj(&data),
+        now,
+    )?;
+    kv_set(
+        tx,
+        &format!("card:{card_id}:resume_seed"),
+        &Value::Null,
+        now,
+    )
 }
 
 /// The previous attempts' summaries for the next handoff: the stored history, plus the
@@ -83,15 +194,131 @@ fn history(prev: Option<&Value>, attempt: usize) -> Vec<Value> {
     out
 }
 
+/// The numbered `fix_list` of a conditional pass (§8.5). Its worker gets it in the handoff,
+/// and the judge of the fix gets the same numbers. The path and the text are a judge's.
+pub(super) fn fix_list(findings: &[Value]) -> Vec<Value> {
+    findings
+        .iter()
+        .take(FINDINGS_MAX)
+        .enumerate()
+        .map(|(i, f)| {
+            json!({
+                "id":i + 1, "path":f["path"], "severity":f["severity"],
+                "text":finding_text(f["text"].as_str().unwrap_or_default()),
+            })
+        })
+        .collect()
+}
+
+fn finding_text(text: &str) -> String {
+    clean_text(&redact(text))
+        .chars()
+        .take(FINDING_MAX_CHARS)
+        .collect()
+}
+
 impl Handoff {
+    /// Record why a check failed. The same failure as in the stored handoff names the
+    /// first attempt that had it, so the next worker does not repeat that change.
+    pub fn failed(&mut self, failed: &Failed<'_>, prev: Option<&Value>) {
+        let detail: String = clean_text(&redact(failed.detail))
+            .chars()
+            .take(DETAIL_MAX_CHARS)
+            .collect();
+        let mut entry = json!({
+            "at":failed.at, "cause":failed.cause, "detail":detail,
+            "attempt":self.data["attempt"],
+        });
+        if let Some(tree) = failed.tree {
+            entry["tree"] = json!(tree);
+        }
+        if let Some(stage) = failed.stage {
+            entry["stage"] = json!(stage);
+        }
+        if failed.failures > 0 {
+            entry["failures"] = json!(failed.failures);
+        }
+        let mut commands = Vec::new();
+        // An unknown stage names everything the check was to run.
+        if !matches!(failed.stage, Some("full_test" | "nonexec")) {
+            commands.extend(self.card_commands.iter().cloned());
+        }
+        if !matches!(failed.stage, Some("acceptance" | "red_check" | "nonexec")) {
+            commands.extend(self.full_command.clone());
+        }
+        let named = if failed.stage == Some("red_check") {
+            "not_red"
+        } else {
+            "failed"
+        };
+        let at_fault = names(&failed.tests.at_fault);
+        let not_run = names(&failed.tests.not_run);
+        if failed.tests.load_error {
+            entry["not_run_why"] = json!(NOT_LOADED);
+        }
+        for (name, all) in [
+            ("commands", &commands),
+            ("required_tests", &self.required),
+            (named, &at_fault),
+            ("not_run", &not_run),
+        ] {
+            if all.is_empty() {
+                continue;
+            }
+            entry[name] = json!(all.iter().take(NAMES_MAX).collect::<Vec<_>>());
+            if all.len() > NAMES_MAX {
+                entry[format!("{name}_left_out")] = json!(all.len() - NAMES_MAX);
+            }
+        }
+        if let Some(prev) = prev
+            && prev["attempt"].as_u64() < self.data["attempt"].as_u64()
+        {
+            // The stage, count and message do not name the failing tests: only the same
+            // submitted change failing the same way is known to repeat.
+            let before = &prev["checks"][0];
+            if failed.tree.is_some()
+                && [
+                    "at",
+                    "cause",
+                    "stage",
+                    "failures",
+                    "detail",
+                    "tree",
+                    "failed",
+                    "not_red",
+                    "not_run",
+                    "not_run_why",
+                ]
+                .iter()
+                .all(|k| before[k] == entry[k])
+            {
+                let first = before["same_change_as_attempt"]
+                    .as_u64()
+                    .or_else(|| before["attempt"].as_u64());
+                entry["same_change_as_attempt"] = json!(first);
+            }
+        }
+        self.data["checks"] = json!([entry]);
+    }
+
+    /// What the check that `check` is about to record said about tests.
+    pub fn failing(&mut self, tests: &Tests) {
+        self.failing = tests.clone();
+    }
+
     pub fn check(&mut self, report: &str, blocked: Option<&str>, claims: Option<&Value>) {
-        self.data["check_report"] = json!(py_prefix(&clean_text(report), 4000));
+        self.checked = true;
+        self.report(report);
         if let Some(blocked) = blocked {
             self.data["blocked_reason"] = json!(blocked);
         }
         if let Some(claims) = claims {
             self.claims(claims);
         }
+    }
+
+    pub fn report(&mut self, report: &str) {
+        self.data["check_report"] = json!(py_prefix(&clean_text(report), 4000));
     }
 
     /// The worker's own words, marked unverified (§10).
@@ -107,21 +334,24 @@ impl Handoff {
     /// The verifier's decision on the attempt, in the §10 shape: finding texts and repro
     /// tests. They are reviewer text and reach the worker only inside the untrusted block.
     pub fn verdict(&mut self, verdict: &str, findings: &[Value], repro_tests: &[String]) {
-        let cut = |s: &str| {
-            clean_text(&redact(s))
-                .chars()
-                .take(FINDING_MAX_CHARS)
-                .collect()
-        };
         let texts: Vec<String> = findings
             .iter()
             .filter_map(|f| f["text"].as_str())
             .take(FINDINGS_MAX)
-            .map(cut)
+            .map(finding_text)
             .collect();
-        let repro: Vec<String> = repro_tests.iter().take(REPRO_MAX).map(|t| cut(t)).collect();
+        let repro: Vec<String> = repro_tests
+            .iter()
+            .take(REPRO_MAX)
+            .map(|t| finding_text(t))
+            .collect();
         self.data["last_verdict"] =
             json!({"verdict":verdict, "findings":texts, "repro_tests":repro});
+    }
+
+    /// The next attempt is the one fix of a conditional pass, for these findings alone.
+    pub fn must_fix(&mut self, findings: &[Value]) {
+        self.data["fix_list"] = json!(fix_list(findings));
     }
 
     /// The usage of the attempt when its row does not hold it yet (before it is finished).
@@ -132,12 +362,67 @@ impl Handoff {
         self.data["spent"]["usd_est"] = json!(usd(usage.usd_est));
     }
 
+    /// The check failure this same transaction just logged, if it did: a blocked worker's
+    /// checks may have passed. Its stage is the failed stage, or for a check without
+    /// stored evidence the class of the result.
+    fn logged_failure(
+        &mut self,
+        tx: &Transaction<'_>,
+        now: f64,
+    ) -> std::result::Result<(), StoreError> {
+        let Some(found) = read::list_events(tx, None, None, 16)?
+            .into_iter()
+            .rev()
+            .find(|e| {
+                e.kind == "check_failed"
+                    && e.ts == now
+                    && e.subject_ids["attempt"] == self.attempt.as_str()
+            })
+        else {
+            return Ok(());
+        };
+        let logged = found.payload["stage"].as_str().unwrap_or_default();
+        let (cause, stage) = match logged {
+            "card_problem" => ("card_or_test", None),
+            // "manager": the check itself broke on the manager's side.
+            "infra" | "manager" => ("environment", None),
+            "fail" | "" => ("implementation", None),
+            stage => ("implementation", Some(stage)),
+        };
+        let detail = self.data["check_report"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let prev = read::kv_get(tx, &self.key)?;
+        let tree = read::get_attempt(tx, &self.attempt)?.and_then(|a| a.result_tree);
+        let failing = std::mem::take(&mut self.failing);
+        self.failed(
+            &Failed {
+                at: "check",
+                cause,
+                stage,
+                failures: found.payload["failures"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0),
+                detail: &detail,
+                tree: tree.as_deref(),
+                tests: &failing,
+            },
+            prev.as_ref(),
+        );
+        Ok(())
+    }
+
     pub fn save(
         mut self,
         tx: &Transaction<'_>,
         reason: &str,
         now: f64,
     ) -> std::result::Result<(), StoreError> {
+        if self.checked {
+            self.logged_failure(tx, now)?;
+        }
         let why = py_prefix(&clean_text(reason), 4000).to_owned();
         self.data["last_outcome"]["reason"] = json!(why);
         // Secret masking at the one place a handoff is stored (§6.4). The texts built here
@@ -213,11 +498,40 @@ impl Engine<'_> {
             "spent":{"tokens_in":0,"tokens_out":0,"cache_read":0,"usd_est":"0","quota_pct":{}},
             "last_outcome":{"outcome": outcome}
         });
+        // The next worker learns what a person's own attempt changed, however it ends.
+        if let Some(own) = prev.as_ref().filter(|p| p["attempt"] == n)
+            && own["human_change"].is_object()
+        {
+            data["human_change"] = own["human_change"].clone();
+        }
+        for (name, fact) in self.facts_of(card, id)? {
+            data[name] = fact;
+        }
         let past = history(prev.as_ref(), n);
         if !past.is_empty() {
             data["history"] = json!(past);
         }
-        Ok(Handoff { key, data })
+        let full_command = super::runtime::full_test(self.conn, &card.repo_id)?
+            .as_ref()
+            .map(command);
+        Ok(Handoff {
+            key,
+            data,
+            attempt: id.to_owned(),
+            card_commands: card.spec.done_criteria.iter().map(command).collect(),
+            full_command,
+            required: if card.spec.kind == CardKind::Test {
+                // What its red check requires: its own ids and its builds' (§3.1).
+                super::rules::test_card_ids(card, &self.cards()?)
+            } else {
+                super::engine::test_ids(card).to_vec()
+            }
+            .iter()
+            .map(|t| clean_text(&redact(t)))
+            .collect(),
+            failing: Default::default(),
+            checked: false,
+        })
     }
 
     /// The handoff an ended attempt leaves when it goes neither to checks nor to a
@@ -246,6 +560,15 @@ impl Engine<'_> {
         }
         if !mark.claims.is_null() {
             h.claims(&mark.claims);
+        }
+        // An attempt that a limit or an outage ended did not use up the one fix of a
+        // conditional pass: the next one starts from the same tree and needs the same list.
+        if !mark.counts_as_failure && mark.result_tree.is_none() && self.fix_waits(card)? {
+            for name in ["fix_list", "last_verdict"] {
+                if let Some(kept) = prev.get(name).filter(|kept| !kept.is_null()) {
+                    h.data[name] = kept.clone();
+                }
+            }
         }
         if recovered {
             if mark.result_tree.is_none() {
@@ -313,6 +636,19 @@ mod tests {
     use super::*;
     use orch_store::{Connection, migrate, write};
 
+    fn bare(key: &str, data: Value) -> Handoff {
+        Handoff {
+            key: key.into(),
+            data,
+            attempt: String::new(),
+            card_commands: Vec::new(),
+            full_command: None,
+            required: Vec::new(),
+            failing: Default::default(),
+            checked: false,
+        }
+    }
+
     #[test]
     fn a_saved_handoff_masks_secrets_and_keeps_counts_and_ids() {
         let secret = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(4));
@@ -328,14 +664,14 @@ mod tests {
             "last_verdict":{"verdict":"FAIL", "findings":[format!("prints {secret}")], "repro_tests":[]},
             "last_outcome":{"outcome":"task_fail", "reason":format!("worker said {secret}")},
         });
-        let mut h = Handoff {
-            key: "card:C1:handoff".into(),
-            data: json!({
+        let mut h = bare(
+            "card:C1:handoff",
+            json!({
                 "card":"C1", "attempt":2, "head_sha":null, "checks":[], "last_verdict":null,
                 "worker_claims":null, "last_outcome":{"outcome":"superseded"},
                 "history":history(Some(&prev), 2),
             }),
-        };
+        );
         h.spent(&Usage {
             tokens_in: 1_234_567_890,
             tokens_out: 89,
@@ -379,10 +715,7 @@ mod tests {
 
     #[test]
     fn a_cost_that_is_not_a_number_is_written_as_unknown() {
-        let mut h = Handoff {
-            key: "card:C1:handoff".into(),
-            data: json!({}),
-        };
+        let mut h = bare("card:C1:handoff", json!({}));
         for (cost, want) in [
             (Some(f64::NAN), "0"),
             (Some(f64::INFINITY), "0"),
@@ -396,5 +729,74 @@ mod tests {
             });
             assert_eq!(h.data["spent"]["usd_est"], want, "{cost:?}");
         }
+    }
+
+    #[test]
+    fn a_repeat_names_the_attempt_that_was_checked_not_one_that_carried_it() {
+        let handoff = |n: usize| super::Handoff {
+            key: String::new(),
+            data: serde_json::json!({ "attempt": n }),
+            attempt: String::new(),
+            card_commands: Vec::new(),
+            full_command: None,
+            required: Vec::new(),
+            failing: Default::default(),
+            checked: false,
+        };
+        let failed = super::Failed {
+            at: "check",
+            cause: "implementation",
+            stage: None,
+            failures: 0,
+            detail: "acceptance criteria failed",
+            tree: Some("a-tree"),
+            tests: &Default::default(),
+        };
+        let mut first = handoff(1);
+        first.failed(&failed, None);
+        // Attempt 2 was stopped before any check and kept what attempt 1 left.
+        let carried = serde_json::json!({ "attempt": 2, "checks": first.data["checks"] });
+        let mut third = handoff(3);
+        third.failed(&failed, Some(&carried));
+        assert_eq!(third.data["checks"][0]["same_change_as_attempt"], 1);
+    }
+
+    #[test]
+    fn failing_tests_are_cleaned_and_bounded() {
+        let mut handoff = super::Handoff {
+            key: String::new(),
+            data: serde_json::json!({ "attempt": 1 }),
+            attempt: String::new(),
+            card_commands: Vec::new(),
+            full_command: None,
+            required: Vec::new(),
+            failing: Default::default(),
+            checked: false,
+        };
+        let secret = format!("tests/test_a.py::test_key[sk-ant-api03-{}]", "A".repeat(24));
+        let long = format!("tests/test_a.py::test_long[{}]", "x".repeat(400));
+        let mut tests = vec![secret, long];
+        tests.extend((0..23).map(|n| format!("tests/test_a.py::test_{n}")));
+        handoff.failed(
+            &super::Failed {
+                at: "check",
+                cause: "implementation",
+                stage: Some("full_test"),
+                failures: 1,
+                detail: "tests passing on the base regressed on the candidate",
+                tree: None,
+                tests: &super::Tests {
+                    at_fault: tests,
+                    ..Default::default()
+                },
+            },
+            None,
+        );
+        let check = &handoff.data["checks"][0];
+        let named = check["failed"].as_array().unwrap();
+        assert_eq!(named.len(), 20);
+        assert_eq!(check["failed_left_out"], 5);
+        assert!(!named[0].as_str().unwrap().contains("sk-ant-"), "{check}");
+        assert_eq!(named[1].as_str().unwrap().chars().count(), 200);
     }
 }

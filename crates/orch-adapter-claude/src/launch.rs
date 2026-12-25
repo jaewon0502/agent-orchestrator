@@ -18,6 +18,9 @@ const PASSTHROUGH: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE"];
 /// The manager's control directory and state root at their default places.
 const CONTROL: (&str, &str) = ("ORCH_CONTROL_DIR", ".config/agent-orchestrator");
 const STATE: (&str, &str) = ("ORCH_STATE_DIR", ".local/state/agent-orchestrator");
+/// The login's keychain directory, named by the engine when the login is a keychain item
+/// (macOS). It has linked the directory under the turn's HOME.
+const KEYCHAINS: &str = "ORCH_LOGIN_KEYCHAINS";
 const FIXED: &[(&str, &str)] = &[
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_TERMINAL_PROMPT", "0"),
@@ -27,6 +30,8 @@ const FIXED: &[(&str, &str)] = &[
     ("CLAUDE_CODE_STARTUP_FAILURE_RESULTS", "1"),
     ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+    // A command left in the background holds the CLI open after its result.
+    ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
 ];
 
 fn invalid() -> LaunchError {
@@ -170,10 +175,14 @@ pub(super) fn build(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
             "GIT_CONFIG_GLOBAL".to_owned(),
             path(&spec.git_config_global)?.to_owned(),
         ),
-        // HOME stays disposable. Only Claude's own account directory persists.
-        ("CLAUDE_CONFIG_DIR".to_owned(), path(&config)?.to_owned()),
     ]);
-    for &key in PASSTHROUGH {
+    // HOME stays disposable. The CLI finds a keychain login by the user, under HOME, and only
+    // while no config directory is named; a login kept in a file is in Claude's own directory.
+    let keychains = spec.source_env.contains_key(KEYCHAINS);
+    if !keychains {
+        env.insert("CLAUDE_CONFIG_DIR".to_owned(), path(&config)?.to_owned());
+    }
+    for &key in PASSTHROUGH.iter().chain(keychains.then_some(&"USER")) {
         if let Some(value) = spec
             .source_env
             .get(key)
@@ -190,7 +199,11 @@ pub(super) fn build(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let body = permissions::settings(
         spec.role,
         &spec.workdir,
-        &spec.state_dir,
+        &[
+            spec.state_dir.clone(),
+            login.join("Library/Keychains"),
+            spec.home.join("Library/Keychains"),
+        ],
         login,
         &[control.clone(), login.join(CONTROL.1)],
         &[root.clone(), login.join(STATE.1)],
@@ -212,7 +225,20 @@ pub(super) fn build(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     launch.write_deny.clone_from(&spec.write_deny);
     // Precheck rebuilds the rules from these, without the engine's environment.
     launch.link_guard = vec![control, root];
+    if keychains {
+        launch.link_guard.push(login.to_owned());
+    }
     Ok(launch)
+}
+
+/// The account a launch logs in as: named by the config directory, or, for a keychain login,
+/// kept beside the manager's roots.
+fn login(launch: &Launch) -> Option<&Path> {
+    if let [_, _, login] = launch.link_guard.as_slice() {
+        return Some(login);
+    }
+    let config = launch.env.get("CLAUDE_CONFIG_DIR")?;
+    Path::new(config).parent()
 }
 
 fn option<'a>(launch: &'a Launch, name: &str) -> Option<&'a str> {
@@ -237,11 +263,7 @@ fn expected(launch: &Launch) -> Option<Launch> {
     spec.home = launch.env.get("HOME")?.into();
     spec.tmpdir = launch.env.get("TMPDIR")?.into();
     spec.git_config_global = launch.env.get("GIT_CONFIG_GLOBAL")?.into();
-    spec.login_home = Some(
-        Path::new(launch.env.get("CLAUDE_CONFIG_DIR")?)
-            .parent()?
-            .to_owned(),
-    );
+    spec.login_home = Some(login(launch)?.to_owned());
     spec.state_dir = PathBuf::from(option(launch, "--settings")?)
         .parent()?
         .to_owned();
@@ -249,7 +271,11 @@ fn expected(launch: &Launch) -> Option<Launch> {
     spec.stream_input = true;
     spec.json_schema = option(launch, "--json-schema").map(str::to_owned);
     spec.source_env.clone_from(&launch.env);
-    if let [control, root] = launch.link_guard.as_slice() {
+    if let [control, root, login @ ..] = launch.link_guard.as_slice() {
+        if let [login] = login {
+            spec.source_env
+                .insert(KEYCHAINS.into(), login.to_str()?.into());
+        }
         for ((key, _), dir) in [(CONTROL, control), (STATE, root)] {
             spec.source_env.insert(key.into(), dir.to_str()?.into());
         }
@@ -310,14 +336,10 @@ fn argv_problems(launch: &Launch, want: &Launch) -> Vec<Problem> {
 }
 
 pub(super) fn precheck(launch: &Launch) -> Vec<Problem> {
-    let Some(config) = launch
-        .env
-        .get("CLAUDE_CONFIG_DIR")
-        .filter(|p| !p.is_empty())
-    else {
+    let Some(login) = login(launch) else {
         return vec![problem("config_dir_missing")];
     };
-    if paths::realpath(Path::new(config)).starts_with(paths::realpath(&launch.cwd)) {
+    if paths::realpath(&login.join(".claude")).starts_with(paths::realpath(&launch.cwd)) {
         return vec![problem("config_dir_inside_workdir")];
     }
     for flag in ["--settings", "--mcp-config"] {

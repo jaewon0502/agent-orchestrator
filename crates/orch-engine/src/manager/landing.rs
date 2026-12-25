@@ -15,9 +15,12 @@
 //! and a source that defines any is never merged into: its filters would run as the work tree
 //! is updated.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
+use std::io::{ErrorKind, Read as _};
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use orch_contract::LandingTarget;
@@ -35,6 +38,12 @@ pub enum FallbackReason {
     DirtyWorktree,
     /// The person's default branch has commits not present on canonical `main` (not fast-forward).
     NotFastForward,
+    /// Another work tree or an unfinished rebase holds the person's default branch.
+    Held,
+    /// The config defines a filter driver a checkout would run, or its drivers cannot be listed.
+    Filter,
+    /// Git refused the merge.
+    GitRefused,
 }
 
 /// Result of a local landing attempt.
@@ -61,7 +70,7 @@ pub enum LandingOutcome {
         /// Number of commits newly reachable compared to the previous tip, when known.
         commits: u64,
     },
-    /// `orch/<goal_id>` already exists with commits not landed by orch; untouched.
+    /// The branch already exists with commits not landed by orch; untouched.
     BranchDiverged {
         /// Existing branch that was left untouched (`"orch/G3"`).
         ref_name: String,
@@ -82,6 +91,19 @@ pub enum LandingError {
     GitFailed(&'static str),
 }
 
+impl LandingError {
+    /// A stable word for the event log, and what exactly was wrong.
+    pub(super) fn reason(&self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::InvalidGoalId => ("invalid_goal_id", None),
+            Self::InvalidDefaultBranch => ("invalid_default_branch", None),
+            Self::InvalidRepository(why) => ("invalid_repository", Some(why)),
+            Self::UnsupportedTarget => ("unsupported_target", None),
+            Self::GitFailed(why) => ("git_failed", Some(why)),
+        }
+    }
+}
+
 /// Inputs for one local landing operation.
 #[derive(Clone, Copy, Debug)]
 pub struct LandingRequest<'a> {
@@ -94,10 +116,248 @@ pub struct LandingRequest<'a> {
     pub default_branch: &'a str,
     /// Requested landing target (`Branch` or `Main`).
     pub target: LandingTarget,
-    /// Commit SHA orch last landed onto `refs/heads/orch/<goal_id>`, if any, for CAS updates.
+    /// The branch of a branch landing, when it is not `orch/<goal_id>` ([`free_branch`]).
+    pub branch: Option<&'a str>,
+    /// Commit SHA orch last landed onto that branch, if any, for CAS updates.
     pub last_landed_branch_sha: Option<&'a str>,
     /// The Screen 0 guard (orch roots and home) the source must still pass.
     pub guard: &'a FolderGuard,
+}
+
+impl LandingRequest<'_> {
+    fn branch(&self, goal_id: &str) -> String {
+        self.branch
+            .map_or_else(|| format!("orch/{goal_id}"), str::to_owned)
+    }
+}
+
+/// The name for the goal's next branch landing once `branch` is the person's to move: they
+/// committed to it, or have it checked out. `None` while orch may still move it, and when the
+/// source cannot be read safely, which the landing itself then says.
+#[must_use]
+pub fn free_branch(
+    source: &Path,
+    guard: &FolderGuard,
+    goal_id: &str,
+    branch: &str,
+    last_landed_sha: Option<&str>,
+) -> Option<String> {
+    let source = validate_owned_dir(source).ok()?;
+    if !folder::repository_still_allowed(&source, guard) || !is_work_tree(&source) {
+        return None;
+    }
+    let full_ref = format!("refs/heads/{branch}");
+    let current = resolve_ref_commit(&source, &full_ref);
+    let ours = may_move(&source, &full_ref, current.as_deref(), last_landed_sha).ok()?;
+    (!ours).then(|| next_available_branch(&source, &format!("orch/{goal_id}")))
+}
+
+/// Whether [`free_branch`] could have offered `branch` for the goal, or it is the goal's own.
+#[must_use]
+pub fn is_goal_branch(goal_id: &str, branch: &str) -> bool {
+    let own = format!("orch/{goal_id}");
+    branch == own
+        || branch
+            .strip_prefix(&format!("{own}-"))
+            .and_then(|n| n.parse::<u32>().ok().filter(|n| *n >= 2))
+            .is_some_and(|n| branch == format!("{own}-{n}"))
+}
+
+/// Whether orch may move the branch at `current`: no worktree has it checked out or is in the
+/// middle of rebasing it, and it is new or still where orch left it.
+fn may_move(
+    source: &Path,
+    full_ref: &str,
+    current: Option<&str>,
+    last_landed_sha: Option<&str>,
+) -> Result<bool, LandingError> {
+    Ok((current.is_none() || current == last_landed_sha)
+        && checked_out_worktrees_for(source, full_ref)?.is_empty()
+        && !held_by_rebase(source, full_ref)?)
+}
+
+/// Read-only preview of how many commits will land for `req` without mutating either repository.
+///
+/// Counts commits reachable from canonical `refs/heads/main` since:
+/// - for [`LandingTarget::Branch`]: the existing branch of the landing when it matches
+///   `req.last_landed_branch_sha`, otherwise `refs/heads/<default_branch>` in `source`,
+/// - for [`LandingTarget::Main`]: `refs/heads/<default_branch>` in `source`.
+///
+/// Returns `None` if either repository fails safety validation, canonical `refs/heads/main` is
+/// missing, or the source baseline commit is not in canonical and either shares no history
+/// with it or has more source-only history than the walk of `DIVERGED_WALKS` reaches.
+#[must_use]
+pub fn preview_commit_count(req: &LandingRequest<'_>) -> Option<u64> {
+    let (_, num) = parse_id(req.goal_id, Some(Kind::Goal)).ok()?;
+    let goal_id = format_id(Kind::Goal, num)?;
+    if !matches!(req.target, LandingTarget::Branch | LandingTarget::Main) {
+        return None;
+    }
+
+    let source = validate_owned_dir(req.source_repo).ok()?;
+    let canonical = validate_owned_dir(req.canonical_repo).ok()?;
+    if source == canonical {
+        return None;
+    }
+    if !folder::repository_still_allowed(&source, req.guard) || !is_work_tree(&source) {
+        return None;
+    }
+    validate_branch_name(&source, req.default_branch).ok()?;
+
+    let default_ref = format!("refs/heads/{}", req.default_branch);
+    let base_sha = match req.target {
+        LandingTarget::Branch => {
+            let branch_ref = format!("refs/heads/{}", req.branch(&goal_id));
+            match resolve_ref_commit(&source, &branch_ref) {
+                Some(current) if req.last_landed_branch_sha == Some(current.as_str()) => {
+                    Some(current)
+                }
+                _ => resolve_ref_commit(&source, &default_ref),
+            }
+        }
+        LandingTarget::Main => resolve_ref_commit(&source, &default_ref),
+        _ => return None,
+    };
+
+    let canonical_head = rev_parse_commit(&canonical, "refs/heads/main")?;
+    match base_sha {
+        Some(base) => {
+            if rev_parse_commit(&canonical, &base).is_some()
+                && is_ancestor(&canonical, &base, &canonical_head)
+            {
+                rev_count(&canonical, &[&canonical_head, "--not", &base])
+            } else {
+                diverged_commit_count(&source, &canonical, &base, &canonical_head, &DIVERGED_WALKS)
+            }
+        }
+        None => rev_count(&canonical, &[&canonical_head]),
+    }
+}
+
+/// How many commits the first landing brings to a folder that is no repository yet.
+#[must_use]
+pub fn first_commit_count(canonical: &Path) -> Option<u64> {
+    let canonical = validate_owned_dir(canonical).ok()?;
+    let head = rev_parse_commit(&canonical, "refs/heads/main")?;
+    rev_count(&canonical, &[&head])
+}
+
+/// How far [`diverged_commit_count`] walks back from a source tip canonical lacks: the tip's
+/// newest ancestors, one window after another until the count is exact. It gives up past the
+/// last one.
+const DIVERGED_WALKS: [usize; 3] = [512, 4_096, 32_768];
+
+fn rev_count(dir: &Path, revs: &[&str]) -> Option<u64> {
+    let args: Vec<&str> = ["rev-list", "--count"]
+        .into_iter()
+        .chain(revs.iter().copied())
+        .collect();
+    run_git(dir, true, &args)
+        .and_then(|out| String::from_utf8(out).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// `git rev-list <args> --stdin` in `dir`, read-only, with `revs` one per line on its stdin,
+/// so no list of commits can grow the command line toward `ARG_MAX`. git reads stdin when it
+/// reaches `--stdin`, so every option in `args` applies to `revs`.
+fn rev_list_stdin(dir: &Path, args: &[&str], revs: &[String]) -> Option<Vec<u8>> {
+    let mut input = revs.join("\n");
+    input.push('\n');
+    let args: Vec<&str> = std::iter::once("rev-list")
+        .chain(args.iter().copied())
+        .chain(["--stdin"])
+        .collect();
+    run_git_input(dir, true, &args, Some(input.as_bytes()))
+}
+
+/// The listed commits of `shas` that exist in `dir`, in one read-only git rev-list.
+fn present_commits(dir: &Path, shas: &[String]) -> Option<Vec<String>> {
+    if shas.is_empty() {
+        return Some(Vec::new());
+    }
+    commit_lines(&rev_list_stdin(
+        dir,
+        &["--no-walk", "--ignore-missing"],
+        shas,
+    )?)
+}
+
+fn commit_lines(out: &[u8]) -> Option<Vec<String>> {
+    let text = std::str::from_utf8(out).ok()?;
+    let shas: Vec<String> = text.lines().map(str::trim).map(str::to_owned).collect();
+    shas.iter()
+        .all(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(shas)
+}
+
+/// Commits `land` would bring from canonical `head` onto a source `base` that canonical does
+/// not hold (the source moved on by itself, as when the person pulls upstream work). It
+/// excludes every ancestor of `base` that canonical holds, merges with several common
+/// ancestors included, which it finds by walking the newest ancestors of `base` through each
+/// window of `walks`, smallest first. The count is `git rev-list`'s own, which can be off where
+/// commit dates run backwards. `None` (fail closed) when there is no common history or the last
+/// window is not enough.
+fn diverged_commit_count(
+    source: &Path,
+    canonical: &Path,
+    base: &str,
+    head: &str,
+    walks: &[usize],
+) -> Option<u64> {
+    // The cache below counts on the last window being the largest.
+    debug_assert!(walks.is_sorted());
+    let last = *walks.last()?;
+    // A `shared` and the commits of `base` that none of it reaches, the newest `last + 1` at
+    // most. git goes through all of them whatever the limit, which makes this the long step,
+    // so a window whose walk finds no more of canonical's commits takes the list made for the
+    // one before instead of walking again; listed to `last + 1`, it is whole for every window
+    // it is short enough for.
+    let mut own_of: Option<(Vec<String>, Vec<String>)> = None;
+    for &walk in walks {
+        let max = format!("--max-count={walk}");
+        let walked = commit_lines(&run_git(source, true, &["rev-list", &max, base])?)?;
+        // Fewer than asked for: the walk reached every ancestor of `base`.
+        let whole = walked.len() < walk;
+        // The walked ancestors of `base` that canonical holds.
+        let mut shared = present_commits(canonical, &walked)?;
+        if shared.is_empty() {
+            if whole {
+                return None;
+            }
+            continue;
+        }
+        shared.sort_unstable();
+        let not_shared: Vec<String> = shared.iter().map(|sha| format!("^{sha}")).collect();
+        if !whole {
+            // Every source-only commit must be outside canonical, or an ancestor of `base`
+            // that canonical holds was left out of `shared` and would be counted again. The
+            // walked ones that canonical holds are in `shared`, so only the others are asked;
+            // past `walk` the list is too long to ask about.
+            let own = match &own_of {
+                Some((of, own)) if *of == shared => own,
+                _ => {
+                    let limit = format!("--max-count={}", last + 1);
+                    let own = rev_list_stdin(source, &[&limit, base], &not_shared)?;
+                    &own_of.insert((shared, commit_lines(&own)?)).1
+                }
+            };
+            if own.len() > walk {
+                continue;
+            }
+            let seen: HashSet<&str> = walked.iter().map(String::as_str).collect();
+            let unwalked: Vec<String> = own
+                .iter()
+                .filter(|sha| !seen.contains(sha.as_str()))
+                .cloned()
+                .collect();
+            if !present_commits(canonical, &unwalked)?.is_empty() {
+                continue;
+            }
+        }
+        let out = rev_list_stdin(canonical, &["--count", head], &not_shared)?;
+        return String::from_utf8(out).ok()?.trim().parse().ok();
+    }
+    None
 }
 
 /// Land canonical `refs/heads/main` into the person's source repository according to
@@ -151,16 +411,24 @@ pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
     let sha = rev_parse_commit(&source, "FETCH_HEAD")
         .ok_or(LandingError::GitFailed("missing fetched commit"))?;
 
+    let branch = req.branch(&goal_id);
     match req.target {
-        LandingTarget::Branch => {
-            land_branch(&source, &goal_id, &sha, req.last_landed_branch_sha, None)
-        }
+        LandingTarget::Branch => land_branch(
+            &source,
+            &goal_id,
+            &branch,
+            &sha,
+            req.last_landed_branch_sha,
+            None,
+        ),
         LandingTarget::Main => land_main(
             &source,
             &goal_id,
+            &branch,
             req.default_branch,
             &sha,
             req.last_landed_branch_sha,
+            req.guard,
         ),
         _ => Err(LandingError::UnsupportedTarget),
     }
@@ -169,11 +437,12 @@ pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
 fn land_branch(
     source: &Path,
     goal_id: &str,
+    branch: &str,
     sha: &str,
     last_landed_sha: Option<&str>,
     fallback_from_main: Option<(FallbackReason, &str)>,
 ) -> Result<LandingOutcome, LandingError> {
-    let ref_name = format!("orch/{goal_id}");
+    let ref_name = branch.to_owned();
     let full_ref = format!("refs/heads/{ref_name}");
     if is_symbolic_ref(source, &full_ref) {
         return Err(LandingError::InvalidRepository(
@@ -182,35 +451,21 @@ fn land_branch(
     }
     let existing = resolve_ref_commit(source, &full_ref);
 
-    // Never rewrite `orch/<goal_id>` while it is checked out in this or any linked worktree.
-    if !checked_out_worktrees_for(source, &full_ref)?.is_empty() {
-        let suggested_ref = next_available_branch(source, &ref_name);
+    // Already at `sha`: an earlier landing moved it, but was not recorded.
+    let last = if existing.as_deref() == Some(sha) {
+        Some(sha)
+    } else {
+        last_landed_sha
+    };
+    if !may_move(source, &full_ref, existing.as_deref(), last)? {
         return Ok(LandingOutcome::BranchDiverged {
             ref_name,
-            suggested_ref,
+            suggested_ref: next_available_branch(source, &format!("orch/{goal_id}")),
             fallback_from_main: fallback_from_main.map(|(r, _)| r),
         });
     }
-
-    let (old_oid, commits) = match existing {
-        None => {
-            let count = count_commits(source, None, sha);
-            (ZERO_OID.to_owned(), count)
-        }
-        Some(current) => {
-            if last_landed_sha == Some(current.as_str()) {
-                let count = count_commits(source, Some(&current), sha);
-                (current, count)
-            } else {
-                let suggested_ref = next_available_branch(source, &ref_name);
-                return Ok(LandingOutcome::BranchDiverged {
-                    ref_name,
-                    suggested_ref,
-                    fallback_from_main: fallback_from_main.map(|(r, _)| r),
-                });
-            }
-        }
-    };
+    let commits = count_commits(source, existing.as_deref(), sha);
+    let old_oid = existing.unwrap_or_else(|| ZERO_OID.to_owned());
 
     run_git(
         source,
@@ -243,9 +498,11 @@ fn land_branch(
 fn land_main(
     source: &Path,
     goal_id: &str,
+    branch: &str,
     default_branch: &str,
     sha: &str,
     last_landed_branch_sha: Option<&str>,
+    guard: &FolderGuard,
 ) -> Result<LandingOutcome, LandingError> {
     let full_ref = format!("refs/heads/{default_branch}");
     if is_symbolic_ref(source, &full_ref) {
@@ -254,15 +511,16 @@ fn land_main(
         ));
     }
     let checked_out_in = checked_out_worktrees_for(source, &full_ref)?;
-    // If the default branch is checked out in another linked worktree, do not move its ref
-    // out from under that worktree; fall back to branch landing instead.
-    if checked_out_in.iter().any(|p| p != source) {
+    // If the default branch is checked out in another linked worktree, or a rebase of it is not
+    // finished, do not move its ref out from under that; fall back to branch landing instead.
+    if checked_out_in.iter().any(|p| p != source) || held_by_rebase(source, &full_ref)? {
         return land_branch(
             source,
             goal_id,
+            branch,
             sha,
             last_landed_branch_sha,
-            Some((FallbackReason::DirtyWorktree, default_branch)),
+            Some((FallbackReason::Held, default_branch)),
         );
     }
     let head_ref = symbolic_head(source);
@@ -270,10 +528,11 @@ fn land_main(
     let existing = resolve_ref_commit(source, &full_ref);
 
     if checked_out {
-        if worktree_is_dirty(source)? {
+        if worktree_is_dirty(source, guard)? {
             return land_branch(
                 source,
                 goal_id,
+                branch,
                 sha,
                 last_landed_branch_sha,
                 Some((FallbackReason::DirtyWorktree, default_branch)),
@@ -285,6 +544,7 @@ fn land_main(
             return land_branch(
                 source,
                 goal_id,
+                branch,
                 sha,
                 last_landed_branch_sha,
                 Some((FallbackReason::NotFastForward, default_branch)),
@@ -299,9 +559,10 @@ fn land_main(
             return land_branch(
                 source,
                 goal_id,
+                branch,
                 sha,
                 last_landed_branch_sha,
-                Some((FallbackReason::DirtyWorktree, default_branch)),
+                Some((FallbackReason::Filter, default_branch)),
             );
         }
         let commits = count_commits(source, existing.as_deref(), sha);
@@ -332,11 +593,12 @@ fn land_main(
             {
                 FallbackReason::NotFastForward
             } else {
-                FallbackReason::DirtyWorktree
+                FallbackReason::GitRefused
             };
             return land_branch(
                 source,
                 goal_id,
+                branch,
                 sha,
                 last_landed_branch_sha,
                 Some((reason, default_branch)),
@@ -361,6 +623,7 @@ fn land_main(
                 return land_branch(
                     source,
                     goal_id,
+                    branch,
                     sha,
                     last_landed_branch_sha,
                     Some((FallbackReason::NotFastForward, default_branch)),
@@ -381,6 +644,7 @@ fn land_main(
         return land_branch(
             source,
             goal_id,
+            branch,
             sha,
             last_landed_branch_sha,
             Some((FallbackReason::NotFastForward, default_branch)),
@@ -457,6 +721,71 @@ pub(super) fn checked_out_worktrees_for(
     Ok(matched)
 }
 
+/// Whether an unfinished rebase in any work tree (main or linked) goes back to `full_ref` or
+/// moves it at its end. `HEAD` is detached meanwhile, so [`checked_out_worktrees_for`] does not
+/// see it, and `git rebase --abort` puts the branch back to its old commit whatever it holds by
+/// then. Fails closed: a state file that cannot be read counts.
+pub(super) fn held_by_rebase(dir: &Path, full_ref: &str) -> Result<bool, LandingError> {
+    let failed = LandingError::GitFailed("git directory lookup failed");
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let mut common = run_git(dir, true, &args).ok_or_else(|| failed.clone())?;
+    if common.pop() != Some(b'\n') {
+        return Err(failed);
+    }
+    let common = PathBuf::from(OsString::from_vec(common));
+    let mut git_dirs = Vec::new();
+    match fs::read_dir(common.join("worktrees")) {
+        Ok(linked) => {
+            for entry in linked {
+                git_dirs.push(entry.map_err(|_| failed.clone())?.path());
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err(failed),
+    }
+    git_dirs.push(common);
+    Ok(git_dirs.iter().any(|git_dir| {
+        REBASE_REFS
+            .iter()
+            .any(|file| may_name_ref(&git_dir.join(file), full_ref))
+    }))
+}
+
+/// Where a rebase that stopped keeps, in the git directory of its work tree, the branch it goes
+/// back to and, with `--update-refs`, the others it moves.
+const REBASE_REFS: [&str; 3] = [
+    "rebase-merge/head-name",
+    "rebase-merge/update-refs",
+    "rebase-apply/head-name",
+];
+/// Longest file of [`REBASE_REFS`] read.
+const MAX_REBASE_REFS_BYTES: u64 = 64 * 1024;
+
+/// Whether `file` has the line `full_ref`, or is there but cannot be read whole.
+fn may_name_ref(file: &Path, full_ref: &str) -> bool {
+    let mut text = Vec::new();
+    // Non-blocking, so a FIFO in its place cannot hold the open.
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file);
+    let read = opened.and_then(|f| {
+        if !f.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        f.take(MAX_REBASE_REFS_BYTES + 1).read_to_end(&mut text)
+    });
+    match read {
+        Ok(len) => {
+            len as u64 > MAX_REBASE_REFS_BYTES
+                || text
+                    .split(|&b| b == b'\n')
+                    .any(|line| line == full_ref.as_bytes())
+        }
+        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
+}
+
 pub(super) fn is_symbolic_ref(dir: &Path, full_ref: &str) -> bool {
     run_git(dir, true, &["symbolic-ref", "--quiet", "--", full_ref]).is_some()
 }
@@ -479,10 +808,21 @@ const SOURCE_CONFIG: &[&str] = &["core.alternateRefsCommand="];
 /// it exits 0; `None` when the hooks cannot be listed or turned off, or git cannot be found or
 /// started, is older than gitops accepts, exits non-zero or runs past its deadline.
 pub(super) fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
+    run_git_input(dir, read_only, args, None)
+}
+
+/// [`run_git`] with `input` on git's stdin.
+fn run_git_input(
+    dir: &Path,
+    read_only: bool,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> Option<Vec<u8>> {
     let (git, argv, config) = landing_git(dir, read_only, args)?;
     let config: Vec<&str> = config.iter().map(String::as_str).collect();
     let run = Run {
         config: &config,
+        input,
         ..Run::default()
     };
     git.run(&argv, &run).ok().map(|res| res.stdout)
@@ -554,8 +894,8 @@ pub(super) fn symbolic_head(dir: &Path) -> Option<String> {
 /// count ([`folder::dirty_files`]), which runs none of the filters, fsmonitor or submodule
 /// statuses the folder names. An unknown count is dirty, so landing leaves the work tree alone
 /// and lands a branch. Never `Err`; the `Result` stays for its callers.
-pub(super) fn worktree_is_dirty(dir: &Path) -> Result<bool, LandingError> {
-    Ok(folder::dirty_files(dir).is_none_or(|n| n > 0))
+pub(super) fn worktree_is_dirty(dir: &Path, guard: &FolderGuard) -> Result<bool, LandingError> {
+    Ok(folder::dirty_files(dir, guard).is_none_or(|n| n > 0))
 }
 
 pub(super) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
@@ -590,22 +930,22 @@ fn next_available_branch(dir: &Path, base: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::lures::{Folder, Lure, git};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    struct Repos {
+    pub(in crate::manager) struct Repos {
         _tmp: tempfile::TempDir,
-        source: PathBuf,
-        canonical: PathBuf,
+        pub source: PathBuf,
+        pub canonical: PathBuf,
         hook_marker: PathBuf,
         /// Orch roots and a home elsewhere: an ordinary source passes it.
-        guard: FolderGuard,
+        pub guard: FolderGuard,
     }
 
     impl Repos {
-        fn new(default_branch: &str) -> Self {
+        pub(in crate::manager) fn new(default_branch: &str) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().canonicalize().unwrap();
             let source = root.join("source");
@@ -662,7 +1002,12 @@ mod tests {
         }
 
         /// Add a new commit on canonical `refs/heads/main` using a temporary scratch clone.
-        fn add_canonical_commit(&self, file: &str, body: &str, msg: &str) -> String {
+        pub(in crate::manager) fn add_canonical_commit(
+            &self,
+            file: &str,
+            body: &str,
+            msg: &str,
+        ) -> String {
             let scratch = tempfile::tempdir().unwrap();
             let work = scratch.path().join("w");
             fs::create_dir_all(&work).unwrap();
@@ -706,6 +1051,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -732,6 +1078,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: Some(&sha1),
             guard: &repos.guard,
         })
@@ -760,6 +1107,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: Some(&sha2),
             guard: &repos.guard,
         })
@@ -782,6 +1130,44 @@ mod tests {
     }
 
     #[test]
+    fn a_file_the_person_ignores_everywhere_does_not_keep_a_landing_off_main() {
+        let repos = Repos::new("main");
+        let home = repos.guard.home.as_deref().unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            "[core]\n\texcludesFile = ~/ignored\n",
+        )
+        .unwrap();
+        fs::write(home.join("ignored"), ".DS_Store\n").unwrap();
+        fs::write(repos.source.join(".DS_Store"), "mine\n").unwrap();
+        let land_main = || {
+            land(&LandingRequest {
+                goal_id: "G3",
+                canonical_repo: &repos.canonical,
+                source_repo: &repos.source,
+                default_branch: "main",
+                target: LandingTarget::Main,
+                branch: None,
+                last_landed_branch_sha: None,
+                guard: &repos.guard,
+            })
+            .unwrap()
+        };
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "ship");
+        assert!(matches!(land_main(), LandingOutcome::Landed { .. }));
+        assert_eq!(git(&repos.source, &["rev-parse", "main"]), sha);
+
+        // A landing never writes over it.
+        repos.add_canonical_commit(".DS_Store", "theirs\n", "ship");
+        let out = land_main();
+        assert!(matches!(out, LandingOutcome::FellBackToBranch { .. }));
+        assert_eq!(
+            fs::read_to_string(repos.source.join(".DS_Store")).unwrap(),
+            "mine\n"
+        );
+    }
+
+    #[test]
     fn main_landing_fast_forwards_clean_branch_without_running_hooks() {
         let repos = Repos::new("master");
         let sha = repos.add_canonical_commit("app.txt", "v2\n", "ship");
@@ -792,6 +1178,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "master",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -829,6 +1216,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "master",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -867,6 +1255,7 @@ mod tests {
             source_repo: &repos2.source,
             default_branch: "main",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos2.guard,
         })
@@ -901,6 +1290,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "master",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -928,6 +1318,35 @@ mod tests {
         );
     }
 
+    /// The branch moved, but orch stopped before it recorded the landing.
+    #[test]
+    fn a_landing_that_was_not_recorded_can_be_done_again() {
+        let repos = Repos::new("main");
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+        let request = LandingRequest {
+            goal_id: "G6",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "main",
+            target: LandingTarget::Branch,
+            branch: None,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        assert!(matches!(
+            land(&request).unwrap(),
+            LandingOutcome::Landed { .. }
+        ));
+        assert_eq!(
+            land(&request).unwrap(),
+            LandingOutcome::Landed {
+                ref_name: "orch/G6".into(),
+                sha,
+                commits: 0,
+            }
+        );
+    }
+
     #[test]
     fn refuses_updating_checked_out_orch_branch_and_protects_linked_worktree_default_branch() {
         // Case 1: orch/G6 is currently checked out -> refuse rewriting it even with matching SHA.
@@ -939,6 +1358,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -952,6 +1372,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: Some(&sha1),
             guard: &repos.guard,
         })
@@ -985,6 +1406,7 @@ mod tests {
             source_repo: &repos2.source,
             default_branch: "main",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos2.guard,
         })
@@ -992,7 +1414,7 @@ mod tests {
         assert_eq!(
             out,
             LandingOutcome::FellBackToBranch {
-                reason: FallbackReason::DirtyWorktree,
+                reason: FallbackReason::Held,
                 skipped_default: "main".into(),
                 ref_name: "orch/G7".into(),
                 sha,
@@ -1003,6 +1425,88 @@ mod tests {
             resolve_ref_commit(&repos2.source, "refs/heads/main").as_deref(),
             Some(base.as_str())
         );
+    }
+
+    /// Start a rebase of the branch checked out in `dir` that stops at once, with a clean tree.
+    fn stop_in_a_rebase(dir: &Path) {
+        git(
+            dir,
+            &["-c", "sequence.editor=echo break >", "rebase", "-i", "HEAD"],
+        );
+        assert_eq!(symbolic_head(dir), None, "HEAD is detached meanwhile");
+    }
+
+    /// `git rebase --abort` puts the branch back to its old commit, whatever it holds by then.
+    #[test]
+    fn a_branch_in_the_middle_of_a_rebase_is_not_moved() {
+        let repos = Repos::new("main");
+        let source = &repos.source;
+        let tip = |branch: &str| resolve_ref_commit(source, &format!("refs/heads/{branch}"));
+        let land_on = |target, last: Option<&str>| {
+            land(&LandingRequest {
+                goal_id: "G3",
+                canonical_repo: &repos.canonical,
+                source_repo: source,
+                default_branch: "main",
+                target,
+                branch: None,
+                last_landed_branch_sha: last,
+                guard: &repos.guard,
+            })
+            .unwrap()
+        };
+        let base = tip("main").unwrap();
+        let sha1 = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+
+        // The default branch: the goal goes to its own branch.
+        stop_in_a_rebase(source);
+        let out = land_on(LandingTarget::Main, None);
+        assert!(
+            matches!(&out, LandingOutcome::FellBackToBranch { ref_name, .. } if ref_name == "orch/G3"),
+            "{out:?}"
+        );
+        assert_eq!(tip("main"), Some(base));
+        assert_eq!(tip("orch/G3"), Some(sha1.clone()));
+        git(source, &["rebase", "--abort"]);
+
+        // The goal's branch, in a linked work tree: nothing takes its place.
+        let linked = repos._tmp.path().join("linked");
+        git(
+            source,
+            &["worktree", "add", "-q", linked.to_str().unwrap(), "orch/G3"],
+        );
+        stop_in_a_rebase(&linked);
+        repos.add_canonical_commit("app.txt", "v3\n", "card 2");
+        let out = land_on(LandingTarget::Branch, Some(&sha1));
+        assert!(
+            matches!(out, LandingOutcome::BranchDiverged { .. }),
+            "{out:?}"
+        );
+        assert_eq!(tip("orch/G3"), Some(sha1.clone()));
+
+        // Once the rebase is over and the branch let go, the same landing works.
+        git(&linked, &["rebase", "--abort"]);
+        git(&linked, &["checkout", "-q", "--detach"]);
+        let out = land_on(LandingTarget::Branch, Some(&sha1));
+        assert!(matches!(out, LandingOutcome::Landed { .. }), "{out:?}");
+    }
+
+    /// A folder that came from somebody else can hold a FIFO there, and no writer ever comes.
+    #[test]
+    fn a_fifo_in_place_of_a_rebase_file_holds_the_branch_and_not_the_manager() {
+        let repos = Repos::new("main");
+        let state = repos.source.join(".git/rebase-merge");
+        fs::create_dir(&state).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(state.join("head-name"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let source = repos.source.clone();
+        std::thread::spawn(move || tx.send(held_by_rebase(&source, "refs/heads/main")));
+        let held = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(matches!(held, Ok(Ok(true))), "{held:?}");
     }
 
     #[test]
@@ -1054,7 +1558,7 @@ mod tests {
 
         // Person has an ignored local.txt with "original" (git status is clean!).
         fs::write(repos.source.join("local.txt"), "original\n").unwrap();
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
 
         let out = land(&LandingRequest {
             goal_id: "G8",
@@ -1062,6 +1566,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -1069,7 +1574,7 @@ mod tests {
         assert_eq!(
             out,
             LandingOutcome::FellBackToBranch {
-                reason: FallbackReason::DirtyWorktree,
+                reason: FallbackReason::GitRefused,
                 skipped_default: "main".into(),
                 ref_name: "orch/G8".into(),
                 sha: incoming_sha,
@@ -1084,7 +1589,7 @@ mod tests {
             resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
             Some(base.as_str())
         );
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
     }
 
     #[test]
@@ -1102,6 +1607,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -1119,7 +1625,7 @@ mod tests {
             resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
             Some(sha.as_str())
         );
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
     }
 
     #[test]
@@ -1139,6 +1645,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: Some(&base),
             guard: &repos.guard,
         })
@@ -1152,7 +1659,7 @@ mod tests {
             Some(base.as_str())
         );
         assert!(is_symbolic_ref(&repos.source, "refs/heads/orch/G10"));
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
 
         // Symbolic ref passed as default_branch for Main landing must also be refused.
         git(
@@ -1165,6 +1672,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main-alias",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -1178,7 +1686,7 @@ mod tests {
             Some(base.as_str())
         );
         assert!(is_symbolic_ref(&repos.source, "refs/heads/main-alias"));
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
     }
 
     #[test]
@@ -1197,7 +1705,11 @@ mod tests {
                     let head = resolve_ref_commit(&l.repo, "refs/remotes/origin/HEAD");
                     assert_eq!(head, None, "{lure:?}");
                     // The count fails on the missing HEAD commit: unknown, so dirty.
-                    assert_eq!(worktree_is_dirty(&l.repo), Ok(true), "{lure:?}");
+                    assert_eq!(
+                        worktree_is_dirty(&l.repo, &FolderGuard::default()),
+                        Ok(true),
+                        "{lure:?}"
+                    );
                 },
                 || run_git_command(&l.repo, true, &read),
             );
@@ -1221,13 +1733,14 @@ mod tests {
             source_repo: &folder.source,
             default_branch: "main",
             target,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &folder.guard,
         });
         match out {
             Ok(LandingOutcome::Landed { ref_name, .. }) => Ends::Landed(ref_name),
             Ok(LandingOutcome::FellBackToBranch {
-                reason: FallbackReason::DirtyWorktree,
+                reason: FallbackReason::DirtyWorktree | FallbackReason::Filter,
                 ref_name,
                 ..
             }) => Ends::FellBack(ref_name),
@@ -1273,7 +1786,7 @@ mod tests {
         for lure in lures::ALL {
             let folder = Folder::new(lure);
             folder.stale();
-            let dirty = worktree_is_dirty(&folder.source);
+            let dirty = worktree_is_dirty(&folder.source, &folder.guard);
             wrong.extend(folder.trespasses("dirty check"));
             if dirty != Ok(expected(lure).0) {
                 wrong.push(format!("{lure:?} dirty check: {dirty:?}"));
@@ -1338,6 +1851,407 @@ mod tests {
         assert_eq!(run_git(&folder.source, true, &["ls-tree", "HEAD"]), None);
         assert_eq!(folder.trespasses("ls-tree"), Vec::<String>::new());
     }
+
+    #[test]
+    fn preview_commit_count_tracks_branch_default_and_reland_without_mutating_source() {
+        let repos = Repos::new("trunk");
+        let sha1 = repos.add_canonical_commit("a.txt", "1\n", "first");
+        let _sha2 = repos.add_canonical_commit("b.txt", "2\n", "second");
+
+        // Before landing, both Branch and Main targets report 2 commits ahead of `trunk`.
+        let branch_req = LandingRequest {
+            goal_id: "G3",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "trunk",
+            target: LandingTarget::Branch,
+            branch: None,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        assert_eq!(preview_commit_count(&branch_req), Some(2));
+        let main_req = LandingRequest {
+            target: LandingTarget::Main,
+            ..branch_req
+        };
+        assert_eq!(preview_commit_count(&main_req), Some(2));
+        // Preview never creates refs or runs hooks in the source repository.
+        assert!(resolve_ref_commit(&repos.source, "refs/heads/orch/G3").is_none());
+        assert!(!repos.hook_marker.exists());
+
+        // Land onto `orch/G3`, then add 1 more commit in canonical: incremental preview reports 1.
+        let landed = land(&branch_req).unwrap();
+        let landed_sha = match landed {
+            LandingOutcome::Landed { sha, .. } => sha,
+            other => panic!("expected Landed, got {other:?}"),
+        };
+        assert_ne!(landed_sha, sha1);
+        let _sha3 = repos.add_canonical_commit("c.txt", "3\n", "third");
+        let reland_req = LandingRequest {
+            branch: None,
+            last_landed_branch_sha: Some(&landed_sha),
+            ..branch_req
+        };
+        assert_eq!(preview_commit_count(&reland_req), Some(1));
+        assert_eq!(preview_commit_count(&main_req), Some(3));
+
+        // Add a local commit ONLY on source `trunk` (not in canonical): preview must still find
+        // the exact common ancestor and report 3 commits for a fresh goal branch and for `trunk`.
+        git(
+            &repos.source,
+            &["commit", "-q", "--allow-empty", "-m", "local trunk work"],
+        );
+        let diverged_branch_req = LandingRequest {
+            goal_id: "G4",
+            ..branch_req
+        };
+        assert_eq!(preview_commit_count(&diverged_branch_req), Some(3));
+        assert_eq!(preview_commit_count(&main_req), Some(3));
+
+        // Completely unrelated orphan history on source `trunk` has no common ancestor: fail closed.
+        git(&repos.source, &["checkout", "-q", "--orphan", "orphan-tmp"]);
+        git(
+            &repos.source,
+            &["commit", "-q", "--allow-empty", "-m", "unrelated root"],
+        );
+        git(&repos.source, &["branch", "-M", "trunk"]);
+        assert_eq!(preview_commit_count(&diverged_branch_req), None);
+        assert_eq!(preview_commit_count(&main_req), None);
+    }
+
+    #[test]
+    fn preview_commit_count_excludes_every_common_ancestor_of_a_source_merge() {
+        // A, then L and R on top of it. Canonical main is M1 = merge(L, R) plus T; the source
+        // `trunk` merged the same two by itself (M2 = merge(R, L)), which canonical lacks.
+        let repos = Repos::new("trunk");
+        let src = &repos.source;
+        // Fixture setup only: the source's hostile hooks would refuse these merges.
+        let g = |args: &[&str]| {
+            let mut argv = vec!["-c", "core.hooksPath=/dev/null"];
+            argv.extend_from_slice(args);
+            git(src, &argv)
+        };
+        for (branch, file) in [("l", "l.txt"), ("r", "r.txt")] {
+            g(&["checkout", "-q", "-b", branch, "trunk"]);
+            fs::write(src.join(file), "x\n").unwrap();
+            g(&["add", file]);
+            g(&["commit", "-q", "-m", branch]);
+        }
+        g(&["checkout", "-q", "-b", "m1", "l"]);
+        g(&["merge", "-q", "--no-ff", "-m", "m1", "r"]);
+        fs::write(src.join("t.txt"), "t\n").unwrap();
+        g(&["add", "t.txt"]);
+        g(&["commit", "-q", "-m", "t"]);
+        let t = g(&["rev-parse", "HEAD"]);
+        git(
+            &repos.canonical,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                src.to_str().unwrap(),
+                &format!("+{t}:refs/heads/main"),
+            ],
+        );
+        g(&["checkout", "-q", "-B", "trunk", "r"]);
+        g(&["merge", "-q", "--no-ff", "-m", "m2", "l"]);
+        g(&["branch", "-q", "-D", "l", "r", "m1"]);
+        let m2 = git(src, &["rev-parse", "trunk"]);
+        assert!(rev_parse_commit(&repos.canonical, &m2).is_none());
+        // `git rev-list --count trunk..main` on a repository holding both histories: M1, T.
+        let main_req = LandingRequest {
+            goal_id: "G5",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "trunk",
+            target: LandingTarget::Main,
+            branch: None,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        assert_eq!(preview_commit_count(&main_req), Some(2));
+        let branch_req = LandingRequest {
+            target: LandingTarget::Branch,
+            ..main_req
+        };
+        assert_eq!(preview_commit_count(&branch_req), Some(2));
+    }
+
+    /// `git fast-import` of `stream` in `dir`, as a test makes many commits at once.
+    fn fast_import(dir: &Path, stream: &str) {
+        let git = Git::new(Path::new("/dev/null"), GitOptions::default()).unwrap();
+        let run = Run {
+            input: Some(stream.as_bytes()),
+            ..Run::default()
+        };
+        git.run(
+            &["-C", dir.to_str().unwrap(), "fast-import", "--quiet"],
+            &run,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// A `git fast-import` commit on `branch` at Unix time `date` that changes no file. Its
+    /// parent is `from`, else the branch's last commit in the same stream, else none; `merge`
+    /// adds a second parent.
+    fn stream_commit(branch: &str, date: u64, from: Option<&str>, merge: Option<&str>) -> String {
+        let msg = format!("{branch} {date}\n");
+        let mut commit = format!(
+            "commit {branch}\ncommitter Up <up@example.com> {date} +0000\ndata {}\n{msg}",
+            msg.len()
+        );
+        for (cmd, parent) in [("from", from), ("merge", merge)] {
+            if let Some(parent) = parent {
+                commit.push_str(&format!("{cmd} {parent}\n"));
+            }
+        }
+        commit.push('\n');
+        commit
+    }
+
+    /// `n` commits on `branch` at `date + 1`, `date + 2`, ..., the first on top of `from`.
+    fn stream_commits(branch: &str, from: Option<&str>, n: u64, date: u64) -> String {
+        (1..=n)
+            .map(|i| stream_commit(branch, date + i, from.filter(|_| i == 1), None))
+            .collect()
+    }
+
+    #[test]
+    fn preview_commit_count_counts_past_many_source_only_commits() {
+        // A source with a long history that canonical took, then two canonical commits; then
+        // the person pulls upstream work into `trunk`, which canonical never fetches.
+        let repos = Repos::new("trunk");
+        let src = &repos.source;
+        let b = git(src, &["rev-parse", "refs/heads/trunk"]);
+        fast_import(
+            src,
+            &stream_commits("refs/heads/trunk", Some(&b), 5_000, 1_900_000_000),
+        );
+        git(
+            &repos.canonical,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                src.to_str().unwrap(),
+                "+refs/heads/trunk:refs/heads/main",
+            ],
+        );
+        repos.add_canonical_commit("a.txt", "1\n", "first");
+        repos.add_canonical_commit("b.txt", "2\n", "second");
+        let branch_req = LandingRequest {
+            goal_id: "G3",
+            canonical_repo: &repos.canonical,
+            source_repo: src,
+            default_branch: "trunk",
+            target: LandingTarget::Branch,
+            branch: None,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        let main_req = LandingRequest {
+            target: LandingTarget::Main,
+            ..branch_req
+        };
+        // 600 source-only commits are past a 512-commit walk, 4 600 past a 4 096 one.
+        for (n, date) in [(600, 2_000_000_000), (4_000, 2_100_000_000)] {
+            let tip = git(src, &["rev-parse", "refs/heads/trunk"]);
+            fast_import(
+                src,
+                &stream_commits("refs/heads/trunk", Some(&tip), n, date),
+            );
+            assert_eq!(preview_commit_count(&branch_req), Some(2), "{n} more");
+            assert_eq!(preview_commit_count(&main_req), Some(2), "{n} more");
+        }
+        assert!(resolve_ref_commit(src, "refs/heads/orch/G3").is_none());
+        assert!(!repos.hook_marker.exists());
+    }
+
+    #[test]
+    fn preview_commit_count_reaches_a_shared_ancestor_older_than_the_first_walk() {
+        // B, then Old and a line of `news` commits ending in New on top of it; canonical main
+        // is M1 = merge(New, Old) plus T. The source `trunk` is M2 = merge(New, U), where `ups`
+        // source-only commits ending in U sit on Old, dated between Old and New's line: the
+        // newest 512 ancestors of M2 hold New, not Old, and every ancestor of Old is also one
+        // of New. With one New the source-only part alone is past 512 commits; with 600 it is
+        // not, but Old lies beyond the walk.
+        for (news, ups) in [(1, 600), (600, 100)] {
+            let repos = Repos::new("trunk");
+            let src = &repos.source;
+            let b = git(src, &["rev-parse", "refs/heads/trunk"]);
+            fast_import(
+                src,
+                &[
+                    stream_commit("refs/heads/old", 2_000_000_000, Some(&b), None),
+                    stream_commits("refs/heads/new", Some(&b), news, 2_200_000_000),
+                ]
+                .concat(),
+            );
+            let old = git(src, &["rev-parse", "refs/heads/old"]);
+            let new = git(src, &["rev-parse", "refs/heads/new"]);
+            fast_import(
+                src,
+                &[
+                    stream_commit("refs/heads/m1", 2_300_000_000, Some(&new), Some(&old)),
+                    stream_commit("refs/heads/m1", 2_300_000_001, None, None),
+                    stream_commits("refs/heads/up", Some(&old), ups, 2_100_000_000),
+                ]
+                .concat(),
+            );
+            let t = git(src, &["rev-parse", "refs/heads/m1"]);
+            let u = git(src, &["rev-parse", "refs/heads/up"]);
+            git(
+                &repos.canonical,
+                &[
+                    "fetch",
+                    "-q",
+                    "--no-tags",
+                    src.to_str().unwrap(),
+                    &format!("+{t}:refs/heads/main"),
+                ],
+            );
+            fast_import(
+                src,
+                &stream_commit("refs/heads/trunk", 2_400_000_000, Some(&new), Some(&u)),
+            );
+            git(src, &["branch", "-q", "-D", "old", "new", "m1", "up"]);
+            let first_walk = git(src, &["rev-list", "--max-count=512", "refs/heads/trunk"]);
+            assert!(first_walk.contains(&new) && !first_walk.contains(&old));
+            // `git rev-list --count trunk..main` on a repository holding both histories: M1,
+            // T. Leaving Old out of the exclusions would count it too.
+            let main_req = LandingRequest {
+                goal_id: "G5",
+                canonical_repo: &repos.canonical,
+                source_repo: src,
+                default_branch: "trunk",
+                target: LandingTarget::Main,
+                branch: None,
+                last_landed_branch_sha: None,
+                guard: &repos.guard,
+            };
+            assert_eq!(
+                preview_commit_count(&main_req),
+                Some(2),
+                "{news} new, {ups} up"
+            );
+            let branch_req = LandingRequest {
+                target: LandingTarget::Branch,
+                ..main_req
+            };
+            assert_eq!(
+                preview_commit_count(&branch_req),
+                Some(2),
+                "{news} new, {ups} up"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_commit_count_still_refuses_long_unrelated_history() {
+        // 600 commits that share nothing with canonical, past a 512-commit walk.
+        let repos = Repos::new("trunk");
+        repos.add_canonical_commit("a.txt", "1\n", "first");
+        let src = &repos.source;
+        fast_import(
+            src,
+            &stream_commits("refs/heads/unrelated", None, 600, 2_000_000_000),
+        );
+        let tip = git(src, &["rev-parse", "refs/heads/unrelated"]);
+        git(src, &["update-ref", "refs/heads/trunk", &tip]);
+        let branch_req = LandingRequest {
+            goal_id: "G6",
+            canonical_repo: &repos.canonical,
+            source_repo: src,
+            default_branch: "trunk",
+            target: LandingTarget::Branch,
+            branch: None,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        assert_eq!(preview_commit_count(&branch_req), None);
+        let main_req = LandingRequest {
+            target: LandingTarget::Main,
+            ..branch_req
+        };
+        assert_eq!(preview_commit_count(&main_req), None);
+    }
+
+    #[test]
+    fn diverged_commit_count_gives_up_past_its_last_window() {
+        let repos = Repos::new("trunk");
+        repos.add_canonical_commit("a.txt", "1\n", "first");
+        let src = &repos.source;
+        let b = git(src, &["rev-parse", "refs/heads/trunk"]);
+        fast_import(
+            src,
+            &stream_commits("refs/heads/trunk", Some(&b), 40, 2_000_000_000),
+        );
+        let base = git(src, &["rev-parse", "refs/heads/trunk"]);
+        let head = git(&repos.canonical, &["rev-parse", "refs/heads/main"]);
+        let count =
+            |walks: &[usize]| diverged_commit_count(src, &repos.canonical, &base, &head, walks);
+        // 40 source-only commits on B: a 64-commit window reaches B, a 32-commit one does not.
+        assert_eq!(count(&[8, 64]), Some(1));
+        assert_eq!(count(&[8, 32]), None);
+    }
+
+    #[test]
+    fn diverged_commit_count_reuses_the_whole_source_only_list_for_the_same_shared_commits() {
+        // trunk = merge(Xc, Y) with dates in walk order: trunk, Xc, Y6..Y1, Old, B. Canonical
+        // holds Xc and Old, and its main is M1 = merge(B, Old), so landing brings only M1.
+        // Y1..Y6 sit on Old, which only a 9-commit walk reaches.
+        let repos = Repos::new("trunk");
+        let src = &repos.source;
+        let b = git(src, &["rev-parse", "refs/heads/trunk"]);
+        fast_import(
+            src,
+            &[
+                stream_commit("refs/heads/old", 2_000_000_000, Some(&b), None),
+                stream_commit("refs/heads/xc", 2_500_000_000, Some(&b), None),
+            ]
+            .concat(),
+        );
+        let old = git(src, &["rev-parse", "refs/heads/old"]);
+        let xc = git(src, &["rev-parse", "refs/heads/xc"]);
+        fast_import(
+            src,
+            &[
+                stream_commit("refs/heads/m1", 2_300_000_000, Some(&b), Some(&old)),
+                stream_commits("refs/heads/y", Some(&old), 6, 2_100_000_000),
+            ]
+            .concat(),
+        );
+        let y = git(src, &["rev-parse", "refs/heads/y"]);
+        fast_import(
+            src,
+            &stream_commit("refs/heads/trunk", 2_600_000_000, Some(&xc), Some(&y)),
+        );
+        git(
+            &repos.canonical,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                src.to_str().unwrap(),
+                "+refs/heads/m1:refs/heads/main",
+                "refs/heads/xc:refs/keep/xc",
+            ],
+        );
+        let base = git(src, &["rev-parse", "refs/heads/trunk"]);
+        let head = git(&repos.canonical, &["rev-parse", "refs/heads/main"]);
+        let count =
+            |walks: &[usize]| diverged_commit_count(src, &repos.canonical, &base, &head, walks);
+        // Both windows hold only Xc of canonical. The 8-commit one takes the list made for the
+        // 2-commit one: trunk, Y6..Y1 and Old, which canonical holds outside the walk. Cut at
+        // 3 commits, as a 2-commit window alone would cut it, that list would leave Old out
+        // and count it.
+        assert_eq!(count(&[2, 8]), None);
+        // The same for a last window of 7, whose list of 8 must not be cut to 7 either.
+        assert_eq!(count(&[2, 7]), None);
+        // The 9-commit window reaches Old, so it lists the source-only commits again.
+        assert_eq!(count(&[2, 9]), Some(1));
+        assert_eq!(count(&[2, 16]), Some(1));
+    }
 }
 
 /// Person's folders whose repository names programs ("lures"), for the tests of the git that
@@ -1346,7 +2260,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod lures {
     use std::fs;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::os::unix::fs::{MetadataExt as _, symlink};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
@@ -1498,15 +2412,13 @@ pub(crate) mod lures {
     /// `<dir>/<name>.sh`: appends its arguments to `marker`, then runs `then`.
     fn program(dir: &Path, name: &str, marker: &Path, then: &str) -> String {
         let path = dir.join(format!("{name}.sh"));
-        fs::write(
+        crate::test_program::install(
             &path,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$0 $*\" >> '{}'\n{then}\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         path.to_str().unwrap().to_owned()
     }
 
@@ -1643,15 +2555,13 @@ pub(crate) mod lures {
             }
             if lure == Lure::SignedTip {
                 let signer = bin.join("signer.sh");
-                fs::write(
+                crate::test_program::install(
                     &signer,
                     "#!/bin/sh\ncat > /dev/null\n\
                      printf '\\n[GNUPG:] SIG_CREATED D 1 8 00 1700000000 X\\n' >&2\n\
                      printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n\
                      -----END PGP SIGNATURE-----\\n'\n",
-                )
-                .unwrap();
-                fs::set_permissions(&signer, fs::Permissions::from_mode(0o755)).unwrap();
+                );
                 let gpg = format!("gpg.program={}", signer.display());
                 git(&work, &["-c", &gpg, "commit", "-q", "-S", "-m", "signed"]);
             } else {

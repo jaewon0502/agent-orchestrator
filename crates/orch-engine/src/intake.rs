@@ -15,13 +15,10 @@ use orch_contract::ids::{Kind, parse_id};
 use regex::Regex;
 use std::sync::LazyLock;
 
-use crate::cards::{
-    Code, IntakeError, MAX_CARDS, WORKER_RUNNERS, Why, duplicate_slugs, norm_glob,
-    placement_problem, runner_for, validate_spec,
-};
+use crate::cards::{Code, IntakeError, MAX_CARDS, Why, duplicate_slugs, norm_glob, validate_spec};
 use crate::criteria::strip_params;
 use crate::model::{
-    Acceptance, Card, CardKind, CardSpec, CardState, Effect, Goal, GoalState, Runner, Size,
+    Acceptance, Card, CardKind, CardSpec, CardState, Effect, Goal, GoalState, Size,
 };
 use crate::protected::{
     self as prot, CONTROL, CONTROL_GLOBS, glob_covers, glob_match, globs_may_overlap, is_literal,
@@ -43,8 +40,9 @@ pub struct LineageInfo {
     pub held: bool,
 }
 
-/// A note intake adds to an accepted card.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A note intake adds to an accepted card. The event log holds it as JSON.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Note {
     /// A build card's instructions name a test file main has.
     InstructionTestFile(String),
@@ -68,9 +66,6 @@ pub struct AcceptedCard {
     pub held_lineages: Vec<String>,
     /// Other lineages the card overlapped but did not join (it joined the oldest).
     pub also_overlapped: Vec<String>,
-    /// The card needs an R2 worker (`runner_for`). Never true before P1c: intake refuses
-    /// such cards (DN-05).
-    pub needs_r2: bool,
     pub notes: Vec<Note>,
 }
 
@@ -86,16 +81,6 @@ impl IntakeResult {
     #[must_use]
     pub fn ok(&self) -> bool {
         self.errors.is_empty()
-    }
-
-    /// Card ids that need R2 placement; empty before P1c.
-    #[must_use]
-    pub fn untrusted(&self) -> Vec<&str> {
-        self.cards
-            .iter()
-            .filter(|a| a.needs_r2)
-            .map(|a| a.card.id.as_str())
-            .collect()
     }
 
     fn refused(errors: Vec<IntakeError>) -> Self {
@@ -407,6 +392,25 @@ fn find_cycle(edges: &[Vec<usize>]) -> Option<Vec<usize>> {
         }
     }
     None
+}
+
+/// The refusal of `specs`, which name each other by slug, when some wait for each other.
+pub(crate) fn cycle(specs: &[CardSpec]) -> Option<IntakeError> {
+    let at: HashMap<&str, usize> = (specs.iter().enumerate())
+        .map(|(n, s)| (s.slug.as_str(), n))
+        .collect();
+    let known = |s| waits_for(s).into_iter().filter_map(|r| at.get(r).copied());
+    let edges: Vec<Vec<usize>> = specs.iter().map(|s| known(s).collect()).collect();
+    find_cycle(&edges).map(|ring| ring_error(specs, &ring))
+}
+
+fn ring_error(specs: &[CardSpec], ring: &[usize]) -> IntakeError {
+    let names: Vec<String> = ring.iter().map(|&i| specs[i].slug.clone()).collect();
+    IntakeError {
+        code: Code::Cycle,
+        slug: Some(names[0].clone()),
+        why: Why::Cycle(names),
+    }
 }
 
 /// Card -> every submitted card it must wait for, transitively (no cycles by now).
@@ -759,6 +763,9 @@ pub struct IntakeInput<'a> {
     pub now: f64,
     /// Every file of the repo's main tree; `None`: not read, the base-tree checks are skipped.
     pub base_paths: Option<&'a [String]>,
+    /// The cards repair a goal that launched with its end-to-end card. A person may have
+    /// skipped that card since, so none is asked for.
+    pub repair: bool,
 }
 
 /// §3.2 items 1-5 plus lineage attachment. All or nothing.
@@ -896,13 +903,7 @@ pub fn intake(
         }
     }
     if let Some(ring) = find_cycle(&edges) {
-        let names: Vec<String> = ring.iter().map(|&i| specs[i].slug.clone()).collect();
-        err(
-            &mut errors,
-            Code::Cycle,
-            Some(&names[0]),
-            Why::Cycle(names.clone()),
-        );
+        errors.push(ring_error(specs, &ring));
     }
     if !errors.is_empty() {
         return IntakeResult::refused(errors);
@@ -1015,8 +1016,8 @@ pub fn intake(
         .map(|s| s.slug.as_str())
         .collect();
     match e2e_old.len() + e2e_new.len() {
-        0 => err(&mut errors, Code::E2eMissing, None, Why::EndToEndMissing),
-        1 => {}
+        0 if !input.repair => err(&mut errors, Code::E2eMissing, None, Why::EndToEndMissing),
+        0 | 1 => {}
         _ => {
             let names = e2e_old
                 .iter()
@@ -1046,9 +1047,6 @@ pub fn intake(
             err(&mut errors, Code::Se4, slug, Why::Se4);
         } else if eff == Effect::Se3 {
             err(&mut errors, Code::Se3, slug, Why::Se3);
-        } else if let Some(p) = placement_problem(s, WORKER_RUNNERS) {
-            // An SE2 card waits for R2 placement whatever the goal allows.
-            err(&mut errors, Code::Placement, slug, Why::Placement(p));
         } else if eff.rank() > ceiling {
             err(&mut errors, Code::Effect, slug, Why::EffectAboveGoal(eff));
         }
@@ -1219,7 +1217,6 @@ fn accept(
             blocked_by_hold: !held.is_empty(),
             held_lineages: held_ids,
             also_overlapped: others.iter().map(|o| lid(o)).collect(),
-            needs_r2: runner_for(s) == Runner::R2,
             notes: card_notes,
         });
     }

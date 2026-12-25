@@ -137,6 +137,27 @@ pub fn least_diversity(builds: &[(&str, &str)], verifier: (&str, &str)) -> Optio
     builds.iter().map(|b| diversity(*b, verifier)).min()
 }
 
+/// When each of `waiting` attempts may start after a limit reset at `from` (`router.release_plan`,
+/// §4.4): a fifth of them in any minute, at least one, and each after a wait of its own of
+/// `jitter` seconds.
+#[must_use]
+pub fn release_plan(waiting: usize, from: f64, jitter: impl Fn(usize) -> f64) -> Vec<f64> {
+    let per_minute = (waiting / 5).max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let mut turns: Vec<(f64, usize)> = (0..waiting)
+        .map(|i| (from + 60.0 * (i / per_minute) as f64 + jitter(i), i))
+        .collect();
+    turns.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for i in per_minute..turns.len() {
+        turns[i].0 = turns[i].0.max(turns[i - per_minute].0 + 60.0);
+    }
+    let mut starts = vec![from; waiting];
+    for (at, i) in turns {
+        starts[i] = at;
+    }
+    starts
+}
+
 /// First available offering at the best diversity rank (router._select_verify).
 /// Callers must wait when even this choice is same-model.
 #[must_use]
@@ -247,6 +268,20 @@ pub fn ladder_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fifth_of_the_waiting_work_starts_in_a_minute() {
+        assert!(release_plan(0, 9.0, |_| 0.0).is_empty());
+        assert_eq!(release_plan(3, 9.0, |_| 0.0), [9.0, 69.0, 129.0]);
+        // The first in the queue drew the longest wait, and lets the others by.
+        assert_eq!(release_plan(2, 0.0, |i| [100.0, 0.0][i]), [120.0, 60.0]);
+        let mut starts = release_plan(20, 1000.0, |i| (i * 37 % 121) as f64);
+        starts.sort_by(f64::total_cmp);
+        assert!(starts[0] >= 1000.0);
+        for turn in starts.windows(5) {
+            assert!(turn[4] - turn[0] >= 60.0, "{starts:?}");
+        }
+    }
 
     fn off(vendor: &str, model: &str, effort: Option<&str>) -> Offering {
         Offering {

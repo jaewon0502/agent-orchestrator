@@ -6,54 +6,176 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use orch_contract::{
-    CommanderState, CommanderView, ModelCount, OrchestrationView, RoleRouteView, VerifyShare,
+    CommanderState, CommanderView, MessageKey, ModelCount, ModelInfo, OrchestrationView,
+    RoleRouteView, RouteSkip, VerifyShare,
 };
-use orch_store::{Connection, read, v4};
+use orch_store::read::{self, AttemptRow, StopRow};
+use orch_store::routes::Unavailable;
+use orch_store::{Connection, StoreError, v4};
 
+use super::diagnosis::{OfferingMeta, load_offerings_map, model_info_for_attempt};
+use super::settings::message;
 use super::snapshot::SnapshotError;
-use super::{DEFAULT_VERIFY_SHARE_TARGET, EngineFacts};
+use super::{DEFAULT_VERIFY_SHARE_TARGET, EngineFacts, verify_share_actual};
+use crate::manager::applied;
+use crate::manager::logins::waits_for_login;
 
-/// Build an [`OrchestrationView`] from the live store, engine facts, and configured role routes.
+/// The routes the store knows and the attempts that run on them, read once for the card rows
+/// and the orchestration view of one snapshot.
+pub(super) struct Routes {
+    pub(super) offerings: HashMap<String, OfferingMeta>,
+    pub running: Vec<(AttemptRow, ModelInfo)>,
+}
+
+impl Routes {
+    pub(super) fn load(conn: &Connection) -> Result<Self, StoreError> {
+        let offerings = load_offerings_map(conn)?;
+        let has_v4 = orch_store::user_version(conn)? >= 4;
+        let mut running = Vec::new();
+        for attempt in read::list_running_attempts(conn)? {
+            let reported: Option<String> = if has_v4 {
+                conn.query_row(
+                    "SELECT reported_model FROM attempts WHERE id = ?1",
+                    [&attempt.id],
+                    |r| r.get(0),
+                )?
+            } else {
+                None
+            };
+            let model = model_info_for_attempt(
+                &attempt.offering_id,
+                offerings.get(&attempt.offering_id),
+                reported,
+                attempt.served_model.clone(),
+                &[],
+            );
+            running.push((attempt, model));
+        }
+        Ok(Self { offerings, running })
+    }
+
+    /// The model `offering` gives `role`: as its newest running attempt there knows it, else
+    /// as it last served it to anyone since the routes were applied (`served`).
+    fn model(&self, role: &str, offering: &str, served: &HashMap<String, String>) -> ModelInfo {
+        self.running
+            .iter()
+            .rev()
+            .find(|(a, _)| a.role == role && a.offering_id == offering)
+            .map_or_else(
+                || {
+                    model_info_for_attempt(
+                        offering,
+                        self.offerings.get(offering),
+                        None,
+                        served.get(offering).cloned(),
+                        &[],
+                    )
+                },
+                |(_, model)| model.clone(),
+            )
+    }
+
+    /// Why `offering` takes no work now, as the manager chooses routes
+    /// (`manager::engine::offering_available`). A full stop is the engine's state, not a
+    /// route's.
+    fn skipped(&self, offering: &str, stops: &[StopRow], off: &Unavailable) -> Option<MessageKey> {
+        let meta = self.offerings.get(offering)?;
+        let stopped = stops.iter().any(|s| {
+            let target = s.target.as_deref();
+            (s.scope == "offering" && target == Some(offering))
+                || (s.scope == "vendor" && target == Some(&meta.model_vendor))
+        });
+        if stopped {
+            return Some(MessageKey::RouteSkipTurnedOff);
+        }
+        if let Some(reason) = &meta.disabled {
+            return Some(if waits_for_login(reason) {
+                MessageKey::RouteSkipLoginNeeded
+            } else {
+                MessageKey::RouteSkipTurnedOff
+            });
+        }
+        // Bought credits carry the account on.
+        if off.used_up(&meta.limit_owner, &meta.model) && !off.credits.contains(&meta.limit_owner) {
+            return Some(MessageKey::RouteSkipLimitExhausted);
+        }
+        off.rests(&meta.harness, &meta.route, &meta.limit_owner)
+            .map(|_| MessageKey::RouteSkipInfraRest)
+    }
+}
+
+/// The model each offering last served, to a worker or a judge, since it was last applied or
+/// changed: an older name may be of a model the route no longer asks for.
+fn last_served(conn: &Connection) -> Result<HashMap<String, String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT o.id, u.served FROM ( \
+             SELECT offering_id AS id, served_model AS served, started_at AS at FROM attempts \
+             UNION ALL \
+             SELECT verifier_offering, served_model, created_at FROM verdicts \
+         ) u JOIN offerings o ON o.id = u.id \
+         WHERE u.served <> '' AND u.at >= o.updated_at ORDER BY u.at",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Build an [`OrchestrationView`] from the live store, the engine facts with the applied
+/// routes, and the running attempts.
 ///
 /// # Errors
 /// Returns [`SnapshotError::Store`] if the store cannot be queried.
-pub fn build_orchestration_view(
+pub(super) fn build_orchestration_view(
     conn: &Connection,
     facts: &EngineFacts,
-    configured_roles: &[RoleRouteView],
+    routes: &Routes,
+    now: f64,
 ) -> Result<OrchestrationView, SnapshotError> {
-    let running = read::list_running_attempts(conn)?;
-    let mut running_by_role: BTreeMap<String, i64> = BTreeMap::new();
-    let mut running_by_model: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let mut running_by_role: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut running_by_model: BTreeMap<(&str, &str), i64> = BTreeMap::new();
 
-    for attempt in &running {
-        *running_by_role.entry(attempt.role.clone()).or_insert(0) += 1;
-        let label = attempt
-            .served_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&attempt.offering_id)
-            .to_owned();
-        let vendor = infer_vendor(&attempt.offering_id, &label);
-        *running_by_model.entry((vendor, label)).or_insert(0) += 1;
+    for (attempt, model) in &routes.running {
+        *running_by_role.entry(&attempt.role).or_insert(0) += 1;
+        let label = model
+            .served
+            .first()
+            .or(model.reported.as_ref())
+            .or(model.requested.as_ref())
+            .unwrap_or(&attempt.offering_id);
+        *running_by_model.entry((&model.vendor, label)).or_insert(0) += 1;
     }
 
+    let stops = read::active_stops(conn)?;
+    let off = applied::unavailable(conn, now)?;
+    let served = last_served(conn)?;
     let mut seen_roles = BTreeSet::new();
-    let mut roles: Vec<RoleRouteView> = configured_roles
-        .iter()
-        .cloned()
-        .map(|mut role| {
-            role.running_attempts = running_by_role.get(&role.role).copied().unwrap_or(0);
-            seen_roles.insert(role.role.clone());
-            role
-        })
-        .collect();
+    let mut roles: Vec<RoleRouteView> = Vec::with_capacity(facts.roles.len());
+    for configured in &facts.roles {
+        let mut role = configured.clone();
+        seen_roles.insert(configured.role.as_str());
+        role.running_attempts = running_by_role
+            .get(role.role.as_str())
+            .copied()
+            .unwrap_or(0);
+        role.active.clear();
+        for id in &role.order {
+            match routes.skipped(id, &stops, &off) {
+                Some(key) => role.skipped.push(RouteSkip {
+                    offering_id: id.clone(),
+                    reason: message(key, &[]),
+                }),
+                None => {
+                    role.active.push(id.clone());
+                    role.models.push(routes.model(&role.role, id, &served));
+                }
+            }
+        }
+        roles.push(role);
+    }
 
     for (role, count) in running_by_role {
-        if !seen_roles.contains(&role) {
+        if !seen_roles.contains(role) {
             roles.push(RoleRouteView {
-                role,
+                role: role.to_owned(),
                 order: Vec::new(),
                 active: Vec::new(),
                 models: Vec::new(),
@@ -66,8 +188,8 @@ pub fn build_orchestration_view(
     let workers_by_model = running_by_model
         .into_iter()
         .map(|((vendor, label), running)| ModelCount {
-            label,
-            vendor,
+            label: label.to_owned(),
+            vendor: vendor.to_owned(),
             running,
         })
         .collect();
@@ -111,68 +233,41 @@ fn compute_verify_share_actual(conn: &Connection) -> Result<Option<f64>, Snapsho
         .filter(|(_, goal_id)| goal_ids.contains(goal_id.as_str()))
         .map(|(id, goal_id)| (id.as_str(), goal_id.as_str()))
         .collect();
-    let by_goal = v4::ledger_tokens_by_group_and_role(conn, |card| card_goals.get(card).copied())?;
-    let mut verify: i64 = 0;
-    let mut build: i64 = 0;
-    for by_role in by_goal.values() {
-        for (role_tag, &tokens) in by_role {
-            if tokens <= 0 {
-                continue;
-            }
-            match role_tag.as_deref() {
-                Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
-                    verify = verify.saturating_add(tokens);
-                }
-                Some("build" | "plan") => {
-                    build = build.saturating_add(tokens);
-                }
-                _ => {}
-            }
-        }
-    }
-    let total = verify.saturating_add(build);
-    if total <= 0 {
-        return Ok(None);
-    }
-    #[allow(clippy::cast_precision_loss)]
-    Ok(Some(((verify as f64) / (total as f64)).clamp(0.0, 1.0)))
-}
-
-fn infer_vendor(offering_id: &str, label: &str) -> String {
-    let offering_lower = offering_id.to_ascii_lowercase();
-    let label_lower = label.to_ascii_lowercase();
-    for candidate in [offering_lower.as_str(), label_lower.as_str()] {
-        if candidate.contains("claude") || candidate.contains("anthropic") {
-            return "anthropic".to_owned();
-        }
-        if candidate.contains("codex")
-            || candidate.contains("openai")
-            || candidate.starts_with("gpt-")
-            || candidate.starts_with("o1")
-            || candidate.starts_with("o3")
-            || candidate.starts_with("o4")
-        {
-            return "openai".to_owned();
-        }
-        if candidate.contains("gemini")
-            || candidate.contains("google")
-            || candidate.starts_with("agy")
-        {
-            return "google".to_owned();
-        }
-    }
-    offering_id
-        .split([':', '/'])
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
-        .to_owned()
+    let by_goal = v4::ledger_tokens_by_group_and_role(
+        conn,
+        |card| card_goals.get(card).copied(),
+        |goal| goal_ids.get(goal).copied(),
+    )?;
+    Ok(verify_share_actual(
+        by_goal
+            .values()
+            .flatten()
+            .map(|(role, tokens)| (role.as_deref(), *tokens)),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
+    use orch_contract::ModelConfidence;
+
     use super::*;
+    use crate::hold_actions::LOGIN_REASON;
+
+    fn build(conn: &Connection, facts: &EngineFacts) -> Result<OrchestrationView, SnapshotError> {
+        build_orchestration_view(conn, facts, &Routes::load(conn)?, 30.0)
+    }
+
+    fn role(role: &str, order: &[&str]) -> RoleRouteView {
+        let order: Vec<String> = order.iter().map(|id| (*id).to_owned()).collect();
+        RoleRouteView {
+            role: role.to_owned(),
+            active: order.clone(),
+            order,
+            models: Vec::new(),
+            skipped: Vec::new(),
+            running_attempts: 0,
+        }
+    }
 
     fn open_memory() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -241,12 +336,14 @@ mod tests {
             "codex:verify",
             Some("gpt-5.4"),
         );
-        conn.execute(
-            "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
-             role_tag) VALUES (20.0, 'A1', 'claude:fast', 20, 10, 'build')",
-            [],
-        )
-        .unwrap();
+        for role in ["build", "test", "chore"] {
+            conn.execute(
+                "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
+                 role_tag) VALUES (20.0, 'A1', 'claude:fast', 6, 4, ?1)",
+                [role],
+            )
+            .unwrap();
+        }
         conn.execute(
             "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
              role_tag) VALUES (21.0, 'A2', 'codex:verify', 50, 20, 'sweep')",
@@ -267,16 +364,9 @@ mod tests {
         )
         .unwrap();
 
-        let configured = vec![RoleRouteView {
-            role: "build_fast".into(),
-            order: vec!["claude:fast".into()],
-            active: vec!["claude:fast".into()],
-            models: Vec::new(),
-            skipped: Vec::new(),
-            running_attempts: 0,
-        }];
-        let facts = EngineFacts::new("run-1", 30.0);
-        let view = build_orchestration_view(&conn, &facts, &configured).unwrap();
+        let mut facts = EngineFacts::new("run-1", 30.0);
+        facts.roles = vec![role("build_fast", &["claude:fast"])];
+        let view = build(&conn, &facts).unwrap();
         assert_eq!(view.roles.len(), 2);
         assert_eq!(view.roles[0].role, "build_fast");
         assert_eq!(view.roles[0].running_attempts, 1);
@@ -308,7 +398,7 @@ mod tests {
         )
         .unwrap();
         let facts = EngineFacts::new("run-2", 30.0);
-        let view = build_orchestration_view(&conn, &facts, &[]).unwrap();
+        let view = build(&conn, &facts).unwrap();
         assert_eq!(view.verify_share.actual, None);
     }
 
@@ -370,8 +460,17 @@ mod tests {
         }
         // G1's verify rows sum to 50 across its two cards, G2's to below zero, which counts
         // nothing: 50 of 150, where summing card by card would give 200 of 300.
-        let view = build_orchestration_view(&conn, &EngineFacts::new("run-3", 30.0), &[]).unwrap();
+        let view = build(&conn, &EngineFacts::new("run-3", 30.0)).unwrap();
         assert!((view.verify_share.actual.unwrap() - 50.0 / 150.0).abs() < 1e-12);
+        // The planning of a goal names no attempt.
+        conn.execute(
+            "INSERT INTO ledger (ts, goal_id, offering_id, tokens_in, tokens_out, role_tag) \
+             VALUES (20.0, 'G1', 'o', 100, 0, 'plan')",
+            [],
+        )
+        .unwrap();
+        let view = build(&conn, &EngineFacts::new("run-3", 30.0)).unwrap();
+        assert!((view.verify_share.actual.unwrap() - 50.0 / 250.0).abs() < 1e-12);
     }
 
     #[test]
@@ -391,7 +490,7 @@ mod tests {
         )
         .unwrap();
         let facts = EngineFacts::new("run-4", 30.0);
-        let view = build_orchestration_view(&conn, &facts, &[]).unwrap();
+        let view = build(&conn, &facts).unwrap();
         assert_eq!(view.verify_share.actual, Some(1.0));
         // A ledger row of a goal's card fails it with that goal's query's own error.
         conn.execute(
@@ -401,7 +500,143 @@ mod tests {
         )
         .unwrap();
         let per_goal = SnapshotError::from(v4::ledger_tokens_by_role(&conn, "G1").unwrap_err());
-        let err = build_orchestration_view(&conn, &facts, &[]).unwrap_err();
+        let err = build(&conn, &facts).unwrap_err();
         assert_eq!(format!("{err:?}"), format!("{per_goal:?}"));
+    }
+
+    /// One offering of the applied bundle, `model` made by `vendor`, which owns its limit.
+    fn offering(conn: &Connection, id: &str, vendor: &str, model: &str, updated_at: f64) {
+        conn.execute(
+            "INSERT INTO offerings (id, harness, route, model_alias, model, effort, \
+             model_vendor, limit_owner, updated_at) \
+             VALUES (?1, 'cli', 'plan', 'strong', ?3, 'high', ?2, ?2 || ':sub', ?4)",
+            (id, vendor, model, updated_at),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_role_shows_the_models_it_can_pick_and_why_the_others_are_skipped() {
+        let mut conn = open_memory();
+        for (id, vendor) in [
+            ("one", "vendor-a"),
+            ("two", "vendor-b"),
+            ("off", "vendor-a"),
+            ("login", "vendor-a"),
+            ("spent", "vendor-c"),
+            ("stopped", "vendor-a"),
+            ("shut", "vendor-d"),
+        ] {
+            offering(&conn, id, vendor, &format!("model-{id}"), 5.0);
+        }
+        conn.execute_batch(&format!(
+            "UPDATE offerings SET disabled = 1, disabled_reason = 'drift' WHERE id = 'off'; \
+             UPDATE offerings SET disabled = 1, disabled_reason = '{LOGIN_REASON}' \
+             WHERE id = 'login'; \
+             INSERT INTO limit_state VALUES ('vendor-c:sub', '', 90.0, 1.0); \
+             INSERT INTO stops (scope, target, created_at) VALUES \
+             ('all', NULL, 1.0), ('offering', 'stopped', 1.0), ('vendor', 'vendor-d', 1.0);"
+        ))
+        .unwrap();
+        seed_attempt(&mut conn, "C1", "A1", "build", "one", None);
+        conn.execute(
+            "UPDATE attempts SET reported_model = 'model-one-2026' WHERE id = 'A1'",
+            [],
+        )
+        .unwrap();
+        let mut facts = EngineFacts::new("run-5", 30.0);
+        facts.roles = vec![role(
+            "build",
+            &["off", "login", "one", "spent", "stopped", "shut", "two"],
+        )];
+        let view = build(&conn, &facts).unwrap();
+        let build_role = &view.roles[0];
+        assert_eq!(build_role.active, ["one", "two"]);
+        let models: Vec<_> = build_role
+            .models
+            .iter()
+            .map(|m| (m.requested.as_deref(), m.reported.as_deref(), m.confidence))
+            .collect();
+        assert_eq!(
+            models,
+            [
+                (
+                    Some("model-one"),
+                    Some("model-one-2026"),
+                    ModelConfidence::CliReported
+                ),
+                (Some("model-two"), None, ModelConfidence::Requested),
+            ]
+        );
+        let skipped: Vec<_> = build_role
+            .skipped
+            .iter()
+            .map(|s| (s.offering_id.as_str(), s.reason.key))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                ("off", MessageKey::RouteSkipTurnedOff),
+                ("login", MessageKey::RouteSkipLoginNeeded),
+                ("spent", MessageKey::RouteSkipLimitExhausted),
+                ("stopped", MessageKey::RouteSkipTurnedOff),
+                ("shut", MessageKey::RouteSkipTurnedOff),
+            ]
+        );
+        assert_eq!(view.workers_by_model[0].vendor, "vendor-a");
+        assert_eq!(view.workers_by_model[0].label, "model-one-2026");
+        // The limit is over: the route can be picked again with nothing written.
+        let later = build_orchestration_view(&conn, &facts, &Routes::load(&conn).unwrap(), 90.0);
+        assert_eq!(later.unwrap().roles[0].active, ["one", "spent", "two"]);
+        // Bought credits carry the account on past its limit.
+        let routes = Routes::load(&conn).unwrap();
+        let mut off = Unavailable::default();
+        off.exhausted.insert("vendor-c:sub".into());
+        let spent = Some(MessageKey::RouteSkipLimitExhausted);
+        assert_eq!(routes.skipped("spent", &[], &off), spent);
+        off.credits.insert("vendor-c:sub".into());
+        assert_eq!(routes.skipped("spent", &[], &off), None);
+        // Infra failures on three cards in a row rest a route for a while (§5).
+        orch_store::write(&mut conn, |tx| {
+            for card in ["C1", "C2", "C3"] {
+                orch_store::routes::infra_failed(tx, "two", card, 30.0)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let resting = |now| {
+            let off = applied::unavailable(&conn, now).unwrap();
+            routes.skipped("two", &[], &off)
+        };
+        assert_eq!(resting(31.0), Some(MessageKey::RouteSkipInfraRest));
+        assert_eq!(resting(30.0 + 3600.0), None);
+    }
+
+    #[test]
+    fn an_idle_route_keeps_the_model_it_last_served_until_it_is_applied_again() {
+        let mut conn = open_memory();
+        offering(&conn, "judge", "vendor-a", "model-a", 5.0);
+        seed_attempt(&mut conn, "C1", "A1", "build", "other", None);
+        for (id, served, at) in [("V1", "model-old", 10.0), ("V2", "model-a-2026", 20.0)] {
+            conn.execute(
+                "INSERT INTO verdicts (id, card_id, attempt_id, head_sha, patch_id, \
+                 diff_sha256, verifier_offering, served_model, diversity, rubric_version, \
+                 verdict, findings, repro_tests, created_at) VALUES (?1, 'C1', 'A1', 'h', 'p', \
+                 'd', 'judge', ?2, 'cross_vendor', 'r', 'pass', '[]', '[]', ?3)",
+                (id, served, at),
+            )
+            .unwrap();
+        }
+        let mut facts = EngineFacts::new("run-6", 30.0);
+        facts.roles = vec![role("verify", &["judge"])];
+        let model = build(&conn, &facts).unwrap().roles[0].models[0].clone();
+        assert_eq!(model.served, ["model-a-2026"]);
+        assert_eq!(model.confidence, ModelConfidence::ServedConfirmed);
+        assert!(!model.mismatch);
+        conn.execute("UPDATE offerings SET updated_at = 25.0", [])
+            .unwrap();
+        let model = build(&conn, &facts).unwrap().roles[0].models[0].clone();
+        assert_eq!(model.served, Vec::<String>::new());
+        assert_eq!(model.confidence, ModelConfidence::Requested);
     }
 }

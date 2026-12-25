@@ -20,7 +20,17 @@ extern "C" fn on_sigint_auth_wait(_: i32) {
     }
 }
 
+extern "C" fn on_sigint_result(_: i32) {
+    let msg = b"{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"interrupted\",\"usage\":{\"input_tokens\":10112,\"output_tokens\":195}}}\n";
+    // SAFETY: POSIX async-signal-safe write(2) + _exit(2).
+    unsafe {
+        let _ = write(1, msg.as_ptr().cast(), msg.len());
+        _exit(1);
+    }
+}
+
 fn probe(mode: &Path) -> io::Result<()> {
+    let mut window = "";
     let (label, fraction) = match fs::read_to_string(mode)?.as_str() {
         "empty" => {
             println!(
@@ -33,12 +43,16 @@ fn probe(mode: &Path) -> io::Result<()> {
             std::process::exit(3);
         }
         "exhausted" => ("test-model", 0),
+        named @ ("weekly-full" | "weekly-left") => {
+            window = r#""window":"weekly","reset_time":"2100-01-01T00:00:00Z","#;
+            ("test-model", i32::from(named == "weekly-left"))
+        }
         "mapped" => ("Classic Flash", 0),
         "ready" | "fallback" => ("test-model", 1),
         _ => panic!("unexpected fixture mode"),
     };
     let group = format!(
-        r#"{{"description":"Models within this group: {label}","buckets":[{{"remaining_fraction":{fraction}}}]}}"#
+        r#"{{"description":"Models within this group: {label}","buckets":[{{{window}"remaining_fraction":{fraction}}}]}}"#
     );
     println!(
         r#"{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{group}]}}}}}}"#
@@ -46,8 +60,19 @@ fn probe(mode: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `<root>/cli/<harness>` of this copy, however deep an app bundle puts the executable, and
+/// the version it is pinned as.
+fn pinned(exe: &Path) -> (&Path, &str) {
+    let under_cli = |at: &&Path| at.parent().is_some_and(|p| p.ends_with("cli"));
+    let cli = exe.ancestors().find(under_cli).unwrap();
+    let version = exe.strip_prefix(cli).unwrap().iter().next().unwrap();
+    (cli, version.to_str().unwrap())
+}
+
 fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
     let cwd = env::current_dir()?;
+    let exe = env::current_exe()?;
+    let (_, version) = pinned(&exe);
     if claude {
         let source = if bad { "unexpected" } else { "none" };
         let tools = if judge {
@@ -56,7 +81,7 @@ fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
             r#""Bash","Read","Write","Edit","Glob","Grep""#
         };
         println!(
-            r#"{{"type":"system","subtype":"init","cwd":{cwd:?},"model":"test-model","claude_code_version":"2.1.337","permissionMode":"default","tools":[{tools},"StructuredOutput"],"apiKeySource":"{source}","mcp_servers":[]}}"#
+            r#"{{"type":"system","subtype":"init","session_id":"s1","cwd":{cwd:?},"model":"test-model","claude_code_version":"{version}","permissionMode":"default","tools":[{tools},"StructuredOutput"],"apiKeySource":"{source}","mcp_servers":[]}}"#
         );
     } else {
         let mode = if bad {
@@ -159,8 +184,8 @@ fn review(claude: bool, prompt: &str) -> io::Result<&'static str> {
 
 fn main() -> io::Result<()> {
     let exe = env::current_exe()?;
-    let root = exe.ancestors().nth(4).unwrap();
-    let cli = exe.ancestors().nth(2).unwrap();
+    let (cli, _) = pinned(&exe);
+    let root = cli.ancestors().nth(2).unwrap();
     let claude = cli == root.join("cli/claude");
     let home = PathBuf::from(env::var_os("HOME").unwrap());
     let mode = root.join("fixture-mode");
@@ -176,12 +201,19 @@ fn main() -> io::Result<()> {
     }
     let args: Vec<_> = env::args().skip(1).collect();
     if claude {
-        assert!(
-            env::var_os("CLAUDE_CONFIG_DIR")
-                .is_some_and(|s| Path::new(&s) == root.join("account/.claude"))
-        );
+        let config = env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+        let keychains = root.join("account/Library/Keychains");
+        if keychains.is_dir() {
+            assert!(config.is_none());
+            let found = fs::canonicalize(home.join("Library/Keychains"))?;
+            assert!(found == fs::canonicalize(keychains)?);
+        } else {
+            assert!(config == Some(root.join("account/.claude")));
+            assert!(!home.join("Library").exists());
+        }
         assert!(home.starts_with(root) && !home.starts_with(root.join("account")));
         assert!(env::var("DISABLE_AUTOUPDATER").as_deref() == Ok("1"));
+        assert!(env::var("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref() == Ok("1"));
     } else {
         assert!(cli == root.join("cli/agy"));
         let fallback = fs::read_to_string(&mode)? == "fallback";
@@ -268,14 +300,64 @@ fn main() -> io::Result<()> {
     if prompt.contains("DUPLICATE_INIT") {
         init(claude, judge, false)?;
     }
+    if prompt.contains("BACKGROUND_CASE") {
+        // An answer while a command still runs in the background; its end starts another turn.
+        println!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t0","name":"Bash","input":{{"command":"make test","run_in_background":true}}}}]}}}}"#
+        );
+        println!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"structured_output":{{"status":"blocked","blocked_reason":"missing_env","claims":{{"done":"","remaining":"the tests still run","caution":"","ruled_out":[]}}}},"modelUsage":{{"test-model":{{"inputTokens":40,"outputTokens":5}}}}}}"#
+        );
+        println!(r#"{{"type":"system","subtype":"task_notification","status":"completed"}}"#);
+        init(claude, judge, false)?;
+        println!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Write","input":{{"file_path":"notes.txt"}}}}]}}}}"#
+        );
+    }
     if prompt.contains("HANG") {
         // Running: only a stop ends this turn before it answers.
         fs::write(root.join("hanging"), "")?;
         std::thread::sleep(std::time::Duration::from_secs(120));
     }
-    if prompt.contains("SIGINT_AUTH_WAIT") {
+    if prompt.contains("LOOP_CASE") {
+        // The same call again and again: only a rule of the watch ends this turn.
+        fs::write("notes.txt", "draft\n")?;
+        for n in 1..500 {
+            if claude {
+                println!(
+                    r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t{n}","name":"Read","input":{{"file_path":"notes.txt"}}}}]}}}}"#
+                );
+            } else {
+                println!(
+                    r#"{{"event":"step_update","step_update":{{"step_index":{n},"state":"DONE","step_type":"tool","tool_info":{{"name":"read_file","parameters":{{"Path":"notes.txt"}}}}}}}}"#
+                );
+            }
+            io::stdout().flush()?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    if claude && prompt.contains("ERRORS_CASE") {
+        // One command that fails three times, each time for another reason or always the same.
+        let same = prompt.contains("SAME_ERRORS_CASE");
+        for (n, reason) in ["no such file", "permission denied", "disk is full"]
+            .into_iter()
+            .enumerate()
+        {
+            let reason = if same { "no such file" } else { reason };
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t{n}","name":"Bash","input":{{"command":"make"}}}}]}}}}"#
+            );
+            println!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t{n}","is_error":true,"content":"{reason}"}}]}}}}"#
+            );
+            io::stdout().flush()?;
+        }
+        // Long enough for a rule that was hit to end this turn.
+        std::thread::sleep(std::time::Duration::from_secs(if same { 60 } else { 3 }));
+    }
+    if prompt.contains("SIGINT_") {
         // Emit a tool call so the turn has tool activity, then trap SIGINT and
-        // print only the login-prompt text on stderr when timed out.
+        // print only the login-prompt text on stderr, or the result, when timed out.
         if claude {
             println!(
                 r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Read","input":{{"file_path":"notes.txt"}}}}]}}}}"#
@@ -288,7 +370,14 @@ fn main() -> io::Result<()> {
         io::stdout().flush()?;
         // SAFETY: SIGINT is 2 on Linux and macOS; handler calls only write/_exit.
         unsafe {
-            signal(2, on_sigint_auth_wait);
+            signal(
+                2,
+                if prompt.contains("SIGINT_AUTH_WAIT") {
+                    on_sigint_auth_wait
+                } else {
+                    on_sigint_result
+                },
+            );
         }
         std::thread::sleep(std::time::Duration::from_secs(120));
     }
@@ -408,6 +497,13 @@ fn main() -> io::Result<()> {
         println!(
             r#"{{"event":"result","result":{{"status":"{status}",{answer},"usage":{{"input_tokens":100,"output_tokens":20,"cache_read_tokens":10}}}}}}"#
         );
+    }
+    io::stdout().flush()?;
+    if prompt.contains("STAYS_AFTER") {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+    if prompt.contains("KILLED_AFTER") {
+        std::process::abort();
     }
     Ok(())
 }

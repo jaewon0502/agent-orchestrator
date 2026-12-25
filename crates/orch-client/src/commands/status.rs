@@ -5,10 +5,11 @@ use crate::{ClientError, local, socket};
 use orch_contract::{
     ApprovalMode, CONTRACT_VERSION, CardState, Counters, EngineHealth, EngineState, GoalPhase,
     GoalStatus, JudgeDiversity, LeaseState, Locale, Modes, PlaybookKind, RunMode, Snapshot,
-    StatusJson, StopState, TargetRef, TodoBrief, TodoKind, Urgency,
+    StalledCard, StatusJson, StopState, TargetRef, TodoBrief, TodoKind, Urgency,
     ids::{self, Kind},
 };
-use orch_store::{Connection, read};
+use orch_store::{Connection, read, v4};
+use serde::de::DeserializeOwned;
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -78,9 +79,18 @@ pub(super) fn live(state: Snapshot) -> StatusJson {
     // The snapshot bounds completed cards only. All held cards are present,
     // including holds outside a milestone. Totals come from the goal itself.
     let mut held = HashMap::new();
+    let mut stalled = Vec::new();
     for card in state.cards {
         if card.state == CardState::Held {
-            *held.entry(card.goal_id).or_insert(0) += 1;
+            *held.entry(card.goal_id.clone()).or_insert(0) += 1;
+        }
+        if let Some(stall) = card.stall {
+            stalled.push(StalledCard {
+                goal_id: card.goal_id,
+                card_id: card.card_id,
+                stall,
+                retry_at: card.retry_at,
+            });
         }
     }
     let goals = state
@@ -116,6 +126,7 @@ pub(super) fn live(state: Snapshot) -> StatusJson {
         limits: state.limits,
         goals,
         todo,
+        stalled: (!stalled.is_empty()).then_some(stalled),
     }
 }
 
@@ -132,32 +143,62 @@ fn checked<T, E>(result: Result<T, E>) -> Result<T, ClientError> {
     result.map_err(|_| invalid())
 }
 
-// V1-V3 persist the v4 goal states, counts and decisions, but no UX cursor,
+fn named<T: DeserializeOwned>(name: &str) -> Option<T> {
+    serde_json::from_value(name.into()).ok()
+}
+
+// The store holds the goal states, counts and decisions, but no UX cursor,
 // lease or live settings. Use the same initial modes as the foreground view.
 pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientError> {
     let mut goals = Vec::new();
+    let mut todo = Vec::new();
     let mut index = HashMap::new();
+    // Phases and playbooks came with version 4.
+    let mut metas = HashMap::new();
+    if checked(orch_store::user_version(conn))? >= 4 {
+        for meta in checked(v4::list_goal_v4_meta(conn, |_| true))? {
+            metas.insert(meta.goal_id.clone(), meta);
+        }
+    }
     for row in checked(read::list_goals(conn, None, None))? {
         checked(ids::parse_id(&row.id, Some(Kind::Goal)))?;
-        let phase = match row.state.as_str() {
-            "needs_cards" => GoalPhase::Planning,
-            "active" => GoalPhase::Running,
-            "done" => GoalPhase::Done,
-            "cancelled" => GoalPhase::Cancelled,
+        let meta = metas.get(&row.id);
+        let stored = meta.and_then(|m| named(&m.phase));
+        // As a live view reads them.
+        let phase = match (row.state.as_str(), stored) {
+            ("needs_cards", Some(GoalPhase::Intake)) => GoalPhase::Intake,
+            ("needs_cards", _) => GoalPhase::Planning,
+            ("active", stored) => stored.unwrap_or(GoalPhase::Running),
+            ("done", Some(p @ (GoalPhase::Briefing | GoalPhase::Landed | GoalPhase::SeedOnly))) => {
+                p
+            }
+            ("done", _) => GoalPhase::Done,
+            ("cancelled", _) => GoalPhase::Cancelled,
             _ => return Err(invalid()),
         };
+        // Whether a design or a plan waits for the person takes more than its phase to tell.
+        let waits = match phase {
+            GoalPhase::Questioning => Some(TodoKind::Phase0Waiting),
+            GoalPhase::PrepFailed => Some(TodoKind::PrepFailed),
+            _ => None,
+        };
+        if let Some(kind) = waits {
+            let target = checked(TargetRef::new(Kind::Goal, &row.id))?;
+            todo.push(decision(kind, &row.id, Some(target)));
+        }
         index.insert(row.id.clone(), goals.len());
         goals.push(GoalStatus {
             goal_id: row.id,
             phase,
-            playbook: PlaybookKind::Feature,
+            playbook: meta
+                .and_then(|m| named(m.playbook.as_deref()?))
+                .unwrap_or(PlaybookKind::Feature),
             cards_total: 0,
             cards_merged: 0,
             held: 0,
         });
     }
 
-    let mut todo = Vec::new();
     let mut held_lineages = HashSet::new();
     let mut held = 0;
     let mut judging = 0;
@@ -219,20 +260,33 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
             since: stop.created_at,
         });
     }
-    let paused = local::paused(conn)?;
-    let (merged_today, merge_queue, running, pause_event): (i64, i64, i64, bool) =
-        checked(conn.query_row(
-            "SELECT count(*) FILTER (WHERE status='merged' AND
-                   date(merged_at,'unixepoch','localtime')=date(?,'unixepoch','localtime')),
-                count(*) FILTER (WHERE status IN ('queued','committing')),
+    if let Some((repo, since)) = local::repository_stop(conn)? {
+        let target = checked(TargetRef::new(Kind::Repo, &repo))?;
+        todo.push(decision(TodoKind::ResumeScope, &repo, Some(target)));
+        stops.push(StopState {
+            scope: "repo".into(),
+            targets: vec![repo],
+            since,
+        });
+    }
+    let paused = local::pause_reason(conn)?;
+    let day_start: f64 = checked(conn.query_row(
+        "SELECT CAST(strftime('%s',?,'unixepoch','localtime','start of day','utc') AS REAL)",
+        [at],
+        |r| r.get(0),
+    ))?;
+    let merged_today = checked(read::merged_since(conn, day_start))?;
+    let (merge_queue, running, pause_event): (i64, i64, bool) = checked(conn.query_row(
+        "SELECT count(*) FILTER (WHERE status IN ('queued','committing')),
                 (SELECT count(*) FROM attempts WHERE ended_at IS NULL),
                 EXISTS (SELECT 1 FROM (SELECT kind FROM events ORDER BY n DESC LIMIT 1000)
                           WHERE kind='paused')
          FROM merges",
-            [at],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ))?;
-    if paused && pause_event {
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ))?;
+    // What the loss of a screen paused goes on by itself with the next one (§26.6).
+    if paused == Some("human") && pause_event {
         todo.push(decision(TodoKind::ResumePause, "all", None));
     }
     Ok(StatusJson {
@@ -245,13 +299,14 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
             heartbeat_age_s: None,
             lease: LeaseState::NotUsed,
             stops,
-            paused_reason: paused.then(|| "human".into()),
+            paused_reason: paused.map(Into::into),
         },
         modes: Modes {
             run_mode: RunMode::Foreground,
             judge_diversity: JudgeDiversity::None,
             approval_default: ApprovalMode::ReviewImportant,
-            locale: Locale::Ko,
+            // The settings are the manager's to read: this is what they start with (§32.2).
+            locale: Locale::of_system(std::env::var("LANG").ok().as_deref()),
             onboarding_tier: 1,
             human_reserve_pct: 20,
         },
@@ -266,5 +321,7 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
         goals,
         limits: vec![],
         todo,
+        // Why a card does not move depends on what runs now, which only a running engine knows.
+        stalled: None,
     })
 }

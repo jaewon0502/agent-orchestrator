@@ -11,16 +11,22 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use orch_store::Connection;
+use orch_store::routes::Unavailable;
+use orch_store::{Connection, StoreError};
 
-use super::engine::{Error, Result};
-use crate::admission::Mode;
+use super::engine::{Error, Result, stopped};
+use super::live;
+use crate::admission::{GIB, Mode};
 use crate::events;
 use crate::policy::control::{ControlConfig, parse_control};
-use crate::policy::hosts::HostKind;
-use crate::policy::schema::MemoryMode;
+use crate::policy::hosts::{HostConfig, HostKind};
+use crate::policy::schema::{MemoryMode, QuotaPolicy};
 use crate::policy::snapshot::{Files, bundle_hash};
+use crate::quota;
 use crate::router::Offering;
+
+/// What a place inside this Mac takes when hosts.toml does not say.
+const VM_DEFAULT_GIB: f64 = 2.0;
 
 const WORKER_ROLES: [&str; 4] = ["plan", "test", "build", "chore"];
 
@@ -54,6 +60,13 @@ pub(super) struct Config {
     pub verifiers: Vec<Offering>,
     pub all: Vec<Offering>,
     pub mode: Mode,
+    /// `[memory] max_workers`: the person's number, `None` for `"auto"` (§7.4).
+    pub max_workers: Option<u32>,
+    /// `hosts.toml` `[hosts.mac] enabled`: whether this Mac takes new workers.
+    pub mac_enabled: bool,
+    /// Bytes that the places inside this Mac may take together (§17.4).
+    pub vm_size: i64,
+    pub quota: QuotaPolicy,
     pub snapshot: Snapshot,
 }
 
@@ -167,14 +180,6 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
     let (checked, applied_at) = recent.latest(conn)?;
     let snapshot = checked.snapshot(applied_at)?;
     let config = checked.control()?;
-    // hosts.toml `[hosts.mac] enabled = false` closes Mac admission.
-    if config
-        .hosts
-        .values()
-        .any(|h| h.kind == HostKind::Mac && !h.enabled)
-    {
-        return None;
-    }
     let configured = config.offerings();
     // The policy parser takes an alias as the reference does, a final line break too, but
     // an offering id holding one is no event subject: the failure handling of its run could
@@ -192,19 +197,170 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
         return None;
     }
     Some(Config {
-        workers: config.role(role).to_vec(),
-        verifiers: config.role("verify").to_vec(),
+        workers: config.selectable(role).cloned().collect(),
+        verifiers: config.selectable("verify").cloned().collect(),
         all: active.into_values().collect(),
         mode: match config.policy.memory.mode {
             MemoryMode::Max => Mode::Max,
             MemoryMode::Normal => Mode::Normal,
         },
+        max_workers: config.policy.memory.max_workers,
+        mac_enabled: config
+            .hosts
+            .values()
+            .all(|h| h.kind != HostKind::Mac || h.enabled),
+        vm_size: vm_size(&config.hosts),
+        quota: config.policy.quota.clone(),
         snapshot,
     })
 }
 
+/// The memory of the places in use that run inside this Mac; one without a
+/// `memory_gib_hint` counts as [`VM_DEFAULT_GIB`].
+fn vm_size(hosts: &BTreeMap<String, HostConfig>) -> i64 {
+    let mac = |id: &str| hosts.get(id).is_some_and(|h| h.kind == HostKind::Mac);
+    let gib: f64 = hosts
+        .values()
+        .filter(|h| {
+            h.enabled && (h.kind == HostKind::DockerLocal || h.parent.as_deref().is_some_and(mac))
+        })
+        .map(|h| h.memory_gib_hint.unwrap_or(VM_DEFAULT_GIB))
+        .sum();
+    (gib * GIB as f64) as i64
+}
+
 pub(super) fn routes(conn: &Connection, role: &str) -> Result<Config> {
     applied(conn, role, &RECENT).ok_or(Error::Invalid("applied worker routes unavailable"))
+}
+
+/// What may not take work now (§4.4). An account that can go on with bought credits past its
+/// plan may, where the applied policy allows that (§12); it is then still in `credits`.
+pub(crate) fn unavailable(
+    conn: &Connection,
+    now: f64,
+) -> std::result::Result<Unavailable, StoreError> {
+    let mut off = orch_store::routes::unavailable(conn, now)?;
+    if !off.credits.is_empty()
+        && !control_of(conn).is_some_and(|c| c.policy.credits.allow_claude_overage_fallback)
+    {
+        off.credits.clear();
+    }
+    Ok(off)
+}
+
+/// `None` while an applied route that is on has some of its limit left for new work. Else when
+/// the first of them has again, if a CLI told that.
+pub(crate) fn limits_reached(
+    conn: &Connection,
+    now: f64,
+) -> std::result::Result<Option<Option<f64>>, StoreError> {
+    let Ok(config) = routes(conn, "build") else {
+        return Ok(None);
+    };
+    let stops = orch_store::read::active_stops(conn)?;
+    let on = |o: &Offering, off: &Unavailable| {
+        !off.disabled.contains(&o.id)
+            && !stopped(&stops, "offering", &o.id)
+            && !stopped(&stops, "vendor", &o.model_vendor)
+    };
+    let left = |at: f64| -> std::result::Result<Vec<Offering>, StoreError> {
+        let off = unavailable(conn, at)?;
+        let mut routes = config.all.clone();
+        routes.retain(|o| {
+            on(o, &off)
+                && (off.credits.contains(&o.limit_owner) || !off.used_up(&o.limit_owner, &o.model))
+        });
+        keep_shares(conn, None, &mut routes, &config.quota, &off, at)?;
+        Ok(routes)
+    };
+    let off = unavailable(conn, now)?;
+    if !config.all.iter().any(|o| on(o, &off)) || !left(now)?.is_empty() {
+        return Ok(None);
+    }
+    let mut resets = "SELECT exhausted_until AS at FROM limit_state WHERE at > ?1".to_owned();
+    if orch_store::user_version(conn)? >= 4 {
+        resets += " UNION SELECT resets_at AS at FROM quota_observations WHERE at > ?1";
+    }
+    let mut resets = conn.prepare(&format!("{resets} ORDER BY at"))?;
+    let resets = resets.query_map([now], |r| r.get(0))?;
+    for at in resets.collect::<std::result::Result<Vec<f64>, _>>()? {
+        if !left(at)?.is_empty() {
+            let known = !orch_store::routes::guessed(conn, at)?;
+            return Ok(Some(known.then_some(at)));
+        }
+    }
+    Ok(Some(None))
+}
+
+/// The CLIs of the applied routes that go on with bought credits past their plan (§12), and
+/// since when.
+pub(crate) fn on_credits(
+    conn: &Connection,
+    now: f64,
+) -> std::result::Result<Vec<(String, f64)>, StoreError> {
+    let off = unavailable(conn, now)?;
+    let mut found = Vec::new();
+    if off.credits.is_empty() {
+        return Ok(found);
+    }
+    for o in active_offerings(conn).unwrap_or_default().into_values() {
+        if off.on_credits(&o.limit_owner, &o.model)
+            && let Some(since) = orch_store::routes::credits_since(conn, &o.limit_owner)?
+        {
+            found.push((o.harness, since));
+        }
+    }
+    Ok(found)
+}
+
+/// Leave the workers whose account may take new work, by what was last seen of its limits
+/// (§17.6): one that has reached the person's own share gets none, nor one with a tenth left,
+/// so that judges and merges can go on. The rest come in the order in which the person wants
+/// their limits spent (U17). An account on bought credits has no share left to keep. The share a
+/// person set for `goal` alone (§25.2 `l`) goes before the one of the settings.
+pub(super) fn keep_shares(
+    conn: &Connection,
+    goal: Option<&str>,
+    workers: &mut Vec<Offering>,
+    policy: &QuotaPolicy,
+    off: &Unavailable,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let accounts = live::accounts_of(workers);
+    let own = goal.map(|g| share_of(conn, g)).transpose()?.flatten();
+    let kept = own.unwrap_or(policy.human_reserve_pct);
+    let kept = u8::try_from(kept).unwrap_or(100);
+    let kept = kept.max(if policy.reserve_at_90pct { 10 } else { 0 });
+    if kept > 0 {
+        let rows = quota::derive_limit_rows(conn, &accounts, now)?;
+        workers.retain(|o| {
+            let mut own = rows.clone();
+            own.retain(|r| r.window.as_deref().is_none_or(|w| live::limits_it(w, o)));
+            off.on_credits(&o.limit_owner, &o.model)
+                || quota::allows_auto_dispatch(&own, &o.limit_owner, kept)
+        });
+    }
+    // With no order of the person's, the routes stay in the order they are listed in.
+    if !policy.save_order.is_empty() {
+        let accounts: Vec<_> = accounts.iter().collect();
+        let order = quota::order_accounts_for_save(&accounts, &policy.save_order);
+        workers.sort_by_key(|o| order.iter().position(|a| a.account == o.limit_owner));
+    }
+    Ok(())
+}
+
+/// The share the person chose on the design of `goal` that they confirmed last.
+fn share_of(conn: &Connection, goal: &str) -> std::result::Result<Option<i64>, StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(None);
+    }
+    // `SELECT (…)` gives one row, NULL when nothing is found.
+    let sql = "SELECT (SELECT CASE json_extract(field_origins_json, \
+               '$.\"contracts.work.limits.preset\"') WHEN 'human' \
+               THEN json_extract(contracts_json, '$.work.limits.human_reserve_pct') END \
+               FROM blueprints WHERE goal_id = ?1 AND confirmed_at IS NOT NULL \
+               ORDER BY version DESC LIMIT 1)";
+    Ok(conn.query_row(sql, [goal], |r| r.get(0))?)
 }
 
 #[cfg(test)]
@@ -275,6 +431,42 @@ mod tests {
     }
 
     #[test]
+    fn the_places_in_use_inside_this_mac_take_memory_of_it() {
+        let db = fixture();
+        snapshot(
+            &db,
+            &routes_toml(),
+            "[hosts.mac]
+kind = 'mac'
+[hosts.box]
+kind = 'docker_local'
+enabled = true
+memory_gib_hint = 3.5
+r2_image = 'checks:1'
+[hosts.vm]
+kind = 'docker_remote'
+enabled = true
+parent = 'mac'
+ssh_target = 'orch@vm'
+r2_image = 'checks:1'
+[hosts.off]
+kind = 'docker_local'
+memory_gib_hint = 8
+r2_image = 'checks:1'
+[hosts.far]
+kind = 'docker_remote'
+enabled = true
+memory_gib_hint = 16
+ssh_target = 'orch@far'
+r2_image = 'checks:1'
+",
+            "",
+        );
+        // 3.5 GiB as written, and 2 for the one that does not say.
+        assert_eq!(routes(&db, "test").unwrap().vm_size, 11 * GIB / 2);
+    }
+
+    #[test]
     fn admission_uses_the_applied_memory_mode() {
         let db = fixture();
         for (mode, want) in [
@@ -290,6 +482,80 @@ mod tests {
             );
             assert_eq!(routes(&db, "test").ok().map(|c| c.mode), want, "{mode}");
         }
+    }
+
+    #[test]
+    fn a_pinned_role_runs_the_pinned_model_only() {
+        let db = fixture();
+        let (agy, critic) = {
+            snapshot(&db, &routes_toml(), "", "");
+            let free = routes(&db, "test").unwrap();
+            assert_eq!((free.workers.len(), free.verifiers.len()), (2, 2));
+            (free.workers[1].clone(), free.verifiers[1].clone())
+        };
+        let pins = format!(
+            "[parser.pins]\ntest = '{}'\nverify = '{}'\n",
+            agy.id, critic.id
+        );
+        snapshot(&db, &routes_toml(), "", &pins);
+        let pinned = routes(&db, "test").unwrap();
+        assert_eq!(pinned.workers, [agy]);
+        assert_eq!(pinned.verifiers, std::slice::from_ref(&critic));
+        assert_eq!(routes(&db, "build").unwrap().workers, [critic]);
+    }
+
+    #[test]
+    fn the_applied_number_of_workers_reaches_the_manager() {
+        let db = fixture();
+        for (text, want) in [("", None), ("'auto'", None), ("3", Some(3))] {
+            let policy = match text {
+                "" => String::new(),
+                value => format!("[memory]\nmax_workers = {value}\n"),
+            };
+            snapshot(&db, &routes_toml(), "", &policy);
+            assert_eq!(routes(&db, "test").unwrap().max_workers, want, "{text}");
+        }
+    }
+
+    /// The person's order of routes is changed only for the order they want limits spent in.
+    #[test]
+    fn the_routes_stay_as_listed_without_a_save_order() {
+        let db = fixture();
+        let route = |id: &str, vendor: &str| Offering {
+            id: id.into(),
+            harness: "x".into(),
+            route: "plan".into(),
+            model_alias: id.into(),
+            model: id.into(),
+            effort: None,
+            model_vendor: vendor.into(),
+            limit_owner: format!("{vendor}:subscription"),
+        };
+        let listed = [
+            route("a", "openai"),
+            route("b", "google"),
+            route("c", "openai"),
+        ];
+        let order = |save_order: &[&str]| {
+            let policy = QuotaPolicy {
+                save_order: save_order.iter().map(|v| (*v).to_owned()).collect(),
+                ..QuotaPolicy::default()
+            };
+            let mut workers = listed.to_vec();
+            keep_shares(
+                &db,
+                None,
+                &mut workers,
+                &policy,
+                &Unavailable::default(),
+                1.0,
+            )
+            .unwrap();
+            workers.iter().map(|o| o.id.clone()).collect::<String>()
+        };
+        assert_eq!(order(&[]), "abc");
+        assert_eq!(order(&["google"]), "bac");
+        assert_eq!(order(&["openai"]), "acb");
     }
 
     #[test]
@@ -319,8 +585,10 @@ mod tests {
             workers,
             verifiers,
             mode,
+            vm_size,
             ..
         } = routes(&db, "test").unwrap();
+        assert_eq!(vm_size, 0);
         assert_eq!(mode, Mode::Max);
         assert_eq!(workers[0].id, "codex.codex_chatgpt.writer.high");
         assert_eq!(workers[0].limit_owner, "openai:subscription");
@@ -338,14 +606,14 @@ mod tests {
     fn latest_snapshot_must_be_intact_and_consistent_with_active_rows() {
         let db = fixture();
         snapshot(&db, &routes_toml(), "", "");
-        assert!(routes(&db, "test").is_ok());
+        assert!(routes(&db, "test").unwrap().mac_enabled);
         snapshot(
             &db,
             &routes_toml(),
             "[hosts.mac]\nkind = \"mac\"\nenabled = false",
             "",
         );
-        assert!(routes(&db, "test").is_err());
+        assert!(!routes(&db, "test").unwrap().mac_enabled);
         snapshot(&db, &routes_toml(), "", "");
         db.execute("UPDATE policy_snapshots SET hash = 'bad' WHERE id = 3", [])
             .unwrap();

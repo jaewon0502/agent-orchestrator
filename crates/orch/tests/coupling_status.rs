@@ -19,7 +19,7 @@ use serde_json::Value;
 const ORCH: &str = env!("CARGO_BIN_EXE_orch");
 const WAIT: Duration = Duration::from_secs(20);
 
-/// A message as the binary prints it in Korean, the settings' default.
+/// A message as the binary prints it in Korean, the language these tests run it in.
 fn ko(key: &str) -> String {
     let table: toml::Table = include_str!("../messages/ko.toml").parse().unwrap();
     table[key].as_str().unwrap().to_owned()
@@ -85,6 +85,7 @@ impl Install {
             .env("HOME", &self.0)
             .env("PATH", "/usr/bin:/bin")
             .env("SHELL", "/bin/sh")
+            .env("LANG", "ko_KR.UTF-8")
             .stdin(Stdio::null());
         cmd
     }
@@ -773,7 +774,10 @@ fn a_resident_manager_backs_up_and_upgrades_a_version_3_database_once() {
     assert!(manager.ended().success());
     let first_err = std::io::read_to_string(manager.0.stderr.take().unwrap()).unwrap();
     assert!(
-        first_err.contains("upgraded database schema from 3 to 4"),
+        first_err.contains(&format!(
+            "upgraded database schema from 3 to {}",
+            orch_store::SCHEMA_VERSION
+        )),
         "expected upgrade warning in stderr: {first_err:?}"
     );
     assert!(
@@ -856,6 +860,8 @@ fn a_resident_manager_refuses_to_upgrade_a_v3_database_with_needs_cards_goals() 
         err.contains("needs_cards"),
         "expected needs_cards refusal in stderr: {err:?}"
     );
+    // It says what to do about them.
+    assert!(err.contains("orch goal cancel"), "{err:?}");
     assert!(!install.socket().exists());
     assert!(!install.0.join("orch.db.v3.bak").exists());
 

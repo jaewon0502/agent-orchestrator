@@ -503,7 +503,11 @@
             "at": 1765400004.0,
             "verb": "waiting_env",
             "object": null,
-            "stage": null,
+            "stage": {
+              "key": "stage.waiting_env",
+              "args": {},
+              "text_args": {}
+            },
             "idle_s": 0,
             "tool_calls": 0
           },
@@ -852,7 +856,11 @@
             "at": 1765400012.0,
             "verb": "waiting_env",
             "object": null,
-            "stage": null,
+            "stage": {
+              "key": "stage.waiting_env",
+              "args": {},
+              "text_args": {}
+            },
             "idle_s": 0,
             "tool_calls": 0
           },

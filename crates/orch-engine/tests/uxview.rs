@@ -8,6 +8,7 @@ use orch_contract::{
 };
 use orch_engine::control;
 use orch_engine::human::wire;
+use orch_engine::manager::logins::LOGIN_MISSING;
 use orch_engine::uxview::{self, EngineFacts, RECENT_MERGED, SnapshotError, TodoVersions};
 use orch_store::db::MIGRATIONS;
 use orch_store::notices::{self, NewNotice};
@@ -192,6 +193,27 @@ impl Db {
         .expect("notice");
     }
 
+    /// An event of `kind` about `card`, listing `cards` as a lineage hold or a release does.
+    fn event(&self, kind: &str, card: &str, cards: &[&str], at: f64) {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .expect("events");
+        self.conn
+            .execute(
+                "INSERT INTO events(n, id, ts, kind, level, subject_ids, payload) \
+                 VALUES (?1, 'E' || ?1, ?2, ?3, 'info', ?4, ?5)",
+                (
+                    n + 1,
+                    at,
+                    kind,
+                    serde_json::json!({"card": card}).to_string(),
+                    serde_json::json!({"cards": cards}).to_string(),
+                ),
+            )
+            .expect("event");
+    }
+
     fn snap(&self, facts: &EngineFacts, versions: &mut TodoVersions) -> Snapshot {
         let st = uxview::snapshot(&self.conn, facts, NOW, versions).expect("snapshot");
         assert_could_send(&st);
@@ -276,7 +298,16 @@ fn assert_could_send(st: &Snapshot) {
             c.card_id
         );
     }
-    assert!(st.todo.fyi.is_empty());
+    // Only a goal with a first demo or a briefing has rows here in these tests.
+    let made = |i: &TodoItem| match i.kind {
+        TodoKind::M1Preview => st.goals.iter().any(|g| g.preview_ready),
+        TodoKind::BriefingUnread | TodoKind::LandingPending => {
+            st.goals.iter().any(|g| g.briefing_id.is_some())
+        }
+        TodoKind::OfferingOff => i.route_off.is_some(),
+        _ => false,
+    };
+    assert!(st.todo.fyi.iter().all(made), "{:?}", st.todo.fyi);
     let rank = |l: Level| match l {
         Level::High => 0,
         Level::Warn => 1,
@@ -291,8 +322,13 @@ fn assert_could_send(st: &Snapshot) {
             pair[1].item_id
         );
     }
+    for i in &st.todo.fyi {
+        assert_eq!(i.urgency, Urgency::Fyi, "{}", i.item_id);
+    }
     for i in &st.todo.decide_now {
         assert_eq!(i.urgency, Urgency::DecideNow, "{}", i.item_id);
+    }
+    for i in st.todo.decide_now.iter().chain(&st.todo.fyi) {
         assert!(i.version >= 1, "{}", i.item_id);
         assert!(i.item_id.starts_with(i.kind.as_str()), "{}", i.item_id);
         assert_eq!(names(&i.title.args), i.title.key.args(), "{}", i.item_id);
@@ -308,7 +344,10 @@ fn assert_could_send(st: &Snapshot) {
         }
         if let Some(t) = &i.target {
             assert!(
-                st.cards.iter().any(|c| c.card_id == t.id()),
+                st.cards.iter().any(|c| c.card_id == t.id())
+                    || st.goals.iter().any(|g| {
+                        g.goal_id == t.id() || g.briefing_id.as_deref() == Some(t.id())
+                    }),
                 "{}",
                 i.item_id
             );
@@ -716,7 +755,82 @@ fn the_state_root_notice_is_a_row_and_the_source_notices_wait_for_landing() {
         )
     );
     assert_eq!(row.title.key, MessageKey::TodoStateRootInstructionsTitle);
+    // A notice of an older manager does not say which files it found.
     assert!(row.actions.is_empty());
+
+    let args = serde_json::json!({"files": ["/home/a b/CLAUDE.md", "/home/AGENTS.md"]});
+    db.conn
+        .execute(
+            "UPDATE notices SET args = ? WHERE key = 'state_root_instructions'",
+            [args.to_string()],
+        )
+        .expect("args");
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    let [show] = &st.todo.decide_now[0].actions[..] else {
+        panic!("{:?}", st.todo.decide_now[0].actions)
+    };
+    assert_eq!(show.key, "enter");
+    assert_eq!(
+        show.copy().map(|c| c.display.as_str()),
+        Some("ls -ld '/home/a b/CLAUDE.md' /home/AGENTS.md")
+    );
+}
+
+/// §26.4: `Enter` on missing background jobs registers them, after a person confirms.
+#[test]
+fn missing_background_jobs_are_a_row_that_registers_them() {
+    let mut db = db();
+    db.notice("daemon_missing", "high", NOW - 400.0);
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    let row = &st.todo.decide_now[0];
+    assert_eq!(
+        (row.kind, row.level),
+        (TodoKind::DaemonMissing, Level::High)
+    );
+    let [enter] = row.actions.as_slice() else {
+        panic!("{:?}", row.actions);
+    };
+    assert_eq!(enter.action, Some(ActionKind::SettingsPromote));
+    assert!(enter.human_only && enter.key == "enter");
+    assert_eq!(enter.params[0].name, "step");
+    assert_eq!(enter.params[0].choices[0].value, "daemon");
+}
+
+/// §26.4: what became of a CLI and of the model it serves is for information, but a CLI without
+/// a copy that runs is not. Each names the versions or models and opens its page.
+#[test]
+fn news_of_a_cli_and_its_model_opens_the_page_it_is_about() {
+    let mut db = db();
+    for (kind, level) in [
+        ("cli_followed", "info"),
+        ("cli_refused", "warn"),
+        ("model_plan_changed", "warn"),
+        ("cli_stopped", "high"),
+    ] {
+        db.notice(kind, level, NOW - 400.0);
+    }
+    let st = uxview::snapshot(&db.conn, &facts(), NOW, &mut TodoVersions::new()).unwrap();
+    let opens = |rows: &[TodoItem]| -> Vec<(TodoKind, Option<String>)> {
+        for row in rows {
+            assert!(row.detail.is_some(), "{:?}", row.kind);
+        }
+        rows.iter()
+            .map(|r| (r.kind, r.actions[0].query.clone()))
+            .collect()
+    };
+    let detect = Some("detect".to_owned());
+    assert_eq!(
+        opens(&st.todo.decide_now),
+        [(TodoKind::CliStopped, detect.clone())]
+    );
+    assert_eq!(
+        opens(&st.todo.fyi),
+        [
+            (TodoKind::CliRefused, detect.clone()),
+            (TodoKind::ModelPlanChanged, Some("orchestration".to_owned())),
+            (TodoKind::CliFollowed, detect),
+        ]
+    );
 }
 
 #[test]
@@ -924,10 +1038,10 @@ fn todo_version_bumps_when_wire_limit_truncates_item_text_and_stays_stable_on_re
 
 #[test]
 fn snapshot_returns_too_large_without_advancing_todo_versions_when_even_empty_texts_exceed_limit() {
-    // 607 done goals alone cannot fit in 256 KiB even with every DisplayText emptied.
+    // 607 unfinished goals alone cannot fit in 256 KiB even with every DisplayText emptied.
     let db_bare = db();
     for i in 1..=607 {
-        db_bare.goal(&format!("G{i:05}"), "done", "ok");
+        db_bare.goal(&format!("G{i:05}"), "active", "ok");
     }
     let mut bare_versions = TodoVersions::new();
     let f = EngineFacts::new("run-1", NOW - 600.0);
@@ -947,7 +1061,7 @@ fn snapshot_returns_too_large_without_advancing_todo_versions_when_even_empty_te
     let saved_versions = versions.clone();
 
     for i in 2..=608 {
-        db.goal(&format!("G{i:05}"), "done", "ok");
+        db.goal(&format!("G{i:05}"), "active", "ok");
     }
     let err = uxview::snapshot(&db.conn, &f, NOW, &mut versions)
         .expect_err("oversized snapshot must fail explicitly");
@@ -963,4 +1077,290 @@ fn snapshot_returns_too_large_without_advancing_todo_versions_when_even_empty_te
         .expect("cleanup");
     let recovered = db.snap(&f, &mut versions);
     assert_eq!(item(&recovered, "unhold:C00001").version, 1);
+}
+
+#[test]
+fn more_goals_than_the_wire_takes_leave_out_the_oldest_finished_ones() {
+    let db = db();
+    for i in 1..=650 {
+        db.goal(&format!("G{i:05}"), "done", "Finished goal");
+        db.conn
+            .execute(
+                "UPDATE goals SET updated_at = ? WHERE id = ?",
+                (f64::from(i), format!("G{i:05}")),
+            )
+            .expect("date");
+    }
+    // An old finished goal with a card a person decides on, and an unfinished one.
+    db.card("C00001", "G00002", "held", Some("blocked"), 50.0);
+    db.goal("G00651", "active", "Unfinished goal");
+
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    let explained = uxview::explained(&db.conn, &facts(), NOW, &mut TodoVersions::new());
+    for st in [st, explained.expect("explained")] {
+        assert_could_send(&st);
+        let goals: Vec<&str> = st.goals.iter().map(|g| g.goal_id.as_str()).collect();
+        assert_eq!(goals[0], "G00002");
+        assert!(goals.len() > 200, "{}", goals.len());
+        // The rest are the newest ones, in their order and with their titles.
+        let first = 651 - (goals.len() - 2);
+        let newest: Vec<String> = (first..=651).map(|i| format!("G{i:05}")).collect();
+        assert_eq!(goals[1..], newest);
+        assert!(st.goals.iter().all(|g| !g.title.truncated()));
+    }
+}
+
+#[test]
+fn a_hold_is_dated_from_the_event_that_began_it() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    // Held, released, held again, then held again by a recheck while still held. The card row
+    // was written last of all.
+    db.card("C00001", "G00001", "held", Some("blocked"), 900.0);
+    db.event("held", "C00001", &[], 100.0);
+    db.event("unheld", "C00001", &["C00001"], 200.0);
+    db.event("held", "C00001", &[], 300.0);
+    db.event("held", "C00001", &[], 400.0);
+    // A lineage hold names the card that struck and lists every card it held.
+    db.card("C00002", "G00001", "held", Some("blocked"), 900.0);
+    db.event("held", "C00003", &["C00002"], 500.0);
+    // Some holds record no event: the card row is then the only record.
+    db.card("C00004", "G00001", "held", Some("blocked"), 700.0);
+
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+
+    let since: Vec<(&str, f64)> = st
+        .cards
+        .iter()
+        .map(|c| (c.card_id.as_str(), c.hold.as_ref().expect("held").since))
+        .collect();
+    assert_eq!(
+        since,
+        [("C00001", 300.0), ("C00002", 500.0), ("C00004", 700.0)]
+    );
+}
+
+impl Db {
+    /// A configured route of `harness` that went off at `at` for `reason`.
+    fn route_off(&self, id: &str, harness: &str, reason: &str, at: f64) {
+        self.conn
+            .execute(
+                "INSERT INTO offerings(id, harness, route, model_alias, model, model_vendor, \
+                 limit_owner, disabled, disabled_reason, updated_at) \
+                 VALUES (?1, ?2, 'subscription', ?1, ?1, ?2, ?2, 1, ?3, ?4)",
+                (id, harness, reason, at),
+            )
+            .expect("offering");
+    }
+}
+
+/// The values that the one parameter of `action` offers. Each key of the row names one action.
+fn choices(row: &TodoItem, action: ActionKind) -> Vec<&str> {
+    let keys: std::collections::BTreeSet<_> = row.actions.iter().map(|a| &a.key).collect();
+    assert_eq!(keys.len(), row.actions.len(), "{}: its keys", row.item_id);
+    let mut specs = row.actions.iter().filter(|a| a.action == Some(action));
+    let (Some(spec), None) = (specs.next(), specs.next()) else {
+        panic!("{}: one such action", row.item_id);
+    };
+    let [param] = spec.params.as_slice() else {
+        panic!("{}: one parameter", row.item_id);
+    };
+    param.choices.iter().map(|c| c.value.as_str()).collect()
+}
+
+#[test]
+fn a_lost_login_is_one_row_for_each_cli() {
+    let db = db();
+    db.route_off("agy.a", "agy", LOGIN_MISSING, 30.0);
+    db.route_off("agy.b", "agy", LOGIN_MISSING, 20.0);
+    db.route_off("codex.a", "codex", LOGIN_MISSING, 40.0);
+    db.route_off("codex.b", "codex", "turned off by a person", 10.0);
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    assert_eq!(
+        ids(&st.todo.decide_now),
+        ["agy_login:agy", "credential_missing:codex"]
+    );
+    let agy = item(&st, "agy_login:agy");
+    assert_eq!((agy.level, agy.created_at), (Level::High, 20.0));
+    assert_eq!(choices(agy, ActionKind::CredConnect), ["agy"]);
+    assert_eq!(choices(agy, ActionKind::CliRecheck), ["agy"]);
+    let codex = &item(&st, "credential_missing:codex").title;
+    assert_eq!(codex.key, MessageKey::TodoCredentialMissingCliTitle);
+    assert_eq!(codex.args["harness"], Scalar::Str("codex".into()));
+}
+
+/// §4.7: a version its vendor does not serve any more is one row that names the update. No key
+/// runs that version again.
+#[test]
+fn a_cli_its_vendor_calls_too_old_asks_for_an_update() {
+    let mut db = db();
+    const OLD: &str = "the CLI needs an update (cli 1.0.0)";
+    db.route_off("codex.a", "codex", OLD, 30.0);
+    db.route_off("codex.b", "codex", OLD, 20.0);
+    write(&mut db.conn, |tx| {
+        let told = NewNotice {
+            key: "cli_stopped:codex",
+            kind: "cli_stopped",
+            level: "high",
+            target_id: Some("codex"),
+            text_ko: "codex 1.0.0",
+            op: None,
+            args: None,
+        };
+        notices::set(tx, &told, 60.0)
+    })
+    .expect("notice");
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    assert_eq!(ids(&st.todo.decide_now), ["cli_stopped:codex"]);
+    assert!(st.todo.fyi.is_empty(), "{:?}", st.todo.fyi);
+    let row = item(&st, "cli_stopped:codex");
+    assert_eq!(row.title.key, MessageKey::TodoCliStoppedCliTitle);
+    assert_eq!(row.created_at, 20.0);
+    assert_eq!(row.detail.as_ref().map(|d| d.text.as_str()), Some(OLD));
+    let queries: Vec<_> = row.actions.iter().map(|a| a.query.as_deref()).collect();
+    assert_eq!(queries, [Some("detect")]);
+}
+
+/// A route the manager switched off by itself has a row with the reason; one the person switched
+/// off, or whose CLI has a row already, has none.
+#[test]
+fn a_route_switched_off_by_itself_says_why() {
+    let mut db = db();
+    db.route_off(
+        "a.refused",
+        "claude",
+        "the provider refused the content of several cards",
+        10.0,
+    );
+    db.route_off("b.gone", "claude", "requested model unavailable", 20.0);
+    db.route_off(
+        "c.old",
+        "codex",
+        "the CLI needs an update (cli 1.0.0)",
+        30.0,
+    );
+    db.route_off("d.leaked", "claude", "worker output held a secret", 40.0);
+    db.route_off("e.person", "claude", "turned off by a person", 50.0);
+    db.route_off("f.login", "codex", LOGIN_MISSING, 60.0);
+    db.route_off("g.drift", "codex", "unexpected CLI behavior", 70.0);
+    write(&mut db.conn, |tx| {
+        let leak = serde_json::json!({"registered": true});
+        let subjects = std::collections::BTreeMap::from([("offering".into(), "d.leaked".into())]);
+        let event = orch_store::write::NewEvent {
+            kind: "leak_detected",
+            level: "high",
+            subject_ids: &subjects,
+            payload: &leak,
+            ts: 40.0,
+        };
+        orch_store::write::insert_event(tx, &event)
+    })
+    .expect("event");
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    let rows: Vec<_> = st
+        .todo
+        .fyi
+        .iter()
+        .map(|i| {
+            assert_eq!(i.kind, TodoKind::OfferingOff);
+            let off = i.route_off.as_ref().expect("a reason");
+            let can = i.actions.first().and_then(|a| a.action);
+            (off.offering_id.as_str(), off.reason.key, can, i.created_at)
+        })
+        .collect();
+    let on = Some(ActionKind::OfferingEnable);
+    assert_eq!(
+        rows,
+        [
+            ("a.refused", MessageKey::RouteOffContentRefused, on, 10.0),
+            ("b.gone", MessageKey::RouteOffModelGone, on, 20.0),
+            ("d.leaked", MessageKey::RouteOffSecretLeaked, None, 40.0),
+        ]
+    );
+    let refused = &st.todo.fyi[0];
+    assert_eq!(refused.item_id, "offering_off:a.refused");
+    assert_eq!(choices(refused, ActionKind::OfferingEnable), ["a.refused"]);
+}
+
+#[test]
+fn a_stopped_cli_and_a_broken_baseline_are_one_row_each() {
+    let mut db = db();
+    db.route_off("codex.a", "codex", "unexpected CLI behavior", 30.0);
+    db.route_off(
+        "codex.b",
+        "codex",
+        "unexpected CLI behavior (cli 1.0.0)",
+        20.0,
+    );
+    db.conn
+        .execute(
+            "INSERT INTO repos(id, source_path, canonical_path, default_branch, created_at) \
+             VALUES ('R1', '/other', '/other.git', 'main', 1.0)",
+            [],
+        )
+        .expect("repo");
+    db.goal("G00001", "active", "x");
+    db.card("C00001", "G00001", "ready", None, 5.0);
+    db.conn
+        .execute_batch("UPDATE goals SET repo_id = 'R1'; UPDATE cards SET repo_id = 'R1';")
+        .expect("repo of the card");
+    db.conn
+        .execute(
+            "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, 40.0)",
+            (
+                orch_engine::manager::stall::dispatch_block_key("R1"),
+                serde_json::json!("baseline_unusable").to_string(),
+            ),
+        )
+        .expect("block");
+    db.conn
+        .execute(
+            "INSERT INTO kv(key, value, updated_at) VALUES ('repo:R1:full_test', ?1, 1.0)",
+            [r#"{"runner":"pytest","argv":["pytest","-q"],"expect":{}}"#],
+        )
+        .expect("full test");
+    // The manager tells of the stopped version too, in a notice of the same name.
+    write(&mut db.conn, |tx| {
+        let told = NewNotice {
+            key: "cli_stopped:codex",
+            kind: "cli_stopped",
+            level: "high",
+            target_id: None,
+            text_ko: "codex 1.0.0",
+            op: None,
+            args: None,
+        };
+        notices::set(tx, &told, 60.0)
+    })
+    .expect("notice");
+    let st = uxview::snapshot(&db.conn, &facts(), NOW, &mut TodoVersions::new()).expect("snapshot");
+    assert_eq!(
+        ids(&st.todo.decide_now),
+        ["cli_stopped:codex", "baseline_blocked:R1"]
+    );
+    let stopped = item(&st, "cli_stopped:codex");
+    assert_eq!(stopped.created_at, 20.0);
+    let detail = stopped.detail.as_ref().map(|d| d.text.as_str());
+    assert_eq!(detail, Some("codex 1.0.0"));
+    assert_eq!(
+        choices(stopped, ActionKind::OfferingEnable),
+        ["codex.a", "codex.b"]
+    );
+    let baseline = item(&st, "baseline_blocked:R1");
+    assert_eq!(
+        baseline.target.as_ref().map(orch_contract::TargetRef::id),
+        Some("R1")
+    );
+    let [run] = baseline.actions.as_slice() else {
+        panic!("one action: {:?}", baseline.actions);
+    };
+    let run = run.copy.as_ref().expect("a command");
+    assert_eq!(run.display, "cd /other && pytest -q");
+    assert_eq!(stopped.title.key, MessageKey::TodoCliStoppedCliTitle);
+    // Nothing looks at the baseline again once no card waits for it.
+    db.conn
+        .execute("UPDATE cards SET state = 'cancelled'", [])
+        .expect("card");
+    let st = uxview::snapshot(&db.conn, &facts(), NOW, &mut TodoVersions::new()).expect("snapshot");
+    assert_eq!(ids(&st.todo.decide_now), ["cli_stopped:codex"]);
 }

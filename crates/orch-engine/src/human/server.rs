@@ -16,11 +16,12 @@
 //! a minute per (reason, op, agent). A handler that panics is answered `internal`, without the
 //! panic's text (it may quote paths or worker output).
 //!
-//! The fields added to the contract after it was fixed (DESIGN.md §27.1: `TodoItem.proof` and
-//! `TodoItem.control_apply`) go only to a connection whose `ux_hello` gave this contract
-//! version (`contract_match: true`). A peer of another version, or one that
-//! has not said hello, refuses a key it does not know, so its snapshots and `todo_upsert`
-//! events leave them out.
+//! What was added to the contract after it was fixed (DESIGN.md §27.1) goes only to a connection
+//! whose `ux_hello` gave this contract version (`contract_match: true`). A peer of another
+//! version, or one that has not said hello, refuses a word it does not know, so every query
+//! answer, action answer and event it is sent goes through [`trim_for_older`] first. An event that
+//! cannot be made readable is sent as `resync_required` under the same `seq`, and a refusal of an
+//! action keeps its code and is worded `error.refused`.
 //!
 //! Difference from the reference: a refusal sends its `error.*` key alone, since §27.12 gives
 //! those keys no arguments. A `readonly` or `stop_only` peer still learns the reason and the
@@ -44,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use orch_contract::{
     ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES, TextOrigin,
-    UxEvent, UxEventBody,
+    UxEvent, UxEventBody, trim_for_older,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -179,6 +180,11 @@ pub trait EventSource: Send {
     fn next(&mut self, wait: Duration) -> Option<UxEvent>;
     /// Renews the lease this subscription holds. `false` when it holds none, or lost it.
     fn renew_lease(&mut self) -> bool;
+    /// What to run the moment the peer is gone, while [`Self::next`] may still wait for a
+    /// whole poll: the lease of a closed screen is free from then on (DESIGN.md §22.3).
+    fn on_peer_gone(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
 }
 
 /// What the manager answers with. The server has already checked the peer's level.
@@ -943,6 +949,7 @@ fn stream(
     // the writer answers them (it sends but does not read) is dropped rather than queued
     // without end, and the writer, with the event source behind it, never blocks on it.
     let (tx, rx) = mpsc::sync_channel::<FromPeer>(STREAM_BACKLOG);
+    let mut gone = source.on_peer_gone();
     let reader_thread = std::thread::Builder::new()
         .name("orch-human-lease".into())
         .spawn(move || {
@@ -978,6 +985,10 @@ fn stream(
                     Ok(None) | Err(ReadError::Io) => FromPeer::Closed,
                 };
                 let closed = matches!(msg, FromPeer::Closed);
+                // The writer notices only once its wait for the next event is over.
+                if closed && let Some(gone) = gone.take() {
+                    let _ = catch_unwind(AssertUnwindSafe(gone));
+                }
                 if !send(msg) || closed {
                     return;
                 }
@@ -1038,31 +1049,71 @@ struct Greeted {
 }
 
 impl Greeted {
-    /// A snapshot as this peer may read it.
-    fn snapshot(self, snapshot: &mut Value) {
-        if self.current {
-            return;
+    /// The answer to the query `name` as this peer may read it.
+    fn answer(self, name: &str, mut v: Value) -> Result<Value, WireError> {
+        if self.current || trim_for_older(name, &mut v) {
+            Ok(v)
+        } else {
+            Err(internal())
         }
-        for list in ["/todo/decide_now", "/todo/fyi"] {
-            if let Some(Value::Array(items)) = snapshot.pointer_mut(list) {
-                for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                    item.remove("proof");
-                    item.remove("control_apply");
-                }
-            }
-        }
+    }
+
+    /// The answer to an action as this peer may read it.
+    fn acted(self, resp: ActionResponse) -> Result<Value, WireError> {
+        let resp = if self.current {
+            serde_json::to_value(resp)
+        } else {
+            older_response(resp)
+        };
+        resp.map_err(|_| internal())
     }
 
     /// An event as this peer may read it.
     fn event(self, ev: &mut UxEvent) -> &UxEvent {
-        if !self.current
-            && let UxEventBody::TodoUpsert { item } = &mut ev.body
-        {
-            item.proof = None;
-            item.control_apply = None;
+        if !self.current {
+            ev.body = older_body(&ev.body).unwrap_or_else(|| UxEventBody::ResyncRequired {
+                reason: "contract_version".to_owned(),
+            });
         }
         ev
     }
+}
+
+/// `resp` for a peer of another contract version. The action has been answered, so the status
+/// stays and only what cannot be read goes. The exception is a question the person could not
+/// read: nobody may confirm it, so it becomes a refusal.
+fn older_response(resp: ActionResponse) -> serde_json::Result<Value> {
+    let refused = crate::control::rejected(
+        resp.request_id.clone(),
+        ErrorCode::Refused.as_str(),
+        ErrorCode::Refused.key(),
+    );
+    let mut v = serde_json::to_value(resp)?;
+    let mut unreadable = |part: &str| !trim_for_older("ux_act", &mut v[part]);
+    if unreadable("challenge") {
+        return serde_json::to_value(refused);
+    }
+    let [error, receipt, result] = ["error", "receipt", "result"].map(&mut unreadable);
+    if error {
+        v["error"]["message"] = serde_json::to_value(WireError::new(ErrorCode::Refused).message)?;
+    }
+    if receipt {
+        v["receipt"] = Value::Null;
+    }
+    if result {
+        v["result"] = Value::Null;
+    }
+    Ok(v)
+}
+
+/// `body` for a peer of another contract version, `None` when nothing it can read is left.
+fn older_body(body: &UxEventBody) -> Option<UxEventBody> {
+    let mut v = serde_json::to_value(body).ok()?;
+    let kind = v.get("kind")?.as_str()?.to_owned();
+    if !trim_for_older(&kind, &mut v) {
+        return None;
+    }
+    serde_json::from_value(v).ok()
 }
 
 fn handle_line(shared: &Shared, line: &[u8], peer: &PeerContext, greeted: &mut Greeted) -> Outcome {
@@ -1170,11 +1221,8 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext, greeted: &mut Gr
             };
             let mut args = req.args.clone();
             args.remove("name");
-            let mut result = call(&|| shared.handler.query(name, &args, peer));
-            if let (Ok(v), "snapshot") = (&mut result, name) {
-                greeted.snapshot(v);
-            }
-            Outcome::Line(reply(id, result))
+            let result = call(&|| shared.handler.query(name, &args, peer));
+            Outcome::Line(reply(id, result.and_then(|v| greeted.answer(name, v))))
         }
         UxOp::Act => {
             let action: ActionRequest =
@@ -1186,7 +1234,7 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext, greeted: &mut Gr
             let result = call(&|| {
                 let mut resp = shared.handler.act(action.clone(), peer)?;
                 resp.request_id.clone_from(&request_id);
-                serde_json::to_value(resp).map_err(|_| internal())
+                greeted.acted(resp)
             });
             Outcome::Line(reply(id, result))
         }
@@ -1348,7 +1396,7 @@ mod tests {
         })
     }
 
-    /// Sends one `todo_upsert` of [`later_row`], then heartbeats.
+    /// Sends one `todo_upsert` of [`later_row`], one `places`, then heartbeats.
     struct Rows(i64);
 
     impl EventSource for Rows {
@@ -1359,6 +1407,8 @@ mod tests {
                 UxEventBody::TodoUpsert {
                     item: serde_json::from_value(later_row("r")).unwrap(),
                 }
+            } else if self.0 == ROWS_SEQ + 2 {
+                UxEventBody::Places { places: Vec::new() }
             } else {
                 UxEventBody::Heartbeat {}
             };
@@ -1385,6 +1435,8 @@ mod tests {
         moved: Condvar,
         /// The snapshot's to-do board, when a test gives one.
         todo: Mutex<Option<Value>>,
+        /// The answer to every action, when a test gives one.
+        answer: Mutex<Option<ActionResponse>>,
     }
 
     impl Fake {
@@ -1425,6 +1477,9 @@ mod tests {
                     Ok(json!({}))
                 }
                 "raw_log" => Ok(json!({"text": "x".repeat(MAX_MESSAGE_BYTES)})),
+                "settings" => {
+                    Ok(json!({"rows": [{"key": "ui.mouse"}, {"key": "memory.max_workers"}]}))
+                }
                 _ => Err(WireError::new(ErrorCode::NotFound)),
             }
         }
@@ -1440,6 +1495,9 @@ mod tests {
                     .wait_timeout_while(held, Duration::from_secs(10), |h| *h == Some(true))
                     .unwrap();
                 assert!(!waited.timed_out(), "the held action was never let go");
+            }
+            if let Some(answer) = &*self.answer.lock().unwrap() {
+                return Ok(answer.clone());
             }
             Ok(ActionResponse {
                 request_id: "whatever".into(),
@@ -1800,11 +1858,112 @@ mod tests {
         let v = ask(&mut c2, &mut r2, snapshot);
         assert_eq!(v["result"]["todo"]["decide_now"][0], stripped);
         assert_eq!(v["result"]["seq"], 7);
+        // Every query, not the snapshot alone.
+        let settings = r#"{"v":1,"id":"q","op":"ux_query","args":{"name":"settings"}}"#;
+        assert_eq!(
+            ask(&mut c2, &mut r2, settings)["result"]["rows"],
+            json!([{"key": "ui.mouse"}])
+        );
+        let v = ask(&mut c, &mut r, settings);
+        assert_eq!(v["result"]["rows"].as_array().unwrap().len(), 2);
         s.stop();
     }
 
-    /// The first `todo_upsert` a subscription sends, after `hello` when one is given.
-    fn first_upsert(s: &Running, hello: Option<&str>) -> Value {
+    #[test]
+    fn an_older_peer_gets_an_action_answer_it_can_read() {
+        let line = |key: &str| json!({"key": key, "args": {}, "text_args": {}});
+        let answer = |status: &str, part: &str, value: Value| {
+            let mut v = json!({
+                "request_id": "r-1", "status": status, "receipt": null, "error": null,
+                "challenge": null, "effects": [], "result": null,
+            });
+            v[part] = value;
+            v
+        };
+        let error = |code: &str, key: &str| {
+            answer(
+                "rejected",
+                "error",
+                json!({"code": code, "message": line(key)}),
+            )
+        };
+        let question = |op: &str, key: &str| {
+            let challenge = json!({
+                "challenge_id": "c-1", "op": op, "op_label": line(key), "human_only": true,
+                "expires_at": 1_765_400_060.0,
+            });
+            answer("needs_confirm", "challenge", challenge)
+        };
+        let violations = |keys: &[&str]| {
+            let list: Vec<Value> = keys
+                .iter()
+                .map(|k| json!({"field_path": "a", "code": "b", "message": line(k)}))
+                .collect();
+            answer(
+                "rejected",
+                "result",
+                json!({"kind": "violations", "violations": list}),
+            )
+        };
+        let command = |key: &str| {
+            let result = json!({"kind": "suspend_command", "argv": ["x"], "hint": line(key)});
+            answer("done", "result", result)
+        };
+        let receipt = |key: &str| {
+            let receipt = json!({"receipt_id": "f1", "message": line(key)});
+            answer("accepted", "receipt", receipt)
+        };
+        let refused = error("refused", "error.refused");
+        let cases = [
+            // The refusal stays, in words this peer has.
+            (error("refused", "error.single_judge"), refused.clone()),
+            (
+                error("conflict", "error.conflict"),
+                error("conflict", "error.conflict"),
+            ),
+            // Nobody may confirm a question they could not read.
+            (question("resume", "confirm.resume_repo"), refused.clone()),
+            (question("goal_cancel", "confirm.resume_all"), refused),
+            (
+                question("resume", "confirm.resume_all"),
+                question("resume", "confirm.resume_all"),
+            ),
+            // The action has run: its status stays, and what cannot be read goes.
+            (
+                violations(&["violation.intake", "size.files"]),
+                violations(&["violation.intake"]),
+            ),
+            (command("size.files"), answer("done", "result", Value::Null)),
+            (command("receipt.received"), command("receipt.received")),
+            (
+                receipt("size.files"),
+                answer("accepted", "receipt", Value::Null),
+            ),
+        ];
+        let s = Running::start(PeerLevel::Operate, 4);
+        let hello = |version: &str| {
+            format!(
+                r#"{{"v":1,"id":"h","op":"ux_hello","args":{{"contract_version":"{version}"}}}}"#
+            )
+        };
+        let (mut same, mut same_r) = s.connect();
+        ask(&mut same, &mut same_r, &hello(CONTRACT_VERSION));
+        let (mut older, mut older_r) = s.connect();
+        ask(&mut older, &mut older_r, &hello("2.0"));
+        let (mut silent, mut silent_r) = s.connect();
+        for (given, left) in cases {
+            *s.fake.answer.lock().unwrap() = Some(serde_json::from_value(given.clone()).unwrap());
+            let act = act_line("a", "pause");
+            assert_eq!(ask(&mut same, &mut same_r, &act)["result"], given);
+            assert_eq!(ask(&mut older, &mut older_r, &act)["result"], left);
+            assert_eq!(ask(&mut silent, &mut silent_r, &act)["result"], left);
+        }
+        s.stop();
+    }
+
+    /// The `todo_upsert` a subscription sends and the event after it, after `hello` when one is
+    /// given.
+    fn first_rows(s: &Running, hello: Option<&str>) -> (Value, Value) {
         let (mut c, mut r) = s.connect();
         if let Some(hello) = hello {
             assert_eq!(ask(&mut c, &mut r, hello)["ok"], true);
@@ -1816,7 +1975,12 @@ mod tests {
         for _ in 0..50 {
             let v = read(&mut r);
             if v["event"]["body"]["kind"] == "todo_upsert" {
-                return v["event"]["body"]["item"].clone();
+                let next = read(&mut r);
+                assert_eq!(next["event"]["seq"], ROWS_SEQ + 2);
+                return (
+                    v["event"]["body"]["item"].clone(),
+                    next["event"]["body"].clone(),
+                );
             }
         }
         panic!("no todo_upsert came");
@@ -1828,13 +1992,19 @@ mod tests {
         let current = format!(
             r#"{{"v":1,"id":"h","op":"ux_hello","args":{{"contract_version":"{CONTRACT_VERSION}"}}}}"#
         );
-        assert_eq!(first_upsert(&s, Some(&current)), later_row("r"));
+        let places = json!({"kind": "places", "places": []});
+        assert_eq!(first_rows(&s, Some(&current)), (later_row("r"), places));
         let mut stripped = later_row("r");
         stripped.as_object_mut().unwrap().remove("proof");
         stripped.as_object_mut().unwrap().remove("control_apply");
         let older = r#"{"v":1,"id":"h","op":"ux_hello","args":{"contract_version":"2.0"}}"#;
-        assert_eq!(first_upsert(&s, Some(older)), stripped);
-        assert_eq!(first_upsert(&s, None), stripped);
+        // An event kind it does not know becomes one that makes it read the snapshot again.
+        let resync = json!({"kind": "resync_required", "reason": "contract_version"});
+        assert_eq!(
+            first_rows(&s, Some(older)),
+            (stripped.clone(), resync.clone())
+        );
+        assert_eq!(first_rows(&s, None), (stripped, resync));
         s.stop();
     }
 

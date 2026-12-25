@@ -36,6 +36,14 @@ fn count(v: &Value) -> Option<u64> {
     })
 }
 
+/// Whether what `claude auth status` printed says that nobody is logged in. The command ends
+/// with an error for that, and for any other trouble too, which says nothing of the login.
+#[must_use]
+pub fn signed_out(status: &str) -> bool {
+    serde_json::from_str::<Value>(status)
+        .is_ok_and(|v| v["loggedIn"] == false || v["authMethod"] == "none")
+}
+
 pub(super) fn parse(line: &str) -> Vec<Event> {
     let line = line.trim();
     if line.is_empty() {
@@ -47,7 +55,7 @@ pub(super) fn parse(line: &str) -> Vec<Event> {
     let events = match obj["type"].as_str() {
         Some("system") => vec![system(&obj)],
         Some("assistant") => assistant(&obj),
-        Some("user") => user(&obj),
+        Some("user") => return user(&obj),
         Some("result") => result(&obj),
         Some("rate_limit_event") => limit(&obj["rate_limit_info"]),
         _ => vec![EventBody::Unknown],
@@ -213,19 +221,29 @@ fn assistant(obj: &Value) -> Vec<EventBody> {
     events
 }
 
-fn user(obj: &Value) -> Vec<EventBody> {
+fn user(obj: &Value) -> Vec<Event> {
     let mut events = list(&obj["message"]["content"])
         .iter()
         .filter(|b| b["type"] == "tool_result")
         .map(|b| {
-            EventBody::ToolResult(ToolResult {
-                tool_use_id: text(&b["tool_use_id"]),
-                is_error: b["is_error"] == true,
-            })
+            let is_error = b["is_error"] == true;
+            let event = Event::new(
+                CAPABILITY.harness,
+                EventBody::ToolResult(ToolResult {
+                    tool_use_id: text(&b["tool_use_id"]),
+                    is_error,
+                }),
+            );
+            // Only the text of an error tells one failure from another (DESIGN.md §7.3).
+            if is_error {
+                event.with_raw(b.clone())
+            } else {
+                event
+            }
         })
         .collect::<Vec<_>>();
     if events.is_empty() {
-        events.push(EventBody::Unknown);
+        events.push(Event::new(CAPABILITY.harness, EventBody::Unknown));
     }
     events
 }

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{Banner, MessageKey, MessageRef, Receipt, Scalar, UxEventBody};
-use orch_store::{Connection, StoreError, read, v4};
+use orch_store::{Connection, StoreError, Transaction, read, v4};
 
 use crate::redact::redact;
 
@@ -154,6 +154,19 @@ pub fn apply_feedback(
     if orch_store::user_version(conn)? < 4 {
         return Err(StoreError::Invalid("feedbacks requires schema version 4"));
     }
+    orch_store::write(conn, |tx| {
+        apply_in(tx, feedback_id, affected_cards, kept_cards, now)
+    })
+}
+
+/// [`apply_feedback`] in the transaction that stores the cards.
+pub(crate) fn apply_in(
+    tx: &Transaction<'_>,
+    feedback_id: &str,
+    affected_cards: &[String],
+    kept_cards: &[String],
+    now: f64,
+) -> Result<TransitionOutcome, StoreError> {
     let mut seen_cards = HashSet::with_capacity(affected_cards.len() + kept_cards.len());
     if parse_canonical_id(feedback_id, Some(Kind::Feedback)).is_err()
         || affected_cards.iter().chain(kept_cards.iter()).any(|id| {
@@ -162,40 +175,37 @@ pub fn apply_feedback(
     {
         return Ok(TransitionOutcome::InvalidInput);
     }
-
-    orch_store::write(conn, |tx| {
-        let Some((goal_id, state)) = lookup_feedback_state(tx, feedback_id)? else {
-            return Ok(TransitionOutcome::NotFound);
+    let Some((goal_id, state)) = lookup_feedback_state(tx, feedback_id)? else {
+        return Ok(TransitionOutcome::NotFound);
+    };
+    if state != FeedbackState::Received.as_str() {
+        return Ok(TransitionOutcome::AlreadyTerminal);
+    }
+    for card_id in affected_cards.iter().chain(kept_cards.iter()) {
+        let Some(card) = read::get_card(tx, card_id)? else {
+            return Ok(TransitionOutcome::InvalidInput);
         };
-        if state != FeedbackState::Received.as_str() {
-            return Ok(TransitionOutcome::AlreadyTerminal);
+        if card.goal_id != goal_id {
+            return Ok(TransitionOutcome::InvalidInput);
         }
-        for card_id in affected_cards.iter().chain(kept_cards.iter()) {
-            let Some(card) = read::get_card(tx, card_id)? else {
-                return Ok(TransitionOutcome::InvalidInput);
-            };
-            if card.goal_id != goal_id {
-                return Ok(TransitionOutcome::InvalidInput);
-            }
-        }
-        let updated = v4::apply_feedback(
-            tx,
-            feedback_id,
-            FeedbackState::Applied.as_str(),
-            affected_cards,
-            now,
-        )?;
-        if !updated {
-            return Ok(TransitionOutcome::NotFound);
-        }
-        Ok(TransitionOutcome::Updated(Box::new(applied_events(
-            &goal_id,
-            feedback_id,
-            affected_cards,
-            kept_cards,
-            now,
-        ))))
-    })
+    }
+    let updated = v4::apply_feedback(
+        tx,
+        feedback_id,
+        FeedbackState::Applied.as_str(),
+        affected_cards,
+        now,
+    )?;
+    if !updated {
+        return Ok(TransitionOutcome::NotFound);
+    }
+    Ok(TransitionOutcome::Updated(Box::new(applied_events(
+        &goal_id,
+        feedback_id,
+        affected_cards,
+        kept_cards,
+        now,
+    ))))
 }
 
 /// Transition a `received` feedback entry to `archived` (no cards changed), emitting
@@ -214,28 +224,87 @@ pub fn archive_feedback(
     if orch_store::user_version(conn)? < 4 {
         return Err(StoreError::Invalid("feedbacks requires schema version 4"));
     }
+    orch_store::write(conn, |tx| archive_in(tx, feedback_id, now))
+}
+
+/// [`archive_feedback`] in a transaction that is open.
+pub(crate) fn archive_in(
+    tx: &Transaction<'_>,
+    feedback_id: &str,
+    now: f64,
+) -> Result<TransitionOutcome, StoreError> {
     if parse_canonical_id(feedback_id, Some(Kind::Feedback)).is_err() {
         return Ok(TransitionOutcome::InvalidInput);
     }
+    let Some((goal_id, state)) = lookup_feedback_state(tx, feedback_id)? else {
+        return Ok(TransitionOutcome::NotFound);
+    };
+    if state != FeedbackState::Received.as_str() {
+        return Ok(TransitionOutcome::AlreadyTerminal);
+    }
+    let updated = v4::apply_feedback(tx, feedback_id, FeedbackState::Archived.as_str(), &[], now)?;
+    if !updated {
+        return Ok(TransitionOutcome::NotFound);
+    }
+    Ok(TransitionOutcome::Updated(Box::new(archived_events(
+        &goal_id,
+        feedback_id,
+        now,
+    ))))
+}
 
-    orch_store::write(conn, |tx| {
-        let Some((goal_id, state)) = lookup_feedback_state(tx, feedback_id)? else {
-            return Ok(TransitionOutcome::NotFound);
-        };
-        if state != FeedbackState::Received.as_str() {
-            return Ok(TransitionOutcome::AlreadyTerminal);
+/// The goals of `repo` with feedback nobody has handled.
+pub(crate) fn goals_waiting(conn: &Connection, repo: &str) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM goals WHERE repo_id = ?1 AND EXISTS \
+         (SELECT 1 FROM feedbacks WHERE goal_id = goals.id AND state = 'received') ORDER BY id",
+    )?;
+    let rows = stmt.query_map([repo], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The feedback on `goal_id` nobody has handled, the oldest first.
+pub(crate) fn waiting(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Vec<v4::FeedbackRow>, StoreError> {
+    let mut rows = list_goal_feedbacks(conn, goal_id)?;
+    rows.retain(|f| f.state == FeedbackState::Received.as_str());
+    Ok(rows)
+}
+
+/// The feedback on `goal_id` that its cards took in, the oldest first.
+pub(crate) fn applied(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Vec<v4::FeedbackRow>, StoreError> {
+    let mut rows = list_goal_feedbacks(conn, goal_id)?;
+    rows.retain(|f| f.state == FeedbackState::Applied.as_str());
+    Ok(rows)
+}
+
+/// Where the cards are noted that could not change any more when `feedback_id` was taken in.
+pub(crate) fn left_key(feedback_id: &str) -> String {
+    format!("feedback:left:{feedback_id}")
+}
+
+/// The banner of each piece of feedback that waits, which a new manager shows again.
+pub(crate) fn waiting_banners(conn: &Connection) -> Result<Vec<Banner>, StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT goal_id, id FROM feedbacks WHERE state = 'received' ORDER BY created_at, id",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut banners = Vec::new();
+    for row in rows {
+        let (goal_id, id) = row?;
+        if let UxEventBody::Banner { banner } = received_events(&goal_id, &id).banner_event {
+            banners.push(banner);
         }
-        let updated =
-            v4::apply_feedback(tx, feedback_id, FeedbackState::Archived.as_str(), &[], now)?;
-        if !updated {
-            return Ok(TransitionOutcome::NotFound);
-        }
-        Ok(TransitionOutcome::Updated(Box::new(archived_events(
-            &goal_id,
-            feedback_id,
-            now,
-        ))))
-    })
+    }
+    Ok(banners)
 }
 
 /// List valid feedback rows for `goal_id` ordered by `(created_at ASC, numeric id ASC)`.

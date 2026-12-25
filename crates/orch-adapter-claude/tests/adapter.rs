@@ -139,6 +139,7 @@ fn subscription_inherits_no_environment_route_or_additional_settings() {
         ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "env_scrub_off"),
         ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "env_instructions_on"),
         ("DISABLE_AUTOUPDATER", "autoupdater_enabled"),
+        ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "env_forbidden_key"),
         ("CLAUDE_CONFIG_DIR", "config_dir_missing"),
     ] {
         let mut changed = launch.clone();
@@ -156,6 +157,38 @@ fn subscription_inherits_no_environment_route_or_additional_settings() {
         .extend(["--permission-mode".into(), "bypassPermissions".into()]);
     assert!(problem(&changed, "flag_bypass_permissions"));
     assert!(problem(&changed, "role_mode_mismatch"));
+}
+
+/// On macOS the login is a keychain item, which the CLI finds only by its user and without a
+/// named config directory.
+#[test]
+fn a_keychain_login_is_found_by_its_user_and_not_by_a_config_directory() {
+    let mut request = spec(Role::R1);
+    request.source_env.insert("USER".into(), "person".into());
+    let launch = ClaudeAdapter.build_launch(&request).unwrap();
+    assert!(!launch.env.contains_key("USER"));
+
+    let keychains = "/orch-test/account/Library/Keychains";
+    request
+        .source_env
+        .insert("ORCH_LOGIN_KEYCHAINS".into(), keychains.into());
+    let launch = ClaudeAdapter.build_launch(&request).unwrap();
+    assert!(ClaudeAdapter.precheck(&launch).is_empty());
+    assert_eq!(launch.env["USER"], "person");
+    assert!(!launch.env.contains_key("CLAUDE_CONFIG_DIR"));
+    assert!(!launch.env.contains_key("ORCH_LOGIN_KEYCHAINS"));
+    assert!(launch.env["HOME"] == request.home.to_str().unwrap());
+    for path in [keychains, "/orch-test/attempt/Library/Keychains"] {
+        assert!(read_denied(&launch, &format!("{path}/login.keychain-db")));
+    }
+
+    let mut changed = launch.clone();
+    let config = "/orch-test/account/.claude".to_owned();
+    changed.env.insert("CLAUDE_CONFIG_DIR".into(), config);
+    assert!(!ClaudeAdapter.precheck(&changed).is_empty());
+    let mut changed = launch;
+    changed.link_guard.pop();
+    assert!(problem(&changed, "config_dir_missing"));
 }
 
 #[test]

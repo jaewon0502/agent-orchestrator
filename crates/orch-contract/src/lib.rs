@@ -31,9 +31,11 @@ pub mod event;
 pub mod ext;
 pub mod message;
 pub mod message_key;
+mod older;
 pub mod phase0;
 pub mod platform;
 pub mod snapshot;
+pub mod stall;
 pub mod todo;
 pub mod verify;
 pub mod views;
@@ -47,11 +49,13 @@ pub use message_key::*;
 pub use phase0::*;
 pub use platform::*;
 pub use snapshot::*;
+pub use stall::*;
 pub use todo::*;
 pub use verify::*;
 pub use views::*;
 
 pub use limits::{LimitAccount, derive_limit_row};
+pub use older::trim_for_older;
 pub use reduce::{ReduceError, is_phase0, prune_expired_banners, reduce, reduce_all};
 pub use shared::{CardKind, CardState, Diversity, HoldKind, Level, Outcome, VerdictValue};
 pub use text::{BriefItemKind, DisplayText, Scalar, TargetRef, TextOrigin};
@@ -63,9 +67,10 @@ pub const CONTRACT_VERSION: &str = env!("ORCH_CONTRACT_VERSION");
 /// The JSON Schema (2020-12) of `orch status --json` (`StatusJson`, DESIGN.md §27.4), as
 /// committed in `status_schema.json`. Only with the `schema` feature, which only xtask turns on.
 ///
-/// Every key of every object is required: `StatusJson` has no defaulted keys, and a `None` is
-/// written as `null` (§27.1), which the decoder also demands. schemars leaves `Option` keys out
-/// of `required`, so this adds them.
+/// Every key of every object is required, since a `None` is written as `null` (§27.1), which the
+/// decoder also demands. schemars leaves `Option` keys out of `required`, so this adds them. The
+/// one exception is `StatusJson.stalled`, added after the contract was fixed: it is left out
+/// while it is empty.
 ///
 /// Every `i64` also gets `minimum` and `maximum`: schemars writes only `"format": "int64"`,
 /// which 2020-12 validators do not check, so `9223372036854775808` would pass the schema and
@@ -83,9 +88,26 @@ pub fn status_schema() -> serde_json::Value {
         .into_root_schema_for::<StatusJson>()
         .to_value();
     require_every_key(&mut schema);
+    leave_out_added_later(&mut schema);
     bound_integers(&mut schema);
     pattern_target_ids(&mut schema);
     schema
+}
+
+/// Takes the key added after the contract was fixed (§27.1) out of `required`; stops if the schema
+/// has no such key, so that a rename cannot make it required quietly.
+#[cfg(feature = "schema")]
+fn leave_out_added_later(v: &mut serde_json::Value) {
+    let Some(serde_json::Value::Array(required)) = v.get_mut("required") else {
+        panic!("status_schema: no required keys");
+    };
+    let before = required.len();
+    required.retain(|k| k != "stalled");
+    assert_eq!(
+        required.len() + 1,
+        before,
+        "status_schema: no key `stalled`"
+    );
 }
 
 /// Gives `$defs.TargetRef.properties.id` the pattern of a canonical id; stops if the schema has

@@ -203,6 +203,9 @@ pub(super) fn hold(
     Ok(())
 }
 
+/// Counted failures in a row that hold a lineage (§5).
+pub(super) const LIMIT: i64 = 3;
+
 /// A counted task failure and all affected cards move in the same transaction.
 pub(super) fn strike(
     tx: &Transaction<'_>,
@@ -213,13 +216,35 @@ pub(super) fn strike(
     verdict: Option<&str>,
     now: f64,
 ) -> std::result::Result<(), StoreError> {
+    let n = count(tx, card, cards, why, attempt, verdict, now)?;
+    if n < LIMIT {
+        return state(tx, card, "ready", now);
+    }
+    hold_struck(tx, (&card.id, &card.lineage_id), why, n, now)
+}
+
+/// Count a failure without moving a card, and return how many there are in a row now. What still
+/// comes in for a goal the person gave up counts against nobody.
+pub(super) fn count(
+    tx: &Transaction<'_>,
+    card: &Card,
+    cards: &[Card],
+    why: &str,
+    attempt: Option<&str>,
+    verdict: Option<&str>,
+    now: f64,
+) -> std::result::Result<i64, StoreError> {
+    if super::cancel::cancelled(tx, &card.goal_id)? {
+        return Ok(0);
+    }
     let ids = if card.spec.kind == CardKind::Test && !card.spec.end_to_end {
         rules::test_card_ids(card, cards)
     } else {
         test_ids(card).to_vec()
     };
     let reason = py_prefix(&redact(why), 300).to_owned();
-    let n = work::add_strike(
+    super::premise::keep_handoff(tx, &card.id, attempt, now)?;
+    work::add_strike(
         tx,
         &card.lineage_id,
         &Strike {
@@ -230,24 +255,33 @@ pub(super) fn strike(
             reason: Some(&reason),
         },
         now,
-    )?;
-    if n < 3 {
-        return state(tx, card, "ready", now);
-    }
+    )
+}
+
+/// Hold `lineage` after `n` failures in a row, the last of them that of `card`, with its cards
+/// that have not started.
+pub(super) fn hold_struck(
+    tx: &Transaction<'_>,
+    (card, lineage): (&str, &str),
+    why: &str,
+    n: i64,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let reason = py_prefix(&redact(why), 300).to_owned();
     let why: String = format!("three consecutive failures: {reason}")
         .chars()
         .take(300)
         .collect();
-    work::hold_lineage(tx, &card.lineage_id, &why, now)?;
+    work::hold_lineage(tx, lineage, &why, now)?;
     let mut held = Vec::new();
     for c in read::list_cards(
         tx,
         read::CardFilter {
-            lineage_id: Some(&card.lineage_id),
+            lineage_id: Some(lineage),
             ..Default::default()
         },
     )? {
-        if (c.id == card.id || matches!(c.state.as_str(), "waiting" | "ready"))
+        if (c.id == card || matches!(c.state.as_str(), "waiting" | "ready"))
             && work::hold_card(
                 tx,
                 &c.id,
@@ -266,7 +300,7 @@ pub(super) fn strike(
         tx,
         "held",
         Level::High,
-        &[("card", &card.id), ("lineage", &card.lineage_id)],
+        &[("card", card), ("lineage", lineage)],
         json!({"strikes":n,"cards":held}),
         now,
     )

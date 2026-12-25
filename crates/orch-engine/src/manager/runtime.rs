@@ -10,14 +10,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::cli::{Adapter, CliWorker, Failure, Request, Response, Workspace};
 use super::engine::{Engine, Error, Result};
+use super::envcache::Project;
 use super::places::Places;
 use super::ports::{Clock, WorkerFailure};
-use super::{applied, backpressure, codec, readiness, rules};
-use crate::admission::MacPoint;
+use super::{applied, backpressure, codec, integrity, readiness, rules};
+use crate::admission::Point;
 use crate::gitops::{Canonical, Git, GitOptions, check_oid};
+use crate::loopback;
 use crate::model::{CardKind, CardState, kind_str};
 use crate::router::Offering;
 use crate::state::{ManagerLock, StatePaths, epoch_now};
+use crate::uxview::Shared;
 use orch_contract::ids::{Kind, parse_id};
 use orch_store::{read, work};
 
@@ -80,10 +83,16 @@ pub fn install_stop_handlers() -> Result<()> {
     Ok(())
 }
 
+/// Whether a signal asked this process to end.
+#[must_use]
+pub(crate) fn signalled() -> bool {
+    STOPPING.load(Ordering::Relaxed)
+}
+
 /// Recheck immediately before a supervised child is handed to an adapter.
 #[must_use]
 pub fn pending_stop(paths: &StatePaths) -> bool {
-    STOPPING.load(Ordering::Relaxed)
+    signalled()
         || !matches!(paths.stop_request().symlink_metadata(), Err(e) if e.kind()==io::ErrorKind::NotFound)
 }
 
@@ -97,6 +106,14 @@ struct Guarded<'a, A> {
 impl<A: Adapter> Adapter for Guarded<'_, A> {
     fn workspace(&self, offering: &Offering) -> std::result::Result<Workspace, WorkerFailure> {
         self.adapter.workspace(offering)
+    }
+
+    fn project(&self, workdir: &Path) -> Project {
+        self.adapter.project(workdir)
+    }
+
+    fn watch(&mut self, watch: &std::sync::Arc<super::turn::Watch>) {
+        self.adapter.watch(watch);
     }
 
     fn invoke(&mut self, request: Request<'_>) -> std::result::Result<Response, Failure> {
@@ -252,7 +269,10 @@ fn lock_state_with(
                 .map_err(orch_store::StoreError::from)?;
             if has_needs_cards {
                 return Err(Error::Invalid(
-                    "cannot upgrade v3 database with pending needs_cards goals",
+                    "goals of the earlier orch still wait for a card file (needs_cards; `orch status` \
+                     lists them). Give each its cards with the earlier version (`orch card add \
+                     <goal> --file <cards.json>`) or drop it there (`orch goal cancel <goal>`), \
+                     then start this version again. Nothing was changed",
                 ));
             }
         }
@@ -275,7 +295,26 @@ fn lock_state_with(
     Ok((lock, conn))
 }
 
+/// Why a one-shot command refuses a canonical repository.
+const CHANGED: &str = "canonical repository changed";
+
+/// The canonical repository of a one-shot command, which has nobody to ask: one that is not
+/// as it was last accepted refuses the command. The resident manager stops for it instead
+/// ([`integrity`]).
 pub(super) fn registered(
+    paths: &StatePaths,
+    conn: &orch_store::Connection,
+    repo: &str,
+) -> Result<Canonical> {
+    let canonical = canonical(paths, conn, repo)?;
+    if !integrity::look(conn, &canonical, repo)?.changes.is_empty() {
+        return Err(Error::Invalid(CHANGED));
+    }
+    Ok(canonical)
+}
+
+/// The canonical repository `repo` is registered with, whatever is in it now.
+pub(super) fn canonical(
     paths: &StatePaths,
     conn: &orch_store::Connection,
     repo: &str,
@@ -293,13 +332,7 @@ pub(super) fn registered(
     }
     let git = Git::new(&root.join("gitconfig"), GitOptions::default())
         .map_err(|_| Error::Invalid("local git unavailable"))?;
-    let canonical = Canonical::new(git, &path);
-    let baseline = read::kv_get(conn, &format!("repo:{repo}:integrity"))?
-        .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-    if !canonical.check_integrity(&baseline)?.is_empty() {
-        return Err(Error::Invalid("canonical repository changed"));
-    }
-    Ok(canonical)
+    Ok(Canonical::new(git, &path))
 }
 
 /// Run at most one explicitly named worker. Recheck the full ordered role
@@ -315,7 +348,7 @@ pub fn worker_once<A: Adapter>(
     repo: &str,
     card: &str,
     expected: &str,
-    measure: &mut dyn FnMut() -> Option<MacPoint>,
+    measure: &mut dyn FnMut() -> Option<Point>,
     bind: impl FnOnce(&Offering) -> std::result::Result<Option<A>, WorkerFailure>,
 ) -> Result<Turn> {
     worker_with_environment(paths, repo, card, expected, None, measure, bind)
@@ -332,7 +365,7 @@ pub fn worker_with_environment<A: Adapter>(
     card: &str,
     expected: &str,
     python: Option<&Path>,
-    measure: &mut dyn FnMut() -> Option<MacPoint>,
+    measure: &mut dyn FnMut() -> Option<Point>,
     bind: impl FnOnce(&Offering) -> std::result::Result<Option<A>, WorkerFailure>,
 ) -> Result<Turn> {
     if expected.is_empty() {
@@ -371,13 +404,17 @@ pub fn worker_with_environment<A: Adapter>(
     {
         return Ok(Turn::Idle);
     }
-    if python.is_some() {
-        validate_environment(&conn, &canonical, &c, &config)?;
+    if python.is_some()
+        && !validate_environment(&conn, &canonical, &c, &config)?
+            .changes
+            .is_empty()
+    {
+        return Err(Error::Invalid(CHANGED));
     }
     let Some(adapter) = bind(selected).map_err(|e| {
         Error::Invalid(match e {
             WorkerFailure::LoginRequired => "managed login unavailable",
-            WorkerFailure::Drift => "managed CLI changed",
+            WorkerFailure::Drift | WorkerFailure::WrongVersion => "managed CLI changed",
             _ => "worker binding unavailable",
         })
     })?
@@ -398,7 +435,7 @@ pub fn worker_with_environment<A: Adapter>(
     )
     .with_verifiers(&config.verifiers)
     .with_all_offerings(&config.all)
-    .with_places(Places::new(measure, config.mode));
+    .with_places(Places::under(measure, &config));
     if pending_stop(paths)
         || !rules::deps_ready(&c, &engine.cards()?)
         || !engine.dispatch_worker(card, expected, paths)?
@@ -444,7 +481,7 @@ pub fn check_local(
 pub struct Finish<'a> {
     pub expected_verifier: &'a str,
     pub judge: &'a mut dyn super::ports::LiveJudge,
-    pub measure: &'a mut dyn FnMut() -> Option<MacPoint>,
+    pub measure: &'a mut dyn FnMut() -> Option<Point>,
 }
 
 /// Advance this result through checks, at most one blind judgment, and at
@@ -475,7 +512,12 @@ fn local_ready(
     python: &Path,
     policy: &applied::Snapshot,
 ) -> Result<bool> {
-    let local = runner(paths, python)?;
+    let local = runner(
+        paths,
+        python,
+        source(conn, repo)?,
+        loopback::mocks(conn, repo)?,
+    )?;
     let Some(criterion) = full_test(conn, repo)? else {
         return Ok(true);
     };
@@ -506,13 +548,28 @@ fn local_ready(
     Ok(true)
 }
 
-pub(super) fn runner(paths: &StatePaths, python: &Path) -> Result<super::local::Local> {
+/// The person's folder of a repository.
+pub(super) fn source(conn: &orch_store::Connection, repo: &str) -> Result<Option<PathBuf>> {
+    Ok(work::get_repo(conn, repo)?.map(|r| r.source_path.into()))
+}
+
+pub(super) fn runner(
+    paths: &StatePaths,
+    python: &Path,
+    source: Option<PathBuf>,
+    mocks: Vec<orch_contract::MockBoundary>,
+) -> Result<super::local::Local> {
     super::local::Local::new(python)
-        .map(|runner| runner.with_stop(paths))
+        .map(|runner| {
+            runner
+                .with_stop(paths)
+                .with_source(source)
+                .with_mocks(mocks)
+        })
         .map_err(|_| Error::Invalid("local pytest preflight failed"))
 }
 
-pub(super) fn full_test(
+pub(crate) fn full_test(
     conn: &orch_store::Connection,
     repo: &str,
 ) -> Result<Option<crate::criteria::DoneCriterion>> {
@@ -541,22 +598,21 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-// A baseline or a test can run for a long time. Revalidate before dispatch.
+/// A baseline or a test can run for a long time. Revalidate before dispatch: the policy must
+/// be the one read before, and the answer is how the repository looks now.
 pub(super) fn validate_environment(
     conn: &orch_store::Connection,
     git: &Canonical,
     card: &crate::model::Card,
     config: &applied::Config,
-) -> Result<()> {
+) -> Result<integrity::Look> {
     #[cfg(test)]
     ENVIRONMENT_CHECKS.with(|n| n.set(n.get() + 1));
     let active = applied::routes(conn, kind_str(card.spec.kind))?;
-    let baseline = read::kv_get(conn, &format!("repo:{}:integrity", card.repo_id))?
-        .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-    if config.snapshot != active.snapshot || !git.check_integrity(&baseline)?.is_empty() {
+    if config.snapshot != active.snapshot {
         return Err(Error::Invalid("repository or applied policy changed"));
     }
-    Ok(())
+    integrity::look(conn, git, &card.repo_id)
 }
 
 /// Stop a worker left by an earlier manager (§7.3), so a card never runs beside its own
@@ -589,6 +645,11 @@ pub(super) struct Launched {
     /// Present when the recorded worker PID is alive with the exact birth time
     /// recorded by the launcher.
     pub live: Option<(i32, u64)>,
+}
+
+/// Where an attempt's worker may work.
+pub(super) fn worker_dirs(paths: &StatePaths, attempt: &str) -> [PathBuf; 2] {
+    ["attempts", "worktrees"].map(|dir| paths.root.join(dir).join(attempt))
 }
 
 pub(super) fn stop_orphan(
@@ -624,7 +685,10 @@ pub(super) fn stop_orphan(
             if trusted_live.is_some_and(|(tpid, _)| row.pid == i64::from(tpid)) {
                 saw_trusted = true;
             }
-            seen(row.pid, pgid, started_at, &dirs, trusted_live)
+            match seen(row.pid, pgid, started_at, &dirs, trusted_live) {
+                Seen::Unknown if login_session(&table, row) => Seen::Other,
+                one => one,
+            }
         })
         .collect();
     // If a live trusted worker did not appear in the snapshot table yet is still
@@ -654,6 +718,18 @@ pub(super) fn stop_orphan(
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// Whether `row` is a login someone made, such as over ssh: another user's program forked it
+/// (root's sshd) and it still runs that program. The OS hides the directory of such a process,
+/// so without this the ssh login that starts the manager again would itself look like a worker
+/// left behind. A worker runs a program of its own, and its parent is this manager or whatever
+/// takes in orphans.
+fn login_session(table: &crate::peercheck::ProcTable, row: &crate::peercheck::ProcRow) -> bool {
+    row.ppid > 1
+        && table
+            .get(&row.ppid)
+            .is_some_and(|parent| parent.uid != row.uid && parent.comm == row.comm)
 }
 
 // The OS reports a working directory with its links resolved. Resolve the parent only,
@@ -1030,22 +1106,41 @@ pub(super) struct PhaseContext<'a> {
     pub clock: &'a dyn Clock,
 }
 
-/// Deadlines survive the short-lived engines used for different card roles.
+/// What survives the short-lived engines used for different card roles: deadlines, and the
+/// merge queue's order.
 #[derive(Default)]
 pub(super) struct Delays {
     pub later: std::collections::BTreeMap<String, f64>,
     git_failures: u32,
     pub probe_after: Option<f64>,
+    overlaps: super::merging::Overlaps,
     /// A review turn finished a goal: compare the source repository (DN-09).
     pub source_due: bool,
+    /// The CLI of a verifier that could not start for want of a login.
+    pub no_login: Option<String>,
+}
+
+impl Delays {
+    /// All of it for a review. What stays here is only what tells other cards to wait.
+    pub fn lend(&mut self) -> Self {
+        let later = self.later.clone();
+        std::mem::replace(
+            self,
+            Self {
+                later,
+                ..Self::default()
+            },
+        )
+    }
 }
 
 pub(super) enum ReviewMode<'a> {
     Named(Finish<'a>),
     Resident {
         judge: &'a mut dyn super::ports::LiveJudge,
-        places: &'a mut dyn super::places::Admission,
+        home: Option<&'a Path>,
         delays: &'a mut Delays,
+        underway: &'a Shared,
         pump: Option<&'a mut dyn super::ports::Pump>,
     },
 }
@@ -1117,7 +1212,10 @@ pub(super) fn advance(
     {
         return Err(Error::Invalid("inconsistent worker classification"));
     }
-    if a.pgid.is_some_and(|id| !group_gone(id)) || pending_stop(paths) {
+    // What is left of the worker could still write. Another program that has its group id by
+    // now, after a restart of the computer for example, is no reason to wait.
+    let left = |id| !stop_orphan(Some(id), a.started_at, &worker_dirs(paths, attempt), None);
+    if a.pgid.is_some_and(left) || pending_stop(paths) {
         return Ok(Turn::Idle);
     }
     if !matches!(c.state, CardState::Checking | CardState::RedCheck) && mark.blocked() {
@@ -1129,10 +1227,14 @@ pub(super) fn advance(
     let full_test = full_test(conn, repo)?;
     // The preflight starts Python, which a loaded host can hold for seconds: people are
     // answered meanwhile, as during the checks themselves.
+    let source = source(conn, repo)?;
     let local = match python {
-        Some(path) => Some(super::ports::aside(pump.as_deref_mut(), conn, || {
-            runner(paths, path)
-        })?),
+        Some(path) => {
+            let mocks = loopback::mocks(conn, repo)?;
+            Some(super::ports::aside(pump.as_deref_mut(), conn, || {
+                runner(paths, path, source, mocks)
+            })?)
+        }
         None => None,
     };
     let place = match (&local, &config) {
@@ -1149,8 +1251,14 @@ pub(super) fn advance(
         full_test,
         local,
         baselines: super::baseline::Baselines::default(),
+        underway: match &finish {
+            Some(ReviewMode::Resident { underway, .. }) => (*underway).clone(),
+            _ => Shared::default(),
+        },
+        took: Default::default(),
     };
     let workers = config.as_ref().map_or(&[][..], |c| &c.workers);
+    let own_home = std::env::var_os("HOME").map(PathBuf::from);
     let mut engine = Engine::for_phase(conn, repo, canonical, workers, None, clock);
     // A shorter-lived engine takes the pump as its own (the object lifetime shrinks).
     engine.pump = match pump {
@@ -1175,27 +1283,34 @@ pub(super) fn advance(
         {
             return Ok(Turn::Idle);
         }
-        validate_environment(engine.conn, engine.git, c, config)?;
+        let look = validate_environment(engine.conn, engine.git, c, config)?;
+        if !look.changes.is_empty() {
+            let now = engine.now();
+            integrity::stop(engine.conn, repo, &look, now)?;
+            return Ok(Turn::Idle);
+        }
         engine.local = Some(&checks);
         let mut deadlines = None;
         match finish {
             ReviewMode::Named(finish) => {
+                engine.home = own_home.as_deref();
                 engine.expected_verifier = Some(finish.expected_verifier);
                 engine.live_judge = Some(finish.judge);
-                let mut places = Places::new(finish.measure, config.mode);
+                let mut places = Places::under(finish.measure, config);
                 places.sample(engine.now(), &[]);
                 engine.places = Some(places);
             }
             ReviewMode::Resident {
                 judge,
-                places,
+                home,
                 delays,
-                pump: _,
+                ..
             } => {
                 engine.live_judge = Some(judge);
-                engine.admission = Some(places);
+                engine.home = home;
                 engine.git_failures = delays.git_failures;
                 engine.probe_after = delays.probe_after;
+                engine.overlaps = std::mem::take(&mut delays.overlaps);
                 deadlines = Some(delays);
             }
         }
@@ -1242,8 +1357,10 @@ pub(super) fn advance(
         if let Some(delays) = deadlines {
             delays.git_failures = engine.git_failures;
             delays.probe_after = engine.probe_after;
+            delays.overlaps = std::mem::take(&mut engine.overlaps);
             delays.later.append(&mut engine.retry_at);
             delays.source_due |= engine.setup.source_due();
+            delays.no_login = engine.no_login.take();
         }
         if let Some(turn) = reviewed? {
             return Ok(turn);
@@ -1269,7 +1386,8 @@ mod tests {
     use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
     use super::{
-        Seen, launched_group, launched_worker, process, resolved, seen, stop_orphan, worker_groups,
+        Seen, launched_group, launched_worker, login_session, process, resolved, seen, stop_orphan,
+        worker_groups,
     };
     use crate::state::{StatePaths, epoch_now};
 
@@ -1301,6 +1419,29 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn only_the_process_of_a_login_is_told_from_an_unreadable_worker() {
+        // pid, ppid, pgid, tpgid, uid, tty, name, pid, arguments: a login over ssh, the shell in it, and a worker that
+        // hides its directory, first under its manager and then left to init.
+        let table = crate::peercheck::parse_ps(
+            "1 0 1 -1 0 ? systemd 1 systemd\n\
+             20 1 20 -1 0 ? sshd 20 sshd: me [priv]\n\
+             21 20 20 -1 501 ? sshd 21 sshd: me@pts/0\n\
+             22 21 22 30 501 pts/0 bash 22 -bash\n\
+             30 22 30 30 501 pts/0 orch 30 orch start\n\
+             31 30 31 -1 501 ? codex 31 codex exec\n\
+             32 1 32 -1 501 ? codex 32 codex exec\n\
+             33 20 33 -1 501 ? codex 33 codex exec\n",
+        )
+        .unwrap();
+        let logins: Vec<i64> = table
+            .values()
+            .filter(|row| row.uid == 501 && login_session(&table, row))
+            .map(|row| row.pid)
+            .collect();
+        assert_eq!(logins, [21]);
     }
 
     #[test]

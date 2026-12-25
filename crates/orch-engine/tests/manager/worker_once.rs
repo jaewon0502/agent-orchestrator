@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-use orch_engine::admission::MacPoint;
+use orch_engine::admission::{MacPoint, Point};
 use orch_engine::control;
 use orch_engine::manager::cli::{Adapter, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::runtime::{Turn, check_once, worker_once};
@@ -102,6 +102,12 @@ fn apply_files_with_routes(
     if !with_rubric {
         files.remove("rubrics/default.md");
     }
+    let files = files.into_iter().map(|(k, v)| (k.into(), v.into()));
+    keep_snapshot(conn, &files.collect(), at);
+}
+
+/// Store the applied bundle `files` as `orch policy apply` does.
+fn keep_snapshot(conn: &Connection, files: &std::collections::BTreeMap<String, String>, at: i64) {
     let pairs = serde_json::to_vec(&files.iter().collect::<Vec<_>>()).unwrap();
     let hash: String = Sha256::digest(pairs)
         .iter()
@@ -109,7 +115,7 @@ fn apply_files_with_routes(
         .collect();
     conn.execute(
         "INSERT INTO policy_snapshots(hash, files, applied_at) VALUES (?, ?, ?)",
-        (hash, serde_json::to_string(&files).unwrap(), at),
+        (hash, serde_json::to_string(files).unwrap(), at),
     )
     .unwrap();
 }
@@ -225,7 +231,7 @@ impl Registered {
         &self,
         expected: &str,
         action: Action,
-        measure: &mut dyn FnMut() -> Option<MacPoint>,
+        measure: &mut dyn FnMut() -> Option<Point>,
     ) -> Result<Turn, Error> {
         worker_once(&self.paths, "R1", CARD, expected, measure, |offering| {
             assert_eq!(offering.id, expected);
@@ -250,19 +256,28 @@ impl Registered {
     }
 }
 
-fn available() -> Option<MacPoint> {
-    Some(MacPoint {
+fn available() -> Option<Point> {
+    Some(Point::Mac(roomy_mac()))
+}
+
+fn roomy_mac() -> MacPoint {
+    MacPoint {
         ts: epoch_now(),
         h: 64 << 30,
         pressure: "normal".into(),
         disk_free: Some(120 << 30),
         ..MacPoint::default()
-    })
+    }
 }
 
 enum Action {
     Write,
     Change(&'static str, &'static str, bool),
+    /// The one fix of a conditional pass: the file is there with the first content, the prompt
+    /// has the findings, and the worker leaves the second content.
+    Fix(&'static str, &'static str, &'static str),
+    /// Block, after checking that the prompt holds every one of these.
+    Told(&'static [&'static str]),
     Block,
     Retry,
     /// A done report with no change and measured usage: a counted failure.
@@ -296,7 +311,7 @@ impl Adapter for Fake<'_> {
         self.calls.set(self.calls.get() + 1);
         assert_eq!(req.offering.model, "test-model");
         // A repeated failure moves the lineage up the effort ladder.
-        if !matches!(self.action, Action::Idle) {
+        if !matches!(self.action, Action::Idle | Action::Told(_)) {
             assert_eq!(req.effort, Some("high"));
         }
         let message = match self.action {
@@ -304,6 +319,19 @@ impl Adapter for Fake<'_> {
             Action::Write => {
                 fs::write(req.workdir.join("notes.txt"), "draft\n").unwrap();
                 "done".to_owned()
+            }
+            Action::Fix(name, judged, content) => {
+                let file = req.workdir.join(name);
+                assert_eq!(fs::read_to_string(&file).unwrap(), judged);
+                for text in ["Fix only", "\"fix_list\": ["] {
+                    assert!(req.prompt.contains(text), "{text}: {}", req.prompt);
+                }
+                fs::write(file, content).unwrap();
+                json!({
+                    "status": "done",
+                    "claims": {"done":"fixed", "remaining":"", "caution":"", "ruled_out":[]},
+                })
+                .to_string()
             }
             Action::Change(name, content, blocked) => {
                 fs::write(req.workdir.join(name), content).unwrap();
@@ -315,6 +343,16 @@ impl Adapter for Fake<'_> {
                     report["blocked_reason"] = json!("missing_env");
                 }
                 report.to_string()
+            }
+            Action::Told(expected) => {
+                for text in expected {
+                    assert!(req.prompt.contains(text), "{text}: {}", req.prompt);
+                }
+                json!({
+                    "status": "blocked", "blocked_reason": "missing_env",
+                    "claims": {"done":"", "remaining":"", "caution":"", "ruled_out":[]},
+                })
+                .to_string()
             }
             Action::Block => json!({
                 "status": "blocked", "blocked_reason": "missing_env",
@@ -341,6 +379,8 @@ impl Adapter for Fake<'_> {
                 output: 20,
                 cache_read: 5,
                 cache_write: 0,
+                usd_micros: None,
+                past_limit: None,
             }
         } else {
             Usage::default()
@@ -718,7 +758,7 @@ fn one_named_check_durably_records_the_inputs_without_judging_or_merging() {
     );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&report).unwrap(),
-        json!({"stage":"done","flaky":0,"failures":0})
+        json!({"stage":"done","flaky":0,"failures":0,"ran":["nonexec"]})
     );
     assert!(
         read::kv_get(&f.conn, "card:C00001:check_summary")
@@ -1162,6 +1202,11 @@ fn check_error_preserves_blocked_work_and_backs_off_other_builds() {
             let facts = hold.facts.unwrap();
             assert_eq!(facts["checks"], "error");
             assert_eq!(facts["check_report"], "");
+            // The manager's own trouble, not the worker's.
+            let handoff = read::kv_get(&f.conn, "card:C00001:handoff")
+                .unwrap()
+                .unwrap();
+            assert_eq!(handoff["checks"][0]["cause"], "environment");
             assert_eq!(
                 read::kv_get(&f.conn, "card:C00001:resume_seed")
                     .unwrap()
@@ -1243,6 +1288,36 @@ fn harness_drift_disables_same_harness_offerings_across_roles_while_login_stays_
         .collect();
     assert_eq!(disabled_events, vec![SECOND.to_owned(), WRITER.to_owned()]);
 
+    // An offering already off for another reason keeps that reason: another version of the
+    // CLI must not turn it back on.
+    let mut off = Registered::with_routes(split_routes);
+    orch_store::write(&mut off.conn, |tx| {
+        orch_store::routes::disable(
+            tx,
+            &orch_store::routes::Offering {
+                id: SECOND,
+                harness: "codex",
+                route: "codex_chatgpt",
+                model_alias: "other",
+                model: "other",
+                effort: Some("high"),
+                model_vendor: "openai",
+                limit_owner: "openai:subscription",
+            },
+            "worker login required",
+            1.0,
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        off.run(WRITER, Action::Drift, &mut available).unwrap(),
+        Turn::Retry
+    );
+    assert_eq!(
+        disabled_reason(&off.conn, SECOND).as_deref(),
+        Some("worker login required")
+    );
+
     // LoginRequired stays scoped to the single failing offering id.
     let f_login = Registered::with_routes(split_routes);
     assert_eq!(
@@ -1272,4 +1347,180 @@ fn harness_drift_disables_same_harness_offerings_across_roles_while_login_stays_
         .map(Result::unwrap)
         .collect();
     assert_eq!(login_events, vec![WRITER.to_owned()]);
+}
+
+/// What a screen sends for an action, with its confirmation answered.
+fn act(
+    conn: &mut Connection,
+    params: orch_contract::ActionParams,
+) -> orch_contract::ActionResponse {
+    use orch_contract::{ActionParams, ActionRequest, ActionStatus, Expect};
+    let request = |id: &str, params: ActionParams| ActionRequest {
+        request_id: id.into(),
+        action: params.action(),
+        item_id: None,
+        target: None,
+        params,
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let board = orch_engine::human::handler::Board::new();
+    let now = epoch_now();
+    let facts = orch_engine::uxview::EngineFacts::new("run-1", now);
+    let answer = board
+        .answer(conn, &facts, &request("r-act", params), 0, now)
+        .unwrap();
+    if answer.status != ActionStatus::NeedsConfirm {
+        return answer;
+    }
+    let challenge_id = answer.challenge.clone().unwrap().challenge_id;
+    let confirm = request("r-confirm", ActionParams::Confirm { challenge_id });
+    board.answer(conn, &facts, &confirm, 0, now).unwrap()
+}
+
+fn enable_offering(conn: &mut Connection, offering: &str) -> orch_contract::ActionResponse {
+    let offering_id = offering.into();
+    act(
+        conn,
+        orch_contract::ActionParams::OfferingEnable { offering_id },
+    )
+}
+
+fn disabled_reason(conn: &Connection, offering: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT disabled_reason FROM offerings WHERE id = ?1 AND disabled = 1",
+        [offering],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+#[test]
+fn an_offering_the_person_turns_off_stays_off_until_the_person_turns_it_on() {
+    use orch_contract::{ActionParams, ActionStatus, LoginState};
+    use orch_engine::human::handler::Board;
+
+    let mut f = Registered::new();
+    // Off for a login first: the person's word outlasts the login's return.
+    f.conn
+        .execute(
+            "UPDATE offerings SET disabled = 1, disabled_reason = ?1",
+            [orch_engine::manager::logins::LOGIN_MISSING],
+        )
+        .unwrap();
+    let off = |conn: &mut Connection, id: &str| {
+        let offering_id = id.into();
+        act(conn, ActionParams::OfferingDisable { offering_id })
+    };
+    let answer = off(&mut f.conn, WRITER);
+    assert_eq!(answer.status, ActionStatus::Done, "{:?}", answer.error);
+    let recheck = orch_contract::ActionRequest {
+        request_id: "r-recheck".into(),
+        action: orch_contract::ActionKind::CliRecheck,
+        item_id: None,
+        target: None,
+        params: ActionParams::CliRecheck {
+            harness: "codex".into(),
+        },
+        expect: orch_contract::Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let board = Board::new().with_cli_probe(|harness| orch_contract::CliDetect {
+        harness: harness.into(),
+        path_display: None,
+        version: None,
+        tested: true,
+        adapter: "available".into(),
+        login: LoginState::Ok,
+        credential: "ok".into(),
+        model_tiers: None,
+        quota_source: orch_contract::QuotaSource::Passive,
+        catalog_source: "observed".into(),
+    });
+    let now = epoch_now();
+    let facts = orch_engine::uxview::EngineFacts::new("run-1", now);
+    let answer = board.answer(&mut f.conn, &facts, &recheck, 0, now).unwrap();
+    assert_eq!(answer.status, ActionStatus::Done, "{:?}", answer.error);
+    assert_eq!(disabled_reason(&f.conn, SECOND), None);
+    assert!(disabled_reason(&f.conn, WRITER).is_some());
+    assert_eq!(
+        enable_offering(&mut f.conn, WRITER).status,
+        ActionStatus::Done
+    );
+    assert_eq!(disabled_reason(&f.conn, WRITER), None);
+    let unknown = off(&mut f.conn, "codex.codex_chatgpt.nope.high");
+    assert_eq!(unknown.error.unwrap().code, "not_found");
+}
+
+#[test]
+fn a_drift_disabled_offering_can_be_turned_back_on() {
+    use orch_contract::ActionStatus;
+
+    let mut f = Registered::new();
+    assert_eq!(
+        f.run(WRITER, Action::Drift, &mut available).unwrap(),
+        Turn::Retry
+    );
+    assert!(disabled_reason(&f.conn, WRITER).is_some());
+    let answer = enable_offering(&mut f.conn, WRITER);
+    assert_eq!(answer.status, ActionStatus::Done, "{:?}", answer.error);
+    assert_eq!(disabled_reason(&f.conn, WRITER), None);
+    let enabled: i64 = f
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'offering_enabled' \
+             AND json_extract(subject_ids, '$.offering') = ?1",
+            [WRITER],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(enabled, 1);
+    // A second press finds nothing to turn on and stays harmless; an unknown id is refused.
+    assert_eq!(
+        enable_offering(&mut f.conn, WRITER).status,
+        ActionStatus::Done
+    );
+    let unknown = enable_offering(&mut f.conn, "codex.codex_chatgpt.nope.high");
+    assert_eq!(unknown.status, ActionStatus::Rejected);
+    assert_eq!(unknown.error.unwrap().code, "not_found");
+}
+
+/// §0 H: an offering turned off after a credential leak needs the person's identity, which
+/// this socket cannot verify. A later disable reason does not wash the leak away.
+#[test]
+fn an_offering_off_after_a_credential_leak_is_not_turned_on() {
+    use orch_contract::ActionStatus;
+
+    let mut f = Registered::new();
+    assert_eq!(
+        f.run(WRITER, Action::Drift, &mut available).unwrap(),
+        Turn::Retry
+    );
+    orch_store::write(&mut f.conn, |tx| {
+        orch_engine::events::emit(
+            tx,
+            "leak_detected",
+            orch_engine::events::Level::High,
+            &[("offering".to_owned(), WRITER.to_owned())].into(),
+            &[("registered".to_owned(), true.into())]
+                .into_iter()
+                .collect(),
+            1.0,
+        )
+        .map(|_| ())
+        .map_err(|_| orch_store::StoreError::Invalid("leak event"))
+    })
+    .unwrap();
+    let answer = enable_offering(&mut f.conn, WRITER);
+    assert_eq!(answer.status, ActionStatus::Rejected);
+    assert_eq!(answer.error.unwrap().code, "refused");
+    assert!(disabled_reason(&f.conn, WRITER).is_some());
 }

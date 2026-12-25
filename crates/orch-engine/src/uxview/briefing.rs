@@ -12,19 +12,29 @@ use std::collections::{BTreeMap, HashSet};
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{
     ActionKind, ActionSpec, Banner, BriefItem, BriefItemKind, BriefStats, Briefing, BriefingScope,
-    ChoiceOption, LandingState, LandingStateKind, LandingTarget, LessonCandidate, MessageKey,
-    MessageRef, Milestone, ParamSpec, PlainMessageRef, ProofBundle, Scalar, TargetRef, TextOrigin,
-    TodoKind, VerifyShare,
+    CheckCounts, ChoiceOption, CommandSpec, LandingState, LandingStateKind, LandingTarget,
+    LessonCandidate, MessageKey, MessageRef, Milestone, ParamSpec, PlainMessageRef, ProofBundle,
+    Scalar, TargetRef, TextOrigin, TodoKind, VerifyShare,
 };
 use orch_store::{Connection, StoreError, read, v4};
 
+use super::verify_share_actual;
+use crate::gitops::Canonical;
+use crate::manager::setup::CHECK_RESULT_MAX_AGE_S;
+use crate::manager::undo::has_merged_revert;
 use crate::phase0::proof::{ProofSelector, load_bundle};
+
+mod facts;
 
 /// Upper bound on briefings kept in the in-memory `ux_query("briefings")` list cache.
 pub const MAX_CACHED_BRIEFINGS: usize = 512;
 
 /// Default page size when `ux_query("briefings")` omits `limit`.
 pub const DEFAULT_BRIEFINGS_LIMIT: usize = 20;
+
+/// Default verification share target when no `[quality] verify_share_target` override is active
+/// (DESIGN.md §26.12).
+pub const DEFAULT_VERIFY_SHARE_TARGET: f64 = 0.7;
 
 /// One validated unread briefing row, preserving creation time for `todo.fyi`.
 #[derive(Clone, Debug, PartialEq)]
@@ -248,22 +258,30 @@ pub fn unread_count(unread: &[UnreadBriefingEntry]) -> i64 {
     i64::try_from(unread.len()).unwrap_or(i64::MAX)
 }
 
-/// Active `morning` / `away` banners for unread briefings, newest-first.
+/// The banner of every unread briefing, newest-first.
 #[must_use]
 pub fn unread_banners(unread: &[UnreadBriefingEntry]) -> Vec<Banner> {
     let mut banners = Vec::new();
     for entry in unread {
-        let (kind, key) = match entry.briefing.scope {
-            BriefingScope::Morning => ("morning", MessageKey::BriefBannerMorning),
-            BriefingScope::Away => ("away", MessageKey::BriefBannerAway),
+        let (id, kind, key) = match entry.briefing.scope {
+            BriefingScope::Morning => ("morning", "morning", MessageKey::BriefBannerMorning),
+            BriefingScope::Away => ("away", "away", MessageKey::BriefBannerAway),
+            BriefingScope::GoalDone => (
+                "briefing",
+                "briefing_ready",
+                MessageKey::BriefBannerGoalDone,
+            ),
             _ => continue,
         };
+        let goal = entry.briefing.goal_id.iter();
         banners.push(Banner {
-            banner_id: format!("{kind}:{}", entry.briefing.briefing_id),
+            banner_id: format!("{id}:{}", entry.briefing.briefing_id),
             kind: kind.to_owned(),
             message: MessageRef {
                 key,
-                args: BTreeMap::new(),
+                args: goal
+                    .map(|goal| ("goal_id".to_owned(), Scalar::Str(goal.clone())))
+                    .collect(),
                 text_args: BTreeMap::new(),
             },
             expires_at: None,
@@ -321,12 +339,14 @@ pub fn save_briefing(
 /// counts, check passes, latest landed merge for undo, latest goal-level proof bundle, landing
 /// state, verify share, and standard Screen 5 actions (`landing_apply`, `goal_followup`,
 /// `undo_last_merge`, `undo_goal`). Moves the goal phase from `"running"` to `"briefing"`.
+/// Without `git` the size of the change is not counted.
 ///
 /// # Errors
 /// Returns [`StoreError::Invalid`] on invalid `goal_id`, non-finite timestamps, or schema < 4,
 /// or propagates SQLite errors.
 pub fn generate_goal_done_briefing(
     conn: &mut Connection,
+    git: Option<&Canonical>,
     goal_id: &str,
     verify_share_target: f64,
     now: f64,
@@ -357,12 +377,21 @@ pub fn generate_goal_done_briefing(
         i64::try_from(cards.iter().filter(|c| c.state == "merged").count()).unwrap_or(i64::MAX);
     let holds_new =
         i64::try_from(cards.iter().filter(|c| c.state == "held").count()).unwrap_or(i64::MAX);
-    let landed_merges = v4::list_landed_merges_for_undo(conn, goal_id)?;
-    let merges = i64::try_from(landed_merges.len()).unwrap_or(i64::MAX);
-    let undo_merge_id = landed_merges.first().cloned();
-    let checks_passed = count_passed_checks_for_goal(conn, goal_id)?;
-    let proof =
-        load_bundle(conn, ProofSelector::Goal(goal_id, None))?.filter(|b| b.card_id.is_none());
+    let (standing, undo_merge_id) = standing_merges(conn, goal_id)?;
+    let merges = i64::try_from(standing).unwrap_or(i64::MAX);
+    let ended = ended_checks(conn, Some(goal_id), 0.0, now)?;
+    let kept = cards.iter().filter(|c| c.state != "cancelled").count();
+    let kept = i64::try_from(kept).unwrap_or(i64::MAX);
+    let check_counts = (!checks_forgotten(conn, goal_id, now)?).then(|| CheckCounts {
+        passed: ended.passed,
+        failed: ended.failed,
+        flaky: ended.flaky,
+        not_run: kept - ended.passed - ended.failed - ended.flaky,
+    });
+    // With every card skipped, proofs of what was there before say nothing about the result.
+    let dropped = !cards.is_empty() && cards.iter().all(|c| c.state == "cancelled");
+    let proof = load_bundle(conn, ProofSelector::Goal(goal_id, None))?
+        .filter(|b| b.card_id.is_none() && !dropped);
     if proof.as_ref().is_some_and(bundle_has_required_failure) {
         return Ok(None);
     }
@@ -371,7 +400,19 @@ pub fn generate_goal_done_briefing(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let duration_s = (period_to - period_from).max(0.0).round() as u64;
 
-    let actions = goal_done_actions(undo_merge_id.is_some());
+    let actions = goal_done_actions(undo_merge_id.is_some(), standing > 0, &landing);
+    let (models, limits) = facts::work(conn, Some(goal_id), period_from, period_to)?;
+    let api_usd_est = facts::paid(conn, Some(goal_id), period_from, period_to)?;
+    let outputs = facts::outputs(conn, goal_id)?;
+    let change = match git {
+        Some(git) => facts::change(conn, git, goal_id)?,
+        None => None,
+    };
+    let trusted_base = facts::trusted_base(conn, goal_id, change.as_ref())?;
+    let judge_notes = facts::judge_notes(conn, goal_id)?;
+    let amendments = facts::amendments(conn, goal_id)?;
+    let pairs = facts::pairs(conn, goal_id)?;
+    let (one_way, one_way_left_out) = facts::one_way(conn, Some(goal_id), period_from, period_to)?;
 
     let briefing = orch_store::write(conn, |tx| {
         let briefing_id = next_briefing_id(tx)?;
@@ -384,26 +425,32 @@ pub fn generate_goal_done_briefing(
             stats: BriefStats {
                 cards_done,
                 cards_total,
-                checks_passed,
+                checks_passed: ended.passed,
                 merges,
                 holds_new,
                 duration_s,
-                limits: Vec::new(),
-                api_usd_est: None,
-                models: Vec::new(),
+                limits,
+                api_usd_est,
+                models,
+                check_counts,
+                change_size: change.map(|c| c.size),
+                pairs,
             },
-            outputs: Vec::new(),
+            outputs,
             landing: Some(landing),
             undo_merge_id,
             items: Vec::new(),
             actions,
             proof,
-            trusted_base: None,
-            amendments: Vec::new(),
-            one_way: Vec::new(),
+            trusted_base,
+            amendments,
+            one_way,
+            one_way_left_out,
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share,
+            requirements: None,
+            judge_notes,
         };
         let payload = serde_json::to_value(&b)
             .map_err(|_| StoreError::Invalid("failed to serialize goal_done briefing"))?;
@@ -430,14 +477,92 @@ pub fn generate_goal_done_briefing(
     Ok(Some(briefing))
 }
 
-/// Generate and persist a minimal 2-alpha `away` recovery [`Briefing`] covering merges, holds,
-/// and M1 previews produced since `since_at`. Returns `Ok(None)` if nothing noteworthy happened
-/// during `[since_at, now]`.
+/// How many merges of the goal still stand (one that was undone since is no longer part of the
+/// result), and the newest merge while it does: undoing the last merge never falls back to an
+/// earlier one (U32).
+fn standing_merges(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<(usize, Option<String>), StoreError> {
+    let landed = v4::list_landed_merges_for_undo(conn, goal_id)?;
+    let mut standing = Vec::new();
+    for merge_id in &landed {
+        if !has_merged_revert(conn, merge_id)? {
+            standing.push(merge_id);
+        }
+    }
+    let newest = landed.first().filter(|m| standing.first() == Some(m));
+    Ok((standing.len(), newest.cloned()))
+}
+
+/// Write the finish briefing of `goal_id` again after its landing changed: where the result is
+/// now, and what can still be done with it.
+pub(crate) fn refresh_landing(
+    tx: &orch_store::Transaction<'_>,
+    goal_id: &str,
+) -> Result<(), StoreError> {
+    let Some(id) = v4::latest_goal_briefing_id(tx, goal_id)? else {
+        return Ok(());
+    };
+    let raw = v4::get_raw_briefing(tx, &id)?;
+    let Some(mut briefing) = raw.as_ref().and_then(decode_raw_briefing) else {
+        return Ok(());
+    };
+    let landing = derive_landing_state(tx, goal_id)?;
+    let (standing, undo_merge_id) = standing_merges(tx, goal_id)?;
+    briefing.actions = goal_done_actions(undo_merge_id.is_some(), standing > 0, &landing);
+    briefing.undo_merge_id = undo_merge_id;
+    briefing.landing = Some(landing);
+    (briefing.one_way, briefing.one_way_left_out) =
+        facts::one_way(tx, Some(goal_id), briefing.period_from, briefing.period_to)?;
+    let payload = serde_json::to_value(&briefing)
+        .map_err(|_| StoreError::Invalid("failed to serialize goal_done briefing"))?;
+    v4::set_briefing_payload(tx, &id, &payload)
+}
+
+/// Generate and persist the `away` [`Briefing`] of what happened since `since_at` (§26.6):
+/// merges, holds, landings, M1 previews and what the M1 evidence found. Returns `Ok(None)` if
+/// nothing noteworthy happened during `[since_at, now]`.
 ///
 /// # Errors
 /// Returns [`StoreError::Invalid`] on invalid timestamps or schema < 4, or propagates SQLite errors.
 pub fn generate_away_briefing(
     conn: &mut Connection,
+    since_at: f64,
+    verify_share_target: f64,
+    now: f64,
+) -> Result<Option<Briefing>, StoreError> {
+    generate_since(
+        conn,
+        BriefingScope::Away,
+        since_at,
+        verify_share_target,
+        now,
+    )
+}
+
+/// As [`generate_away_briefing`] after a longer time, with the goals left for today (§26.6).
+///
+/// # Errors
+/// As [`generate_away_briefing`].
+pub fn generate_morning_briefing(
+    conn: &mut Connection,
+    since_at: f64,
+    verify_share_target: f64,
+    now: f64,
+) -> Result<Option<Briefing>, StoreError> {
+    generate_since(
+        conn,
+        BriefingScope::Morning,
+        since_at,
+        verify_share_target,
+        now,
+    )
+}
+
+fn generate_since(
+    conn: &mut Connection,
+    scope: BriefingScope,
     since_at: f64,
     verify_share_target: f64,
     now: f64,
@@ -474,12 +599,7 @@ pub fn generate_away_briefing(
         .filter(|c| c.state == "held" && c.updated_at >= since_at && c.updated_at <= now)
         .collect();
     let holds_new = i64::try_from(new_holds.len()).unwrap_or(i64::MAX);
-    let checks_passed: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM check_results \
-         WHERE outcome = 'pass' AND checked_at >= ?1 AND checked_at <= ?2",
-        (since_at, now),
-        |r| r.get(0),
-    )?;
+    let checks_passed = ended_checks(conn, None, since_at, now)?.passed;
 
     let mut items = Vec::new();
     for card in &new_holds {
@@ -505,12 +625,14 @@ pub fn generate_away_briefing(
         }
     }
 
+    items.extend(facts::landed(conn, since_at, now)?);
     let goals = read::list_goals(conn, None, Some(&["active"]))?;
     let mut featured_proof: Option<ProofBundle> = None;
     for goal in &goals {
-        if let Some(m1) = load_bundle(conn, ProofSelector::Goal(&goal.id, Some(Milestone::M1)))?
-            && m1.created_at >= since_at
-            && m1.created_at <= now
+        let m1 = load_bundle(conn, ProofSelector::Goal(&goal.id, Some(Milestone::M1)))?
+            .filter(|m1| m1.created_at >= since_at && m1.created_at <= now);
+        items.extend(m1.as_ref().and_then(facts::proof_found));
+        if let Some(m1) = m1
             && m1.card_id.is_none()
             && !m1.artifacts.is_empty()
             && !bundle_has_required_failure(&m1)
@@ -531,6 +653,10 @@ pub fn generate_away_briefing(
         }
     }
 
+    if scope == BriefingScope::Morning {
+        items.extend(facts::goals_left(&goals, &cards));
+    }
+
     if merges == 0 && holds_new == 0 && items.is_empty() {
         return Ok(None);
     }
@@ -539,11 +665,15 @@ pub fn generate_away_briefing(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let duration_s = (now - since_at).max(0.0).round() as u64;
 
+    let (models, limits) = facts::work(conn, None, since_at, now)?;
+    let api_usd_est = facts::paid(conn, None, since_at, now)?;
+    let (one_way, one_way_left_out) = facts::one_way(conn, None, since_at, now)?;
+
     let briefing = orch_store::write(conn, |tx| {
         let briefing_id = next_briefing_id(tx)?;
         let b = Briefing {
             briefing_id: briefing_id.clone(),
-            scope: BriefingScope::Away,
+            scope,
             goal_id: None,
             period_from: since_at,
             period_to: now,
@@ -554,9 +684,12 @@ pub fn generate_away_briefing(
                 merges,
                 holds_new,
                 duration_s,
-                limits: Vec::new(),
-                api_usd_est: None,
-                models: Vec::new(),
+                limits,
+                api_usd_est,
+                models,
+                check_counts: None,
+                change_size: None,
+                pairs: None,
             },
             outputs: Vec::new(),
             landing: None,
@@ -566,18 +699,21 @@ pub fn generate_away_briefing(
             proof: featured_proof,
             trusted_base: None,
             amendments: Vec::new(),
-            one_way: Vec::new(),
+            one_way,
+            one_way_left_out,
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share,
+            requirements: None,
+            judge_notes: None,
         };
         let payload = serde_json::to_value(&b)
-            .map_err(|_| StoreError::Invalid("failed to serialize away briefing"))?;
+            .map_err(|_| StoreError::Invalid("failed to serialize the briefing"))?;
         v4::insert_briefing(
             tx,
             &v4::BriefingRow {
                 id: briefing_id,
-                scope: BriefingScope::Away.as_str().to_owned(),
+                scope: scope.as_str().to_owned(),
                 goal_id: None,
                 period_from: since_at,
                 period_to: now,
@@ -604,12 +740,52 @@ fn next_briefing_id(tx: &orch_store::Transaction<'_>) -> Result<String, StoreErr
     Ok(format!("B{}", max_num + 1))
 }
 
-fn count_passed_checks_for_goal(conn: &Connection, goal_id: &str) -> Result<i64, StoreError> {
+/// How the last checks ended, a card once. One without a stored check is in none of them.
+struct Ended {
+    passed: i64,
+    failed: i64,
+    flaky: i64,
+}
+
+/// How the last check of each card, of `goal_id` or of every goal, from `since` to `now` ended.
+/// Each try and each recheck before a merge stores a run of its own, and only the last one
+/// counts (§27.10 `CheckCounts`). A cancelled card counts nowhere.
+fn ended_checks(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    since: f64,
+    now: f64,
+) -> Result<Ended, StoreError> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM check_results cr \
-         JOIN cards c ON c.id = cr.card_id \
-         WHERE c.goal_id = ?1 AND cr.outcome = 'pass'",
-        [goal_id],
+        "SELECT COALESCE(SUM(outcome = 'pass'), 0), COALESCE(SUM(outcome = 'fail'), 0), \
+             COALESCE(SUM(outcome = 'flaky'), 0) FROM ( \
+             SELECT r.outcome, ROW_NUMBER() OVER ( \
+                 PARTITION BY r.card_id ORDER BY r.checked_at DESC, r.id DESC) AS nth \
+             FROM check_results r JOIN cards c ON c.id = r.card_id \
+             WHERE (?1 IS NULL OR c.goal_id = ?1) AND c.state <> 'cancelled' \
+               AND r.purpose IN ('attempt', 'recheck') \
+               AND r.checked_at >= ?2 AND r.checked_at <= ?3) \
+         WHERE nth = 1",
+        (goal_id, since, now),
+        |r| {
+            Ok(Ended {
+                passed: r.get(0)?,
+                failed: r.get(1)?,
+                flaky: r.get(2)?,
+            })
+        },
+    )?)
+}
+
+/// Whether a kept card of `goal_id` has no stored check, but worked so long ago that one may
+/// have been deleted since. Nobody can say then whether its checks ran.
+fn checks_forgotten(conn: &Connection, goal_id: &str, now: f64) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cards c JOIN attempts a ON a.card_id = c.id \
+             WHERE c.goal_id = ?1 AND c.state <> 'cancelled' AND a.ended_at < ?2 \
+               AND NOT EXISTS (SELECT 1 FROM check_results r WHERE r.card_id = c.id \
+                   AND r.purpose IN ('attempt', 'recheck')))",
+        (goal_id, now - CHECK_RESULT_MAX_AGE_S),
         |r| r.get(0),
     )?)
 }
@@ -673,25 +849,7 @@ fn compute_verify_share(
             out
         }
     };
-    let mut verify_tokens: i64 = 0;
-    let mut build_tokens: i64 = 0;
-    for (role_tag, tokens) in totals {
-        if tokens <= 0 {
-            continue;
-        }
-        match role_tag.as_deref() {
-            Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
-                verify_tokens = verify_tokens.saturating_add(tokens);
-            }
-            Some("build" | "plan") => {
-                build_tokens = build_tokens.saturating_add(tokens);
-            }
-            _ => {}
-        }
-    }
-    let total_tokens = verify_tokens.saturating_add(build_tokens);
-    #[allow(clippy::cast_precision_loss)]
-    let actual = (total_tokens > 0).then(|| (verify_tokens as f64) / (total_tokens as f64));
+    let actual = verify_share_actual(totals.iter().map(|(role, n)| (role.as_deref(), *n)));
     Ok(VerifyShare { target, actual })
 }
 
@@ -709,9 +867,42 @@ fn plain_label(key: MessageKey) -> PlainMessageRef {
     }
 }
 
-fn goal_done_actions(can_undo: bool) -> Vec<ActionSpec> {
-    let mut actions = vec![
-        ActionSpec {
+/// The command that moves the person's folder to the branch the result is on.
+fn switch_to(branch: &str) -> ActionSpec {
+    ActionSpec {
+        action: None,
+        query: None,
+        copy: Some(CommandSpec {
+            argv: ["git", "switch", branch].map(str::to_owned).to_vec(),
+            cwd: ".".to_owned(),
+            env: Vec::new(),
+            timeout_s: 60,
+            display: format!("git switch {branch}"),
+        }),
+        key: "c".to_owned(),
+        label: plain_label(MessageKey::CopyGitSwitch),
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    }
+}
+
+fn goal_done_actions(
+    can_undo_last: bool,
+    can_undo_goal: bool,
+    landing: &LandingState,
+) -> Vec<ActionSpec> {
+    let landed = landing.state == LandingStateKind::Landed;
+    let mut actions = Vec::new();
+    if landed
+        && landing.target == LandingTarget::Branch
+        && let Some(branch) = &landing.r#ref
+    {
+        actions.push(switch_to(branch));
+    }
+    if !landed {
+        actions.push(ActionSpec {
             action: Some(ActionKind::LandingApply),
             query: None,
             copy: None,
@@ -736,20 +927,20 @@ fn goal_done_actions(can_undo: bool) -> Vec<ActionSpec> {
                     },
                 ],
             }],
-        },
-        ActionSpec {
-            action: Some(ActionKind::GoalFollowup),
-            query: None,
-            copy: None,
-            key: "3".to_owned(),
-            label: plain_label(MessageKey::ActionGoalFollowupLabel),
-            human_only: false,
-            needs_confirm: false,
-            destructive: false,
-            params: Vec::new(),
-        },
-    ];
-    if can_undo {
+        });
+    }
+    actions.push(ActionSpec {
+        action: Some(ActionKind::GoalFollowup),
+        query: None,
+        copy: None,
+        key: "3".to_owned(),
+        label: plain_label(MessageKey::ActionGoalFollowupLabel),
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    });
+    if can_undo_last {
         actions.push(ActionSpec {
             action: Some(ActionKind::UndoLastMerge),
             query: None,
@@ -761,6 +952,8 @@ fn goal_done_actions(can_undo: bool) -> Vec<ActionSpec> {
             destructive: true,
             params: Vec::new(),
         });
+    }
+    if can_undo_goal {
         actions.push(ActionSpec {
             action: Some(ActionKind::UndoGoal),
             query: None,
@@ -866,7 +1059,7 @@ mod tests {
         let (_dir, mut conn) = setup_db();
 
         // 1. Goal-done briefing includes undo_merge_id, Screen 5 actions, and moves phase -> briefing.
-        let done = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW)
+        let done = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW)
             .unwrap()
             .expect("goal_done briefing");
         assert_eq!(done.briefing_id, "B1");
@@ -902,8 +1095,13 @@ mod tests {
             Some("B1")
         );
         let banners = unread_banners(&snap.unread);
-        assert_eq!(banners.len(), 1);
-        assert_eq!(banners[0].banner_id, "away:B2");
+        let ids: Vec<_> = banners.iter().map(|b| b.banner_id.as_str()).collect();
+        assert_eq!(ids, ["away:B2", "briefing:B1"]);
+        assert_eq!(banners[1].message.key, MessageKey::BriefBannerGoalDone);
+        assert_eq!(
+            banners[1].message.args["goal_id"],
+            Scalar::Str("G3".to_owned())
+        );
 
         // 4. Empty away window produces None (no noisy empty briefings).
         assert!(
@@ -911,6 +1109,88 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_card_counts_once_in_the_passed_checks_by_its_last_run() {
+        let (_dir, mut conn) = setup_db();
+        let check = |card: &str, purpose: &str, outcome: &str, at: f64| {
+            conn.execute(
+                "INSERT INTO check_results (repo_id, purpose, tree, config_key, outcome, card_id, \
+                 checked_at) VALUES ('R1', ?2, ?1 || ?4, 'k', ?3, ?1, ?4)",
+                (card, purpose, outcome, at),
+            )
+            .unwrap();
+        };
+        check("C00001", "attempt", "pass", NOW - 90.0);
+        check("C00001", "attempt", "pass", NOW - 80.0);
+        check("C00001", "recheck", "pass", NOW - 70.0);
+        // Its last run failed.
+        check("C00002", "attempt", "pass", NOW - 60.0);
+        check("C00002", "attempt", "fail", NOW - 50.0);
+        // The person skipped it after a pass.
+        conn.execute(
+            "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+             created_at, updated_at) \
+             SELECT 'C00003', goal_id, repo_id, lineage_id, 'skipped', kind, spec, 'cancelled', \
+             created_at, updated_at FROM cards WHERE id = 'C00001'",
+            [],
+        )
+        .unwrap();
+        check("C00003", "attempt", "pass", NOW - 40.0);
+
+        let done = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW).unwrap();
+        assert_eq!(done.unwrap().stats.checks_passed, 1);
+        let away = generate_away_briefing(&mut conn, NOW - 150.0, 0.7, NOW + 1.0).unwrap();
+        assert_eq!(away.unwrap().stats.checks_passed, 1);
+    }
+
+    /// A person undid the card and an agent did it again: M1 is out, M3 is in.
+    #[test]
+    fn a_merge_that_was_undone_is_not_counted_or_offered_for_undo() {
+        let (_dir, mut conn) = setup_db();
+        let merged = |conn: &Connection, id: &str, revert_of: Option<&str>, at: f64| {
+            conn.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, \
+                 expected_old_sha, revert_of, enqueued_at, updated_at, merged_at) \
+                 VALUES (?1, 'R1', 'C00001', 'merged', ?1, 'old', ?2, ?3, ?3, ?3)",
+                (id, revert_of, at),
+            )
+            .unwrap();
+        };
+        merged(&conn, "M2", Some("M1"), NOW - 40.0);
+        let undone = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW - 35.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((undone.stats.merges, undone.undo_merge_id), (0, None));
+
+        merged(&conn, "M3", None, NOW - 30.0);
+        let again = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.stats.merges, 1);
+        assert_eq!(again.undo_merge_id.as_deref(), Some("M3"));
+    }
+
+    /// The newest merge was undone: undo never falls back to an earlier one (U32), but the
+    /// whole goal can still be undone.
+    #[test]
+    fn an_earlier_merge_is_not_offered_when_the_newest_was_undone() {
+        let (_dir, mut conn) = setup_db();
+        conn.execute_batch(
+            "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
+                 revert_of, enqueued_at, updated_at, merged_at) \
+             VALUES ('M2', 'R1', 'C00002', 'merged', 'c2', 'o', NULL, 1, 1, 1765399960), \
+                    ('M3', 'R1', 'C00002', 'merged', 'c3', 'o', 'M2', 1, 1, 1765399970);",
+        )
+        .unwrap();
+        let done = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!((done.stats.merges, done.undo_merge_id), (1, None));
+        let offered: Vec<_> = done.actions.iter().filter_map(|a| a.action).collect();
+        assert!(!offered.contains(&ActionKind::UndoLastMerge));
+        assert!(offered.contains(&ActionKind::UndoGoal));
     }
 
     #[test]
@@ -954,7 +1234,7 @@ mod tests {
         // 1. Required artifact failed -> blocks M1Preview in away briefing AND blocks goal_done.
         insert_bundle(&mut conn, "PB1", &msg_json, NOW - 20.0, 1, "fail", 0);
         assert!(
-            generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW)
+            generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW)
                 .unwrap()
                 .is_none()
         );
@@ -962,23 +1242,27 @@ mod tests {
             v4::get_goal_v4_meta(&conn, "G3").unwrap().unwrap().phase,
             "running"
         );
+        let kinds = |b: Option<Briefing>| -> Vec<BriefItemKind> {
+            b.map_or_else(Vec::new, |b| b.items.into_iter().map(|i| i.kind).collect())
+        };
         let away_fail = generate_away_briefing(&mut conn, NOW - 30.0, 0.7, NOW).unwrap();
-        assert!(
-            away_fail.is_none(),
+        assert_eq!(
+            kinds(away_fail),
+            [BriefItemKind::Todo(TodoKind::ProofFailed)],
             "failed required M1 proof must not emit M1Preview"
         );
 
         // 2. Required artifact flaky -> also blocks M1Preview and goal_done.
         insert_bundle(&mut conn, "PB2", &msg_json, NOW - 10.0, 1, "pass", 1);
         assert!(
-            generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW + 1.0)
+            generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW + 1.0)
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            generate_away_briefing(&mut conn, NOW - 15.0, 0.7, NOW + 1.0)
-                .unwrap()
-                .is_none()
+        let away_flaky = generate_away_briefing(&mut conn, NOW - 15.0, 0.7, NOW + 1.0).unwrap();
+        assert_eq!(
+            kinds(away_flaky),
+            [BriefItemKind::Todo(TodoKind::ProofFailed)]
         );
 
         // 3. Passing required + failing optional -> allowed for both M1Preview and goal_done.
@@ -1003,7 +1287,7 @@ mod tests {
                 .iter()
                 .any(|it| it.kind == BriefItemKind::Todo(TodoKind::M1Preview))
         );
-        let done_ok = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW + 4.0)
+        let done_ok = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW + 4.0)
             .unwrap()
             .expect("optional failure allows goal_done");
         assert!(done_ok.proof.is_some());
@@ -1061,5 +1345,17 @@ mod tests {
         assert!((goal_share.actual.unwrap() - 0.7).abs() < 1e-9);
         let global_share = compute_verify_share(&conn, None, 0.7).unwrap();
         assert!((global_share.actual.unwrap() - 0.7).abs() < 1e-9);
+
+        // Planning has no attempt and counts for the goal it names: 70 / (70 + 30 + 40).
+        conn.execute(
+            "INSERT INTO ledger (ts, goal_id, offering_id, tokens_in, tokens_out, role_tag) \
+             VALUES (?1, 'G3', 'claude', 30, 10, 'plan')",
+            [NOW - 58.0],
+        )
+        .unwrap();
+        for goal in [Some("G3"), None] {
+            let share = compute_verify_share(&conn, goal, 0.7).unwrap();
+            assert!((share.actual.unwrap() - 0.5).abs() < 1e-9, "{goal:?}");
+        }
     }
 }

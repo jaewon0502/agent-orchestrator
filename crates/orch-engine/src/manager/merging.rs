@@ -2,6 +2,7 @@
 //! re-evaluate the patch, the main it saw, and the lineage's FAILs before CAS.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use orch_mergeq::{CommitOutcome, RecoveryKind};
 use orch_store::work::{MergeMove, MergeRow};
@@ -11,16 +12,19 @@ use serde_json::{Value, json};
 
 use super::attempt::{INFRA_LIMIT, actual_size, goal_inputs};
 use super::engine::{Engine, Error, LOCK, Result, event, key, last_success, state, test_ids};
+use super::handoff::{Failed, Handoff, RECHECK};
 use super::holds::{hold, reset_answered, strike};
 use super::ports::{Check, CheckResult};
-use super::{commit, rules};
+use super::proofs::CardProofs;
+use super::{commit, integrity, oneway, rules};
 use crate::events::Level;
-use crate::gitops::{LockError, Run};
+use crate::gitops::{Canonical, LockError, Run};
 use crate::mergeq::{
     self, BuildInput, Candidate, CandidateError, E2eInput, MAIN_REF, PassSeen, QueuedMerge,
     ReuseCode, Stamp, VerdictLookup,
 };
 use crate::model::{Card, CardKind, CardState, HoldKind};
+use crate::phase0::folder::person_identity;
 use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::sizing::effective_size;
@@ -29,6 +33,8 @@ use crate::sizing::effective_size;
 /// acting on its answer so an unreadable FAIL can never authorize a merge.
 struct Lookup<'a> {
     conn: &'a Connection,
+    /// Only a judge of another model counts (§8.4).
+    other_model: bool,
     error: Option<StoreError>,
 }
 
@@ -43,7 +49,7 @@ impl VerdictLookup for Lookup<'_> {
         }
     }
     fn pass(&mut self, card: &str, patch: &str, cid: Option<&str>) -> Option<PassSeen> {
-        match work::find_pass_by_patch_id(self.conn, card, patch, true, cid) {
+        match work::find_pass_by_patch_id(self.conn, card, patch, self.other_model, cid) {
             Ok(row) => row.map(|r| PassSeen {
                 verdict_id: r.id,
                 head_sha: r.head_sha,
@@ -80,6 +86,29 @@ enum Failure<'a> {
     Hold(HoldKind),
     Strike(Option<&'a str>),
     MissingWork,
+}
+
+/// `(card, start tree, result tree)` of a queued change.
+type Change = (String, String, String);
+
+/// How many other queued changes each queued change overlaps (§9.1), kept until the queue or
+/// a tree in it changes.
+#[derive(Default)]
+pub(super) struct Overlaps {
+    of: Vec<Change>,
+    counts: HashMap<String, usize>,
+}
+
+impl Overlaps {
+    fn count(&mut self, git: &Canonical, changes: Vec<Change>) -> &HashMap<String, usize> {
+        if self.of != changes {
+            // They only order the queue. A change that git cannot read fails at its own merge.
+            let counts = mergeq::predict_conflicts(git, &changes).unwrap_or_default();
+            self.counts = counts.into_iter().collect();
+            self.of = changes;
+        }
+        &self.counts
+    }
 }
 
 impl Engine<'_> {
@@ -143,7 +172,17 @@ impl Engine<'_> {
                 enqueued_at: r.enqueued_at,
             })
             .collect();
-        for item in mergeq::order_queue(&queue, &by_id, &HashMap::new()) {
+        let mut changes = Vec::new();
+        // One change alone has nothing to go before.
+        for row in rows.iter().filter(|_| rows.len() > 1) {
+            if let Some(a) = last_success(self.conn, &row.card_id)?
+                && let Some(tree) = a.result_tree
+            {
+                changes.push((row.card_id.clone(), a.start_tree, tree));
+            }
+        }
+        let overlaps = self.overlaps.count(self.git, changes);
+        for item in mergeq::order_queue(&queue, &by_id, overlaps) {
             let row = rows
                 .iter()
                 .find(|r| r.id == item.id)
@@ -162,6 +201,7 @@ impl Engine<'_> {
             if !self.due(&c.id)
                 || work::get_card_retry(self.conn, &c.id)?.is_some_and(|r| r.not_before > now)
                 || !mergeq::merge_blockers(c, &cards).is_empty()
+                || oneway::asks(self.conn, &c.goal_id, &c.id)?.is_some()
             {
                 continue;
             }
@@ -218,17 +258,27 @@ impl Engine<'_> {
                 );
             }
         };
-        let passed = row
-            .patch_id
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .map(|p| work::find_pass_by_patch_id(self.conn, &c.id, p, true, None))
-            .transpose()?
-            .flatten();
+        let other_model = !super::judging::single::accepted(self.conn, &c.goal_id)?;
+        let passed = if c.spec.end_to_end {
+            // Queued without a patch: its verdict is the one its tests were pinned on.
+            work::latest_verdict_for_card(self.conn, &c.id)?
+                .filter(|v| v.attempt_id == a.id && v.verdict == "PASS")
+        } else {
+            row.patch_id
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(|p| work::find_pass_by_patch_id(self.conn, &c.id, p, other_model, None))
+                .transpose()?
+                .flatten()
+        };
+        let repo =
+            work::get_repo(self.conn, self.repo)?.ok_or(Error::Invalid("unknown repository"))?;
+        let who = person_identity(Path::new(&repo.source_path), self.home);
         let stamp = Stamp {
             attempt_id: Some(&a.id),
             verdict_id: passed.as_ref().map(|v| v.id.as_str()),
             now: Some(self.now()),
+            identity: Some(&who),
         };
         let strip = if c.spec.end_to_end {
             &[][..]
@@ -313,12 +363,13 @@ impl Engine<'_> {
         } else {
             effective_size(
                 c.spec.size_planned,
-                actual_size(self.git, &from, tree, strip)?,
+                actual_size(self.git, &from, tree, strip)?.size,
                 c.spec.untrusted_inputs,
             )
         };
         let mut lookup = Lookup {
             conn: self.conn,
+            other_model,
             error: None,
         };
         let reuse = mergeq::reuse_decision(c, &cand, size, &mut lookup)
@@ -357,11 +408,20 @@ impl Engine<'_> {
             }
             _ => {}
         }
+        // Main moved, so what merges is not the change that was classified (§25.5).
+        if cand.main_old != a.base_sha && c.spec.kind != CardKind::Test && !cand.empty() {
+            let flags = oneway::of_change(self.git, &from, tree, strip)?;
+            write(self.conn, |tx| oneway::store(tx, &a.id, flags))?;
+            if oneway::asks(self.conn, &c.goal_id, &c.id)?.is_some() {
+                write(self.conn, |tx| state(tx, c, "queued", now))?;
+                return Ok(false);
+            }
+        }
         let candidate = if let Some(id) = reuse
             .verdict_id
             .filter(|id| Some(id) != cand.verdict_id.as_ref())
         {
-            mergeq::with_verdict(self.git, &cand, &id, Some(now), LOCK)?
+            mergeq::with_verdict(self.git, &cand, &id, Some(now), Some(&who), LOCK)?
         } else {
             cand
         };
@@ -476,6 +536,17 @@ impl Engine<'_> {
         } else {
             base.to_owned()
         };
+        let tree = cand
+            .tree
+            .as_deref()
+            .ok_or(Error::Invalid("cannot recheck conflict"))?;
+        let proofs = match self.local {
+            Some(local) => {
+                let from = (tree, cand.main_old.as_str());
+                CardProofs::of(self.conn, self.git, local.paths, c, from, self.now())?
+            }
+            None => None,
+        };
         let job = Check {
             git: self.git,
             card: c,
@@ -485,17 +556,18 @@ impl Engine<'_> {
                 .ok_or(Error::Invalid("missing attempt id"))?,
             base_tree: base,
             red_base_tree: None,
+            on_base: super::planning::on_base(self.conn, c)?,
             pin,
             from_tree: &from,
-            tree: cand
-                .tree
-                .as_deref()
-                .ok_or(Error::Invalid("cannot recheck conflict"))?,
+            tree,
             recheck: true,
             acceptance_paths: &paths,
             test_ids: &ids,
             required_test_ids: test_ids(c),
+            proofs: proofs.as_ref(),
         };
+        // Stage, failure count and tests, when the local executable stages ran.
+        let mut ran = None;
         let check = if let Some(local) = self.local {
             let place = local
                 .place
@@ -509,6 +581,7 @@ impl Engine<'_> {
                     stage: "reused",
                     failures: 0,
                     flaky: 0,
+                    tests: Default::default(),
                 })
             } else {
                 local.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
@@ -530,7 +603,11 @@ impl Engine<'_> {
                 write(self.conn, |tx| state(tx, c, "queued", now))?;
                 return Ok(false);
             }
+            if let Some(proofs) = &proofs {
+                proofs.store(self.conn)?;
+            }
             let report = outcome.expect("checked above");
+            ran = Some((report.stage, report.failures, (*report.tests).clone()));
             if let Some(from_attempt) = reused {
                 // merging.py `_on_recheck_reused`: the same inputs passed
                 // before, so this recheck did not run them again (DN-13).
@@ -569,48 +646,43 @@ impl Engine<'_> {
         };
         match check {
             CheckResult::CardProblem(s) => {
-                return self.merge_failed(c, row, cards, &s, Failure::Hold(HoldKind::CardProblem));
+                let h = self.recheck_handoff(c, cand, "card_or_test", ran, &s)?;
+                let hold = Failure::Hold(HoldKind::CardProblem);
+                return self.merge_failed_with(c, row, cards, &s, hold, h);
             }
-            CheckResult::Infra(s) => return self.merge_infra(c, row, cards, &s),
+            CheckResult::Infra(s) => {
+                let h = self.recheck_handoff(c, cand, "environment", ran, &s)?;
+                return self.merge_infra_with(c, row, cards, &s, h);
+            }
             CheckResult::Fail(s) if cand.empty() => {
-                return self.merge_failed(
-                    c,
-                    row,
-                    cards,
-                    &format!("main failed recheck: {s}"),
-                    Failure::Hold(HoldKind::CardProblem),
-                );
+                // Main already holds this change and fails: not this change's defect.
+                let why = format!("main failed recheck: {s}");
+                let h = self.recheck_handoff(c, cand, "card_or_test", ran, &why)?;
+                let hold = Failure::Hold(HoldKind::CardProblem);
+                return self.merge_failed_with(c, row, cards, &why, hold, h);
             }
             CheckResult::Fail(s) => {
-                return self.merge_failed(c, row, cards, &s, Failure::Strike(None));
+                let h = self.recheck_handoff(c, cand, "implementation", ran, &s)?;
+                return self.merge_failed_with(c, row, cards, &s, Failure::Strike(None), h);
             }
             CheckResult::Pass => {}
         }
         let now = self.now();
         self.stops = read::active_stops(self.conn)?;
-        if self.stopped("card", &c.id) || self.interrupted() || crate::control::paused(self.conn)? {
+        // An undo a person asked for during the recheck is made for the main there is now.
+        if self.stopped("card", &c.id)
+            || super::cancel::cancelled(self.conn, &c.goal_id)?
+            || self.interrupted()
+            || crate::control::paused(self.conn)?
+            || self.pump.as_ref().is_some_and(|pump| pump.needs_main())
+            // The person took the goal out of Auto meanwhile.
+            || oneway::asks(self.conn, &c.goal_id, &c.id)?.is_some()
+        {
             write(self.conn, |tx| state(tx, c, "queued", now))?;
             return Ok(false);
         }
-        let baseline = read::kv_get(self.conn, &format!("repo:{}:integrity", self.repo))?
-            .filter(|v| v.is_object())
-            .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-        if !self.git.check_integrity(&baseline)?.is_empty() {
-            write(self.conn, |tx| {
-                state(tx, c, "queued", now)?;
-                event(
-                    tx,
-                    "integrity",
-                    Level::High,
-                    &[("repo", self.repo)],
-                    json!({"ok":false,"note":"canonical repository changed"}),
-                    now,
-                )
-            })?;
-            self.probe_after = Some(now + 30.0);
-            return Ok(false);
-        }
-        if self.interrupted() {
+        // Not probed again as a failed ref update is: only a person lets the queue go on.
+        if !integrity::intact(self.conn, self.git, self.repo, now)? || self.interrupted() {
             write(self.conn, |tx| state(tx, c, "queued", now))?;
             return Ok(false);
         }
@@ -622,6 +694,10 @@ impl Engine<'_> {
         match outcome {
             CommitOutcome::Merged => {
                 self.after_merge(&c.id)?;
+                // A test card came to its end when it was pinned.
+                if c.spec.kind != CardKind::Test {
+                    crate::estimate::record_card(self.conn, &c.id, now);
+                }
                 self.settle_goals(true, self.local.map(|_| c.goal_id.as_str()))?;
             }
             CommitOutcome::Requeued => {}
@@ -664,10 +740,7 @@ impl Engine<'_> {
             return Ok(false);
         }
         self.probe_after = Some(now + self.probe_delay());
-        let baseline = read::kv_get(self.conn, &format!("repo:{}:integrity", self.repo))?
-            .filter(|v| v.is_object())
-            .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-        if !self.git.check_integrity(&baseline)?.is_empty() {
+        if !integrity::intact(self.conn, self.git, self.repo, now)? {
             return Ok(false);
         }
         let Ok(_lock) = self.git.lock(std::time::Duration::from_secs(1)) else {
@@ -704,12 +777,62 @@ impl Engine<'_> {
         Ok(true)
     }
 
+    /// What the next worker reads about a failed re-check. Read git before the
+    /// transaction that ends the merge.
+    fn recheck_handoff(
+        &self,
+        c: &Card,
+        cand: &Candidate,
+        cause: &str,
+        ran: Option<(&str, usize, super::checker::Tests)>,
+        detail: &str,
+    ) -> Result<Option<Handoff>> {
+        let Some(id) = cand.attempt_id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(a) = read::list_attempts_for_card(self.conn, &c.id)?
+            .into_iter()
+            .find(|a| a.id == id)
+        else {
+            return Ok(None);
+        };
+        let mut h = self.handoff(c, &a, "recheck_failed")?;
+        let none = Default::default();
+        let prev = read::kv_get(self.conn, &key(c, "handoff"))?;
+        h.failed(
+            &Failed {
+                at: RECHECK,
+                cause,
+                stage: ran.as_ref().map(|r| r.0),
+                failures: ran.as_ref().map_or(0, |r| r.1),
+                detail,
+                tree: a.result_tree.as_deref(),
+                tests: ran.as_ref().map_or(&none, |r| &r.2),
+            },
+            prev.as_ref(),
+        );
+        h.report(&redact(detail));
+        Ok(Some(h))
+    }
+
     fn merge_infra(
         &mut self,
         c: &Card,
         row: &MergeRow,
         cards: &[Card],
         reason: &str,
+    ) -> Result<bool> {
+        self.merge_infra_with(c, row, cards, reason, None)
+    }
+
+    /// `merge_infra`, leaving `handoff` once the retries are used up.
+    fn merge_infra_with(
+        &mut self,
+        c: &Card,
+        row: &MergeRow,
+        cards: &[Card],
+        reason: &str,
+        handoff: Option<Handoff>,
     ) -> Result<bool> {
         let k = key(c, "infra_streak");
         let n = read::kv_get(self.conn, &k)?
@@ -718,7 +841,8 @@ impl Engine<'_> {
             .min(5) as u32
             + 1;
         if n >= INFRA_LIMIT {
-            return self.merge_failed(c, row, cards, reason, Failure::Hold(HoldKind::Infra));
+            let hold = Failure::Hold(HoldKind::Infra);
+            return self.merge_failed_with(c, row, cards, reason, hold, handoff);
         }
         let now = self.now();
         write(self.conn, |tx| {
@@ -739,6 +863,18 @@ impl Engine<'_> {
         why: &str,
         action: Failure<'_>,
     ) -> Result<bool> {
+        self.merge_failed_with(c, row, cards, why, action, None)
+    }
+
+    fn merge_failed_with(
+        &mut self,
+        c: &Card,
+        row: &MergeRow,
+        cards: &[Card],
+        why: &str,
+        action: Failure<'_>,
+        handoff: Option<Handoff>,
+    ) -> Result<bool> {
         let action = match action {
             Failure::Strike(_) if c.spec.end_to_end => Failure::Hold(HoldKind::CardProblem),
             other => other,
@@ -749,6 +885,9 @@ impl Engine<'_> {
         let now = self.now();
         write(self.conn, |tx| {
             failed(tx, row, why, now)?;
+            if let Some(handoff) = handoff {
+                handoff.save(tx, why, now)?;
+            }
             match action {
                 Failure::Hold(kind) => hold(tx, c, kind, why, fp.as_ref(), None, now),
                 Failure::Strike(id) => {
@@ -805,10 +944,17 @@ impl Engine<'_> {
                 }
             } else {
                 let builds = rules::build_cards_of(c, &cards);
-                if !builds.is_empty() && builds.iter().all(|b| b.state == CardState::Merged) {
+                let end = if builds.iter().any(|b| b.state != CardState::Merged) {
+                    None
+                } else if !builds.is_empty() {
+                    Some("merged")
+                } else {
+                    dropped_with_its_builds(c, &cards).then_some("cancelled")
+                };
+                if let Some(end) = end {
                     write(self.conn, |tx| {
                         work::save_card_retry(tx, &c.id, &work::CardRetry::default(), now)?;
-                        state(tx, c, "merged", now)
+                        state(tx, c, end, now)
                     })?;
                     changed = true;
                 }
@@ -818,25 +964,41 @@ impl Engine<'_> {
             if only_goal.is_some_and(|id| goal.id != id) {
                 continue;
             }
-            let active: Vec<_> = read::list_cards(
+            let own = read::list_cards(
                 self.conn,
                 read::CardFilter {
                     goal_id: Some(&goal.id),
                     ..Default::default()
                 },
-            )?
-            .into_iter()
-            .filter(|c| c.state != "cancelled")
-            .collect();
-            if !active.is_empty() && active.iter().all(|c| c.state == "merged") {
+            )?;
+            let of = |state: &str| own.iter().filter(|c| c.state == state).count();
+            let merged = of("merged");
+            // A skipped card is finished too, even when no other is left (§25.6). A goal
+            // without cards is still being planned.
+            if !own.is_empty() && merged + of("cancelled") == own.len() {
                 write(self.conn, |tx| {
+                    // `set_goal_state` also moves the phase to `done`, which stays the end of
+                    // a goal made without Screen 0. A Screen 0 goal that was `running` stays
+                    // `running` until its completion briefing moves it on to `briefing`
+                    // (DESIGN.md §25.0); the pass below makes that briefing.
+                    let running = orch_store::user_version(tx)? >= 4
+                        && tx.query_row(
+                            "SELECT g.phase = 'running' AND EXISTS \
+                             (SELECT 1 FROM phase0_sessions s WHERE s.goal_id = g.id) \
+                             FROM goals g WHERE g.id = ?1",
+                            [&goal.id],
+                            |r| r.get::<_, bool>(0),
+                        )?;
                     work::set_goal_state(tx, &goal.id, "done", now)?;
+                    if running {
+                        orch_store::v4::set_goal_phase(tx, &goal.id, "running", now)?;
+                    }
                     event(
                         tx,
                         "goal_state",
                         Level::Info,
                         &[("goal", &goal.id), ("repo", self.repo)],
-                        json!({"state":"done","cards":active.len()}),
+                        json!({"state":"done","cards":merged}),
                         now,
                     )
                 })?;
@@ -844,6 +1006,85 @@ impl Engine<'_> {
                 changed = true;
             }
         }
+        changed |= self.brief_finished_goals(only_goal, now)?;
         Ok(changed)
     }
+
+    /// Make the completion briefing of every finished Screen 0 goal still in phase `running`: the
+    /// goals finished just now, and any left by a crash between the `done` write and its
+    /// briefing. The goal's `done` is already committed and no longer `active`, so a failed
+    /// briefing must not skip the source compare or the other goals, nor fail the tick. Like
+    /// the away briefing after a lost lease it is best effort: a failure leaves the goal in
+    /// phase `done` (still landable) and a warning event. A briefing that is not ready yet
+    /// (`Ok(None)`, e.g. a failed required proof) leaves the goal `running` for a later pass.
+    fn brief_finished_goals(&mut self, only_goal: Option<&str>, now: f64) -> Result<bool> {
+        if orch_store::user_version(self.conn)? < 4 {
+            return Ok(false);
+        }
+        let goals = unbriefed_goals(self.conn, self.repo)?;
+        if goals.is_empty() {
+            return Ok(false);
+        }
+        let share_target = super::apply::verify_share_target(self.conn);
+        let mut changed = false;
+        for goal_id in goals
+            .iter()
+            .filter(|id| only_goal.is_none_or(|only| only == id.as_str()))
+        {
+            if crate::phase0::gate::holds_briefing(self.conn, goal_id)? {
+                continue;
+            }
+            match crate::uxview::briefing::generate_goal_done_briefing(
+                self.conn,
+                Some(self.git),
+                goal_id,
+                share_target,
+                now,
+            ) {
+                Ok(Some(_)) => {
+                    crate::estimate::record_goal(self.conn, goal_id, now);
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let reason = py_prefix(&redact(&err.to_string()), 300).to_owned();
+                    let _ = write(self.conn, |tx| {
+                        orch_store::v4::set_goal_phase(tx, goal_id, "done", now)?;
+                        event(
+                            tx,
+                            "goal_state",
+                            Level::Warn,
+                            &[("goal", goal_id), ("repo", self.repo)],
+                            json!({"state":"done","briefing":false,"reason":reason}),
+                            now,
+                        )
+                    });
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    }
+}
+
+/// Whether every build of a pinned test card was dropped: its tests ride to main with a build,
+/// so they never get there, and the card would keep its goal open for good. While another card
+/// that waited for the pin goes on, it stays.
+fn dropped_with_its_builds(test: &Card, cards: &[Card]) -> bool {
+    !rules::red_check_builds(test, cards).is_empty()
+        && !cards.iter().any(|c| {
+            c.spec.depends_on.contains(&test.id)
+                && !matches!(c.state, CardState::Merged | CardState::Cancelled)
+        })
+}
+
+/// Finished Screen 0 goals of `repo` whose phase is still `running`, i.e. without a
+/// completion briefing.
+fn unbriefed_goals(conn: &Connection, repo: &str) -> std::result::Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT g.id FROM goals g JOIN phase0_sessions s ON s.goal_id = g.id \
+         WHERE g.repo_id = ?1 AND g.state = 'done' AND g.phase = 'running' ORDER BY g.id",
+    )?;
+    let rows = stmt.query_map([repo], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }

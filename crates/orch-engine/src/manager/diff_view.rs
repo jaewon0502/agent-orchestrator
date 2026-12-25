@@ -298,6 +298,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unfinished_terminal_sequence_hides_no_later_line() {
+        let mut diff = file("a.py", 1, 1);
+        diff.extend(b"+title = '\x1b]0;x'\n+danger()\n");
+        diff.extend(file("b.py", 1, 1));
+        let view = render(&diff, M, 80_000);
+        assert!(!view.cut);
+        assert_eq!(view.lines[5..7], ["+title = '0;x'", "+danger()"]);
+        assert_eq!(view.lines.len(), 4 + 3 + 4 + 1);
+    }
+
+    #[test]
     fn a_large_file_is_shown_in_part_and_named_and_the_rest_listed() {
         let big = file("big.py", 2_000, 60);
         let mut diff = big.clone();

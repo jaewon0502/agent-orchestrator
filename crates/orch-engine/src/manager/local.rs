@@ -1,6 +1,6 @@
-//! Local pytest on a fresh copy of one immutable tree (§7.2, §8.1, §24.2).
-//! The interpreter is operator-selected. No executable, environment, or output
-//! path comes from a worker. The copy is disposable, not an OS sandbox.
+//! Local tests on a fresh copy of one immutable tree (§7.2, §8.1, §24.2): pytest here, the
+//! other runners in [`stacks`]. The interpreter is operator-selected. No executable,
+//! environment, or output path comes from a worker. The copy is disposable, not an OS sandbox.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
@@ -10,29 +10,42 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use orch_contract::MockBoundary;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::envcache::{
+    self, Base, Cache, Environment, Failure, Installer, Project, Recipe, Written,
+};
+use super::worker_status::MissingDependency;
 use crate::criteria::{self, DoneCriterion};
 use crate::gitops::{Canonical, check_oid};
 use crate::junit::{self, JunitReport, MAX_JUNIT_BYTES, PYTEST};
+use crate::loopback::Stubs;
 use crate::model::CardKind;
+use crate::stacks::{Stack, Tools};
 use crate::state::StatePaths;
 use crate::{cards, protected};
 
+mod stacks;
+pub(super) use stacks::run_in_worktree;
+
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
-const TAIL: usize = 8 * 1024;
+pub(super) const TAIL: usize = 8 * 1024;
 /// Preflight results by the hash of the interpreter and its installed
 /// modules, so that a manager does not repeat the pytest runs every tick.
 type Probe = (Vec<String>, String);
 static PROBES: Mutex<BTreeMap<[u8; 32], Probe>> = Mutex::new(BTreeMap::new());
-const PROBE_CACHE_MAX: usize = 16;
+// A full cache is emptied. The tests of one process share it, each with an interpreter of
+// its own, so there it has to hold them all.
+const PROBE_CACHE_MAX: usize = if cfg!(test) { 1024 } else { 16 };
 /// The environment probe's stdout by interpreter path, with the paths that
 /// run reported reading and their marks from just before it started. After a
 /// first run there are none: marks taken afterwards could include a change
@@ -44,7 +57,7 @@ struct Seen {
     stdout: Vec<u8>,
 }
 static SEEN: Mutex<BTreeMap<PathBuf, Seen>> = Mutex::new(BTreeMap::new());
-const SEEN_CACHE_MAX: usize = 8;
+const SEEN_CACHE_MAX: usize = if cfg!(test) { 1024 } else { 8 };
 const MAX_SEEN_BYTES: u64 = 1024 * 1024;
 /// `lstat` and, through a symbolic link, `stat`; `None` is a missing path.
 type Stat = Option<(u64, u64, u32, u64, [i64; 4])>;
@@ -79,6 +92,93 @@ try:
 except Exception:
     pass
 "#;
+/// The `sitecustomize` of a check. An editable install (`uv sync`, `pip install -e`) sends
+/// imports to the person's folder: here they go to the same place in the copy, for the test
+/// process and for each Python that it starts with this `PYTHONPATH`, and the environment
+/// stays as it is. A path keeps its rank, so nothing in the copy comes before the standard
+/// library. A module that git ignores (a version file, a built extension) is in no tree, so
+/// one that the copy lacks is taken from the person's folder. A finder it does not know can
+/// still load the person's code; the file `outside` then says so.
+const FROM_COPY: &str = r#"import atexit, os, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [p for p in sys.path if os.path.abspath(p) != HERE]
+
+
+def same(path, other):
+    try:
+        return os.path.samefile(path, other)
+    except OSError:
+        return False
+
+
+def moved(path):
+    at, rest = os.path.realpath(path), []
+    while at != os.path.dirname(at) and not same(at, sys.prefix):
+        if same(at, SOURCE):
+            return os.path.join(COPY, *rest)
+        rest.insert(0, os.path.basename(at))
+        at = os.path.dirname(at)
+    return path
+
+
+def ignored(files):
+    import subprocess
+
+    files = {os.fsencode(os.path.realpath(at)) for at in files}
+    ask = ["git", "-C", SOURCE, "check-ignore", "-z", "--stdin"]
+    try:
+        run = subprocess.run(
+            ask, input=b"\0".join(files), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+    except OSError:
+        return False
+    return files <= set(run.stdout.split(b"\0"))
+
+
+class Ignored:
+    @staticmethod
+    def find_spec(name, path=None, target=None):
+        from importlib.machinery import PathFinder
+
+        places = []
+        for at in sys.path if path is None else path:
+            here = os.path.relpath(os.path.realpath(at), COPY)
+            if here.split(os.sep)[0] != os.pardir:
+                places.append(os.path.join(SOURCE, here))
+        spec = PathFinder.find_spec(name, places) if places else None
+        if spec and spec.has_location and ignored([spec.origin]):
+            return spec
+
+
+@atexit.register
+def look():
+    files = [getattr(m, "__dict__", {}).get("__file__") for m in list(sys.modules.values())]
+    files = [at for at in files if isinstance(at, str) and moved(at) != at]
+    if files and not ignored(files):
+        open(os.path.join(HERE, "outside"), "w").close()
+
+
+sys.path[:] = map(moved, sys.path)
+sys.meta_path.append(Ignored)
+tables = []
+for name, module in list(sys.modules.items()):
+    if name.startswith("__editable__"):  # setuptools
+        tables += [getattr(module, "MAPPING", {}), getattr(module, "NAMESPACES", {})]
+    elif name == "editables.redirector":  # hatchling, pdm-backend
+        tables.append(module.RedirectingFinder._redirections)
+for table in tables:
+    for name, at in table.items():
+        table[name] = moved(at) if isinstance(at, str) else [moved(p) for p in at]
+
+own = sys.modules.pop(__name__)
+try:
+    import sitecustomize  # the environment's own
+except ImportError as e:
+    if e.name != __name__:
+        raise
+    sys.modules[__name__] = own
+"#;
 const MAX_TREE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -86,7 +186,16 @@ pub struct Local {
     python: PathBuf,
     identity: String,
     shadows: Vec<String>,
+    tools: Tools,
     stop: Option<StatePaths>,
+    source: Option<PathBuf>,
+    /// How long one run may take.
+    pub(super) timeout: Duration,
+    /// Without one the checks see the packages of this machine.
+    cache: Option<Cache>,
+    /// `identity` without the services: what the packages are installed with.
+    interpreter: String,
+    mocks: Vec<MockBoundary>,
 }
 
 /// Only these categories cross the execution boundary. Discard raw diagnostics.
@@ -95,6 +204,12 @@ pub enum Problem {
     Infra,
     Invalid,
     Failed,
+    /// It ran past its time.
+    TimedOut,
+    /// This signal, which orch did not send, ended it.
+    Killed(i32),
+    /// The runner is not on this machine, or not among the repository's packages.
+    NoRunner,
 }
 
 impl From<io::Error> for Problem {
@@ -118,6 +233,8 @@ impl Run {
 
 struct CopyDir {
     _root: tempfile::TempDir,
+    /// Holds `home`, `tmp` and `out`, beside the copy.
+    private: PathBuf,
     work: PathBuf,
     out: File,
 }
@@ -138,6 +255,7 @@ impl CopyDir {
             _root: root,
             work: private.join("work"),
             out: File::open(private.join("out"))?,
+            private,
         })
     }
 
@@ -173,28 +291,24 @@ impl CopyDir {
     }
 
     fn junit_path(&self) -> Result<String, Problem> {
-        criteria::random_junit_path(
-            self.work
-                .with_file_name("out")
-                .to_str()
-                .ok_or(Problem::Infra)?,
-        )
-        .ok_or(Problem::Infra)
+        criteria::random_junit_path(self.private.join("out").to_str().ok_or(Problem::Infra)?)
+            .ok_or(Problem::Infra)
     }
 
-    fn command(&self, python: &Path) -> Result<Command, Problem> {
+    /// `program` in the copy, with its own directory first on the search path.
+    fn command(&self, program: &Path) -> Result<Command, Problem> {
         let path = std::env::join_paths([
-            python.parent().ok_or(Problem::Invalid)?,
+            program.parent().ok_or(Problem::Invalid)?,
             Path::new("/usr/bin"),
             Path::new("/bin"),
         ])
         .map_err(|_| Problem::Invalid)?;
-        let mut cmd = Command::new(python);
+        let mut cmd = Command::new(program);
         cmd.current_dir(&self.work)
             .env_clear()
             .env("PATH", path)
-            .env("HOME", self.work.with_file_name("home"))
-            .env("TMPDIR", self.work.with_file_name("tmp"))
+            .env("HOME", self.private.join("home"))
+            .env("TMPDIR", self.private.join("tmp"))
             .env("LANG", "C.UTF-8")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -206,7 +320,8 @@ impl CopyDir {
         Ok(cmd)
     }
 
-    fn report(&self, path: &str, stdout: &[u8], baseline: bool) -> Result<JunitReport, Problem> {
+    /// What the run wrote to `path` in `out`. `None` without such a file.
+    fn written(&self, path: &str) -> Result<Option<Vec<u8>>, Problem> {
         let file = Path::new(path)
             .file_name()
             .and_then(|v| v.to_str())
@@ -222,7 +337,11 @@ impl CopyDir {
             )
         };
         if fd < 0 {
-            return Err(Problem::Failed);
+            return if io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(Problem::Failed)
+            };
         }
         // SAFETY: openat returned a valid new fd and transfers ownership here.
         let file = unsafe { File::from_raw_fd(fd) };
@@ -233,6 +352,11 @@ impl CopyDir {
         let mut data = Vec::new();
         file.take(MAX_JUNIT_BYTES as u64 + 1)
             .read_to_end(&mut data)?;
+        Ok(Some(data))
+    }
+
+    fn report(&self, path: &str, stdout: &[u8], baseline: bool) -> Result<JunitReport, Problem> {
+        let data = self.written(path)?.ok_or(Problem::Failed)?;
         let mut report = junit::parse_junit(&data, Some(PYTEST), MAX_JUNIT_BYTES)
             .map_err(|_| Problem::Failed)?;
         let output = String::from_utf8_lossy(stdout);
@@ -255,7 +379,7 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn new(limit: usize) -> io::Result<(Self, Stdio)> {
+    fn new(limit: usize) -> io::Result<(Self, OwnedFd)> {
         let (read, write) = UnixStream::pair()?;
         read.set_nonblocking(true)?;
         Ok((
@@ -265,7 +389,7 @@ impl Pipe {
                 limit,
                 cut: false,
             },
-            Stdio::from(OwnedFd::from(write)),
+            OwnedFd::from(write),
         ))
     }
 
@@ -345,9 +469,145 @@ fn mark(path: &Path) -> Option<Mark> {
     ))
 }
 
-struct Output {
-    exit: i32,
-    stdout: Vec<u8>,
+pub(super) struct Output {
+    pub exit: i32,
+    pub stdout: Vec<u8>,
+}
+
+/// Run `cmd` in its own process group until it ends, `timeout` passes or `stopped` answers yes.
+/// Its end by the time or by a signal that orch did not send is told apart.
+/// `limit` bounds what it may print: above [`TAIL`] a longer answer is no answer. With
+/// `merged`, standard error is part of that, in the order it was written.
+pub(super) fn execute(
+    mut cmd: Command,
+    timeout: Duration,
+    limit: usize,
+    merged: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Output, Problem> {
+    let (mut out, stdout) = Pipe::new(limit)?;
+    let (mut err, stderr) = Pipe::new(TAIL)?;
+    if stopped() {
+        return Err(Problem::Infra);
+    }
+    let stderr = if merged { stdout.try_clone()? } else { stderr };
+    let mut child = cmd.stdout(stdout).stderr(stderr).spawn()?;
+    let pgid = child.id() as libc::pid_t;
+    drop(cmd);
+    let start = Instant::now();
+    let exited = (|| {
+        loop {
+            if stopped() {
+                return Err(Problem::Infra);
+            }
+            if start.elapsed() >= timeout {
+                return Err(Problem::TimedOut);
+            }
+            let busy = out.drain()? | err.drain()?;
+            if out.cut && limit > TAIL {
+                return Err(Problem::Failed);
+            }
+            if child_exited(child.id())? {
+                return Ok(());
+            }
+            if !busy {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    })();
+    // SAFETY: process_group(0) assigned this child its own process group, and
+    // child_exited used WNOWAIT so the leader PID cannot have been reused yet.
+    if pgid > 1 {
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+    let status = child.wait()?;
+    exited?;
+    let exit = match (status.code(), status.signal()) {
+        (Some(code), _) => code,
+        (None, Some(signal)) => return Err(Problem::Killed(signal)),
+        (None, None) => return Err(Problem::Infra),
+    };
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < drain_deadline {
+        if !(out.drain()? | err.drain()?) {
+            if out.cut && limit > TAIL {
+                return Err(Problem::Failed);
+            }
+            return Ok(Output {
+                exit,
+                stdout: out.buf,
+            });
+        }
+        if out.cut && limit > TAIL {
+            break;
+        }
+    }
+    Err(Problem::Infra)
+}
+
+/// What a run says that lacked the packages of the lock file. With those of this machine it can
+/// show that the tests pass. Anything else may be for want of a package, which is no fault of
+/// the change, and another run may get them: the network, or a full disk.
+fn decided(
+    run: Result<Run, Problem>,
+    lacking: bool,
+    criterion: &DoneCriterion,
+) -> Result<Run, Problem> {
+    let passed = |run: &Run| {
+        criteria::evaluate(criterion, Some(&run.report), &[], Some(run.exit.into())).passed
+    };
+    match run {
+        Ok(run) if lacking && !passed(&run) => Err(Problem::Infra),
+        Err(Problem::Failed | Problem::TimedOut | Problem::Killed(_)) if lacking => {
+            Err(Problem::Infra)
+        }
+        run => run,
+    }
+}
+
+/// Name the tests of `report` from the top of the repository, as the cards do. pytest names
+/// files from its rootdir, which is a subfolder when the config it takes lies there. That
+/// stays as it is, because configs, conftests and tests count on it, and is found from the
+/// names: it is at or above a path of `args`, and from it they lead to files under those
+/// paths. A name that leads nowhere from there stays too, as do those of the other folders
+/// when several are given and only one of them has a config.
+fn name_from_top(work: &Path, args: &[String], report: &mut JunitReport) {
+    let paths: Vec<PathBuf> = super::pytest_collect::path_args(args)
+        .map(|arg| {
+            let path = Path::new(arg.split("::").next().unwrap_or_default());
+            (path.components().filter(|c| *c != Component::CurDir)).collect()
+        })
+        .collect();
+    let leads = |root: &Path, file: &str| {
+        let file = root.join(file);
+        paths.iter().any(|path| file.starts_with(path)) && work.join(file).exists()
+    };
+    let file = |id: &str| id.split("::").next().unwrap_or_default().to_owned();
+    let files: BTreeSet<String> = (report.cases.iter().map(|case| file(&case.id)))
+        .chain(report.collection_errors.iter().map(|id| file(id)))
+        .collect();
+    // Of equals the last is taken: the top of the repository, then the first path.
+    let Some(root) = (paths.iter().rev())
+        .flat_map(|path| path.ancestors())
+        .max_by_key(|root| files.iter().filter(|file| leads(root, file)).count())
+        .filter(|root| !root.as_os_str().is_empty())
+        .and_then(Path::to_str)
+    else {
+        return;
+    };
+    let rename = |id: &mut String| {
+        if leads(Path::new(root), &file(id)) {
+            *id = format!("{root}/{id}");
+        }
+    };
+    report.cases.iter_mut().for_each(|c| rename(&mut c.id));
+    report.cases.sort_by(|a, b| a.id.cmp(&b.id));
+    report.collection_errors.iter_mut().for_each(rename);
+    report.collection_errors.sort();
+    (report.collection_missing.iter_mut()).for_each(|(id, ..)| rename(id));
+    report.collection_missing.sort();
 }
 
 impl Local {
@@ -374,15 +634,52 @@ impl Local {
             python,
             identity: String::new(),
             shadows: vec![],
+            tools: Tools::from_env(),
             stop: None,
+            source: None,
+            timeout: CHECK_TIMEOUT,
+            cache: None,
+            interpreter: String::new(),
+            mocks: Vec::new(),
         };
         local.probe().map_err(|_| Problem::Infra)?;
+        local.interpreter = local.identity.clone();
         Ok(local)
     }
 
     #[must_use]
     pub fn with_stop(mut self, paths: &StatePaths) -> Self {
         self.stop = Some(paths.clone());
+        self.cache = Some(Cache::of(paths));
+        self
+    }
+
+    /// Look for the programs of the other runners and package managers in `tools`.
+    #[must_use]
+    pub(super) fn with_tools(mut self, tools: Tools) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Call the stand-ins of `mocks` in the place of the services they name. What the checks
+    /// say then rests on them too.
+    #[must_use]
+    pub fn with_mocks(mut self, mocks: Vec<MockBoundary>) -> Self {
+        if !mocks.is_empty() {
+            let mut identity = Sha256::new();
+            identity.update(self.identity.as_bytes());
+            identity.update(json!(mocks).to_string().as_bytes());
+            self.identity = crate::hex::encode(&identity.finalize());
+        }
+        self.mocks = mocks;
+        self
+    }
+
+    /// The person's folder: what the environment has installed from it is taken from the
+    /// checked tree instead.
+    #[must_use]
+    pub fn with_source(mut self, folder: Option<PathBuf>) -> Self {
+        self.source = folder;
         self
     }
 
@@ -406,71 +703,22 @@ impl Local {
         &self.python
     }
 
-    fn execute(
-        &self,
-        mut cmd: Command,
-        timeout: Duration,
-        limit: usize,
-    ) -> Result<Output, Problem> {
-        let (mut out, stdout) = Pipe::new(limit)?;
-        let (mut err, stderr) = Pipe::new(TAIL)?;
-        if self.interrupted() {
-            return Err(Problem::Infra);
-        }
-        let mut child = cmd.stdout(stdout).stderr(stderr).spawn()?;
-        let pgid = child.id() as libc::pid_t;
-        drop(cmd);
-        let start = Instant::now();
-        let exited = (|| {
-            loop {
-                if self.interrupted() || start.elapsed() >= timeout {
-                    return Err(Problem::Infra);
-                }
-                let busy = out.drain()? | err.drain()?;
-                if out.cut && limit > TAIL {
-                    return Err(Problem::Infra);
-                }
-                if child_exited(child.id())? {
-                    return Ok(());
-                }
-                if !busy {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        })();
-        // SAFETY: process_group(0) assigned this child its own process group, and
-        // child_exited used WNOWAIT so the leader PID cannot have been reused yet.
-        if pgid > 1 {
-            unsafe {
-                libc::killpg(pgid, libc::SIGKILL);
-            }
-        }
-        let status = child.wait()?;
-        exited?;
-        let exit = status.code().ok_or(Problem::Infra)?;
-        let drain_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < drain_deadline {
-            if !(out.drain()? | err.drain()?) {
-                if out.cut && limit > TAIL {
-                    break;
-                }
-                return Ok(Output {
-                    exit,
-                    stdout: out.buf,
-                });
-            }
-            if out.cut && limit > TAIL {
-                break;
-            }
-        }
-        Err(Problem::Infra)
+    /// Where the runners other than pytest are looked for.
+    #[must_use]
+    pub fn tools(&self) -> &Tools {
+        &self.tools
     }
 
-    /// Execute exactly one pytest criterion on a fresh copy of the checked tree.
+    fn execute(&self, cmd: Command, timeout: Duration, limit: usize) -> Result<Output, Problem> {
+        execute(cmd, timeout, limit, false, &|| self.interrupted())
+    }
+
+    /// Execute exactly one criterion on a fresh copy of the checked tree.
     ///
     /// # Errors
     /// Malformed commands are refused. Infrastructure errors do not count as
-    /// worker failures. A missing or inconsistent candidate report does.
+    /// worker failures. A missing or inconsistent candidate report does. What the end by a
+    /// signal or by the time limit says is for the caller to judge.
     pub fn run(
         &self,
         git: &Canonical,
@@ -478,12 +726,25 @@ impl Local {
         criterion: &DoneCriterion,
         baseline: bool,
     ) -> Result<Run, Problem> {
-        if criterion.runner != PYTEST
-            || !cards::criterion_problems(criterion, CardKind::Chore).is_empty()
-        {
+        let stack = Stack::of(&criterion.runner).ok_or(Problem::Invalid)?;
+        if !cards::criterion_problems(criterion, CardKind::Chore).is_empty() {
             return Err(Problem::Invalid);
         }
         let dir = CopyDir::new()?;
+        if stack != Stack::Pytest {
+            dir.export(git, tree)?;
+            let found = self.packages(stack, &dir.work);
+            let lacking = matches!(found, Some(Err(_)));
+            if lacking && matches!(stack, Stack::Vitest | Stack::Jest) {
+                // The runner is one of them.
+                return Err(Problem::Infra);
+            }
+            let stubs = Stubs::start(&self.mocks, &dir.work)?;
+            let project = Project::from(found.and_then(Result::ok)).with_stubs(&stubs);
+            let stopped = || self.interrupted();
+            let run = stacks::run(&dir, stack, &self.tools, &project, criterion, &stopped);
+            return decided(run, lacking, criterion);
+        }
         let plan =
             criteria::inject_junit(criterion, &dir.junit_path()?).map_err(|_| Problem::Invalid)?;
         let prefix = match plan.argv.first().map(String::as_str) {
@@ -492,16 +753,88 @@ impl Local {
             _ => return Err(Problem::Invalid),
         };
         dir.export(git, tree)?;
-        let mut cmd = dir.command(&self.python)?;
-        cmd.args(["-B", "-m", "pytest"])
+        let found = self
+            .packages(stack, &dir.work)
+            .map(|made| Self::new(&made.ok()?.python()?).ok());
+        // Where the packages of the lock file cannot be had, the person's Python may have them.
+        let lacking = matches!(found, Some(None));
+        let python = found
+            .flatten()
+            .map_or_else(|| self.python.clone(), |local| local.python);
+        let stubs = Stubs::start(&self.mocks, &dir.work)?;
+        let mut cmd = dir.command(&python)?;
+        cmd.envs(stubs.vars().iter().cloned())
+            .args(["-B", "-m", "pytest"])
             .args(&plan.argv[prefix..])
             .envs(plan.env);
-        let output = self.execute(cmd, CHECK_TIMEOUT, TAIL)?;
-        let report = dir.report(&plan.junit_path, &output.stdout, baseline)?;
-        Ok(Run {
-            exit: output.exit,
-            report,
-        })
+        let site = dir.work.with_file_name("site");
+        if let Some(source) = &self.source {
+            let text = |path: &Path| {
+                let path = path.to_str().ok_or(Problem::Infra)?;
+                Ok::<_, Problem>(serde_json::json!(path))
+            };
+            let paths = format!("SOURCE, COPY = {}, {}\n", text(source)?, text(&dir.work)?);
+            fs::create_dir(&site)?;
+            fs::write(site.join("sitecustomize.py"), paths + FROM_COPY)?;
+            cmd.env("PYTHONPATH", &site);
+        }
+        let run = self.execute(cmd, self.timeout, TAIL).and_then(|output| {
+            if site.join("outside").exists() {
+                return Err(Problem::Infra);
+            }
+            let mut report = dir.report(&plan.junit_path, &output.stdout, baseline)?;
+            name_from_top(&dir.work, &plan.argv[prefix..], &mut report);
+            Ok(Run {
+                exit: output.exit,
+                report,
+            })
+        });
+        decided(run, lacking, criterion)
+    }
+
+    /// The installed packages of the project in `work`, made now when they are not there yet
+    /// (DESIGN.md §24.2). `None` for a project without a lock file, or with one of uv on a
+    /// machine without uv: its packages are those of the Python that runs orch.
+    pub(super) fn packages(
+        &self,
+        stack: Stack,
+        work: &Path,
+    ) -> Option<Result<Environment, Failure>> {
+        let recipe = Recipe::read(stack, work)?;
+        self.cache.as_ref()?;
+        if recipe.installer() == Installer::Uv {
+            self.tools.find("uv")?;
+        }
+        Some(self.install(&recipe, work, &|| self.interrupted()))
+    }
+
+    /// Make the environment of `recipe`, read from `folder`, when there is none.
+    pub(super) fn install(
+        &self,
+        recipe: &Recipe,
+        folder: &Path,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Environment, Failure> {
+        let cache = self.cache.as_ref().ok_or(Failure { log: Vec::new() })?;
+        cache.get(recipe, folder, self.base(), stopped)
+    }
+
+    /// See [`envcache::change`].
+    pub(super) fn change(
+        &self,
+        asked: &MissingDependency,
+        folder: &Path,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(Installer, Written), Failure> {
+        envcache::change(self.base(), folder, asked, stopped)
+    }
+
+    fn base(&self) -> Base<'_> {
+        Base {
+            python: &self.python,
+            identity: &self.interpreter,
+            tools: &self.tools,
+        }
     }
 
     fn probe(&mut self) -> Result<(), Problem> {
@@ -510,7 +843,7 @@ impl Local {
         // sys.path. Keep built-in protections even on a narrower installation.
         let names: BTreeSet<String> = protected::builtin_shadow_names().into_iter().collect();
         let mut identity = Sha256::new();
-        identity.update(b"local-pytest-v1\0");
+        identity.update(b"local-pytest-v3\0");
         identity.update(self.python.as_os_str().as_encoded_bytes());
         let meta = self.python.metadata()?;
         identity.update(meta.dev().to_le_bytes());
@@ -727,7 +1060,7 @@ def test_red():
 
 #[cfg(test)]
 #[path = "../../tests/support/pytest.rs"]
-pub(super) mod test_python;
+pub(crate) mod test_python;
 
 #[cfg(test)]
 pub(super) struct TestLocal {
@@ -758,6 +1091,7 @@ mod tests {
     use super::*;
     use crate::criteria::Expect;
     use crate::gitops::{CollectOpts, Git, GitOptions};
+    use crate::test_program::install;
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -816,33 +1150,22 @@ mod tests {
             python: "/bin/sleep".into(),
             identity: String::new(),
             shadows: Vec::new(),
+            tools: Tools::from_env(),
             stop: None,
+            source: None,
+            timeout: CHECK_TIMEOUT,
+            cache: None,
+            interpreter: String::new(),
+            mocks: Vec::new(),
         };
         let mut command = dir.command(local.python()).unwrap();
         command.arg("30");
         let before = Instant::now();
         assert!(matches!(
             local.execute(command, Duration::from_millis(60), TAIL),
-            Err(Problem::Infra)
+            Err(Problem::TimedOut)
         ));
         assert!(before.elapsed() < Duration::from_secs(15));
-    }
-
-    // Writes an executable through `sh`, so this process never holds it open for writing.
-    // On Linux a file open for writing cannot be run (ETXTBSY), and a test thread that forks
-    // while `fs::write` has it open passes that descriptor to its child until the child execs.
-    fn install(path: &Path, text: &str) {
-        let status = Command::new("sh")
-            .args([
-                "-c",
-                r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
-                "sh",
-                text,
-            ])
-            .arg(path)
-            .status()
-            .unwrap();
-        assert!(status.success());
     }
 
     #[test]
@@ -1183,6 +1506,339 @@ def test_red():
             local.run(&git, &tree, &check, false),
             Err(Problem::Infra)
         ));
+    }
+
+    /// The packages of the lock file cannot be had, and the Python of orch has only some.
+    #[test]
+    fn a_failure_without_the_packages_of_the_project_is_not_the_workers() {
+        let Some(python) = test_python::python() else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let state = StatePaths::new(root.path().join("state"));
+        let local = Local::new(&python).unwrap().with_stop(&state);
+        let criterion = Stack::Pytest.full_test();
+        let run = |test: &str| {
+            fs::write(source.join("test_a.py"), test).unwrap();
+            let tree = git.collect_tree(&source, &CollectOpts::default()).unwrap();
+            local.run(&git, &tree, &criterion, false)
+        };
+        let needs = "def test_needs_it():\n    import orch_no_such_package\n";
+        assert_eq!(run(needs).unwrap().report.failed(), 1);
+        // pip looks nowhere, so this needs no network.
+        let lines = "--no-index\norch-no-such-package==1\n";
+        fs::write(source.join("requirements.txt"), lines).unwrap();
+        assert!(matches!(run(needs), Err(Problem::Infra)));
+        let skips = "import pytest\n\ndef test_ok():\n    pass\n\n\
+                     def test_needs_it():\n    pytest.importorskip('orch_no_such_package')\n";
+        assert!(matches!(run(skips), Err(Problem::Infra)));
+        assert_eq!(
+            run("def test_ok():\n    pass\n").unwrap().report.passed(),
+            1
+        );
+    }
+
+    /// A Node project whose lock file asks for vitest: the check installs it and runs it.
+    #[test]
+    fn a_node_project_is_checked_with_the_packages_of_its_lock_file() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        install(&bin.join("node"), "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+        let vitest = r#"for a in "$@"; do case "$a" in --outputFile.junit=*) out="${a#*=}";; esac; done
+printf '<testsuites><testsuite name="a.test.js" tests="1" failures="0" errors="0" skipped="0"><testcase classname="a.test.js" name="adds" time="0"/></testsuite></testsuites>' > "$out""#;
+        install(
+            &bin.join("npm"),
+            &crate::manager::envcache::tests::NPM
+                .replace("$HOME_OF_TEST", root.path().to_str().unwrap())
+                .replace(
+                    "echo \"$VITEST\"",
+                    &format!("cat {}", root.path().join("vitest").display()),
+                ),
+        );
+        fs::write(root.path().join("vitest"), vitest).unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        for (name, text) in [("package.json", "{}"), ("a.test.js", "test()\n")] {
+            fs::write(source.join(name), text).unwrap();
+        }
+        let local = Local {
+            python: "/nowhere/python".into(),
+            identity: String::new(),
+            shadows: Vec::new(),
+            tools: Tools::new(bin.into()),
+            stop: None,
+            source: None,
+            timeout: CHECK_TIMEOUT,
+            cache: None,
+            interpreter: String::new(),
+            mocks: Vec::new(),
+        }
+        .with_stop(&StatePaths::new(root.path().join("state")));
+        let criterion = Stack::Vitest.full_test();
+        let run = || {
+            let tree = git.collect_tree(&source, &CollectOpts::default()).unwrap();
+            local.run(&git, &tree, &criterion, false)
+        };
+        assert!(matches!(run(), Err(Problem::NoRunner)));
+        // Without its packages the project is not checked, which is no fault of the change.
+        fs::write(source.join("package-lock.json"), "broken").unwrap();
+        assert!(matches!(run(), Err(Problem::Infra)));
+        fs::write(source.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(run().unwrap().report.passed(), 1);
+    }
+
+    #[test]
+    fn tests_under_a_config_of_a_subfolder_keep_their_repository_paths() {
+        let Some(local) = test_local() else { return };
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let work = root.path().join("work");
+        let write = |path: &str, text: &str| {
+            let path = work.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("backend/lib/shop.py", "PRICE = 1\n");
+        write("backend/tests/data.txt", "2");
+        write(
+            "backend/tests/test_app.py",
+            r#"import shop
+
+def test_x(pytestconfig):
+    # What a config, a conftest and a test count on.
+    data = pytestconfig.rootpath / "tests/data.txt"
+    assert data.is_file()
+    assert shop.PRICE == int(data.read_text())
+
+def test_slow():
+    assert False
+"#,
+        );
+        write("frontend/tests/test_page.py", "def test_y(): pass\n");
+        let ids = |argv: &[&str]| {
+            let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
+            let check = DoneCriterion {
+                runner: PYTEST.into(),
+                argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
+                expect: Expect {
+                    tests_min: 1,
+                    failed: 0,
+                    skipped: 0,
+                },
+            };
+            let run = local.run(&git, &tree, &check, false).unwrap();
+            let failed = run.report.cases.iter().find(|c| c.id.ends_with("test_x"));
+            let failed = failed.map(|c| c.message.as_str()).unwrap_or_default();
+            assert!(failed.contains("1 == 2"), "{failed}");
+            let cases = run.report.cases.into_iter();
+            cases.map(|c| c.id).collect::<Vec<_>>()
+        };
+        for (name, config) in [
+            (
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\npythonpath = [\"lib\"]\n\
+                 addopts = \"--deselect tests/test_app.py::test_slow\"\n",
+            ),
+            (
+                "setup.cfg",
+                "[tool:pytest]\npythonpath = lib\n\
+                 addopts = --deselect tests/test_app.py::test_slow\n",
+            ),
+            (
+                "tox.ini",
+                "[pytest]\npythonpath = lib\n\
+                 addopts = --deselect tests/test_app.py::test_slow\n",
+            ),
+        ] {
+            let name = format!("backend/{name}");
+            write(&name, config);
+            assert_eq!(
+                ids(&["pytest", "backend/tests/test_app.py"]),
+                ["backend/tests/test_app.py::test_x"],
+                "{name}"
+            );
+            // The config is below what these have in common, and pytest still has to find it.
+            let both = ids(&["pytest", "./backend/tests", "frontend/tests/"]);
+            assert_eq!(both.len(), 2, "{both:?}");
+            assert_eq!(both[0], "backend/tests/test_app.py::test_x", "{name}");
+            fs::remove_file(work.join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_rootdir_of_a_report_is_told_by_the_files_it_names() {
+        let work = tempfile::tempdir().unwrap();
+        for path in ["a/t/test_a.py", "b/t/test_a.py", "t/test_a.py"] {
+            let path = work.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        for (args, named, want) in [
+            // From the top, from the folder with the config and from that of the tests.
+            (vec!["a/t"], vec!["a/t/test_a.py"], vec!["a/t/test_a.py"]),
+            (vec!["a/t"], vec!["t/test_a.py"], vec!["a/t/test_a.py"]),
+            (
+                vec!["a/t/test_a.py::test_x"],
+                vec!["test_a.py"],
+                vec!["a/t/test_a.py"],
+            ),
+            (vec!["t"], vec!["t/test_a.py"], vec!["t/test_a.py"]),
+            (vec![], vec!["a/t/test_a.py"], vec!["a/t/test_a.py"]),
+            // The config of the first folder is taken before that of the second.
+            (
+                vec!["a/t", "b/t"],
+                vec!["t/test_a.py"],
+                vec!["a/t/test_a.py"],
+            ),
+            (
+                vec!["a", "t"],
+                vec!["a/t/test_a.py", "t/test_a.py"],
+                vec!["a/t/test_a.py", "t/test_a.py"],
+            ),
+            // A name that leads nowhere stays.
+            (vec!["a/t"], vec!["x/test_b.py"], vec!["x/test_b.py"]),
+        ] {
+            let cases: String = (named.iter())
+                .map(|file| {
+                    let module = file.trim_end_matches(".py").replace('/', ".");
+                    format!(r#"<testcase classname="{module}" name="test_x" file="{file}"/>"#)
+                })
+                .collect();
+            let xml = format!(r#"<testsuite name="pytest">{cases}</testsuite>"#);
+            let mut report =
+                junit::parse_junit(xml.as_bytes(), Some(PYTEST), MAX_JUNIT_BYTES).unwrap();
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            name_from_top(work.path(), &args, &mut report);
+            let ids: Vec<_> = report.cases.iter().map(|c| c.id.clone()).collect();
+            let want: Vec<_> = want.iter().map(|file| format!("{file}::test_x")).collect();
+            assert_eq!(ids, want, "{args:?} {named:?}");
+        }
+    }
+
+    #[test]
+    fn an_editable_install_of_the_persons_folder_gives_way_to_the_checked_tree() {
+        let Some(venv) = private_venv() else { return };
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let source = root.path().join("source");
+        git.run(
+            &["init", "-q", source.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let write = |folder: &str, value: u32| {
+            let folder = root.path().join(folder);
+            fs::create_dir_all(folder.join("src/pkg")).unwrap();
+            fs::create_dir_all(folder.join("tests")).unwrap();
+            fs::write(
+                folder.join("src/pkg/__init__.py"),
+                format!("VALUE = {value}\n"),
+            )
+            .unwrap();
+            fs::write(
+                folder.join("tests/test_v.py"),
+                r#"import subprocess, sys
+import pkg
+
+def test_value():
+    assert pkg.VALUE == 2
+    code = "import pkg, sys; sys.exit(pkg.VALUE)"
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 2
+"#,
+            )
+            .unwrap();
+            folder
+        };
+        let work = write("work", 2);
+        let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
+        // The person's own files, with the same tests.
+        write("source", 1);
+        let src = source.join("src");
+        let check = DoneCriterion {
+            runner: PYTEST.into(),
+            argv: vec!["pytest".into(), "tests".into()],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        let run = |tree: &str| {
+            let local = Local::new(&venv.python)
+                .unwrap()
+                .with_source(Some(source.clone()));
+            local.run(&git, tree, &check, false)
+        };
+        let pth = venv.site.join("project.pth");
+        // A path, as uv and hatchling write it, and then a finder, as setuptools does.
+        fs::write(&pth, format!("{}\n", src.display())).unwrap();
+        assert_eq!(run(&tree).ok().unwrap().report.passed(), 1);
+        let finder = |table: &str| {
+            format!(
+                "import sys\nfrom importlib.util import spec_from_file_location as spec\n\
+                 {table} = {{'pkg': {:?}}}\nclass Finder:\n    @staticmethod\n    \
+                 def find_spec(name, path=None, target=None):\n        \
+                 at = {table}.get(name)\n        \
+                 return at and spec(name, at + '/__init__.py')\n\
+                 sys.meta_path.append(Finder)\n",
+                src.join("pkg")
+            )
+        };
+        fs::write(&pth, "import __editable___project_finder\n").unwrap();
+        let module = venv.site.join("__editable___project_finder.py");
+        fs::write(&module, finder("MAPPING")).unwrap();
+        assert_eq!(run(&tree).ok().unwrap().report.passed(), 1);
+        // One that cannot be sent to the copy proves nothing about the checked tree.
+        fs::write(&module, finder("OTHER")).unwrap();
+        assert_eq!(run(&tree).err(), Some(Problem::Infra));
+
+        // What a build wrote is in no tree. The person's is taken only if git ignores it: a
+        // file that the checked tree should hold has to be missed.
+        fs::write(&pth, format!("{}\n", src.display())).unwrap();
+        fs::write(
+            work.join("src/pkg/__init__.py"),
+            "from ._version import VALUE\n",
+        )
+        .unwrap();
+        fs::write(src.join("pkg/_version.py"), "VALUE = 2\n").unwrap();
+        let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
+        let passes = || run(&tree).is_ok_and(|run| run.report.passed() == 1);
+        assert!(!passes());
+        fs::write(source.join(".gitignore"), "_version.py\n").unwrap();
+        assert!(passes());
     }
 
     #[test]

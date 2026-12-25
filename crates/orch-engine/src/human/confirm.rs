@@ -45,6 +45,20 @@ pub enum Admit {
     Answer(Box<ActionResponse>),
 }
 
+/// What the engine knows when the gate looks at a request.
+pub struct Known {
+    pub state: ConfirmState,
+    /// What the person decides about when the request does not name it, such as a repository
+    /// that changed. A confirmation of anything else is stale.
+    pub about: Option<Value>,
+}
+
+impl From<ConfirmState> for Known {
+    fn from(state: ConfirmState) -> Self {
+        Self { state, about: None }
+    }
+}
+
 /// What a challenge shows, made only when one is needed.
 pub struct Ask {
     /// Fresh for every challenge, never one given before.
@@ -56,6 +70,7 @@ pub struct Ask {
 struct Pending {
     request: ActionRequest,
     issued_need: ConfirmNeed,
+    about: Option<Value>,
     issued_at: f64,
     order: u64,
     expires_at: f64,
@@ -95,13 +110,14 @@ impl ConfirmGate {
     /// the action being evaluated: for an ordinary request it is called with `req`; for a live
     /// `confirm` it is called with the **stored original request** so the gate can re-check
     /// [`ActionParams::confirm_need`] against the latest state (§23.3, §27.5). If the original
-    /// request now requires a stronger confirmation than the challenge carried, the challenge is
-    /// consumed and the gate answers [`ActionStatus::Stale`] so the caller restarts from the
-    /// original request. `ask` is called only when a new challenge is needed.
-    pub fn admit(
+    /// request now requires a stronger confirmation than the challenge carried, or is about
+    /// something else ([`Known::about`]), the challenge is consumed and the gate answers
+    /// [`ActionStatus::Stale`] so the caller restarts from the original request. `ask` is called
+    /// only when a new challenge is needed.
+    pub fn admit<K: Into<Known>>(
         &mut self,
         req: &ActionRequest,
-        state: impl FnOnce(&ActionRequest) -> ConfirmState,
+        state: impl FnOnce(&ActionRequest) -> K,
         now: f64,
         ask: impl FnOnce() -> Ask,
     ) -> Admit {
@@ -114,8 +130,9 @@ impl ConfirmGate {
             return match self.pending.remove(challenge_id) {
                 Some(p) => {
                     self.spend(challenge_id.clone());
-                    let current_need = p.request.params.confirm_need(state(&p.request));
-                    if current_need > p.issued_need {
+                    let now_known = state(&p.request).into();
+                    let current_need = p.request.params.confirm_need(now_known.state);
+                    if current_need > p.issued_need || now_known.about != p.about {
                         Admit::Answer(Box::new(self.keep(req, hash, stale(&req.request_id))))
                     } else {
                         Admit::Run(Box::new(p.request))
@@ -135,7 +152,8 @@ impl ConfirmGate {
                 }
             };
         }
-        let issued_need = req.params.confirm_need(state(req));
+        let Known { state, about } = state(req).into();
+        let issued_need = req.params.confirm_need(state);
         let human_only = match issued_need {
             ConfirmNeed::None => return Admit::Run(Box::new(req.clone())),
             ConfirmNeed::Enter => false,
@@ -169,6 +187,7 @@ impl ConfirmGate {
             Pending {
                 request: req.clone(),
                 issued_need,
+                about,
                 issued_at: now,
                 order,
                 expires_at,

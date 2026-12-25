@@ -23,10 +23,10 @@ use std::time::{Duration, Instant};
 
 use orch_client::{EngineClient as _, SocketAccess, SocketClient};
 use orch_contract::{
-    ActionKind, ActionParams, ActionRequest, ActionResult, ActionStatus, CardKind, CardState,
-    DisplayText, EstimateTier, EtaEstimate, Expect, GoalPhase, LandingTarget, LimitSafety,
-    MessageKey, Milestone, PlanCard, PlanPreview, PlaybookKind, PremiseReport, TargetRef,
-    TextOrigin, TodoKind, ids::Kind,
+    ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, CardKind,
+    CardSpecView, CardState, DisplayText, EstimateTier, EtaEstimate, Expect, GoalPhase,
+    LandingTarget, LimitSafety, MessageKey, MessageRef, Milestone, PlanCard, PlanPreview,
+    PlaybookKind, PremiseReport, Scalar, TargetRef, TextOrigin, TodoKind, ids::Kind,
 };
 use orch_engine::hold_actions::{hint_kv_key, workspace_kv_key};
 use orch_engine::human::handler::{Board, Desk};
@@ -182,6 +182,7 @@ impl LiveEngine {
                     now += 1.0;
                     ticket.answer(|req| desk.board().answer(&mut conn, &facts, req, 0, now));
                 }
+                desk.board().settle_action(&mut conn, &facts, now);
             }
         });
 
@@ -209,6 +210,61 @@ impl LiveEngine {
         assert_eq!(link.connect(), Ok(Sync::Snapshot));
         link
     }
+
+    /// Why each accepted undo was not done after all, oldest first, as the event log has it.
+    fn refusals(&self) -> Vec<String> {
+        let ro = orch_store::open_read_only(&self.db_path).unwrap();
+        let mut rows = ro
+            .prepare(
+                "SELECT json_extract(payload, '$.reason') AS reason FROM events \
+                 WHERE kind = 'goal_state' AND reason LIKE 'undo %' ORDER BY rowid",
+            )
+            .unwrap();
+        rows.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn reverts(&self) -> i64 {
+        let ro = orch_store::open_read_only(&self.db_path).unwrap();
+        ro.query_row(
+            "SELECT COUNT(*) FROM merges WHERE revert_of IS NOT NULL AND status = 'merged'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Say yes to the modal of an undo: it is accepted while its checks run.
+    fn yes(&self, link: &mut Screen, challenge: &str, id: &str, now: f64) {
+        let answer = link.confirm(challenge, id.into(), now).unwrap();
+        assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+        assert_eq!((answer.error, answer.result), (None, None));
+    }
+
+    /// Say yes to an undo that is done once its checks passed.
+    fn undone(&self, link: &mut Screen, challenge: &str, id: &str, now: f64) {
+        let before = self.reverts();
+        self.yes(link, challenge, id, now);
+        wait_until(|| self.reverts() > before);
+    }
+
+    /// Say yes to an undo whose checks do not let it through, and return why.
+    fn refused(&self, link: &mut Screen, challenge: &str, id: &str, now: f64) -> String {
+        let before = self.refusals().len();
+        self.yes(link, challenge, id, now);
+        wait_until(|| self.refusals().len() > before);
+        self.refusals().pop().unwrap()
+    }
+}
+
+fn wait_until(mut done: impl FnMut() -> bool) {
+    let since = Instant::now();
+    while !done() {
+        assert!(since.elapsed() < Duration::from_secs(10), "it never came");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 impl Drop for LiveEngine {
@@ -223,6 +279,72 @@ impl Drop for LiveEngine {
         }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn label(key: MessageKey, args: &[(&str, Scalar)]) -> MessageRef {
+    MessageRef {
+        key,
+        args: args
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+        text_args: Default::default(),
+    }
+}
+
+fn unhold(card_id: &str) -> MessageRef {
+    label(
+        MessageKey::ConfirmUnhold,
+        &[("card_id", Scalar::Str(card_id.into()))],
+    )
+}
+
+/// §7.1: an undo asked for before or after somebody changed the canonical repository is refused
+/// until the person goes on with it as it is, and moves nothing.
+fn refused_once_changed(link: &mut Screen, can: &Path, hook: &str, undo: &ActionRequest) {
+    let main = run_git(can, &["rev-parse", "refs/heads/main"]);
+    let ask = |n: i32, action, params| ActionRequest {
+        request_id: format!("{hook}-{n}"),
+        action,
+        params,
+        ..undo.clone()
+    };
+    let confirm = |link: &mut Screen, asked: ActionResponse, n| {
+        let id = asked.challenge.expect("a challenge").challenge_id;
+        link.confirm(&id, format!("{hook}-{n}"), NOW + 3.0).unwrap()
+    };
+    let asked = link.act(&ask(1, undo.action, undo.params.clone())).unwrap();
+    fs::create_dir_all(can.join("hooks")).unwrap();
+    fs::write(can.join("hooks").join(hook), "#!/bin/sh\n").unwrap();
+    let confirmed = confirm(link, asked, 2);
+    let again = link.act(&ask(3, undo.action, undo.params.clone())).unwrap();
+    for refused in [confirmed, again] {
+        assert_eq!(refused.error.expect("refused").code, "conflict");
+    }
+    assert_eq!(run_git(can, &["rev-parse", "refs/heads/main"]), main);
+
+    let row = "resume_scope:R1";
+    let shown = |s: &orch_contract::Snapshot| {
+        let mut rows = s.todo.decide_now.iter();
+        rows.find(|i| i.item_id == row).map(|i| i.version)
+    };
+    poll_until(link, |s| shown(s).is_some());
+    let params = ActionParams::Resume {
+        scope: "repo".to_owned(),
+        target: Some("R1".to_owned()),
+    };
+    let resume = ActionRequest {
+        item_id: Some(row.to_owned()),
+        target: TargetRef::new(Kind::Repo, "R1").ok(),
+        expect: Expect {
+            item_version: link.snapshot().and_then(shown),
+            merge_id: None,
+            ..undo.expect.clone()
+        },
+        ..ask(4, ActionKind::Resume, params)
+    };
+    let asked = link.act(&resume).unwrap();
+    assert_eq!(confirm(link, asked, 5).status, ActionStatus::Done);
 }
 
 fn poll_until(link: &mut Screen, mut pred: impl FnMut(&orch_contract::Snapshot) -> bool) {
@@ -390,14 +512,13 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     let fail_modal = link.act(&undo_last_fail_req).unwrap();
     assert_eq!(fail_modal.status, ActionStatus::NeedsConfirm);
     let fail_ch = fail_modal.challenge.expect("undo_last_merge challenge");
-    let fail_resp = link
-        .confirm(
-            &fail_ch.challenge_id,
-            "undo-m2-fail-confirm".into(),
-            NOW + 3.0,
-        )
-        .unwrap();
-    assert_eq!(fail_resp.status, ActionStatus::Rejected);
+    let why = eng.refused(
+        &mut link,
+        &fail_ch.challenge_id,
+        "undo-m2-fail-confirm",
+        NOW + 3.0,
+    );
+    assert_eq!(why, "undo refused: check full_test failed");
     assert_eq!(
         run_git(&can, &["rev-parse", "refs/heads/main"]),
         initial_head
@@ -415,8 +536,11 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
         vec![RevertCheckScope::TreeUnchanged]
     );
 
-    // 2b. Passing deterministic check succeeds on UndoLastMerge (M2) and holds C00002.
+    // 2b. Nor does it run on a canonical repository that somebody changed.
     allow_check.store(true, Ordering::Relaxed);
+    refused_once_changed(&mut link, &can, "post-checkout", &undo_last_fail_req);
+
+    // 2c. Passing deterministic check succeeds on UndoLastMerge (M2) and holds C00002.
     let undo_last_req = ActionRequest {
         request_id: "undo-m2".to_owned(),
         action: ActionKind::UndoLastMerge,
@@ -441,12 +565,18 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     let ch = modal.challenge.expect("undo_last_merge challenge");
     assert!(!ch.human_only);
     assert_eq!(ch.op, ActionKind::UndoLastMerge);
-    assert_eq!(ch.op_label.key, MessageKey::ActionUndoLastMergeLabel);
+    assert_eq!(
+        ch.op_label,
+        label(
+            MessageKey::ConfirmUndoLastMerge,
+            &[
+                ("card_id", Scalar::Str("C00002".into())),
+                ("merge_id", Scalar::Str("M2".into())),
+            ],
+        )
+    );
 
-    let done = link
-        .confirm(&ch.challenge_id, "undo-m2-confirm".into(), NOW + 5.0)
-        .unwrap();
-    assert_eq!(done.status, ActionStatus::Done);
+    eng.undone(&mut link, &ch.challenge_id, "undo-m2-confirm", NOW + 5.0);
     assert_eq!(
         *seen_scopes.lock().unwrap(),
         vec![
@@ -511,6 +641,7 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
             params: ActionParams::LandingApply {
                 goal_id: "G1".to_owned(),
                 target: LandingTarget::Branch,
+                branch: None,
             },
             expect: Expect {
                 snapshot_seq: None,
@@ -572,14 +703,13 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
         .unwrap();
     assert_eq!(ug_fail_modal.status, ActionStatus::NeedsConfirm);
     let ug_fail_ch = ug_fail_modal.challenge.unwrap();
-    let ug_fail_resp = link
-        .confirm(
-            &ug_fail_ch.challenge_id,
-            "undo-g1-fail-confirm".into(),
-            NOW + 13.0,
-        )
-        .unwrap();
-    assert_eq!(ug_fail_resp.status, ActionStatus::Rejected);
+    let why = eng.refused(
+        &mut link,
+        &ug_fail_ch.challenge_id,
+        "undo-g1-fail-confirm",
+        NOW + 13.0,
+    );
+    assert_eq!(why, "undo refused: check full_test failed");
     assert_eq!(
         run_git(&can, &["rev-parse", "refs/heads/main"]),
         head_before_undo_goal
@@ -616,17 +746,30 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
             merge_id: None,
         },
     };
+    refused_once_changed(&mut link, &can, "pre-commit", &undo_goal_req);
     let ug_modal = link.act(&undo_goal_req).unwrap();
     assert_eq!(ug_modal.status, ActionStatus::NeedsConfirm);
     let ug_ch = ug_modal.challenge.expect("undo_goal challenge");
     assert!(!ug_ch.human_only);
     assert_eq!(ug_ch.op, ActionKind::UndoGoal);
-    assert_eq!(ug_ch.op_label.key, MessageKey::ActionUndoGoalLabel);
+    // M2 is undone already, so only M1 is left to revert.
+    assert_eq!(
+        ug_ch.op_label,
+        label(
+            MessageKey::ConfirmUndoGoal,
+            &[
+                ("goal_id", Scalar::Str("G1".into())),
+                ("merges", Scalar::Int(1)),
+            ],
+        )
+    );
 
-    let ug_done = link
-        .confirm(&ug_ch.challenge_id, "undo-g1-confirm".into(), NOW + 15.0)
-        .unwrap();
-    assert_eq!(ug_done.status, ActionStatus::Done);
+    eng.undone(
+        &mut link,
+        &ug_ch.challenge_id,
+        "undo-g1-confirm",
+        NOW + 15.0,
+    );
     // M2's revert commit sits on top of M1, so UndoGoal reverts M1 from a changed tree.
     assert_eq!(
         *seen_scopes.lock().unwrap(),
@@ -645,6 +788,12 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
             && s.cards
                 .iter()
                 .any(|c| c.card_id == "C00001" && c.state == CardState::Held)
+            && s.banners.iter().any(|b| {
+                b.banner_id == "landing:G1"
+                    && b.message.key == MessageKey::BriefLandingRevertedBranch
+                    && b.message.args.get("ref")
+                        == Some(&orch_contract::Scalar::Str("orch/G1".into()))
+            })
     });
     // Canonical main AND source orch/G1 branch now both match the reverted tree (no a.txt).
     let can_head = run_git(&can, &["rev-parse", "refs/heads/main"]);
@@ -652,6 +801,269 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     assert_eq!(src_branch, can_head);
     let files_after_goal = run_git(&can, &["ls-tree", "--name-only", "refs/heads/main"]);
     assert!(!files_after_goal.lines().any(|l| l == "a.txt"));
+}
+
+/// A goal of two merged cards that landed on `orch/G1` of the person's repository, which is
+/// returned.
+fn landed_on_a_branch(conn: &mut orch_store::Connection, root: &Path) -> PathBuf {
+    let (src, can, base_sha, c1_sha, c2_sha) = setup_undo_repos(root);
+    run_git(
+        &src,
+        &[
+            "fetch",
+            can.to_str().unwrap(),
+            "refs/heads/main:refs/heads/orch/G1",
+        ],
+    );
+    orch_store::write(conn, |tx| {
+        tx.execute(
+            "INSERT INTO repos (id, source_path, canonical_path, default_branch, \
+                     created_at) VALUES ('R1', ?1, ?2, 'main', ?3)",
+            (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
+        )?;
+        orch_store::work::insert_goal(
+            tx,
+            &orch_store::work::NewGoal {
+                id: "G1",
+                repo_id: "R1",
+                prompt: "undo while the branch is taken",
+                state: "done",
+                milestone: Some("M1"),
+                allowed_effects: &[],
+                created_at: Some(NOW - 90.0),
+            },
+            NOW - 90.0,
+        )?;
+        orch_store::v4::set_goal_phase(tx, "G1", "landed", NOW - 40.0)?;
+        orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 90.0)?;
+        for (card, merge, new, old, at) in [
+            ("C00001", "M1", &c1_sha, &base_sha, NOW - 60.0),
+            ("C00002", "M2", &c2_sha, &c1_sha, NOW - 50.0),
+        ] {
+            let spec = json!({"slug":card,"kind":"build","title":card,"instructions":"A"});
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: card,
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: card,
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "merged",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 80.0),
+                }],
+                NOW - 80.0,
+            )?;
+            tx.execute(
+                "INSERT INTO merges (id, card_id, repo_id, candidate_sha, \
+                         expected_old_sha, status, enqueued_at, updated_at, merged_at) \
+                         VALUES (?1, ?2, 'R1', ?3, ?4, 'merged', ?5, ?5, ?5)",
+                (merge, card, new, old, at),
+            )?;
+        }
+        orch_store::v4::insert_landing(
+            tx,
+            &orch_store::v4::NewLanding {
+                goal_id: "G1",
+                repo_id: "R1",
+                target: "branch",
+                branch: "orch/G1",
+                remote: None,
+                sha: Some(&c2_sha),
+                state: "landed",
+                undo_of_merge_id: None,
+                now: NOW - 40.0,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    src
+}
+
+/// What a screen sends to undo M2 of G1.
+fn undo_last_request() -> ActionRequest {
+    ActionRequest {
+        request_id: "undo-wait".to_owned(),
+        action: ActionKind::UndoLastMerge,
+        item_id: None,
+        target: Some(TargetRef {
+            kind: Kind::Goal,
+            id: "G1".to_owned(),
+        }),
+        params: ActionParams::UndoLastMerge {
+            goal_id: Some("G1".to_owned()),
+            repo_id: None,
+        },
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: Some("M2".to_owned()),
+        },
+    }
+}
+
+/// Ask to undo M2 of G1; the answer is the modal, whose id is returned.
+fn ask_undo_last(link: &mut Screen) -> String {
+    let asked = link.act(&undo_last_request()).unwrap();
+    assert_eq!(asked.status, ActionStatus::NeedsConfirm);
+    asked.challenge.unwrap().challenge_id
+}
+
+/// Another git command holds the landed branch when an undo is applied: the merge is undone all
+/// the same, the event log says what is missing, and the branch follows later.
+#[test]
+fn an_undo_whose_landed_branch_must_wait_is_done() {
+    let source: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let seen = Arc::clone(&source);
+    let eng = LiveEngine::start_with_board(
+        "undo-wait",
+        move |conn, root| {
+            *source.lock().unwrap() = Some(landed_on_a_branch(conn, root));
+        },
+        move |board| {
+            board.with_undo_check(move |_wt, _scope| {
+                let src = seen.lock().unwrap().clone().unwrap();
+                fs::write(src.join(".git/refs/heads/orch/G1.lock"), "").unwrap();
+                Ok(true)
+            })
+        },
+    );
+    let mut link = eng.connect();
+    let challenge = ask_undo_last(&mut link);
+    eng.undone(&mut link, &challenge, "undo-wait-confirm", NOW + 3.0);
+    wait_until(|| !eng.refusals().is_empty());
+    let why = eng.refusals().pop().unwrap();
+    assert!(
+        why.starts_with("undo done, its landed branch not yet: "),
+        "{why}"
+    );
+    let ro = orch_store::open_read_only(&eng.db_path).unwrap();
+    let card = orch_store::read::get_card(&ro, "C00002").unwrap().unwrap();
+    assert_eq!(card.state, "held");
+}
+
+/// The person looks at the landed branch while the checks of an undo run. Nothing changes, and
+/// the event log says which branch is in the way and how.
+#[test]
+fn an_undo_refused_for_its_landed_branch_logs_why() {
+    let source: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let seen = Arc::clone(&source);
+    let eng = LiveEngine::start_with_board(
+        "undo-blocked",
+        move |conn, root| {
+            *source.lock().unwrap() = Some(landed_on_a_branch(conn, root));
+        },
+        move |board| {
+            board.with_undo_check(move |_wt, _scope| {
+                let src = seen.lock().unwrap().clone().unwrap();
+                run_git(&src, &["checkout", "-q", "orch/G1"]);
+                Ok(true)
+            })
+        },
+    );
+    let mut link = eng.connect();
+    let challenge = ask_undo_last(&mut link);
+    let why = eng.refused(&mut link, &challenge, "undo-blocked-confirm", NOW + 3.0);
+    assert_eq!(why, "undo refused: landed on orch/G1: BranchCheckedOut");
+    assert_eq!(eng.reverts(), 0);
+}
+
+/// Ask to undo M2, and then the whole goal, where `obstacle` stands in the way from the start:
+/// no check runs, and the event log says `why` as for an undo refused after its checks.
+fn refused_at_once(
+    tag: &str,
+    obstacle: impl FnOnce(&mut orch_store::Connection, &Path),
+    why: &str,
+) {
+    let eng = LiveEngine::start_with_board(
+        tag,
+        |conn, root| {
+            landed_on_a_branch(conn, root);
+            obstacle(conn, root);
+        },
+        |board| board.with_undo_check(|_wt, _scope| panic!("a check ran")),
+    );
+    let mut link = eng.connect();
+    let confirm = |link: &mut Screen, challenge: &str, id: &str| {
+        let answer = link.confirm(challenge, id.into(), NOW + 3.0).unwrap();
+        assert_eq!(answer.status, ActionStatus::Rejected);
+        assert_eq!(answer.error.unwrap().code, "conflict");
+        eng.refusals()
+    };
+    let last = ask_undo_last(&mut link);
+    assert_eq!(confirm(&mut link, &last, "undo-last-confirm"), [why]);
+
+    let whole = link
+        .act(&ActionRequest {
+            request_id: "undo-goal-at-once".to_owned(),
+            action: ActionKind::UndoGoal,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoGoal {
+                goal_id: "G1".to_owned(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    let whole = whole.challenge.unwrap().challenge_id;
+    assert_eq!(confirm(&mut link, &whole, "undo-goal-confirm"), [why, why]);
+    assert_eq!(eng.reverts(), 0);
+}
+
+#[test]
+fn an_undo_refused_at_once_for_its_landed_branch_logs_why() {
+    refused_at_once(
+        "undo-at-once",
+        |_, root| {
+            run_git(&root.join("src"), &["checkout", "-q", "orch/G1"]);
+        },
+        "undo refused: landed on orch/G1: BranchCheckedOut",
+    );
+}
+
+/// A canonical main that somebody else moved is no longer the repository a person accepted: an
+/// undo is refused when it is asked for, before its question and its checks.
+#[test]
+fn an_undo_on_a_main_that_somebody_else_moved_is_refused_when_asked_for() {
+    let eng = LiveEngine::start_with_board(
+        "undo-moved",
+        |conn, root| {
+            landed_on_a_branch(conn, root);
+            let src = root.join("src");
+            run_git(&src, &["checkout", "-q", "--detach", "orch/G1"]);
+            run_git(&src, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+            run_git(&src, &["push", "-q", "../can.git", "HEAD:refs/heads/main"]);
+            run_git(&src, &["checkout", "-q", "main"]);
+            orch_store::write(conn, |tx| {
+                let none = json!({"commits": [], "at": NOW});
+                orch_store::write::kv_set(tx, "repo:R1:known_main", &none, NOW)
+            })
+            .unwrap();
+        },
+        |board| board.with_undo_check(|_wt, _scope| panic!("a check ran")),
+    );
+    let refused = eng.connect().act(&undo_last_request()).unwrap();
+    assert_eq!(refused.status, ActionStatus::Rejected);
+    assert_eq!(refused.error.unwrap().code, "conflict");
+    assert!(refused.challenge.is_none());
+    assert_eq!(eng.reverts(), 0);
 }
 
 #[test]
@@ -740,10 +1152,9 @@ fn undo_without_check_hook_refuses_both_actions_and_preserves_refs_and_db() {
         })
         .unwrap();
     assert_eq!(ulm_resp.status, ActionStatus::Rejected);
-    assert_eq!(
-        ulm_resp.error.as_ref().map(|e| e.code.as_str()),
-        Some("refused")
-    );
+    let why = ulm_resp.error.expect("a reason");
+    assert_eq!(why.code, "refused");
+    assert_eq!(why.message.key, MessageKey::UndoRefusedNoChecks);
 
     let ug_resp = link
         .act(&ActionRequest {
@@ -766,10 +1177,9 @@ fn undo_without_check_hook_refuses_both_actions_and_preserves_refs_and_db() {
         })
         .unwrap();
     assert_eq!(ug_resp.status, ActionStatus::Rejected);
-    assert_eq!(
-        ug_resp.error.as_ref().map(|e| e.code.as_str()),
-        Some("refused")
-    );
+    let why = ug_resp.error.expect("a reason");
+    assert_eq!(why.code, "refused");
+    assert_eq!(why.message.key, MessageKey::UndoRefusedNoChecks);
 
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), head_sha);
     let ro = orch_store::open_read_only(&eng.db_path).unwrap();
@@ -910,12 +1320,7 @@ fn repo_scoped_undo_last_merge_blocks_fallthrough_across_goals_until_new_merge()
         .unwrap();
     assert_eq!(m2_modal.status, ActionStatus::NeedsConfirm);
     let ch = m2_modal.challenge.unwrap();
-    assert_eq!(
-        link.confirm(&ch.challenge_id, "repo-undo-m2-ok".into(), NOW + 2.0)
-            .unwrap()
-            .status,
-        ActionStatus::Done
-    );
+    eng.undone(&mut link, &ch.challenge_id, "repo-undo-m2-ok", NOW + 2.0);
     poll_until(&mut link, |s| {
         s.cards
             .iter()
@@ -1033,12 +1438,7 @@ fn repo_scoped_undo_last_merge_blocks_fallthrough_across_goals_until_new_merge()
         .unwrap();
     assert_eq!(m4_modal.status, ActionStatus::NeedsConfirm);
     let ch4 = m4_modal.challenge.unwrap();
-    assert_eq!(
-        link.confirm(&ch4.challenge_id, "repo-undo-m4-ok".into(), NOW + 30.0)
-            .unwrap()
-            .status,
-        ActionStatus::Done
-    );
+    eng.undone(&mut link, &ch4.challenge_id, "repo-undo-m4-ok", NOW + 30.0);
     let files_after_m4 = run_git(&can, &["ls-tree", "--name-only", "refs/heads/main"]);
     assert!(!files_after_m4.lines().any(|l| l == "c.txt"));
     assert!(files_after_m4.lines().any(|l| l == "a.txt"));
@@ -1077,6 +1477,12 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                         depends_on: Vec::new(),
                         playbook: PlaybookKind::Feature,
                         arena: false,
+                        requirement_ids: None,
+                        difficulty: None,
+                        route: None,
+                        model: None,
+                        skills: None,
+                        notes: None,
                     },
                     PlanCard {
                         card_id: None,
@@ -1088,6 +1494,12 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                         depends_on: vec!["part-1".to_owned()],
                         playbook: PlaybookKind::Feature,
                         arena: false,
+                        requirement_ids: None,
+                        difficulty: None,
+                        route: None,
+                        model: None,
+                        skills: None,
+                        notes: None,
                     },
                 ],
                 review_rounds: 1,
@@ -1095,6 +1507,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                 m1_eta: sample_eta.clone(),
                 total_eta: sample_eta,
                 limit_safety: LimitSafety::Ok,
+                one_way: None,
             }),
             weakens_acceptance: false,
         };
@@ -1139,8 +1552,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                     branch: "orch/G1".to_owned(),
                     remote: None,
                     auto_apply: false,
-                    available: vec![orch_contract::LandingTarget::Branch],
-                },
+                    available: vec![orch_contract::LandingTarget::Branch], remote_public: None },
                 limits: orch_contract::LimitPlan {
                     preset: orch_contract::LimitPreset::Reserve20,
                     human_reserve_pct: 20,
@@ -1186,7 +1598,8 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                     "kind": "build",
                     "title": format!("Held card {i}"),
                     "instructions": "Fix it",
-                    "owns_paths": [format!("src/c{i}.rs"), "a.txt"]
+                    "owns_paths": [format!("src/c{i}.rs"), "a.txt"],
+                    "context_files": ["README.md"]
                 });
                 orch_store::work::insert_cards(
                     tx,
@@ -1260,7 +1673,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(m1.status, ActionStatus::NeedsConfirm);
     let ch1 = m1.challenge.unwrap();
     assert!(ch1.human_only);
-    assert_eq!(ch1.op_label.key, MessageKey::ActionHoldRetryHintLabel);
+    assert_eq!(ch1.op_label, unhold("C00001"));
     assert_eq!(
         link.confirm(&ch1.challenge_id, "h-hint-ok".into(), NOW + 2.0)
             .unwrap()
@@ -1295,7 +1708,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(m2.status, ActionStatus::NeedsConfirm);
     let ch2 = m2.challenge.unwrap();
     assert!(ch2.human_only);
-    assert_eq!(ch2.op_label.key, MessageKey::ActionHoldRetryRouteLabel);
+    assert_eq!(ch2.op_label, unhold("C00002"));
     assert_eq!(
         link.confirm(&ch2.challenge_id, "h-route-ok".into(), NOW + 3.0)
             .unwrap()
@@ -1316,23 +1729,53 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
         .unwrap();
     assert_eq!(pinned.as_deref(), Some("offering-b"));
 
-    // 3. HoldEditCard via Diagnosis (human_only modal).
+    // 3. HoldEditCard via Diagnosis (human_only modal), with the text the card_spec query gives.
+    let item3 = find_unhold(link.snapshot().unwrap(), "C00003");
+    let diag3 = link.diagnosis(&item3).unwrap();
+    let mut direct = SocketClient::foreground(eng.sock.clone());
+    direct.hello().unwrap();
+    let mut card_spec = |args| direct.query("card_spec", &args);
+    let spec = card_spec(json!({"card_id": "C00003"})).unwrap();
+    let spec: CardSpecView = serde_json::from_value(spec).unwrap();
+    assert_eq!(
+        (spec.goal_id.as_str(), spec.card_id.as_deref()),
+        ("G1", Some("C00003"))
+    );
+    for args in [
+        json!({}),
+        json!({"card_id": "G1"}),
+        json!({"goal_id": "G1", "card_id": "C00003"}),
+    ] {
+        assert!(card_spec(args.clone()).is_err(), "{args}");
+    }
+    let mut edited: serde_json::Value = serde_json::from_str(&spec.cards_json).unwrap();
+    edited["instructions"] = json!("Updated instructions");
+    // What the person takes out of the text is out of the card.
+    assert!(
+        edited
+            .as_object_mut()
+            .unwrap()
+            .remove("context_files")
+            .is_some()
+    );
+    let edit = |base: &str| ActionParams::HoldEditCard {
+        card_id: "C00003".into(),
+        card_json: edited.to_string(),
+        base_hash: Some(base.into()),
+    };
+    // The card is not the one that was edited.
+    let other = edit(&"0".repeat(64));
+    let other = link.act_on_diagnosis("h-edit-old".into(), &diag3, other);
+    assert_eq!(other.unwrap().status, ActionStatus::Stale);
     let item3 = find_unhold(link.snapshot().unwrap(), "C00003");
     let diag3 = link.diagnosis(&item3).unwrap();
     let m3 = link
-        .act_on_diagnosis(
-            "h-edit".into(),
-            &diag3,
-            ActionParams::HoldEditCard {
-                card_id: "C00003".into(),
-                card_json: json!({"instructions": "Updated instructions"}).to_string(),
-            },
-        )
+        .act_on_diagnosis("h-edit".into(), &diag3, edit(&spec.hash))
         .unwrap();
     assert_eq!(m3.status, ActionStatus::NeedsConfirm);
     let ch3 = m3.challenge.unwrap();
     assert!(ch3.human_only);
-    assert_eq!(ch3.op_label.key, MessageKey::ActionHoldEditCardLabel);
+    assert_eq!(ch3.op_label, unhold("C00003"));
     assert_eq!(
         link.confirm(&ch3.challenge_id, "h-edit-ok".into(), NOW + 4.0)
             .unwrap()
@@ -1344,13 +1787,12 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
             .iter()
             .any(|c| c.card_id == "C00003" && c.state == CardState::Waiting)
     });
-    assert_eq!(
-        orch_store::read::get_card(&ro, "C00003")
-            .unwrap()
-            .unwrap()
-            .spec["instructions"],
-        "Updated instructions"
-    );
+    let stored = orch_store::read::get_card(&ro, "C00003")
+        .unwrap()
+        .unwrap()
+        .spec;
+    assert_eq!(stored["instructions"], "Updated instructions");
+    assert!(stored.get("context_files").is_none(), "{stored}");
 
     // 4. HoldOpenWorkspace (materializes last attempt tree into <state_root>/human/<card_id>, 0700)
     //    + HoldWorkspaceDone (records offering="human" attempt + runs deterministic checks).
@@ -1366,7 +1808,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
         )
         .unwrap();
     assert_eq!(ws_resp.status, ActionStatus::Done);
-    let Some(ActionResult::WorkspacePath { path: ws_path }) = ws_resp.result else {
+    let Some(ActionResult::WorkspacePath { path: ws_path, .. }) = ws_resp.result else {
         panic!("expected WorkspacePath, got {:?}", ws_resp.result);
     };
     assert_eq!(Path::new(&ws_path), eng.state_root.join("human/C00004"));
@@ -1379,6 +1821,33 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
         fs::read_to_string(Path::new(&ws_path).join("a.txt")).unwrap(),
         "feature a\n"
     );
+    // Handed back as it was filled, it is refused, and both the answer and the hold's row say
+    // that nothing was changed.
+    let unchanged = link
+        .act_on_diagnosis(
+            "h-ws-done-unchanged".into(),
+            &diag4,
+            ActionParams::HoldWorkspaceDone {
+                card_id: "C00004".into(),
+                note: None,
+            },
+        )
+        .unwrap();
+    let challenge = unchanged.challenge.unwrap().challenge_id;
+    let unchanged = link
+        .confirm(&challenge, "h-ws-done-unchanged-ok".into(), NOW + 4.2)
+        .unwrap();
+    assert_eq!(unchanged.status, ActionStatus::Rejected);
+    let error = unchanged.error.unwrap();
+    assert_eq!(error.code, "conflict");
+    assert_eq!(error.message.key, MessageKey::HoldWorkspaceNoChanges);
+    let refused = |s: &orch_contract::Snapshot| find_unhold(s, "C00004").detail.map(|d| d.text);
+    poll_until(&mut link, |s| {
+        refused(s).as_deref() == Some("manual_fix#1:no_changes")
+    });
+    let diag4 = link
+        .diagnosis(&find_unhold(link.snapshot().unwrap(), "C00004"))
+        .unwrap();
     // Re-opening an already-open workspace must preserve unsaved human edits (no confirmation modal).
     fs::write(Path::new(&ws_path).join("a.txt"), "unsaved human draft\n").unwrap();
     let ws_resp_again = link
@@ -1394,7 +1863,10 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(
         ws_resp_again.result,
         Some(ActionResult::WorkspacePath {
-            path: ws_path.clone()
+            path: ws_path.clone(),
+            put_back: None,
+            put_back_left_out: None,
+            moved_to: None,
         })
     );
     assert_eq!(
@@ -1420,21 +1892,28 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
             &diag4,
             ActionParams::HoldWorkspaceDone {
                 card_id: "C00004".into(),
+                note: None,
             },
         )
         .unwrap();
     assert_eq!(m4_bad.status, ActionStatus::NeedsConfirm);
     let ch4_bad = m4_bad.challenge.unwrap();
     assert!(ch4_bad.human_only);
-    assert_eq!(
-        ch4_bad.op_label.key,
-        MessageKey::ActionHoldWorkspaceDoneLabel
-    );
+    assert_eq!(ch4_bad.op_label, unhold("C00004"));
     let bad_resp = link
         .confirm(&ch4_bad.challenge_id, "h-ws-done-bad-ok".into(), NOW + 4.5)
         .unwrap();
     assert_eq!(bad_resp.status, ActionStatus::Rejected);
-    assert_eq!(bad_resp.error.unwrap().code, "conflict");
+    // The answer names the rule and the file, and the hold's row the rule.
+    let error = bad_resp.error.unwrap();
+    assert_eq!(error.code, "conflict");
+    assert_eq!(error.message.key, MessageKey::HoldWorkspaceBrokenRule);
+    let rule = Scalar::Str("outside_owns".into());
+    assert_eq!(error.message.args["code"], rule);
+    assert_eq!(error.message.text_args["paths"].text(), "pyproject.toml");
+    poll_until(&mut link, |s| {
+        refused(s).as_deref() == Some("manual_fix#2:check_failed:outside_owns")
+    });
     assert_eq!(
         orch_store::read::get_card(&ro, "C00004")
             .unwrap()
@@ -1466,13 +1945,14 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
             &diag4_retry,
             ActionParams::HoldWorkspaceDone {
                 card_id: "C00004".into(),
+                note: None,
             },
         )
         .unwrap();
     assert_eq!(m4.status, ActionStatus::NeedsConfirm);
     let ch4 = m4.challenge.unwrap();
     assert!(ch4.human_only);
-    assert_eq!(ch4.op_label.key, MessageKey::ActionHoldWorkspaceDoneLabel);
+    assert_eq!(ch4.op_label, unhold("C00004"));
     assert_eq!(
         link.confirm(&ch4.challenge_id, "h-ws-done-ok".into(), NOW + 5.0)
             .unwrap()
@@ -1487,7 +1967,14 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     let attempts_after_ok = orch_store::read::list_attempts_for_card(&ro, "C00004").unwrap();
     let ok_human = attempts_after_ok.last().unwrap();
     assert_eq!(ok_human.offering_id, "human");
-    assert_eq!(ok_human.outcome.as_deref(), Some("ok"));
+    assert_eq!(ok_human.role, "build");
+    assert_eq!(ok_human.outcome.as_deref(), Some("succeeded"));
+    assert!(
+        orch_store::work::attempt_end_mark(&ro, &ok_human.id)
+            .unwrap()
+            .is_some(),
+        "human workspace fix attempt must persist an EndMark for Resident/Engine"
+    );
     let collected_tree = ok_human.result_tree.as_deref().expect("human result_tree");
     let can_repo = eng.root.join("can.git");
     assert_eq!(
@@ -1560,7 +2047,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(m6.status, ActionStatus::NeedsConfirm);
     let ch6 = m6.challenge.unwrap();
     assert!(ch6.human_only);
-    assert_eq!(ch6.op_label.key, MessageKey::ActionHoldAcceptReplanLabel);
+    assert_eq!(ch6.op_label, unhold("C00006"));
     assert_eq!(
         link.confirm(&ch6.challenge_id, "h-replan-ok".into(), NOW + 7.0)
             .unwrap()
@@ -1587,6 +2074,104 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(l6.strikes, 3);
 }
 
+/// Two goals of one card each, both merged: the last merge is `M2`, of `C00002` and `G2`. Returns
+/// the canonical repository and its main.
+fn seed_two_goals(conn: &mut orch_store::Connection, root: &Path) -> (PathBuf, String) {
+    let (src, can, base_sha, c1_sha, c2_sha) = setup_undo_repos(root);
+    orch_store::write(conn, |tx| {
+        tx.execute(
+            "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+             VALUES ('R1', ?1, ?2, 'main', ?3)",
+            (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
+        )?;
+        for (gid, lid, cid, mid, old_sha, new_sha, ts) in [
+            ("G1", "L1", "C00001", "M1", &base_sha, &c1_sha, NOW - 50.0),
+            ("G2", "L2", "C00002", "M2", &c1_sha, &c2_sha, NOW - 40.0),
+        ] {
+            orch_store::work::insert_goal(
+                tx,
+                &orch_store::work::NewGoal {
+                    id: gid,
+                    repo_id: "R1",
+                    prompt: "undo check test",
+                    state: "done",
+                    milestone: Some("M1"),
+                    allowed_effects: &[],
+                    created_at: Some(ts - 10.0),
+                },
+                ts - 10.0,
+            )?;
+            orch_store::v4::set_goal_phase(tx, gid, "briefing", ts)?;
+            orch_store::work::insert_lineage(tx, lid, "R1", &[], &[], ts - 10.0)?;
+            let spec = json!({
+                "slug": cid,
+                "kind": "chore",
+                "title": cid,
+                "instructions": "Work",
+                "owns_paths": ["a.txt", "b.txt"]
+            });
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: cid,
+                    goal_id: gid,
+                    repo_id: "R1",
+                    lineage_id: lid,
+                    slug: cid,
+                    kind: "chore",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "merged",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(ts - 5.0),
+                }],
+                ts,
+            )?;
+            tx.execute(
+                "INSERT INTO merges \
+                 (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+                  enqueued_at, updated_at, merged_at) \
+                 VALUES (?1, ?2, 'R1', ?3, ?4, 'merged', ?5, ?5, ?5)",
+                (mid, cid, new_sha, old_sha, ts),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    (can, c2_sha)
+}
+
+fn set_checks(db_path: &Path, verification: serde_json::Value) {
+    let mut rw = orch_store::open(db_path).unwrap();
+    orch_store::write(&mut rw, |tx| {
+        orch_store::v4::upsert_repo_profile(
+            tx,
+            &orch_store::v4::RepoProfileRow {
+                repo_id: "R1".to_owned(),
+                profile_version: 1,
+                source_kind: "local_git".to_owned(),
+                default_branch: "main".to_owned(),
+                remote: None,
+                form: "cli".to_owned(),
+                languages: vec!["rust".to_owned()],
+                manifests: vec![],
+                verification,
+                env: json!({}),
+                guardrail_tools: vec![],
+                guardrail_gaps: vec![],
+                protected_extra: vec![],
+                landing_default: "branch".to_owned(),
+                hash: "sha256:profile".to_owned(),
+                confirmed_at: NOW,
+            },
+        )
+    })
+    .unwrap();
+}
+
 #[test]
 fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
     let can_holder = Arc::new(Mutex::new(PathBuf::new()));
@@ -1596,72 +2181,9 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
 
     // Plain `Board::new()` (no `with_undo_check` override — same production path as `Resident::serve`).
     let eng = LiveEngine::start("plain-undo-check", move |conn, root| {
-        let (src, can, base_sha, c1_sha, c2_sha) = setup_undo_repos(root);
-        *can_ref.lock().unwrap() = can.clone();
-        *c2_ref.lock().unwrap() = c2_sha.clone();
-        orch_store::write(conn, |tx| {
-            tx.execute(
-                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
-                 VALUES ('R1', ?1, ?2, 'main', ?3)",
-                (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
-            )?;
-            for (gid, lid, cid, mid, old_sha, new_sha, ts) in [
-                ("G1", "L1", "C00001", "M1", &base_sha, &c1_sha, NOW - 50.0),
-                ("G2", "L2", "C00002", "M2", &c1_sha, &c2_sha, NOW - 40.0),
-            ] {
-                orch_store::work::insert_goal(
-                    tx,
-                    &orch_store::work::NewGoal {
-                        id: gid,
-                        repo_id: "R1",
-                        prompt: "undo check test",
-                        state: "done",
-                        milestone: Some("M1"),
-                        allowed_effects: &[],
-                        created_at: Some(ts - 10.0),
-                    },
-                    ts - 10.0,
-                )?;
-                orch_store::v4::set_goal_phase(tx, gid, "briefing", ts)?;
-                orch_store::work::insert_lineage(tx, lid, "R1", &[], &[], ts - 10.0)?;
-                let spec = json!({
-                    "slug": cid,
-                    "kind": "chore",
-                    "title": cid,
-                    "instructions": "Work",
-                    "owns_paths": ["a.txt", "b.txt"]
-                });
-                orch_store::work::insert_cards(
-                    tx,
-                    &[orch_store::work::NewCard {
-                        id: cid,
-                        goal_id: gid,
-                        repo_id: "R1",
-                        lineage_id: lid,
-                        slug: cid,
-                        kind: "chore",
-                        spec: &spec,
-                        depends_on: &[],
-                        state: "merged",
-                        acceptance_ref: None,
-                        acceptance_hashes: &[],
-                        hold_reason: None,
-                        hold_kind: None,
-                        created_at: Some(ts - 5.0),
-                    }],
-                    ts,
-                )?;
-                tx.execute(
-                    "INSERT INTO merges \
-                     (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
-                      enqueued_at, updated_at, merged_at) \
-                     VALUES (?1, ?2, 'R1', ?3, ?4, 'merged', ?5, ?5, ?5)",
-                    (mid, cid, new_sha, old_sha, ts),
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
+        let (can, c2_sha) = seed_two_goals(conn, root);
+        *can_ref.lock().unwrap() = can;
+        *c2_ref.lock().unwrap() = c2_sha;
     });
 
     let can = can_holder.lock().unwrap().clone();
@@ -1726,33 +2248,7 @@ EOF\n\
         ]
     };
 
-    let set_verification_json = |verification: serde_json::Value| {
-        let mut rw = orch_store::open(&eng.db_path).unwrap();
-        orch_store::write(&mut rw, |tx| {
-            orch_store::v4::upsert_repo_profile(
-                tx,
-                &orch_store::v4::RepoProfileRow {
-                    repo_id: "R1".to_owned(),
-                    profile_version: 1,
-                    source_kind: "local_git".to_owned(),
-                    default_branch: "main".to_owned(),
-                    remote: None,
-                    form: "cli".to_owned(),
-                    languages: vec!["rust".to_owned()],
-                    manifests: vec![],
-                    verification,
-                    env: json!({}),
-                    guardrail_tools: vec![],
-                    guardrail_gaps: vec![],
-                    protected_extra: vec![],
-                    landing_default: "branch".to_owned(),
-                    hash: "sha256:profile".to_owned(),
-                    confirmed_at: NOW,
-                },
-            )
-        })
-        .unwrap();
-    };
+    let set_verification_json = |verification| set_checks(&eng.db_path, verification);
 
     let set_verification = |smoke_cmd: &str, full_argv: Vec<String>, timeout_s: u64| {
         set_verification_json(json!({
@@ -1818,7 +2314,7 @@ EOF\n\
         (goal_state, card_state, revert_count)
     };
 
-    // 2. Failing deterministic check in `repo_profiles.verification` aborts undo cleanly (`conflict`),
+    // 2. Failing deterministic check in `repo_profiles.verification` refuses the accepted undo,
     //    leaving canonical `main` and DB rows untouched.
     let g2_before = db_undo_snapshot("G2", "C00002");
     set_verification(
@@ -1848,15 +2344,13 @@ EOF\n\
         })
         .unwrap();
     assert_eq!(m_fail.status, ActionStatus::NeedsConfirm);
-    let fail_resp = link
-        .confirm(
-            &m_fail.challenge.unwrap().challenge_id,
-            "plain-undo-fail-ok".into(),
-            NOW + 1.0,
-        )
-        .unwrap();
-    assert_eq!(fail_resp.status, ActionStatus::Rejected);
-    assert_eq!(fail_resp.error.unwrap().code, "conflict");
+    let why = eng.refused(
+        &mut link,
+        &m_fail.challenge.unwrap().challenge_id,
+        "plain-undo-fail-ok",
+        NOW + 1.0,
+    );
+    assert_eq!(why, "undo refused: check smoke_revert failed");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
     assert_eq!(db_undo_snapshot("G2", "C00002"), g2_before);
 
@@ -1885,20 +2379,18 @@ EOF\n\
         })
         .unwrap();
     assert_eq!(m_bad_json.status, ActionStatus::NeedsConfirm);
-    let bad_json_resp = link
-        .confirm(
-            &m_bad_json.challenge.unwrap().challenge_id,
-            "plain-undo-bad-json-ok".into(),
-            NOW + 1.2,
-        )
-        .unwrap();
-    assert_eq!(bad_json_resp.status, ActionStatus::Rejected);
-    assert_eq!(bad_json_resp.error.unwrap().code, "conflict");
+    let why = eng.refused(
+        &mut link,
+        &m_bad_json.challenge.unwrap().challenge_id,
+        "plain-undo-bad-json-ok",
+        NOW + 1.2,
+    );
+    assert_eq!(why, "undo refused: check smoke_revert failed");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
     assert_eq!(db_undo_snapshot("G2", "C00002"), g2_before);
 
     // 2b. Timed-out check with a grandchild holding stdout open must kill the process group and
-    //     return `conflict` promptly without stalling the manager socket thread.
+    //     refuse the undo promptly.
     set_verification(
         "sleep 600 & exec sleep 600",
         vec!["/usr/bin/true".to_owned()],
@@ -1927,18 +2419,16 @@ EOF\n\
         .unwrap();
     assert_eq!(m_timeout.status, ActionStatus::NeedsConfirm);
     let t0 = Instant::now();
-    let timeout_resp = link
-        .confirm(
-            &m_timeout.challenge.unwrap().challenge_id,
-            "plain-undo-timeout-ok".into(),
-            NOW + 1.5,
-        )
-        .unwrap();
-    assert_eq!(timeout_resp.status, ActionStatus::Rejected);
-    assert_eq!(timeout_resp.error.unwrap().code, "conflict");
+    let why = eng.refused(
+        &mut link,
+        &m_timeout.challenge.unwrap().challenge_id,
+        "plain-undo-timeout-ok",
+        NOW + 1.5,
+    );
+    assert_eq!(why, "undo refused: check smoke_revert failed");
     assert!(
         t0.elapsed() < Duration::from_secs(6),
-        "grandchild timeout stalled socket for {:?}",
+        "grandchild timeout stalled the checks for {:?}",
         t0.elapsed()
     );
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
@@ -1974,14 +2464,12 @@ EOF\n\
         })
         .unwrap();
     assert_eq!(m_ok.status, ActionStatus::NeedsConfirm);
-    let ok_resp = link
-        .confirm(
-            &m_ok.challenge.unwrap().challenge_id,
-            "plain-undo-ok-confirm".into(),
-            NOW + 2.0,
-        )
-        .unwrap();
-    assert_eq!(ok_resp.status, ActionStatus::Done);
+    eng.undone(
+        &mut link,
+        &m_ok.challenge.unwrap().challenge_id,
+        "plain-undo-ok-confirm",
+        NOW + 2.0,
+    );
     let after_m2_undo = run_git(&can, &["rev-parse", "refs/heads/main"]);
     assert_ne!(after_m2_undo, c2_sha);
 
@@ -2001,7 +2489,7 @@ EOF\n\
     let c3_sha = run_git(&can, &["rev-parse", "refs/heads/main"]);
     let g1_before = db_undo_snapshot("G1", "C00001");
 
-    // 4a. Unsupported `artifact` check in `full_test` fails closed under `TreeChanged` (`conflict`),
+    // 4a. Unsupported `artifact` check in `full_test` is refused under `TreeChanged`,
     //     leaving canonical `main` and DB rows unchanged.
     set_verification_json(json!({
         "spec_version": 1,
@@ -2065,20 +2553,18 @@ EOF\n\
         })
         .unwrap();
     assert_eq!(m_g1_art.status, ActionStatus::NeedsConfirm);
-    let g1_art_resp = link
-        .confirm(
-            &m_g1_art.challenge.unwrap().challenge_id,
-            "plain-undo-g1-artifact-ok".into(),
-            NOW + 2.5,
-        )
-        .unwrap();
-    assert_eq!(g1_art_resp.status, ActionStatus::Rejected);
-    assert_eq!(g1_art_resp.error.unwrap().code, "conflict");
+    let why = eng.refused(
+        &mut link,
+        &m_g1_art.challenge.unwrap().challenge_id,
+        "plain-undo-g1-artifact-ok",
+        NOW + 2.5,
+    );
+    assert_eq!(why, "undo refused: check full_revert failed");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c3_sha);
     assert_eq!(db_undo_snapshot("G1", "C00001"), g1_before);
 
     // 4b. `junit` check exiting 0 without writing any JUnit report (`/usr/bin/true`) fails closed
-    //     under `TreeChanged` (`conflict`), leaving canonical `main` and DB rows unchanged.
+    //     under `TreeChanged`, leaving canonical `main` and DB rows unchanged.
     set_verification(
         "test ! -f a.txt && printf '{\"ok\":true}'",
         vec!["/usr/bin/true".to_owned()],
@@ -2105,19 +2591,17 @@ EOF\n\
         })
         .unwrap();
     assert_eq!(m_g1_nojunit.status, ActionStatus::NeedsConfirm);
-    let g1_nojunit_resp = link
-        .confirm(
-            &m_g1_nojunit.challenge.unwrap().challenge_id,
-            "plain-undo-g1-nojunit-ok".into(),
-            NOW + 2.8,
-        )
-        .unwrap();
-    assert_eq!(g1_nojunit_resp.status, ActionStatus::Rejected);
-    assert_eq!(g1_nojunit_resp.error.unwrap().code, "conflict");
+    let why = eng.refused(
+        &mut link,
+        &m_g1_nojunit.challenge.unwrap().challenge_id,
+        "plain-undo-g1-nojunit-ok",
+        NOW + 2.8,
+    );
+    assert_eq!(why, "undo refused: check full_revert failed");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c3_sha);
     assert_eq!(db_undo_snapshot("G1", "C00001"), g1_before);
 
-    // 4c. Failing `junit` test case (`only_when_tree_changed.txt` missing) fails (`conflict`).
+    // 4c. Failing `junit` test case (`only_when_tree_changed.txt` missing) refuses the undo.
     set_verification(
         "test ! -f a.txt && printf '{\"ok\":true}'",
         fail_full_pytest,
@@ -2144,20 +2628,18 @@ EOF\n\
         })
         .unwrap();
     assert_eq!(m_g1_fail.status, ActionStatus::NeedsConfirm);
-    let g1_fail_resp = link
-        .confirm(
-            &m_g1_fail.challenge.unwrap().challenge_id,
-            "plain-undo-g1-fail-ok".into(),
-            NOW + 3.0,
-        )
-        .unwrap();
-    assert_eq!(g1_fail_resp.status, ActionStatus::Rejected);
-    assert_eq!(g1_fail_resp.error.unwrap().code, "conflict");
+    let why = eng.refused(
+        &mut link,
+        &m_g1_fail.challenge.unwrap().challenge_id,
+        "plain-undo-g1-fail-ok",
+        NOW + 3.0,
+    );
+    assert_eq!(why, "undo refused: check full_revert failed");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c3_sha);
     assert_eq!(db_undo_snapshot("G1", "C00001"), g1_before);
 
     // 4c-2. Long pytest stdout (>256 KiB) ending in `1 passed, 1 deselected` must still fail
-    //       closed (`conflict`) and preserve canonical `main` and DB rows unchanged.
+    //       closed and preserve canonical `main` and DB rows unchanged.
     let long_deselected_path = fake_pytest_dir.join("long_deselected.sh");
     fs::write(
         &long_deselected_path,
@@ -2206,15 +2688,13 @@ EOF\n\
         })
         .unwrap();
     assert_eq!(m_g1_deselected.status, ActionStatus::NeedsConfirm);
-    let g1_desel_resp = link
-        .confirm(
-            &m_g1_deselected.challenge.unwrap().challenge_id,
-            "plain-undo-g1-long-deselected-ok".into(),
-            NOW + 3.5,
-        )
-        .unwrap();
-    assert_eq!(g1_desel_resp.status, ActionStatus::Rejected);
-    assert_eq!(g1_desel_resp.error.unwrap().code, "conflict");
+    let why = eng.refused(
+        &mut link,
+        &m_g1_deselected.challenge.unwrap().challenge_id,
+        "plain-undo-g1-long-deselected-ok",
+        NOW + 3.5,
+    );
+    assert_eq!(why, "undo refused: check full_revert failed");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c3_sha);
     assert_eq!(db_undo_snapshot("G1", "C00001"), g1_before);
 
@@ -2247,18 +2727,187 @@ EOF\n\
         })
         .unwrap();
     assert_eq!(m_g1_ok.status, ActionStatus::NeedsConfirm);
-    let g1_ok_resp = link
-        .confirm(
-            &m_g1_ok.challenge.unwrap().challenge_id,
-            "plain-undo-g1-ok-confirm".into(),
-            NOW + 4.0,
-        )
-        .unwrap();
-    assert_eq!(g1_ok_resp.status, ActionStatus::Done);
+    eng.undone(
+        &mut link,
+        &m_g1_ok.challenge.unwrap().challenge_id,
+        "plain-undo-g1-ok-confirm",
+        NOW + 4.0,
+    );
     let final_sha = run_git(&can, &["rev-parse", "refs/heads/main"]);
     assert_ne!(final_sha, c3_sha);
     assert_eq!(
         run_git(&can, &["show", &format!("{final_sha}:c.txt")]),
         "feature c"
     );
+}
+
+#[test]
+fn accepted_checks_run_on_while_the_screen_is_answered_and_say_what_came_of_them() {
+    let (tx_can, rx_can) = mpsc::channel();
+    let eng = LiveEngine::start("slow-checks", move |conn, root| {
+        tx_can.send(seed_two_goals(conn, root)).unwrap();
+    });
+    let (can, c2_sha) = rx_can.recv().unwrap();
+    // The check waits for a file, and passes if that says so.
+    let go = eng.root.join("go");
+    let wait = format!(
+        "while ! [ -f '{0}' ]; do sleep 0.02; done; read -r how < '{0}'; \
+         printf '{{\"%s\":true}}' \"$how\"",
+        go.display()
+    );
+    set_checks(
+        &eng.db_path,
+        json!({
+            "spec_version": 1,
+            "checks": [{
+                "kind": "smoke_cli",
+                "check_id": "smoke",
+                "command": {
+                    "argv": ["/bin/sh", "-c", wait], "cwd": ".", "env": [],
+                    "timeout_s": 60, "display": "smoke"
+                },
+                "stdin": null,
+                "expect_exit": 0,
+                "stdout_contains": [],
+                "stdout_json_keys": ["ok"]
+            }],
+            "seed_check": "smoke",
+            "full_test": ["smoke"],
+            "m1_checks": ["smoke"],
+            "network": "none",
+            "gpu": "none",
+            "metric_scoring": "local",
+            "proofs": [],
+            "red_on_base": {},
+            "feature_map_checks": { "areas": [] },
+            "ratchet": null,
+            "hash": "sha256:test"
+        }),
+    );
+    let mut link = eng.connect();
+    let banner = |s: &orch_contract::Snapshot, id: &str| {
+        let shown = s.banners.iter().find(|b| b.banner_id == id)?;
+        Some((
+            shown.message.key,
+            shown.message.args.get("check_id").cloned(),
+        ))
+    };
+    let failed = Some((
+        MessageKey::PrepareDetailCheckFailed,
+        Some(Scalar::Str("smoke".into())),
+    ));
+    let undo = |id: &str| ActionRequest {
+        request_id: id.to_owned(),
+        action: ActionKind::UndoLastMerge,
+        item_id: None,
+        target: Some(TargetRef {
+            kind: Kind::Goal,
+            id: "G2".to_owned(),
+        }),
+        params: ActionParams::UndoLastMerge {
+            goal_id: Some("G2".to_owned()),
+            repo_id: None,
+        },
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: Some("M2".to_owned()),
+        },
+    };
+
+    // An undo, first with checks that fail and then with checks that pass.
+    for (n, how) in ["no", "ok"].into_iter().enumerate() {
+        let _ = fs::remove_file(&go);
+        let modal = link.act(&undo(&format!("slow-undo-{n}"))).unwrap();
+        // What the last try said is gone before this one starts: a screen that waits goes on
+        // when its page changes.
+        poll_until(&mut link, |s| banner(s, "landing:G2").is_none());
+        let challenge = modal.challenge.unwrap().challenge_id;
+        eng.yes(
+            &mut link,
+            &challenge,
+            &format!("slow-undo-yes-{n}"),
+            NOW + 1.0,
+        );
+        // The engine goes on: it answers, and says that it is busy with this one.
+        let again = link.act(&undo(&format!("slow-undo-again-{n}"))).unwrap();
+        assert_eq!(again.status, ActionStatus::Rejected);
+        assert_eq!(again.error.unwrap().message.key, MessageKey::ErrorBusy);
+        assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
+        fs::write(eng.root.join("how"), format!("{how}\n")).unwrap();
+        fs::rename(eng.root.join("how"), &go).unwrap();
+        if how == "no" {
+            poll_until(&mut link, |s| banner(s, "landing:G2") == failed);
+            assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
+        }
+    }
+    poll_until(&mut link, |s| {
+        s.cards
+            .iter()
+            .any(|c| c.card_id == "C00002" && c.state == CardState::Held)
+            && banner(s, "landing:G2").is_none()
+    });
+    assert_ne!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
+
+    // The person fixes the held card by hand, with the same two ends.
+    let held = |s: &orch_contract::Snapshot| {
+        let rows = &s.todo.decide_now;
+        rows.iter().find(|i| i.item_id == "unhold:C00002").cloned()
+    };
+    let row = held(link.snapshot().unwrap()).unwrap();
+    let diagnosis = link.diagnosis(&row).unwrap();
+    let card_id = || "C00002".to_owned();
+    let open = ActionParams::HoldOpenWorkspace { card_id: card_id() };
+    let opened = link.act_on_diagnosis("slow-open".into(), &diagnosis, open);
+    let Some(ActionResult::WorkspacePath { path, .. }) = opened.unwrap().result else {
+        panic!("no workspace");
+    };
+    fs::write(Path::new(&path).join("b.txt"), "by hand\n").unwrap();
+    for (n, how) in ["no", "ok"].into_iter().enumerate() {
+        let _ = fs::remove_file(&go);
+        let before = held(link.snapshot().unwrap()).unwrap();
+        let diagnosis = link.diagnosis(&before).unwrap();
+        let done = || ActionParams::HoldWorkspaceDone {
+            card_id: card_id(),
+            note: None,
+        };
+        let modal = link
+            .act_on_diagnosis(format!("slow-done-{n}"), &diagnosis, done())
+            .unwrap();
+        let challenge = modal.challenge.unwrap().challenge_id;
+        eng.yes(
+            &mut link,
+            &challenge,
+            &format!("slow-done-yes-{n}"),
+            NOW + 2.0,
+        );
+        // Nothing else is done to that card meanwhile.
+        let skip = ActionParams::HoldSkipCard { card_id: card_id() };
+        for (what, params) in [("again", done()), ("skip", skip)] {
+            let id = format!("slow-done-{what}-{n}");
+            let busy = link.act_on_diagnosis(id, &diagnosis, params).unwrap();
+            assert_eq!(busy.status, ActionStatus::Rejected, "{what}");
+            assert_eq!(busy.error.unwrap().message.key, MessageKey::ErrorBusy);
+        }
+
+        fs::write(eng.root.join("how"), format!("{how}\n")).unwrap();
+        fs::rename(eng.root.join("how"), &go).unwrap();
+        if how == "no" {
+            // The row is not the one the person acted on, so a screen that waits goes on. It
+            // says why, and the hold is no newer than it was.
+            poll_until(&mut link, |s| {
+                banner(s, "hold:C00002") == failed && held(s).is_some_and(|row| row != before)
+            });
+            let row = held(link.snapshot().unwrap()).unwrap();
+            assert_eq!(row.detail.unwrap().text, "manual_fix#1:check_failed:smoke");
+            assert_eq!(row.created_at, before.created_at);
+        }
+    }
+    poll_until(&mut link, |s| {
+        s.cards
+            .iter()
+            .any(|c| c.card_id == "C00002" && c.state == CardState::Checking)
+            && banner(s, "hold:C00002").is_none()
+    });
 }

@@ -397,6 +397,70 @@
       ],
       "type": "string"
     },
+    "StallClass": {
+      "description": "Today one of: environment, implementation, card, order, person. A later version may add words.",
+      "pattern": "^[a-z0-9_]{1,64}$",
+      "type": "string"
+    },
+    "StallCode": {
+      "description": "Today one of: held_strikes, held_infra, lease_lost, retry_at, no_route, waiting_env, environment_check_failed, baseline_unusable, worker_unavailable, admission, merge_queue_stopped, repo_changed, no_cross_verifier, held_overlap, goal_not_active, dependency, awaits_build, lineage_held, behind, merge_queue_full, undo_checks, held_human_undo, held_one_way, stopped, paused, worker_limit, one_way_review, mac_off, held_card_problem, held_blocked, dependency_skipped, no_build, unreadable. A later version may add words.",
+      "pattern": "^[a-z0-9_]{1,64}$",
+      "type": "string"
+    },
+    "StallReason": {
+      "additionalProperties": false,
+      "description": "DESIGN.md §27.3 `StallReason`. The words are for a lookup, never for drawing: a screen shows\nits own text for a known reason, and that of the class for one it does not know.",
+      "properties": {
+        "blocked_by": {
+          "description": "The card it waits for, when the reason is about another card.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "class": {
+          "$ref": "#/$defs/StallClass"
+        },
+        "reason": {
+          "$ref": "#/$defs/StallCode"
+        }
+      },
+      "required": [
+        "blocked_by",
+        "class",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "StalledCard": {
+      "additionalProperties": false,
+      "description": "DESIGN.md §27.4 `StalledCard`: `CardRow.stall` and `CardRow.retry_at` of one card, for\nscripts.",
+      "properties": {
+        "card_id": {
+          "type": "string"
+        },
+        "goal_id": {
+          "type": "string"
+        },
+        "retry_at": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "stall": {
+          "$ref": "#/$defs/StallReason"
+        }
+      },
+      "required": [
+        "card_id",
+        "goal_id",
+        "retry_at",
+        "stall"
+      ],
+      "type": "object"
+    },
     "StopState": {
       "additionalProperties": false,
       "description": "DESIGN.md §27.3 `StopState`.",
@@ -509,7 +573,10 @@
         "package_auto_installed",
         "model_plan_changed",
         "lesson_suggest",
-        "arena_result"
+        "arena_result",
+        "offering_off",
+        "limits_exhausted",
+        "paid_credits"
       ],
       "type": "string"
     },
@@ -553,6 +620,16 @@
     },
     "modes": {
       "$ref": "#/$defs/Modes"
+    },
+    "stalled": {
+      "description": "The cards with a `CardRow.stall`, in the order of the snapshot. The key is left out in three\ncases: no card has a reason; no engine answers, since the reason is of the moment and not of\nthe database; or the engine does not send the reasons, as one of another contract version\nthan this `orch`. So a missing key alone does not say that no card is stuck.",
+      "items": {
+        "$ref": "#/$defs/StalledCard"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
     },
     "todo": {
       "items": {

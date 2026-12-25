@@ -76,7 +76,7 @@ impl LiveJudge for ManagedJudge<'_> {
             blind::run_measured(job, summary, &workspace, |req| bound.invoke_verifier(req))
         });
         // Before the error returns: a refused answer still has its ledger row (§12).
-        self.spend = spent(usage, &group);
+        self.spend = spent(usage, &group, &result);
         let (verdict, details) = result?;
         self.details = details;
         Ok(verdict)
@@ -161,7 +161,7 @@ impl LiveJudge for Verifier {
                 binding.invoke_verifier(req)
             })
         });
-        self.spend = spent(usage, &group);
+        self.spend = spent(usage, &group, &result);
         let (verdict, details) = result?;
         self.details = details;
         Ok(verdict)
@@ -181,16 +181,22 @@ impl LiveJudge for Verifier {
 /// the answer's usage, a refused answer or a Codex turn refused after its
 /// `turn.completed` included; 0 tokens when the leader entered but reported
 /// none, a Claude or agy init refused or never sent included; none when no
-/// leader entered. The group is the run's own, so an earlier run never
-/// counts. Reading it takes neither of the group's reports.
-fn spent(usage: Option<Usage>, group: &Group) -> Option<Usage> {
-    usage.or_else(|| group.entered().then(Usage::default))
+/// leader entered, or only the one that could not start the CLI. The group is
+/// the run's own, so an earlier run never counts. Reading it takes neither of
+/// the group's reports.
+pub(crate) fn spent<T>(
+    usage: Option<Usage>,
+    group: &Group,
+    result: &Result<T, WorkerFailure>,
+) -> Option<Usage> {
+    let ran = group.entered() && !matches!(result, Err(WorkerFailure::NotStarted));
+    usage.or_else(|| ran.then(Usage::default))
 }
 
 /// A review runs on the manager thread. Without this watch, `orch stop` would
 /// wait for the whole review instead of ending it (§11.2), as the reference's
 /// stop of side jobs does. The watch ends as soon as `run` returns or panics.
-fn while_watching<T>(
+pub(crate) fn while_watching<T>(
     stopped: Option<&(dyn Fn() -> bool + Sync)>,
     group: &Arc<Group>,
     run: impl FnOnce() -> T,

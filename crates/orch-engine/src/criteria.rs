@@ -40,6 +40,19 @@ pub struct DoneCriterion {
     pub expect: Expect,
 }
 
+impl DoneCriterion {
+    /// Whether passing this one shows all that `other` asks: the same command, perhaps with
+    /// more files, and at least as many tests.
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        self.runner == other.runner
+            && other.argv.iter().all(|a| self.argv.contains(a))
+            && (self.argv.iter()).all(|a| other.argv.contains(a) || !a.starts_with('-'))
+            && self.expect.tests_min >= other.expect.tests_min
+            && (self.expect.failed, self.expect.skipped)
+                == (other.expect.failed, other.expect.skipped)
+    }
+}
+
 /// Why a criterion cannot be run as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -47,7 +60,8 @@ pub enum Refused {
     EmptyArgv,
     /// The card names the JUnit output itself: the argv entry, cut to 60 characters.
     OutputFlag(String),
-    /// Plain `go test` writes no JUnit; `gotestsum -- <go test args>` is required.
+    /// Plain `go test` writes no JUnit. The manager reads what it prints instead
+    /// ([`prints_report`]), so [`checked`] never answers this.
     GoTestWithoutGotestsum,
     /// cargo nextest takes the JUnit path only from a config file.
     Nextest,
@@ -319,17 +333,75 @@ pub fn inject_junit(criterion: &DoneCriterion, junit_path: &str) -> Result<Comma
     }
 }
 
+/// Whether the manager reads what the runner itself prints (§3.1): `go test` and `cargo test`
+/// write no JUnit file.
+#[must_use]
+pub fn prints_report(criterion: &DoneCriterion) -> bool {
+    matches!(
+        (
+            criterion.runner.as_str(),
+            criterion.argv.first().map(String::as_str),
+            criterion.argv.get(1).map(String::as_str)
+        ),
+        ("go", Some("go"), Some("test")) | ("cargo", Some("cargo"), Some("test"))
+    )
+}
+
+/// Whether the manager can run the criterion as written and read its report.
+///
+/// # Errors
+///
+/// [`Refused`], as from [`inject_junit`]; an option that changes what a [`prints_report`]
+/// runner prints counts as an output the card names itself.
+pub fn checked(criterion: &DoneCriterion) -> Result<(), Refused> {
+    if !prints_report(criterion) {
+        return inject_junit(criterion, "/out/intake-dry-run.xml").map(drop);
+    }
+    let argv = &criterion.argv;
+    if argv.iter().any(|a| a.is_empty()) {
+        return Err(Refused::Invalid(
+            "argv must be a non-empty sequence of non-empty strings without NUL",
+        ));
+    }
+    const CARGO: &[&str] = &[
+        "--quiet",
+        "--format",
+        "--color",
+        "--logfile",
+        "--nocapture",
+        "--no-capture",
+        "--list",
+        "--no-run",
+        "--target-dir",
+        "--no-fail-fast",
+    ];
+    let changes = |arg: &&String| {
+        let name = arg.split('=').next().unwrap_or(arg);
+        match criterion.runner.as_str() {
+            "cargo" => {
+                CARGO.contains(&name)
+                    || arg
+                        .strip_prefix('-')
+                        .is_some_and(|short| short.trim_start_matches('v').starts_with('q'))
+            }
+            // `-args` hands the rest to the test program, where `-test.v=false` ends the report.
+            _ => matches!(name, "-c" | "-o" | "-list" | "--list" | "-args" | "--args"),
+        }
+    };
+    refuse_output(argv.iter().skip(2).find(changes).map(String::as_str))
+}
+
 // ---------------------------------------------------------------------------
 // Matching test ids
 
-/// `a.py::test_x[1-2]` -> `a.py::test_x` (only a trailing bracket on the last segment).
+/// `a.py::test_x[1-2]` -> `a.py::test_x`: only a trailing bracket, and not one in the file
+/// name. A parameter may hold `::` itself, as in `a.py::test_x[::1]`.
 pub(crate) fn strip_params(tid: &str) -> &str {
-    let last_start = tid.rfind("::").map_or(0, |i| i + 2);
-    let last = &tid[last_start..];
-    if last.ends_with(']')
-        && let Some(open) = last.find('[')
+    let after_file = tid.find("::").map_or(0, |i| i + 2);
+    if tid.ends_with(']')
+        && let Some(open) = tid[after_file..].find('[')
     {
-        return &tid[..last_start + open];
+        return &tid[..after_file + open];
     }
     tid
 }
@@ -772,6 +844,8 @@ mod tests {
     fn strip_params_only_on_the_last_segment() {
         assert_eq!(strip_params("a.py::t[1-2]"), "a.py::t");
         assert_eq!(strip_params("a[1]::t"), "a[1]::t");
+        assert_eq!(strip_params("a.py::T::t[::1]"), "a.py::T::t");
+        assert_eq!(strip_params("a[1]::t[b::c]"), "a[1]::t");
         assert_eq!(strip_params("t[x"), "t[x");
         assert_eq!(strip_params("[x]"), "");
     }

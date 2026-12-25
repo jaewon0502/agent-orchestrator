@@ -1,23 +1,26 @@
 //! R1 binding for a single configured ChatGPT offering (§6.3, §17.6).
 //! No executable discovery or login selection from worker input.
 
+use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{
-    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, LoginLease, Report, Role, RunFailure,
-    Stop as CodexStop, Usage as Counts,
+    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, Limit, LiveTurn, LoginLease, PlanTurn,
+    Report, Role, RunFailure, Stop as CodexStop, UntrustedText, Usage as Counts,
 };
 use orch_engine::manager::cli::{
     Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
 };
+use orch_engine::manager::live::Output;
+use orch_engine::manager::pinned;
 use orch_engine::manager::ports::WorkerFailure;
 use orch_engine::router::Offering;
 
-use crate::workers::group::Group;
+use crate::workers::group::{Entered, Group};
 use WorkerFailure::{Drift, LoginRequired, Timeout, Transient};
 
 /// The trusted manager selects the pinned executable and provisions these seats
@@ -25,6 +28,8 @@ use WorkerFailure::{Drift, LoginRequired, Timeout, Transient};
 pub struct Codex {
     offering: Offering,
     executable: PathBuf,
+    /// Keeps the manager's copy `executable` in its place (§4.7).
+    _copy: File,
     revision: Revision,
     seats: Vec<Seat>,
     reservation: Mutex<Option<(usize, LoginLease)>>,
@@ -56,6 +61,25 @@ fn seat_identity(path: &Path) -> Result<(u64, u64), WorkerFailure> {
         return Err(LoginRequired);
     }
     Ok((m.dev(), m.ino()))
+}
+
+/// The homes that the free login check found logged out, each with its login file at that time.
+/// A binding lives for one turn, and the next one must not take such a home for a free seat.
+static LOGGED_OUT: Mutex<BTreeMap<PathBuf, LoginFile>> = Mutex::new(BTreeMap::new());
+
+/// What changes when a person logs in to a home; its contents belong to the CLI.
+type LoginFile = Option<(u64, u64, i64, i64)>;
+
+fn login_file(home: &Path) -> LoginFile {
+    let m = home.join("auth.json").symlink_metadata().ok()?;
+    Some((m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+}
+
+fn known_logged_out(home: &Path) -> bool {
+    let known = LOGGED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+    known
+        .get(home)
+        .is_some_and(|then| *then == login_file(home))
 }
 
 fn overlaps(left: &Path, right: &Path) -> bool {
@@ -111,6 +135,7 @@ impl Codex {
         workspace_for(&CodexAdapter, offering, Vec::new())?;
         Ok(Self {
             offering: offering.clone(),
+            _copy: pinned::hold(&executable)?,
             executable,
             revision,
             seats,
@@ -151,14 +176,24 @@ impl Codex {
     }
 
     /// Reserve one home for the next worker or verifier. A busy account
-    /// defers admission. Dropping the binding cancels an unused reservation.
+    /// defers admission, and a home known to be logged out does not count as free, unless they
+    /// all are: then the turn has to tell. Dropping the binding cancels an unused reservation.
     pub fn try_reserve_home(mut self) -> Result<Option<Self>, WorkerFailure> {
         self.check(&self.offering)?;
         let reservation = self.reservation.get_mut().map_err(|_| Transient)?;
         if reservation.is_some() {
             return Ok(Some(self));
         }
+        let logged_out: Vec<_> = self
+            .seats
+            .iter()
+            .map(|s| known_logged_out(&s.path))
+            .collect();
+        let none_left = logged_out.iter().all(|out| *out);
         for (index, seat) in self.seats.iter().enumerate() {
+            if logged_out[index] && !none_left {
+                continue;
+            }
             match LoginLease::try_reserve(&seat.path, seat.identity) {
                 Ok(lease) => {
                     *reservation = Some((index, lease));
@@ -202,27 +237,43 @@ impl Codex {
         Ok(false)
     }
 
-    fn invoke_role(&self, req: Request<'_>, role: Role) -> Result<Response, Failure> {
-        let start = Instant::now();
-        let (cancel, stop) = match &self.group {
+    fn control(&self) -> (Cancel, CodexStop) {
+        match &self.group {
             Some(group) => (group.cancel_handle(), group.stop_policy()),
             None => (Cancel::new(), CodexStop::default()),
-        };
+        }
+    }
+
+    /// Register the group of a turn that began. The leader leads its own group
+    /// (process_group(0)), so its pid is the group id, and the guard drops before it is reaped.
+    /// The adapter owns cancellation. Only the spawn after the login checks counts as
+    /// initialization for admission.
+    fn enter(&self, pid: u32) -> Option<Entered> {
+        let group = self.group.as_ref()?;
+        let entered = group.enter_controlled(pid)?;
+        group.mark_initialized();
+        Some(entered)
+    }
+
+    fn invoke_role(&self, req: Request<'_>, role: Role) -> Result<Response, Failure> {
+        let start = Instant::now();
+        let (cancel, stop) = self.control();
         self.run(
             req,
             role,
             || start.elapsed(),
-            |spec, lease, prompt, remaining| {
-                spec.run_reserved_controlled(lease, prompt, remaining, &cancel, stop, |pid| {
-                    // The leader leads its own group (process_group(0)), so its
-                    // pid is the group id. Both guards drop before it is reaped.
-                    // The adapter owns cancellation. Only the worker spawn after
-                    // the login checks counts as initialization for admission.
-                    let entered = self.group.as_ref().and_then(|g| {
-                        let entered = g.enter_controlled(pid)?;
-                        g.mark_initialized();
-                        Some(entered)
-                    });
+            |spec, lease, prompt, remaining, began| {
+                // Only a worker's lines go to its card. They are untrusted: `PeekStore`
+                // redacts and cleans them before a screen reads them.
+                let heard = &mut |line: &str, events| {
+                    if let (Some(group), Role::WorkspaceWrite) = (&self.group, role) {
+                        group.hear(Output::now(line, events));
+                    }
+                };
+                let turn = LiveTurn { prompt, heard };
+                spec.run_reserved_live(lease, turn, remaining, &cancel, stop, |pid| {
+                    *began = true;
+                    let entered = self.enter(pid);
                     let observed = match role {
                         Role::ReadOnly => None,
                         Role::WorkspaceWrite => self.monitor.as_ref().and_then(|(root, card)| {
@@ -231,23 +282,38 @@ impl Codex {
                     };
                     (observed, entered)
                 })
-                .map(|report| Report {
-                    text: report.text.into_untrusted(),
-                    usage: report.usage,
-                    rollout_usage: report.rollout_usage,
-                    limits: report.limits,
-                    rollout_reports_chatgpt: report.rollout_reports_chatgpt,
-                })
+                .inspect(|report| self.tell_limits(role, &report.limits))
+                .inspect_err(|failure| self.tell_limits(role, &failure.limits))
+                .map(answered)
             },
         )
     }
 
+    /// Codex tells the account's limits once, with the turn's end (§27.3).
+    fn tell_limits(&self, role: Role, limits: &[Limit]) {
+        if let Some(group) = &self.group
+            && matches!(role, Role::WorkspaceWrite)
+            && !limits.is_empty()
+        {
+            group.outbox().put(limits_heard(limits));
+        }
+    }
+
+    /// One turn in the reserved home, else in the first free one. A home that is busy or that
+    /// the free login check finds logged out leaves it to the next. `launch` tells through its
+    /// last argument that the turn itself began.
     fn run(
         &self,
         req: Request<'_>,
         role: Role,
         mut elapsed: impl FnMut() -> Duration,
-        mut launch: impl FnMut(LaunchSpec<'_>, LoginLease, &str, Duration) -> Result<Report, RunFailure>,
+        mut launch: impl FnMut(
+            LaunchSpec<'_>,
+            LoginLease,
+            &str,
+            Duration,
+            &mut bool,
+        ) -> Result<Report, RunFailure>,
     ) -> Result<Response, Failure> {
         let mut reservation = self.take_reservation().map_err(Failure::Infra)?;
         let selected = reservation.as_ref().map(|(index, _)| *index);
@@ -264,10 +330,9 @@ impl Codex {
         {
             return Err(Failure::Infra(Drift));
         }
-        for (index, seat) in self.seats.iter().enumerate() {
-            if selected.is_some_and(|i| i != index) {
-                continue;
-            }
+        let others = (0..self.seats.len()).filter(|i| Some(*i) != selected);
+        let mut logged_out = 0;
+        for seat in selected.into_iter().chain(others).map(|i| &self.seats[i]) {
             self.check(req.offering).map_err(Failure::Infra)?;
             let lease = match reservation.take() {
                 Some((_, lease)) => Ok(lease),
@@ -285,21 +350,31 @@ impl Codex {
                 model: &self.offering.model,
                 effort,
             };
+            let mut began = false;
+            let login = login_file(&seat.path);
             match lease
                 .map_err(RunFailure::from)
-                .and_then(|lease| launch(spec, lease, req.prompt, remaining))
+                .and_then(|lease| launch(spec, lease, req.prompt, remaining, &mut began))
             {
                 Ok(report) => return response(report),
-                // HomeBusy precedes any process launch. Never replay a turn
-                // on another seat after an execution failure.
-                Err(e) if e.reason == Refusal::HomeBusy && selected.is_none() => continue,
-                // The worker matches the failure before saving a stopped turn's
-                // partial tree. Only judge refusals carry usage to the ledger.
-                Err(e) if matches!(role, Role::WorkspaceWrite) => return Err(classify(e)),
+                // Never replay a turn on another seat after an execution failure.
+                Err(e) if !began && e.reason == Refusal::HomeBusy => {}
+                Err(e) if !began && e.reason == Refusal::LoginRequired => {
+                    logged_out += 1;
+                    LOGGED_OUT
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(seat.path.clone(), login);
+                }
                 Err(e) => return Err(refused(e)),
             }
         }
-        Err(Failure::Infra(Transient))
+        // A busy home may still be logged in.
+        Err(Failure::Infra(if logged_out == self.seats.len() {
+            LoginRequired
+        } else {
+            Transient
+        }))
     }
 }
 
@@ -322,6 +397,54 @@ impl Adapter for Codex {
     fn invoke_verifier(&mut self, req: Request<'_>) -> Result<Response, Failure> {
         self.invoke_role(req, Role::ReadOnly)
     }
+
+    fn invoke_plan(&mut self, req: Request<'_>, schema: &str) -> Result<Response, Failure> {
+        let start = Instant::now();
+        let (cancel, stop) = self.control();
+        self.run(
+            req,
+            Role::ReadOnly,
+            || start.elapsed(),
+            |spec, lease, prompt, remaining, began| {
+                let plan = PlanTurn { prompt, schema };
+                spec.run_reserved_plan(lease, plan, remaining, &cancel, stop, |pid| {
+                    *began = true;
+                    self.enter(pid)
+                })
+                .map(answered)
+            },
+        )
+    }
+}
+
+/// The caller checks the text of an answer, whatever the role.
+fn answered(report: Report<UntrustedText>) -> Report {
+    Report {
+        text: report.text.into_untrusted(),
+        usage: report.usage,
+        rollout_usage: report.rollout_usage,
+        limits: report.limits,
+        rollout_reports_chatgpt: report.rollout_reports_chatgpt,
+    }
+}
+
+/// The two windows of the plan by the names Claude Code gives them, any other by its length.
+fn limits_heard(limits: &[Limit]) -> Output {
+    Output::limits(
+        "codex",
+        limits.iter().map(|l| {
+            let window = match l.window_minutes {
+                300 => "five_hour".to_owned(),
+                10_080 => "seven_day".to_owned(),
+                minutes => format!("{minutes}m"),
+            };
+            (
+                window,
+                l.used_percent / 100.0,
+                l.resets_at.map(|t| t as f64),
+            )
+        }),
+    )
 }
 
 // Reasoning is part of output, and this CLI has no evidence of the serving model.
@@ -358,10 +481,10 @@ fn response(report: Report) -> Result<Response, Failure> {
 }
 
 // RunFailure.usage is only stdout's turn.completed, never rollout totals.
-// Take it before classifying so a refused judge run's ledger row has the
-// tokens, as judge.py keeps `final.usage` on every started outcome. Counts
-// that cannot be measured leave the plain refusal, so a started judge run
-// still gets its one 0-token row (verifier.rs `spent`).
+// Take it before classifying so a refused run's ledger row has the tokens, as
+// judge.py keeps `final.usage` on every started outcome. Counts that cannot be
+// measured leave the plain refusal, so a started run still gets its one
+// 0-token row (verifier.rs `spent` for a judge).
 fn refused(err: RunFailure) -> Failure {
     let usage = err.usage.and_then(counts);
     let failure = classify(err);
@@ -373,6 +496,7 @@ fn refused(err: RunFailure) -> Failure {
 
 fn classify(err: RunFailure) -> Failure {
     Failure::Infra(match err.reason {
+        _ if err.not_started => WorkerFailure::NotStarted,
         Refusal::LoginRequired | Refusal::InvalidHome => LoginRequired,
         Refusal::ModelUnavailable => WorkerFailure::ModelUnavailable,
         Refusal::HomeBusy | Refusal::Io | Refusal::Transient => Transient,
@@ -381,6 +505,7 @@ fn classify(err: RunFailure) -> Failure {
         | Refusal::MalformedOutput
         | Refusal::OutputTooLarge => Drift,
         Refusal::Timeout => Timeout,
+        Refusal::TaskFailed if err.killed => WorkerFailure::Killed,
         Refusal::TaskFailed => return Failure::Task,
         Refusal::LimitReached => err
             .limits
@@ -395,7 +520,7 @@ fn classify(err: RunFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_adapter_codex::Limit;
+    use orch_engine::manager::envcache::Project;
     use std::fs;
     use std::hash::{BuildHasher, RandomState};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
@@ -407,6 +532,7 @@ mod tests {
         work: PathBuf,
         seats: [PathBuf; 2],
         route: Offering,
+        project: Project,
     }
 
     impl Fixture {
@@ -443,6 +569,7 @@ mod tests {
                 work,
                 seats,
                 route,
+                project: Project::default(),
             }
         }
 
@@ -457,6 +584,7 @@ mod tests {
                 effort: Some("medium"),
                 prompt: "task",
                 write_deny: &[],
+                project: &self.project,
                 timeout: Duration::from_secs(10),
             }
         }
@@ -466,6 +594,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn a_binding_keeps_its_copy_from_being_removed() {
+        let f = Fixture::new();
+        let binding = f.bind();
+        let copy = File::open(&f.exe).unwrap();
+        assert!(matches!(copy.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(binding);
+        copy.lock().unwrap();
     }
 
     #[test]
@@ -534,7 +672,8 @@ mod tests {
             f.request(),
             Role::ReadOnly,
             || Duration::ZERO,
-            |spec, _lease, _, _| {
+            |spec, _lease, _, _, began| {
+                *began = true;
                 assert!(matches!(spec.role, Role::ReadOnly));
                 assert_eq!(spec.login_home, f.seats[1]);
                 assert!(matches!(second.try_lock(), Err(TryLockError::WouldBlock)));
@@ -580,7 +719,7 @@ mod tests {
                 request,
                 Role::WorkspaceWrite,
                 || Duration::ZERO,
-                |_, _, _, _| panic!("unexpected launch"),
+                |_, _, _, _, _| panic!("unexpected launch"),
             )
         };
         assert!(matches!(
@@ -611,15 +750,16 @@ mod tests {
     }
 
     #[test]
-    fn only_busy_moves_to_the_next_seat_with_the_remaining_budget() {
+    fn only_a_turn_that_did_not_begin_moves_to_the_next_seat_with_the_remaining_budget() {
         let f = Fixture::new();
         let binding = f.bind();
-        for (reason, elapsed, calls, expected) in [
-            (Refusal::HomeBusy, 3, 2, Transient),
-            (Refusal::HomeBusy, 10, 1, Timeout),
-            (Refusal::Transient, 3, 1, Transient),
-            (Refusal::LoginRequired, 3, 1, LoginRequired),
-            (Refusal::MalformedOutput, 3, 1, Drift),
+        for (reason, turn, elapsed, calls, expected) in [
+            (Refusal::HomeBusy, false, 3, 2, Transient),
+            (Refusal::HomeBusy, false, 10, 1, Timeout),
+            (Refusal::Transient, true, 3, 1, Transient),
+            (Refusal::LoginRequired, false, 3, 2, LoginRequired),
+            (Refusal::LoginRequired, true, 3, 1, LoginRequired),
+            (Refusal::MalformedOutput, true, 3, 1, Drift),
         ] {
             let mut n = 0;
             let mut times = [0, elapsed].into_iter();
@@ -627,7 +767,8 @@ mod tests {
                 f.request(),
                 Role::WorkspaceWrite,
                 || Duration::from_secs(times.next().unwrap()),
-                |spec, _lease, prompt, remaining| {
+                |spec, _lease, prompt, remaining, began| {
+                    *began = turn;
                     assert!(spec.login_home == f.seats[n]);
                     assert!(matches!(spec.role, Role::WorkspaceWrite));
                     assert_eq!(
@@ -644,6 +785,53 @@ mod tests {
         }
     }
 
+    /// A home that another turn holds may be logged in, so the route is not turned off for it.
+    /// The next card waits for that home instead of failing in the one without a login.
+    #[test]
+    fn a_logged_out_home_beside_a_busy_one_is_no_lost_login() {
+        let f = Fixture::new();
+        let reserved = f.bind().try_reserve_home().unwrap().unwrap();
+        let second = File::open(&f.seats[1]).unwrap();
+        second.try_lock().unwrap();
+        let mut n = 0;
+        let result = reserved.run(
+            f.request(),
+            Role::WorkspaceWrite,
+            || Duration::ZERO,
+            |spec, _, _, _, _| {
+                assert_eq!(spec.login_home, f.seats[0]);
+                n += 1;
+                Err(Refusal::LoginRequired.into())
+            },
+        );
+        assert_eq!(n, 1);
+        assert!(matches!(result, Err(Failure::Infra(Transient))));
+
+        let reserved = || {
+            let binding = f.bind().try_reserve_home().unwrap()?;
+            let index = binding.reservation.lock().unwrap().as_ref().unwrap().0;
+            Some((index, binding))
+        };
+        assert!(reserved().is_none());
+        second.unlock().unwrap();
+        let (index, binding) = reserved().unwrap();
+        assert_eq!(index, 1);
+        // With no login left anywhere the next card is taken, and its turn says so.
+        let lost = binding.run(
+            f.request(),
+            Role::WorkspaceWrite,
+            || Duration::ZERO,
+            |_, _, _, _, _| Err(Refusal::LoginRequired.into()),
+        );
+        assert!(matches!(lost, Err(Failure::Infra(LoginRequired))));
+        assert_eq!(reserved().unwrap().0, 0);
+        // A person logged in to the second home, then to the first.
+        fs::write(f.seats[1].join("auth.json"), "").unwrap();
+        assert_eq!(reserved().unwrap().0, 1);
+        fs::write(f.seats[0].join("auth.json"), "").unwrap();
+        assert_eq!(reserved().unwrap().0, 0);
+    }
+
     #[test]
     fn a_refusal_keeps_its_reason_and_only_the_judge_reports_the_counts() {
         let f = Fixture::new();
@@ -653,7 +841,7 @@ mod tests {
                 f.request(),
                 role,
                 || Duration::ZERO,
-                |_, _, _, _| {
+                |_, _, _, _, _| {
                     Err(RunFailure {
                         usage,
                         ..reason.into()
@@ -675,7 +863,8 @@ mod tests {
         };
         assert!(matches!(
             refuse(Role::WorkspaceWrite, Refusal::Timeout, counts),
-            Err(Failure::Infra(Timeout))
+            Err(Failure::Spent(failure, usage))
+                if usage == spent && matches!(*failure, Failure::Infra(Timeout))
         ));
         assert!(matches!(
             refuse(Role::ReadOnly, Refusal::Timeout, counts),
@@ -798,6 +987,22 @@ mod tests {
             classify(Refusal::TaskFailed.into()),
             Failure::Task
         ));
+        let killed = RunFailure {
+            killed: true,
+            ..Refusal::TaskFailed.into()
+        };
+        assert!(matches!(
+            classify(killed),
+            Failure::Infra(WorkerFailure::Killed)
+        ));
+        let unstarted = RunFailure {
+            not_started: true,
+            ..Refusal::TaskFailed.into()
+        };
+        assert!(matches!(
+            classify(unstarted),
+            Failure::Infra(WorkerFailure::NotStarted)
+        ));
         // DESIGN.md §5: an unavailable model blocks the offering, not the task.
         assert!(matches!(
             classify(Refusal::ModelUnavailable.into()),
@@ -852,6 +1057,7 @@ mod tests {
                     effort: Some("medium"),
                     prompt: "task",
                     write_deny: &[],
+                    project: &Default::default(),
                     timeout: Duration::from_secs(4),
                 })
             });

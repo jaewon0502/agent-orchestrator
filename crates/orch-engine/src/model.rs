@@ -30,7 +30,7 @@ pub fn parse_kind(text: &str) -> Option<CardKind> {
     .find(|k| kind_str(*k) == text)
 }
 
-/// Side-effect class (§6.1). P1a runs SE0-SE2 and refuses SE4 at intake.
+/// Side-effect class (§6.1). SE0 to SE2 run as worker cards; intake refuses SE3 and SE4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Effect {
     Se0,
@@ -72,29 +72,6 @@ impl Effect {
     }
 }
 
-/// Runner class (§7.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Runner {
-    R0,
-    R1,
-    R2,
-    R3,
-}
-
-impl Runner {
-    pub const ALL: [Self; 4] = [Self::R0, Self::R1, Self::R2, Self::R3];
-
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::R0 => "R0",
-            Self::R1 => "R1",
-            Self::R2 => "R2",
-            Self::R3 => "R3",
-        }
-    }
-}
-
 /// A build card's acceptance tests, or a test card's own (§3.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Acceptance {
@@ -118,6 +95,9 @@ pub struct CardSpec {
     /// Required for build cards (§3.2 item 3).
     pub acceptance: Option<Acceptance>,
     pub done_criteria: Vec<DoneCriterion>,
+    /// The driving proofs of the goal's design that must pass on this card's result alone, in
+    /// `done_criteria` as `{"proof": "<proof_id>"}` (§27.8 rule 6).
+    pub proofs: Vec<String>,
     pub size_planned: Size,
     pub effect_request: Effect,
     pub untrusted_inputs: bool,
@@ -143,6 +123,7 @@ impl CardSpec {
             owns_paths: Vec::new(),
             acceptance: None,
             done_criteria: Vec::new(),
+            proofs: Vec::new(),
             size_planned: Size::Small,
             effect_request: Effect::Se1,
             untrusted_inputs: false,
@@ -195,14 +176,14 @@ pub struct Goal {
     pub prompt: String,
     pub state: GoalState,
     pub milestone: Option<String>,
-    /// The effects the goal allows. P1a: SE0 and SE1 (SE2 waits for R2 placement, SE4 for
-    /// the broker).
+    /// The effects the goal allows (SE3 and SE4 wait for the broker).
     pub allowed_effects: Vec<Effect>,
     pub created_at: f64,
 }
 
 impl Goal {
-    /// A goal with the reference's defaults.
+    /// A goal with the defaults. SE2 is among them: a worker uses the network of the
+    /// person's account anyway (§6.1).
     #[must_use]
     pub fn new(id: &str, repo_id: &str, prompt: &str, state: GoalState) -> Self {
         Self {
@@ -211,7 +192,7 @@ impl Goal {
             prompt: prompt.to_owned(),
             state,
             milestone: None,
-            allowed_effects: vec![Effect::Se0, Effect::Se1],
+            allowed_effects: vec![Effect::Se0, Effect::Se1, Effect::Se2],
             created_at: 0.0,
         }
     }

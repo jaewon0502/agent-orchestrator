@@ -107,7 +107,7 @@ python3 scripts/lane_guard.py owner crates/orch-tui/src/lib.rs DESIGN.md:2040
 
 - Rust 시험: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, `xtask` 의존 방향 검사. 0-B가 workspace를 만들 때 CI에 더하고, 그 뒤로는 Python 시험과 함께 둘 다 통과해야 병합됩니다.
 - 지금 있는 Python 시험은 참조 구현의 시험입니다. 로컬에서는 `./verify.sh`를 돌립니다. Python 3.12 미만이면 바로 멈추고, ruff·pytest 버전이 CI와 다르면 경고합니다. 소켓·ps·프로세스 그룹을 쓰는 시험이 있어 일반 터미널(또는 전체 권한의 에이전트 세션)에서 돌립니다. 샌드박스에서만 실패하는 시험은 고치지 말고 알려 주세요.
-- CI는 ubuntu(Python 3.12와 최신)와 macOS(최신)에서 같은 무료 시험을 돌립니다. `macos` 시험은 리눅스에서 건너뜁니다. Docker 시험은 `ORCH_DOCKER_TESTS=1`일 때만 돕니다.
+- CI는 ubuntu(Python 3.12와 최신)와 macOS(최신)에서 같은 무료 시험을 돌립니다. `macos` 시험은 리눅스에서 건너뜁니다. Docker 시험은 `ORCH_DOCKER_TESTS=1`일 때만 돕니다. PR이 `crates/` 아래만 바꾸면 CI는 Python 시험을 건너뜁니다(Rust 시험은 그대로 돕니다). 시험이 읽는 `crates/` 파일은 `.github/python-suite-crates-inputs.txt`에 적혀 있고, 적지 않은 파일을 읽는 시험은 실패합니다. `main`에서는 언제나 돕니다.
 - 팀 B의 시험은 Mock 엔진과 계약 타입에만 댑니다. 실제 엔진에 대는 시험(결합 시험, e2e)은 팀 A가 그 기능을 만드는 PR에 함께 넣습니다. `orch-tui`가 엔진을 부르지 못하는 것은 `xtask` 의존 방향 검사가 막습니다.
 - 아직 없는 기능을 겨냥한 시험은 그 기능을 만드는 PR이 함께 넣습니다. Rust 판에는 Python의 `needs`/`READY` 장치를 두지 않습니다(그 장치는 얼린 Python 시험에만 남습니다). 다른 팀 시험을 `#[ignore]`나 skip으로 끄지 않고, 틀렸다고 보면 그 팀에 고쳐 달라고 합니다.
 - 시험은 가짜 CLI와 주입한 시계를 씁니다. 실제 claude, codex, agy는 시험에서 부르지 않습니다.

@@ -80,6 +80,7 @@ fn invoke(worker: &mut Bound, offering: &Offering) -> Result<Response, Failure> 
         effort: Some("low"),
         prompt: "fixture",
         write_deny: &[],
+        project: &Default::default(),
         timeout: LIMIT,
     })
 }
@@ -261,11 +262,10 @@ fn three_overlapping_invocations_finish_independently_and_match_their_claims() {
     let samples = pool.samples();
     assert_eq!(samples.len(), 3);
     assert!(samples.iter().all(|s| s.bytes.is_none()));
-    #[cfg(target_os = "macos")]
     assert!(
         samples
             .iter()
-            .all(|s| s.mac_reservation(8192).unreserved() == 8192)
+            .all(|s| s.reservation(8192).unreserved() == 8192)
     );
     for (card, attempt) in [("C00001", "A4"), ("C00004", "A2")] {
         let duplicate = registry.bind(paths, card, &routes[2]).unwrap().unwrap();
@@ -535,4 +535,21 @@ fn dropping_the_pool_stops_a_running_worker_before_joining_it() {
     // A supervisor that unwinds must not wait out the whole turn.
     drop(pool);
     assert_eq!(ended.try_recv(), Ok(true));
+}
+
+/// A login check that finds its limit used up finds a login all the same.
+#[test]
+fn a_used_up_limit_is_no_missing_login() {
+    use orch_engine::manager::ports::ModelWindow;
+
+    let window = ModelWindow::new("weekly_google").unwrap();
+    for limit in [
+        WorkerFailure::LimitReached,
+        WorkerFailure::LimitUntil(9),
+        WorkerFailure::ModelLimit(window, Some(9)),
+    ] {
+        assert_eq!(login_state(Err(limit)), LoginState::Ok);
+    }
+    assert_eq!(login_state(Err(LoginRequired)), LoginState::Missing);
+    assert_eq!(login_state(Err(Transient)), LoginState::Unknown);
 }

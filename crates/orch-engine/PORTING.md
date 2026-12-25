@@ -1,14 +1,31 @@
 # orch-engine 이식 계획: Python 참조 구현에서 Rust로
 
-팀 A(a2)가 엔진 쪽 크레이트(`orch-engine`, `orch-store`, `orch-adapter-claude`, `orch-adapter-agy`)를 채우는 작업 계획이다. 무엇을 어떤 순서로 옮기고 새로 만드는지, 옮기면서 구조를 어떻게 바꾸는지(리팩터링), 어디를 빠르게 만드는지(최적화)를 적는다.
+엔진 쪽 크레이트(`orch-engine`, `orch-store`, `orch-adapter-claude`, `orch-adapter-agy`)를 채우는 작업 계획이다. 2-alpha까지는 팀 A(a2)가 맡고, #94가 병합되면 팀 B(b4)가 이어받는다([결정 기록](../../docs/DECISIONS_2026-12-09.md) 7절). 무엇을 어떤 순서로 옮기고 새로 만드는지, 옮기면서 구조를 어떻게 바꾸는지(리팩터링), 어디를 빠르게 만드는지(최적화)를 적는다.
 
 이 문서는 설계서가 아니다. 엔진이 "무엇을 하는가"는 [DESIGN.md](../../DESIGN.md)가 정하고, 이 문서는 그 동작을 바꾸지 않는다. 엔진 내부 구조는 구현하면서 정한다는 결정([DECISIONS_2026-12-09.md](../../docs/DECISIONS_2026-12-09.md) 1절 7번)대로, 여기 적은 구조는 크레이트 담당의 작업 계획이고 코드가 들어오면 코드가 정본이다. 조각이 `main`에 들어갈 때마다 이 문서의 해당 부분을 고치거나 지운다.
 
-기준: `main` adc8b86(#39 병합 뒤), 2026-12-11.
+기준: 2-alpha 엔진 PR이 모두 들어간 `main`. 1절과 '지금 판' 문단은 2026-12-24에 코드와 대조했다.
 
 ## 1. 지금 위치
 
-이미 Rust인 것은 계약(`orch-contract`: §27 타입, `reduce`, `derive_limit_row`, `orch status --json` 스키마), 병합 큐의 2단계 커밋·복구 상태 기계와 그 모델(`orch-mergeq`, `orch-mergeq-model`, Python 비교 시험 포함), 동기식 `EngineClient` trait(`orch-client`), Mock 엔진과 시나리오(`orch-mock`), 의존 방향 검사(`xtask check-deps`)다. `orch-engine`, `orch-store`, `orch-harness`, 두 어댑터, `orch` 실행 파일, `orch-client` 소켓 구현은 아직 비어 있다.
+**들어온 것.** S0a~S5a와 S5b 2-alpha다. `orch`가 폴더를 준비하고 관리 프로그램을 띄운 뒤 화면을 연다(`crates/orch/src/entry.rs`). 상주 관리 프로그램(`manager/resident.rs`)은 역질문·설계안·준비·계획을 스스로 진행하고(`manager/planning.rs`), 카드를 작업·검사·판정·병합까지 보내고, 끝난 마일스톤의 CLI 증거를 병합된 `main`에서 돌리고(`manager/proofs.rs`), M1 미리 보기 폴더를 만든다(`manager/previews.rs`). 작업자 출력 미리 보기(`PeekStore`), detect, doctor, 한도 관측도 실행 파일에서 이어진다. `crates/orch/tests/coupling_screen_e2e.rs`가 진짜 `orch`와 가짜 CLI로 문장 하나를 착지와 되돌리기까지 보낸다. 공식 Mock 시나리오는 **78개**다.
+
+**아직 없는 것.** 2절의 2-beta 목록과 S6(실제 CLI)에 더해, 코드에서 다음이 비어 있다.
+
+- 유료 API 경로: `orch cred add`가 API 키를 보관하지만, 키로 일하는 어댑터와 경로가 없다(`policy/routes.rs`가 P3 전에는 거절한다). 그래서 하루 지출 상한도 멈출 것이 없다.
+- 사람이 CLI 버전을 받아들이는 명령: `manager/pinned/follow.rs`가 무료 확인을 거친 새 버전을 따라가고 되돌리지만, 거절한 버전을 받아들이는 `cli accept`는 `orch-p0`에만 있다.
+- 실제로 돌려 보지 않은 것: `platform/`의 상주 작업(`launchctl`, `systemctl --user`), 알림(`osascript`, `notify-send`, 웹훅), 비밀값(`security`)은 가짜로만 시험했다.
+- 실제 Linux 확인: `manager/sample.rs`가 `/proc`, PSI, 자기 cgroup과 그 위 묶음의 상한, 디스크를 읽어 `admission.rs`의 Linux 규칙에 넘긴다. Linux에서는 가짜 CLI로 하는 시험만 했고, 실제 작업자로 압박이 걸린 때는 재지 못했다. 값이 없으면 새 작업자를 띄우지 않는다.
+- 로컬 검사: `manager/local.rs`는 pytest, vitest, jest, `go test`, `cargo test`를 돌린다(`stacks.rs`). 브라우저가 있어야 하는 증거(`dom_check`, `screenshot`)와 `limit_check`, 산출물 검사는 없다.
+- 3·4절의 목표 가운데 R1의 하위 시스템 분리, R3의 작업 결과 메시지, O3의 메모리 투영. R1·R3·O4의 '지금 판'에 적었다.
+
+2-alpha에서 정하지 못하고 남긴 것은 [2alpha-contract-gaps.md](../../docs/collab/2alpha-contract-gaps.md)에 있다.
+
+### 이식을 시작한 시점의 기록
+
+여기부터 2절 앞까지는 `main` adc8b86 때의 기록이다. 그때 비어 있던 크레이트는 지금 모두 채워졌다.
+
+그때 이미 Rust였던 것은 계약(`orch-contract`: §27 타입, `reduce`, `derive_limit_row`, `orch status --json` 스키마), 병합 큐의 2단계 커밋·복구 상태 기계와 그 모델(`orch-mergeq`, `orch-mergeq-model`, Python 비교 시험 포함), 동기식 `EngineClient` trait(`orch-client`), Mock 엔진과 시나리오(`orch-mock`), 의존 방향 검사(`xtask check-deps`)다. `orch-engine`, `orch-store`, `orch-harness`, 두 어댑터, `orch` 실행 파일, `orch-client` 소켓 구현은 비어 있었다.
 
 Python 참조 구현(`src/orch/`, P0~P1a)은 모듈 100개, 67,247줄이다. 갈 곳별로 나누면 이렇다(빈 줄과 주석 포함).
 
@@ -23,11 +40,11 @@ Python 참조 구현(`src/orch/`, P0~P1a)은 모듈 100개, 67,247줄이다. 갈
 | 개발 도구 (`xtask`) | 6,666 | `dev/`(P0 적합성·유료 시험 도구). 6절 질문 2 |
 | P1b·P1c로 미룸 | 1,068 | `mcp/`, `runners/remote.py` |
 
-위 표에서 '이미 Rust에 있음' 2,709줄 가운데 온전히 끝난 것은 `ids.py`(62줄)뿐이다. 나머지는 일부만 옮겨졌고, 아래 몫은 아직 Rust에 구현해야 한다.
+위 표에서 '이미 Rust에 있음' 2,709줄 가운데 그때 온전히 끝난 것은 `ids.py`(62줄)뿐이었다. 나머지는 일부만 옮겨져 있었고, 아래 몫은 그 뒤에 옮겼다.
 
-- `mergeq.py`(1,233줄): 2단계 커밋·복구 상태 기계(`Commit`, `Settle`)만 `orch-mergeq`에 있다. 후보 조립(`build_candidate`, `build_e2e_candidate`), 재사용 판정, 충돌 예측, 큐 정렬, `e2e_gate`, `merge_blockers`는 `orch-engine`으로 옮긴다.
-- `model.py`(412줄): 공유 열거형만 `orch-contract`에 있다. 엔진 내부 도메인 타입(`CardSpec`, `Lineage`, `Offering`, `AttemptRecord`, `Verdict` 등)은 `orch-engine`에 둔다.
-- `human/protocol.py`(668줄)와 `human/client.py`(334줄): v5 계약 페이로드와 `EngineClient` trait만 Rust에 있다. 유닉스 소켓 줄 프레이밍(`MAX_MESSAGE_BYTES`, `STOP_ONLY_OPS`, `request_hash`, 비밀값 거절)과 실제 소켓 클라이언트 구현은 결합 지점 1에서 만든다.
+- `mergeq.py`(1,233줄): 2단계 커밋·복구 상태 기계(`Commit`, `Settle`)만 `orch-mergeq`에 있었다. 후보 조립(`build_candidate`, `build_e2e_candidate`), 재사용 판정, 충돌 예측, 큐 정렬, `e2e_gate`, `merge_blockers`는 `orch-engine`의 `mergeq`에 있다.
+- `model.py`(412줄): 공유 열거형만 `orch-contract`에 있었다. 카드 같은 엔진 내부 도메인 타입은 `orch-engine`의 `model`과 그 타입을 쓰는 모듈에 둔다.
+- `human/protocol.py`(668줄)와 `human/client.py`(334줄): v5 계약 페이로드와 `EngineClient` trait만 Rust에 있었다. 소켓 서버와 줄 프레이밍은 `orch-engine`의 `human/`에, 소켓 클라이언트는 `orch-client`에 있다.
 
 Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 격리 결정으로 줄어드는 몫 포함: R2 Docker 검사 자리 `manager/r2places.py` 1,183줄은 로컬 검사 실행기로 바뀌고, `runners/docker.py` 659줄은 대회용 채점만 남으며, 확인 코드 `human/identity.py` 321줄은 `ConfirmChallenge` Enter 확인으로 작아진다).
 
@@ -35,7 +52,7 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 
 ## 2. 순서: 결합 지점에 맞춘 조각
 
-[CONTRIBUTING.md](../../CONTRIBUTING.md) '첫 Rust 판 순서와 결합 지점'의 세 지점에 맞춰 자른다. 결합 지점 1을 기다리는 팀 B가 있으므로 그 경로를 먼저 연다. 공유·계약 파일(`Cargo.toml`, `Cargo.lock`, `orch-harness`, `orch-store/migrations/`, `orch-client`, `crates/orch/src/`)은 레인 규칙대로 `c/` 브랜치에서 고치고, `a2` 브랜치와 섞지 않는다.
+[CONTRIBUTING.md](../../CONTRIBUTING.md) '첫 Rust 판 순서와 결합 지점'의 세 지점에 맞춰 자른다. S0a~S5a와 S5b 2-alpha는 끝났고, 남은 것은 2-beta와 S6이다. 끝난 조각의 글은 그때의 계획이라, 적힌 모듈 이름이 지금 파일 이름과 다를 수 있다. S4 목록 가운데 `envbuild`·`envcache`는 옮기지 않았다. 공유·계약 파일(`Cargo.toml`, `Cargo.lock`, `orch-harness`, `orch-store/migrations/`, `orch-client`, `crates/orch/src/`)은 레인 규칙대로 `c/` 브랜치에서 고치고, `a2` 브랜치와 섞지 않는다.
 
 **S0a. 엔진 쪽 외부 의존성과 DB V1~V3 이전 (`c/`, `infra` + `contract`).** `c/rust-workspace`가 크레이트 사이 의존을 미리 적어 둔 것처럼, 엔진 쪽 크레이트가 쓸 외부 크레이트(5절)를 한 번에 선언해 `a2` 브랜치에서 `Cargo.lock`이 바뀌지 않게 한다. 같은 PR(또는 별도 작은 `c/` PR)로 `store/db.py`의 V1~V3 DDL을 `crates/orch-store/migrations/`에 그대로 옮긴다(DESIGN §32.1에서 열어 둔 선택지 중 기존 P1a DB 호환과 Python `migrate()` 비교 시험이 가능한 V1~V3 이식을 택한다). 계약 파일 변경이라 `crates/orch-contract/changes/`에 변경 메모가 붙는다. V4(§32.1)는 그 표를 쓰는 S5b 직전에 따로 낸다.
 
@@ -55,7 +72,7 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 
 **S5b. V4 스키마와 v5 화면 0~5·품질 전략 백엔드, 결합 지점 2.** Python 참조가 없는 v5 백엔드(§28.3)를 채운다: `phase0/`(intake, `folder` 질의, 역질문, `Blueprint`, Seed 커밋, 환경 준비, `Planner Lite`), `quota`(`quota_observations` + `derive_limit_row` + AIMD), `skills/`, `parser_model`·`estimate`·`activity`, `ConfirmChallenge`와 `ux_act`·`ux_query` 나머지 핸들러, `landing`·`briefing`·`doctor`, 품질 전략(`playbooks`, `seed/guardrails`, `proof/`, `checks/{smoke,metric,artifact,gate_weakening,ratchet,deslop}`, `oneway`, `featuremap`, `lessons`, 전제 재점검, arena, `hillclimb` `NegativeResult`). 2026-12-16 결정([결정 기록](../../docs/DECISIONS_2026-12-09.md) 7절)으로 2-alpha와 2-beta 두 단계로 나눈다. 시나리오별 경계는 결정 기록 7절 4번 표에 있다.
 
-- **V4 이전 (`c/`, 팀 A).** DDL은 #149가 `crates/orch-store/migrations/`에 넣는다. 팀 A의 새 표 DAO 초안(a2)과 대조한 뒤 병합한다. 이전을 켜는 일은 #97·#149 뒤 `c/db-v4-wire`가 하며 #94를 기다리지 않는다. 스키마 3 DB를 처음 4로 올릴 때 경고하고, WAL까지 든 한 시점 백업을 먼저 만든다. 백업이 실패하면 업그레이드도 관리 프로그램 시작도 하지 않고 스키마 3으로 둔다(결정 기록 7절 5번).
+- **V4 이전 (끝남).** DDL은 #149가 `crates/orch-store/migrations/`에 넣었고, 이전을 켜는 일은 #251(`c/db-v4-wire`)이 했다. 스키마 3 DB를 처음 4로 올릴 때 경고하고, WAL까지 든 한 시점 백업을 먼저 만든다. 백업이 실패하면 업그레이드도 관리 프로그램 시작도 하지 않고 스키마 3으로 둔다(결정 기록 7절 5번).
 - **2-alpha (팀 A, a2. 공유 파일이 섞이면 `c/`).** MVP에 꼭 필요한 것만 넣는다. 가짜 CLI 목표 하나가 화면 0부터 역질문, 설계안, 준비, 계획, 작업·검사·판정·병합, M1 미리 보기를 지나 화면 5(브리핑, 착지)까지 간다. 들어가는 것:
   - `phase0/` 전체(화면 0~3). 플레이북은 `feature`·`prototype`·`bugfix` 틀과 신호로 고르는 자동 선택만 넣는다.
   - 가벼운 `quota`(관측 기록과 `derive_limit_row`), `activity`, 2-alpha 화면이 쓰는 `ux_act`·`ux_query`와 `ConfirmChallenge`.
@@ -66,7 +83,7 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
   - 설정 읽기·쓰기와 X8 약화 판정, 검증 몫의 `role_tag`·`verify_share`.
 
   팀 B 몫은 따로 연다. Codex 도구 이름과 화면 동사의 대응, Codex 계획 호출의 `json_schema`는 b2이고, 확인 정책의 화면 후속과 스냅숏 수락은 b3이다. 해당 엔진 PR의 'Requests to other lanes'에 적는다. 결함 목록에서 2-alpha PR이 옮기거나 고치는 모듈의 항목은 그 PR에서 함께 고친다. 합격선은 MVP 핵심 흐름 시나리오(화면 0~5, 착지·되돌리기·복구·설정·doctor·CLI 증거)를 실제 엔진에 붙인 결합 시험이 `main`에서 통과하는 것이다. 2-alpha 엔진 PR이 모두 `main`에 들어가고, 이 결합 시험이 통과하고, 열린 팀 A 엔진 브랜치가 없으면 #94를 병합한다.
-- **2-beta (#94 뒤 팀 B, b4).** 나머지 U49~U57 품질 백엔드다. 나머지 플레이북과 수동 선택, `seed/guardrails`와 래칫, HTTP·metric·artifact 검사, 웹 증거, `gate_weakening`, `deslop`, `oneway`, `featuremap`, `lessons`와 규칙 발동 기록, 전제 재점검, arena, `hillclimb`가 여기에 든다. 남은 운영 백엔드도 함께 간다. 전체 away·morning 브리핑, 데몬 승격과 알림, 비밀값 쓰기와 `cred_connect`, 패키지 요청·envcache 전체·피드백, `parser_model`과 라우터 선택, 스킬 매처, quota AIMD·예약·예측, `autocomplete`, CLI 따라가기가 그것이다. 합격선은 공식 Mock 시나리오 73개(2026-12-16 `main` 기준) 전부가 실제 엔진 결합 시험으로 통과하는 것이다. U49~U57 가운데 v1.1로 빼는 항목이 생기면 이 합격선을 함께 고친다. 결함 목록의 남은 항목도 b4가 처리한다.
+- **2-beta (#94 뒤 팀 B, b4).** 나머지 U49~U57 품질 백엔드다. 나머지 플레이북과 수동 선택, `seed/guardrails`와 래칫, artifact 검사, 웹 증거(HTTP 증거와 로컬 지표 채점은 들어왔다), `gate_weakening`, `deslop`, `featuremap`, `lessons`와 규칙 발동 기록, 전제 재점검, arena, `hillclimb`가 여기에 든다. 남은 운영 백엔드도 함께 간다. 피드백, `parser_model`과 라우터 선택, 스킬 매처, quota 예약, `autocomplete`가 그것이다. 이 가운데 패키지 요청과 envcache, quota AIMD(`pace.rs`), 전체 away·morning 브리핑, 데몬 승격과 알림, 비밀값 쓰기와 `cred_connect`, 한도 예측, CLI 따라가기는 먼저 들어왔다. 합격선은 공식 Mock 시나리오 73개(2026-12-16 `main` 기준) 전부가 실제 엔진 결합 시험으로 통과하는 것이다. U49~U57 가운데 v1.1로 빼는 항목이 생기면 이 합격선을 함께 고친다. 결함 목록의 남은 항목도 b4가 처리한다. `deslop`에서는 판정자에게 주는 주석 비율(`judging.rs`)과 루브릭의 이름 붙은 항목이 이미 들어왔고, 가짜 테스트 거부(X34)도 `execution.rs`의 `tests_on_base`가 한다.
 
 결합 시험(`crates/orch/tests/coupling*.rs`, DESIGN §29 경계 시험 3)은 `crates/orch-mock/scenarios/`를 실제 엔진과 가짜 CLI에 재생한다. 2-alpha 동안 결합 시험과 공식 Mock 시나리오는 팀 A가 맡는다. 화면 렌더링 단언과 스냅숏은 팀 B의 b3 시험에 둔다. 새 시나리오나 단언이 필요하면 팀 B가 'Requests to other lanes'에 적고 팀 A가 넣는다. [CONTRIBUTING.md](../../CONTRIBUTING.md)의 결합 지점 2(가짜 CLI로 목표 하나가 화면 0부터 화면 5까지)는 2-alpha 결합 시험이 보여 주고, 공식 시나리오 전부의 재생은 2-beta 합격선이다.
 
@@ -78,13 +95,15 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 
 **R1. 믹스인 7개짜리 한 객체를 하위 시스템으로 나눈다.** Python의 `Manager`는 `ScheduleMixin`, `CheckMixin`, `JudgeMixin`, `MergeMixin`, `OpsMixin`, `RecoveryMixin`, `SetupChecksMixin`을 한데 물려받아 `manager/` 아래 1만 1천여 줄이 `self` 하나로 모든 상태를 나눠 쓴다. 어느 단계든 어느 필드든 건드릴 수 있어서 단계 사이의 결합이 코드에 드러나지 않는다. Rust에서는 `Engine`이 하위 시스템 구조체(카드 배치, 검사, 판정, 병합, 측정, CLI 따라가기 등)를 갖고, 각 단계 함수는 자기가 쓰는 필드만 빌려 받는다. 경계는 빌림 검사기가 지킨다. `tick()`의 단계 순서와 "한 단계가 실패해도 나머지 단계는 돈다"는 규칙(`manager/core.py`의 `tick` 설명)은 그대로 둔다.
 
+지금 판: 오래 사는 상태는 `Resident`가 하위 구조체(`Places`, `Planning`, `Proofs`, `Live`, `Setup`)와 `Pool`로 나눠 갖고, 걸음마다 짧게 사는 `Engine`을 만들어 필요한 것만 빌려준다. 하지만 `Engine` 안에서는 배정·판정·병합 단계가 아직 한 구조체의 메서드(`attempt.rs`, `judging.rs`, `merging.rs` 등의 `impl Engine`)라 서로의 필드를 볼 수 있다. 단계별로 나누는 일은 남아 있다.
+
 **R2. 판단은 입출력 없는 코어로, 실행은 셸로.** `orch-mergeq`가 이미 보인 방식이다. 관찰한 사실과 지금 시각을 넣으면 남길 기록과 할 일을 돌려주는 함수로 판단을 뗀다. 판단이 빽빽한 곳에만 쓴다: 결과 분류, 입장 심사와 덜어내기, 라우터 선택과 대체, 다음 카드 고르기, 재시작 복구, 판정 배치, CLI 따라가기·되돌리기, 감시 규칙. 그러면 스레드·git·프로세스 없이 결정적으로 시험하고, 같은 사실을 Python에 넣어 비교하고, 순서가 문제 되는 곳(복구 × 덜어내기 × 정지)에는 `orch-mergeq-model` 같은 전수 탐색을 붙일 수 있다. 출력 해석이나 git 호출처럼 입출력이 본업인 코드는 그냥 둔다.
 
 **R3. 작업 스레드가 보내는 것은 클로저가 아니라 타입 있는 메시지.** Python은 작업 스레드가 `post(callback)`으로 메인 스레드에서 돌 클로저를 보낸다. Rust에서는 `enum Inbox { AttemptEnded, JudgeEnded, CheckEnded, CliFollow, AgyLogin, Human { request, reply } … }`를 `std::sync::mpsc`로 보낸다. DB를 쓰는 것은 여전히 메인 스레드 하나다(§2.2). 메인 루프는 `recv_timeout(tick_s)`로 기다려 새 메시지가 오면 1초를 기다리지 않고 곧바로 깨어나며, 오래 걸리는 I/O(git, 하위 프로세스, 모델 호출)는 절대 메인 스레드에서 직접 돌리지 않고 작업 스레드로 넘긴다. 그래야 `orch stop` 요청이 느린 `tick()` 뒤에 밀리지 않는다(§31 I3). 받은 메시지와 시계만 있으면 한 세션을 그대로 다시 돌릴 수 있어, 나중에 기록·재생 디버깅을 붙일 자리가 생긴다.
 
-지금 판(S5b 2-alpha α09, `human::handler`): 사람용 소켓의 `snapshot` 질의와 구독은 소켓 스레드가 답한다. 관리 프로그램 스레드가 걸음마다 올려 두는 `Board`(O4의 이벤트 피드와 화면 임대 하나)를 읽을 뿐 DB에는 손대지 않는다. 액션은 `Inbox::Human`으로 관리 프로그램 스레드에 넘기고 답을 4초(`HUMAN_TIMEOUT_S`), 정지는 2초(`STOP_ANSWER_S`)까지 기다린다. 그동안 시작하지 못한 액션은 거둬들이고 `busy`로 답하므로, 다시 보내도 두 번 돌지 않는다. 이미 시작한 액션은 끝까지 기다린다. 전체 정지는 소켓 스레드가 정지 요청 파일부터 남기고 넘긴다. 돌고 있는 작업자와 검증기가 그 파일을 곧바로 보고, 관리 프로그램이 제때 답하지 못해도 `accepted`로 답한다(참조의 `_stop_off_main`). 관리 프로그램 스레드는 걸음 시작과 걸음 사이(`Resident::wait`)에 받은 액션을 처리한다. 로컬 검사(`checks.run`), 병합 재검사, 검증기 호출(`try_judge`)은 보조 스레드에서 돌리고, 그동안 관리 프로그램 스레드는 같은 연결로 액션을 처리한다(`ports::aside`, `Pump`). 그래서 DB를 쓰는 스레드는 여전히 하나다. 위 `Inbox`의 작업 결과 메시지(`AttemptEnded` 등)는 아직 없고, 작업자 완료는 지금처럼 `Pool::try_join`으로 걷는다. git 호출은 아직 관리 프로그램 스레드에서 돈다. 실행 파일이 소켓을 열고(`Resident::serve_humans`) 걸음 사이에 `wait`를 부르는 연결은 `crates/orch`의 공용 PR로 따로 올린다. 확인 모달을 거치는 첫 액션은 `control_apply`다(§27.4, §27.5). 관리 프로그램 스레드의 `ConfirmGate`가 사람 전용 challenge를 담아 `needs_confirm`으로 답하고, 같은 challenge의 `confirm`이 오면 그때 control 폴더의 계획을 적용한다. 그사이 파일이 바뀌었으면 `conflict`다. control 폴더를 받은 `Board`(`Board::reading`, `Resident::serve_humans_with_control`)는 피드를 올릴 때마다 폴더를 다시 읽어, 무언가 바꾸는 계획만 `control_apply:all` 행으로 보인다. 모드 값은 마지막으로 적용된 `policy.toml`을 따르고(§32.2, `[ui] locale = "auto"`는 관리자가 받은 `LANG`, 적용 전에도 언어는 이 규칙), 폴더에만 있는 변경은 행에만 보인다. 준비 검사·기준 시험·완료 검사 도중 적용이 있었으면 상주 관리자는 먼저 읽은 정책으로 작업자도 검증기도 시작하지 않고, 그 정책으로 낸 검사 결과도 기록하지 않는다. 다음 걸음에 같은 시도를 새 정책으로 다시 검사한다. 저장소 무결성 확인은 그대로다. 폴더가 없으면 `control_apply`는 `refused`다. 실행 파일이 설정 경로(`$ORCH_CONFIG_HOME`, 없으면 `~/.config/agent-orchestrator`)의 `control`을 넘기는 연결도 `crates/orch`의 공용 PR로 따로 올린다.
+지금 판(S5b 2-alpha α09, `human::handler`): 사람용 소켓의 `snapshot` 질의와 구독은 소켓 스레드가 답한다. 관리 프로그램 스레드가 걸음마다 올려 두는 `Board`(O4의 이벤트 피드와 화면 임대 하나)를 읽을 뿐 DB에는 손대지 않는다. 액션은 `Inbox::Human`으로 관리 프로그램 스레드에 넘기고 답을 4초(`HUMAN_TIMEOUT_S`), 정지는 2초(`STOP_ANSWER_S`)까지 기다린다. 그동안 시작하지 못한 액션은 거둬들이고 `busy`로 답하므로, 다시 보내도 두 번 돌지 않는다. 이미 시작한 액션은 끝까지 기다린다. 전체 정지는 소켓 스레드가 정지 요청 파일부터 남기고 넘긴다. 돌고 있는 작업자와 검증기가 그 파일을 곧바로 보고, 관리 프로그램이 제때 답하지 못해도 `accepted`로 답한다(참조의 `_stop_off_main`). 관리 프로그램 스레드는 걸음 시작과 걸음 사이(`Resident::wait`)에 받은 액션을 처리한다. 로컬 검사(`checks.run`), 병합 재검사, 검증기 호출(`try_judge`)은 보조 스레드에서 돌리고, 그동안 관리 프로그램 스레드는 같은 연결로 액션을 처리한다(`ports::aside`, `Pump`). 그래서 DB를 쓰는 스레드는 여전히 하나다. 위 `Inbox`의 작업 결과 메시지(`AttemptEnded` 등)는 아직 없고, 작업자 완료는 지금처럼 `Pool::try_join`으로 걷는다. 시도를 걷고 병합하는 git 호출은 아직 관리 프로그램 스레드에서 돈다. 소켓은 실행 파일(`crates/orch/src/main.rs`)이 열고(`Resident::serve_humans_with_board`) 걸음 사이에 `wait`를 부른다. 확인 모달을 거치는 첫 액션은 `control_apply`다(§27.4, §27.5). 관리 프로그램 스레드의 `ConfirmGate`가 사람 전용 challenge를 담아 `needs_confirm`으로 답하고, 같은 challenge의 `confirm`이 오면 그때 control 폴더의 계획을 적용한다. 그사이 파일이 바뀌었으면 `conflict`다. control 폴더를 받은 `Board`(`Board::reading`)는 피드를 올릴 때마다 폴더를 다시 읽어, 무언가 바꾸는 계획만 `control_apply:all` 행으로 보인다. 모드 값은 마지막으로 적용된 `policy.toml`을 따르고(§32.2, `[ui] locale = "auto"`는 관리자가 받은 `LANG`, 적용 전에도 언어는 이 규칙), 폴더에만 있는 변경은 행에만 보인다. 준비 검사·기준 시험·완료 검사 도중 적용이 있었으면 상주 관리자는 먼저 읽은 정책으로 작업자도 검증기도 시작하지 않고, 그 정책으로 낸 검사 결과도 기록하지 않는다. 다음 걸음에 같은 시도를 새 정책으로 다시 검사한다. 저장소 무결성 확인은 그대로다. 폴더가 없으면 `control_apply`는 `refused`다. 실행 파일은 설정 경로(`$ORCH_CONFIG_HOME`, 없으면 `~/.config/agent-orchestrator`)의 `control`을 넘긴다.
 
-**R4. 주입하던 함수는 trait으로.** Python은 `footprint`, `peer_check`, `awake`, `identity`, 시계를 호출 가능한 값으로 넣는다. Rust에서는 `Clock`, `Measure`, `Spawner`, `Git` trait과 계약에 이미 있는 플랫폼 trait(§27.11)을 쓴다. 시험은 가짜 구현으로 돌고, 진짜 `claude`·`codex`·`agy`는 부르지 않는다.
+**R4. 주입하던 함수는 trait으로.** Python은 `footprint`, `peer_check`, `awake`, `identity`, 시계를 호출 가능한 값으로 넣는다. Rust에서는 `manager/ports.rs`의 `Clock`, `Worker`, `Checker`, `Judge`, `LiveJudge`, `Pump`와 `Pool`(`resident.rs`), `Planner`(`planning.rs`), `Adapter`(`cli.rs`) trait을 쓴다. 측정은 trait 대신 함수 하나(`FnMut() -> Option<Point>`, 맥이나 Linux 한 점)로 넣는다. git은 trait이 아니라 구체 타입 `gitops::Git`이고, 시험도 임시 저장소에서 진짜 `git`을 부른다. 계약의 플랫폼 trait(§27.11)은 아직 구현이 없다. 진짜 `claude`·`codex`·`agy`는 시험에서 부르지 않는다.
 
 **R5. 엔진은 한국어 문장을 만들지 않는다.** Python 엔진은 `text_ko`, `MSG_LOCKED`, "메모리 압박으로 덜어냄" 같은 화면 문장을 직접 만든다. v5 계약에서 엔진은 문구 키와 인자(`MessageRef`, `DisplayText`)만 보내고 글은 TUI가 로케일로 만든다. 엔진 로그는 영어다. "엔진 소스에 한글 리터럴 없음"은 사람이 기억할 규칙이 아니라 검사로 둔다(DESIGN §0): 엔진 쪽 크레이트(`orch-engine`, `orch-store`, `orch-adapter-claude`, `orch-adapter-agy`, `orch-client`)의 비테스트 `src/` 코드(`#[cfg(test)]` 모듈 제외)에 한글 문자열 리터럴이 있으면 실패하는 시험을 S2에 넣는다(한글 경로 NFC/NFD나 `DisplayText` 시험 픽스처는 `tests/`나 `#[cfg(test)]`에 둔다. V3 DDL의 `notices.text_ko` 열 이름은 기존 DB 호환으로만 남기고 Rust 엔진은 쓰지 않는다).
 
@@ -114,9 +133,11 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 
 지금 판(S5b 2-alpha α08b, `uxview::Feed`): 쓰기 한 번마다가 아니라 관리 프로그램의 한 걸음(틱, 카드 파일, 사람의 액션)이 끝날 때마다 `refresh`가 지난 스냅숏과 새 스냅숏의 차이를 이벤트로 낸다. 이 연결의 새 쓰기(`Connection::total_changes`)도, 다른 연결의 커밋(`PRAGMA data_version`)도 없고 관리 프로그램의 사실과 날짜가 같으면 표를 읽지 않고 끝난다. 새 스냅숏은 아직 DB에서 만들고(O3의 메모리 투영은 아직 없음), 낸 이벤트를 계약의 리듀서로 지난 스냅숏에 적용해 새 스냅숏과 같은지 매번 확인한 뒤 보낸다. 같지 않거나 이벤트로 나를 수 없는 변화(목표가 빠짐 등)면 `resync_required` 하나를 보낸다. 투영이 생기면 `refresh` 안에서 DB 읽기만 바꾼다.
 
-**O5. git 호출 수를 먼저 센다.** git은 계속 CLI로 부른다. `gitops.py`는 의도적으로 사람의 시스템·전역 설정과 훅을 끈 채(`GIT_CONFIG_NOSYSTEM=1`, `core.hooksPath=/dev/null`, `fsmonitor=false`) plumbing 명령만 실행하며, `merge-tree --write-tree`·`patch-id --verbatim`·`update-ref` CAS·`fast-import`·reftable 등 git 2.38+ 동작과 `orch-mergeq-model`이 검증한 CAS 의미를 그대로 지키려면 `git` CLI를 유지하는 편이 안전하다. libgit2나 gix를 들이면 큰 의존성과 함께 모델이 보지 않는 두 번째 ref·잠금·병합 구현이 생긴다. Python은 이미 `cat-file --batch`/`--batch-check`와 일부 `update-ref --stdin`을 쓰지만 `cat-file -e`/`-s`와 단발 `update-ref`가 남아 있으므로, 시도 한 번·병합 한 번의 호출 수를 가짜 `Git`으로 먼저 센 뒤에 줄인다. 단, `orch-mergeq`의 단일 ref CAS `update-ref`는 `Swapped`/`Lost`/`Failed` 판정 의미를 흐리지 않게 배치 트랜잭션과 섞지 않는다. `Git` trait 뒤에 두어 나중에 구현을 바꿀 수 있게 한다.
+**O5. git 호출 수를 먼저 센다.** git은 계속 CLI로 부른다. `gitops.py`는 의도적으로 사람의 시스템·전역 설정과 훅을 끈 채(`GIT_CONFIG_NOSYSTEM=1`, `core.hooksPath=/dev/null`, `fsmonitor=false`) plumbing 명령만 실행하며, `merge-tree --write-tree`·`patch-id --verbatim`·`update-ref` CAS·`fast-import`·reftable 등 git 2.38+ 동작과 `orch-mergeq-model`이 검증한 CAS 의미를 그대로 지키려면 `git` CLI를 유지하는 편이 안전하다. libgit2나 gix를 들이면 큰 의존성과 함께 모델이 보지 않는 두 번째 ref·잠금·병합 구현이 생긴다. Python은 이미 `cat-file --batch`/`--batch-check`와 일부 `update-ref --stdin`을 쓰지만 `cat-file -e`/`-s`와 단발 `update-ref`가 남아 있으므로, 시도 한 번·병합 한 번의 호출 수를 먼저 센 뒤에 줄인다. 단, `orch-mergeq`의 단일 ref CAS `update-ref`는 `Swapped`/`Lost`/`Failed` 판정 의미를 흐리지 않게 배치 트랜잭션과 섞지 않는다. 정본 저장소의 git과 사람 저장소의 착지·폴더 확인은 거의 다 `gitops::Git`의 `run`과 `stream`을 지난다. 이 둘을 거치지 않고 git을 따로 띄우는 파일이 두 개 있어, 호출을 세거나 구현을 바꿀 때 함께 봐야 한다. `diff.rs`는 화면에 보일 변경 내용을 읽는다. `manager/undo.rs`는 되돌리기를 할 때 임시 폴더와 정본 저장소에서 git을 돌리고, 그때 정본 `main`을 옮기는 CAS `update-ref`까지 직접 한다.
 
-첫 측정(2026-12-12, git 2.43, Python 3.13): `tests/measure/git_calls.py`로 `tests/test_manager_flow.py`의 두 시험을 재면 카드 둘인 목표가 git 391번, 카드 다섯인 목표가 896번(세 번 재어 894~896)이다. 둘의 차이를 3으로 나눈 약 167번이 첫 시도에 통과하는 카드 하나의 몫이다. 가장 큰 덩어리는 `rev-parse`(896번 중 374번)이고, 그중 328번은 40자 객체 id 28개에 `^{tree}`·`^{commit}`을 거듭 묻는 호출이다. 객체 id가 가리키는 트리는 바뀌지 않으므로 `Canonical` 하나 안에서 이 답을 기억하면 약 3분의 1이 준다(`reclaim`이 객체를 지울 수 있으니 그 뒤에는 기억을 비운다). 다음은 `cat-file -s`(37번)와 단발 `cat-file blob`(39번)을 이미 있는 `--batch` 하나로 모으는 것이다. 둘 다 S5에서 시도·병합 흐름을 옮긴 뒤 Rust 쪽 가짜 `Git`으로 다시 세어 이 표를 고친다.
+첫 측정(2026-12-12, git 2.43, Python 3.13): `crates/orch-engine/tests/measure/git_calls.py`로 `tests/test_manager_flow.py`의 두 시험을 재면 카드 둘인 목표가 git 391번, 카드 다섯인 목표가 896번(세 번 재어 894~896)이다. 둘의 차이를 3으로 나눈 약 167번이 첫 시도에 통과하는 카드 하나의 몫이다. 가장 큰 덩어리는 `rev-parse`(896번 중 374번)이고, 그중 328번은 40자 객체 id 28개에 `^{tree}`·`^{commit}`을 거듭 묻는 호출이다. 객체 id가 가리키는 트리는 바뀌지 않으므로 `Canonical` 하나 안에서 이 답을 기억하면 약 3분의 1이 준다(`reclaim`이 객체를 지울 수 있으니 그 뒤에는 기억을 비운다). 다음은 `cat-file -s`(37번)와 단발 `cat-file blob`(39번)을 이미 있는 `--batch` 하나로 모으는 것이다.
+
+지금 판(`gitops/canonical.rs`): `Canonical`이 객체 id가 가리키는 트리와 트리 목록을 기억하고, `reclaim` 뒤에 비운다. 여러 blob을 한꺼번에 읽는 자리(`blob_bytes`, `file_hashes`, 변경분 회수)는 `cat-file --batch` 하나를 쓴다. `blob_text`는 아직 blob 하나마다 `cat-file -s`와 `cat-file blob`을 따로 띄운다. 검사(`manager/checker.rs`, `nonexec.rs`, `pytest_collect.rs`), 판정(`judging.rs`), 병합 후보(`mergeq/candidate.rs`) 등이 파일마다 이 함수를 부르므로, 위에서 다음 차례로 꼽은 줄이기는 아직 남아 있다. Rust 판의 호출 수는 아직 세지 않았으므로 아래 표의 목표도 비어 있다.
 
 **O6. 작업자 출력 읽기.** Python은 자식 프로세스마다 stdout·stderr·stdin 스레드 셋을 둔다. 동시 작업자가 수십 개라 Rust에서도 같은 스레드 구조로 충분하다. 다른 점은 둘이다. 줄을 읽을 때 단순 `BufRead::read_until`은 개행 없는 거대한 줄에서 메모리를 제한하지 못하므로, `Read::take(MAX_LINE_BYTES + 1)`(또는 고정 버퍼 청크 읽기)으로 한 줄 상한을 강제하고 상한을 넘긴 나머지는 다음 개행까지 버리며 잘림을 표시한다. Claude stream-json은 필요한 칸만 읽는 구조체로 해석하고 모르는 종류는 `Unknown`으로 넘기되, JSON 문자열에 이스케이프(`\n`, `\"`)가 흔하므로 텍스트 필드는 `&str` 대신 `Cow<'a, str>`(또는 `String`)을 쓴다. 작업자 수가 늘어 스레드 수가 문제로 재어지면 그때 poll 루프 하나로 바꾼다.
 
@@ -127,7 +148,7 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 | O1 status 시동 | import 108ms, 실행 0.12초 이상 | 중앙값 20ms 미만 | 20회 실행 중앙값 |
 | O2 측정 샘플 | 샘플마다 프로세스 2~3개 | 프로세스 0개 | 샘플 지연 p50·p99 |
 | O3 틱 비용 | 미측정 | 첫 측정 뒤 | 틱 시간, 틱당 SQL 수 |
-| O5 git 호출 | 첫 시도에 통과하는 카드 하나에 약 167번(시도 39, 검사 68, 판정 13, 병합 47) | 첫 측정 뒤 | 시도·병합당 git 프로세스 수(`tests/measure/git_calls.py`) |
+| O5 git 호출 | 첫 시도에 통과하는 카드 하나에 약 167번(시도 39, 검사 68, 판정 13, 병합 47) | 첫 측정 뒤 | 시도·병합당 git 프로세스 수(Python은 `crates/orch-engine/tests/measure/git_calls.py`) |
 | O7 상주 메모리 | 미측정 | 첫 측정 뒤 | 대기·작업 N개 RSS |
 
 ## 5. 외부 의존성 (S0a의 `c/` PR로 선언)
@@ -165,10 +186,8 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 2. **P0 적합성·유료 시험 도구(`dev/`, 6,666줄).** CLI 동작을 보는 시험이라 언어와 상관없다. Python 판을 지울 때까지는 `orch-p0`를 그대로 쓰고, 지우는 PR 전에 `xtask`로 옮긴다([DESIGN.md](../../DESIGN.md) §28.1).
 3. **2026-12-07 점검에서 남은 소유자 결정 넷**(card_problem 보류의 unhold 거절, `blocked` 시도를 판정으로 보낼지, 단계 사다리 모양, 빈 후보의 수락 테스트만 병합)은 핵심 관리 루프 동작에 걸리므로 S5a 착수 전에 다시 꺼내 확정한다.
 4. **팀 B 합류 지점(S0b, S2b, S4).** `orch-harness`의 `WorkerAdapter` trait·정규화 이벤트(S0b)와 `orch-client`의 유닉스 소켓 전송·`ux_lease` 경계(S2b)는 `orch-adapter-codex`·`orch-tui` `EngineLink`와 맞물리므로 `c/` PR에서 팀 B와 먼저 맞춘다. S4 어댑터 이식 전에는 팀 B의 Python 판 실제 CLI 첫 실행 기록(결정 기록 4절 4번)을 받아 반영한다.
-5. **관리자 감시가 관리자를 알아보는 방법(`manager/watch.rs`).** `is_our_manager`는 `ps` 명령줄을 공백으로 나눈 결과가 실제 실행 형태(`PYTHON [옵션] -m orch.manager`, `orch __manager --resident-local REPO PYTHON`)와 정확히 맞을 때만 관리자로 본다(`tests/watch_parity.rs` GA-1~GA-3, PR #101). 두 가지가 남았다.
-   - 경로에 공백이 있으면 진짜 관리자도 알아보지 못한다. `ps`는 인자를 공백으로 이어 붙여 보여 주므로 `My Projects/.venv/bin/python` 같은 인터프리터, 그런 폴더에서 `cargo run`으로 띄운 `orch`, 공백이 든 `PYTHON` 인자는 원래 인자로 되돌릴 수 없다. 이때 감시는 "no live manager"로 판정해 신호를 보내지 않는다. 하트비트가 멈춘 관리자를 끝내지 못하니 launchd `KeepAlive`가 다시 띄워 주지도 않는다. 참조 구현은 이런 실행도 관리자로 봤다. uv가 관리하는 Python으로 만든 가상 환경은 `ps`에 가상 환경 경로가 그대로 찍혀 영향을 받고, Homebrew·Xcode 프레임워크 빌드와 그것으로 만든 가상 환경은 공백 없는 `Python.app` 경로가 찍혀 영향이 없다.
-   - 같은 사용자의 다른 진짜 관리자가 오래된 잠금의 pid를 다시 쓰면 구별하지 못한다. 다른 설치의 `python -m orch.manager`나 다른 저장소의 `orch __manager --resident-local R2 /abs/python`이 그렇다. 참조 구현도 같다.
-   - 고칠 방향은 둘이다. `ps` 대신 커널에서 인자를 하나씩 읽거나(macOS `sysctl` `KERN_PROCARGS2`, Linux `/proc/PID/cmdline`, 둘 다 NUL로 나뉜다), 프로세스 시작 시각을 잠금 파일 시각과 비교한다. 어느 쪽이든 `ProcRow`와 `peercheck`의 프로세스 표를 같이 고쳐야 한다. Rust 감시에는 아직 실제 `Runtime` 구현이 없으니 연결할 때 정하고, 그때까지는 모호하면 신호를 보내지 않는 쪽을 유지한다.
+5. **관리자 감시가 관리자를 알아보는 방법(`manager/watch.rs`).** `is_our_manager`는 명령줄을 공백으로 나눈 결과가 실제 실행 형태(`PYTHON [옵션] -m orch.manager`, `orch __manager --resident-local REPO PYTHON`)와 정확히 맞을 때만 관리자로 본다(`tests/watch_parity.rs` GA-1~GA-3, PR #101). 실제 실행(`platform/process.rs`)은 `ps` 대신 커널에서 인자를 하나씩 읽고(macOS `sysctl` `KERN_PROCARGS2`, Linux `/proc/PID/cmdline`) 인자 안의 공백을 다른 글자로 바꿔 넘기므로, 경로에 공백이 있어도 관리자를 알아본다. 하나가 남았다.
+   - 같은 사용자의 다른 진짜 관리자가 오래된 잠금의 pid를 다시 쓰면 구별하지 못한다. 다른 설치의 `python -m orch.manager`나 다른 저장소의 `orch __manager --resident-local R2 /abs/python`이 그렇다. 참조 구현도 같다. 구별하려면 프로세스 시작 시각을 잠금 파일 시각과 비교해야 한다.
 
 ## 7. 검증
 
@@ -179,3 +198,8 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 - 어댑터(S4): `tests/fixtures/recorded/`의 녹화 출력. CLI가 실제로 낸 글이라 그대로 쓴다.
 - 결합 지점 2(S5b): `crates/orch-mock/scenarios/`를 실제 엔진과 가짜 CLI에 재생하는 결합 시험(`crates/orch/tests/coupling*.rs`, DESIGN §29 경계 시험 3). 2-alpha는 MVP 핵심 흐름 시나리오, 2-beta는 공식 시나리오 전부가 합격선이다. 착지·되돌리기 시나리오는 증거 행과 Git 초기 상태를 미리 준비하고 동작 응답, 뒤따르는 이벤트, 최종 Git 상태를 비교한다. `doctor_report`의 `idle_rules`는 저장된 마지막 진단 보고를 준비해 읽는다(결정 기록 7절 4번). 각 결합 지점의 `coupling*` 시험이 `main`에서 통과해야 다음 지점으로 간다.
 - 최적화(4절): 전후 숫자와 측정 방법이 PR 본문에 있어야 한다.
+
+## 8. 판정 지시문·루브릭·판독기
+
+- **조건부 통과(`PASS_CONDITIONAL`, DESIGN §8.5)**는 참조와 같이 한 번만 고친다: `judging/fix.rs`가 판정받은 트리를 다음 시도의 `resume_seed`로 넘기고, 번호 붙은 `fix_list`를 인계에 넣고, 고친 뒤에는 그 트리와의 차이만 판정자에게 보여 준다. 판정자의 답이 규칙에 어긋나면(`judge_pass_with_high`, `judge_fix_outside_owns`, `judge_diff_unread`) 지적을 둔 채 `ERROR`로 남기고 다른 판정자에게 맡기며, 같은 후보에서 두 번째면 보류한다. 참조와 다른 점: 잘린 파일을 읽지 않아 다시 판정할 때는 앞뒤 줄을 뺀 diff(`-U0`)를 보여 준다.
+- **"관리 프로그램이 증명함" 줄(§8.2, DN-25)**은 판정 직전 `judging.rs`가 영어 `Proved by the manager:` 줄로 붙인다(R5: 엔진 소스에 한글 문자열 없음). 지시문이 루브릭의 그 줄이 이것이라고 알려 준다. 판정 대상의 `from_tree`·`tree`로 남은 통과 기록이 있을 때만 붙이고, 수락 기준과 전체 테스트는 로컬 해석기가 실행했을 때만 적는다. 참조의 "수락 테스트 고정 해시 일치"는 그 사실을 따로 확인할 기록이 없어 적지 않는다.

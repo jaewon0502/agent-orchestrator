@@ -28,7 +28,7 @@ if len(sys.argv) != 2:
 sys.path.insert(0, sys.argv[1])
 
 from orch import cards as c  # noqa: E402
-from orch.model import CardKind, CardSpec, Effect, Runner  # noqa: E402
+from orch.model import CardSpec  # noqa: E402
 
 rng = random.Random(20261215)
 I64 = (-(2**63), 2**63 - 1)
@@ -437,23 +437,6 @@ for _ in range(1500):
     p = rng.choice(["", "/", "~", "C:", " "]) + p if rng.random() < 0.15 else p
     paths.append({"path": p, "out": c.path_problem(p)})
 
-placements = []
-runner_sets = [[Runner.R1], [Runner.R1, Runner.R2], [], [Runner.R2], [Runner.R0, Runner.R3]]
-for eff in Effect:
-    for untrusted in (False, True):
-        for rs in runner_sets:
-            spec = CardSpec(slug="a", kind=CardKind.BUILD, title="t", instructions="i")
-            spec = CardSpec(**{**spec.__dict__, "effect_request": eff, "untrusted_inputs": untrusted})
-            placements.append(
-                {
-                    "effect": eff.value,
-                    "untrusted": untrusted,
-                    "runners": [r.value for r in rs],
-                    "need": c.runner_for(spec).value,
-                    "out": c.placement_problem(spec, frozenset(rs)),
-                }
-            )
-
 constants = {
     "codes": sorted(v for k, v in vars(c).items() if k.startswith("E_") and isinstance(v, str)),
     "prefixes": {k: [list(p) for p in v] for k, v in c.RUNNER_PREFIXES.items()},
@@ -468,7 +451,6 @@ constants = {
         c.ARG_MAX_CHARS,
         c.PATH_MAX_CHARS,
     ],
-    "worker_runners": sorted(r.value for r in c.WORKER_RUNNERS),
 }
 
 json.dump(
@@ -477,7 +459,6 @@ json.dump(
         "files": files,
         "flags": flags,
         "paths": paths,
-        "placements": placements,
         "constants": constants,
     },
     sys.stdout,

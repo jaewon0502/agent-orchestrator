@@ -15,6 +15,13 @@
 //! through, the entry is in `FLAG_DEPARTURES` with the engine's refusal; everything else is
 //! still compared with the reference.
 //!
+//! The reference refuses cards that read outside input and SE2 cards because it has no
+//! container runner. The engine runs them like the others (the isolation decision of
+//! 2026-12-09, DESIGN §6.1), so it has neither the runner classes nor `no_runner_for_card`.
+//!
+//! The engine also reads what `go test` and `cargo test` print, which the reference refuses
+//! (DESIGN.md §3.1): a file with such a criterion (`own_report`) is not compared.
+//!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
@@ -24,11 +31,11 @@ use std::sync::LazyLock;
 
 use orch_engine::cards::{self as c, Code, FlagRefusal, IntakeError, Why};
 use orch_engine::criteria::Refused;
-use orch_engine::model::{CardKind, CardSpec, Effect, Runner, kind_str};
+use orch_engine::model::{CardSpec, kind_str};
 use serde_json::{Value, json};
 
 mod cards_ko;
-use cards_ko::{flag_ko, ko, path_ko, placement_ko};
+use cards_ko::{flag_ko, ko, path_ko};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -110,6 +117,26 @@ fn departed_refusal(e: &IntakeError) -> bool {
         && FLAG_DEPARTURES
             .iter()
             .any(|(_, arg, engine)| e.why == Why::Flag(engine((*arg).to_owned())))
+}
+
+/// Whether the file has a criterion only the engine can run: plain `go test` or `cargo test`.
+fn own_report(file: &Value) -> bool {
+    match file {
+        Value::Array(items) => items.iter().any(own_report),
+        Value::Object(map) => {
+            let starts = |runner: &str, argv: [&str; 2]| {
+                map.get("runner").and_then(Value::as_str) == Some(runner)
+                    && map
+                        .get("argv")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.len() > 1 && a[0] == argv[0] && a[1] == argv[1])
+            };
+            starts("go", ["go", "test"])
+                || starts("cargo", ["cargo", "test"])
+                || map.values().any(own_report)
+        }
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -194,10 +221,21 @@ fn as_python_312(e: Value, text: &str) -> Value {
 fn card_files_match_python() {
     let python_312 = REFERENCE["python"] == json!([3, 12]);
     let files = arr(&REFERENCE["files"]);
-    let (mut ok, mut refused, mut crashed, mut departed) = (0, 0, 0, 0);
+    let (mut ok, mut refused, mut crashed, mut departed, mut own) = (0, 0, 0, 0, 0);
     for (n, case) in files.iter().enumerate() {
         let text = s(&case["text"]);
         let got = c::parse_cards(text);
+        if serde_json::from_str(text).is_ok_and(|file: Value| own_report(&file)) {
+            let refusals = got.err().unwrap_or_default();
+            assert!(
+                !refusals
+                    .iter()
+                    .any(|e| matches!(e.why, Why::Junit(Refused::GoTestWithoutGotestsum))),
+                "case {n}: {text:?} -> {refusals:?}"
+            );
+            own += 1;
+            continue;
+        }
         if let Some(crash) = case.get("crash") {
             assert_eq!(
                 s(crash),
@@ -232,8 +270,8 @@ fn card_files_match_python() {
         }
     }
     assert!(
-        ok > 1000 && refused > 2000 && crashed > 0 && departed > 0,
-        "{ok} {refused} {crashed} {departed}"
+        ok > 1000 && refused > 2000 && crashed > 0 && departed > 0 && own > 0,
+        "{ok} {refused} {crashed} {departed} {own}"
     );
 }
 
@@ -273,35 +311,19 @@ fn path_problems_match_python() {
 }
 
 #[test]
-fn placements_match_python() {
-    for case in arr(&REFERENCE["placements"]) {
-        let mut spec = CardSpec::new("a", CardKind::Build, "t", "i");
-        spec.effect_request = Effect::parse(s(&case["effect"])).expect("effect");
-        spec.untrusted_inputs = case["untrusted"].as_bool().expect("bool");
-        let runners: Vec<Runner> = strings(&case["runners"])
-            .iter()
-            .map(|r| {
-                *Runner::ALL
-                    .iter()
-                    .find(|x| x.as_str() == r)
-                    .expect("runner")
-            })
-            .collect();
-        assert_eq!(c::runner_for(&spec).as_str(), s(&case["need"]), "{case}");
-        let got = c::placement_problem(&spec, &runners).map(|p| placement_ko(&p));
-        assert_eq!(got.as_deref(), case["out"].as_str(), "{case}");
-    }
-}
-
-#[test]
 fn constants_match_python() {
     let k = &REFERENCE["constants"];
     let mut codes: Vec<&str> = Code::ALL.iter().map(|c| c.as_str()).collect();
+    codes.push("no_runner_for_card");
     codes.sort_unstable();
     assert_eq!(json!(codes), k["codes"]);
     let prefixes: serde_json::Map<String, Value> = c::RUNNER_PREFIXES
         .iter()
-        .map(|(name, p)| ((*name).to_owned(), json!(p)))
+        .map(|(name, p)| {
+            // The engine reads what `cargo test` prints; the reference has no such reader.
+            let shared: Vec<_> = p.iter().filter(|p| **p != ["cargo", "test"]).collect();
+            ((*name).to_owned(), json!(shared))
+        })
         .collect();
     assert_eq!(Value::Object(prefixes), k["prefixes"]);
     let limits = json!([
@@ -316,6 +338,4 @@ fn constants_match_python() {
         c::PATH_MAX_CHARS
     ]);
     assert_eq!(limits, k["limits"]);
-    let workers: Vec<&str> = c::WORKER_RUNNERS.iter().map(|r| r.as_str()).collect();
-    assert_eq!(json!(workers), k["worker_runners"]);
 }
