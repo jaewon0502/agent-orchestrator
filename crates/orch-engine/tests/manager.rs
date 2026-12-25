@@ -2110,9 +2110,18 @@ fn merging_the_last_card_of_a_running_goal_makes_its_briefing_and_a_crash_left_g
     let mut f = Fixture::new(false);
     let clock = Manual(std::cell::Cell::new(100.0));
     assert_eq!(goal_phase(&f), "running");
+    let told = |f: &mut Fixture| {
+        let policy = orch_engine::policy::schema::AlertsPolicy::default();
+        let new = orch_engine::platform::notify::due(&mut f.conn, &policy, &[], 100.0).unwrap();
+        let keys = new.iter().map(|n| n.title.key);
+        keys.filter(|k| *k == orch_contract::MessageKey::NotifyGoalDone)
+            .count()
+    };
+    told(&mut f);
     finish_the_only_card(&mut f, &clock);
     assert_eq!(goal_phase(&f), "briefing");
     assert_eq!(briefings(&f), 1);
+    assert_eq!(told(&mut f), 1);
     // A crash between the goal's `done` and its briefing leaves it `done` and `running`.
     f.conn
         .execute_batch("DELETE FROM briefings; UPDATE goals SET phase='running' WHERE id='G1';")
