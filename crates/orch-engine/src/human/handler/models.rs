@@ -76,7 +76,7 @@ pub(super) fn query(
                     (next, alone.map_err(internal)?)
                 }
             };
-            orchestration::of_goal(conn, &config, &chosen, alone, now).map_err(internal)?
+            orchestration::of_goal(conn, &config, id, &chosen, alone, now).map_err(internal)?
         }
     };
     Ok(view)
@@ -200,12 +200,22 @@ pub(super) fn set_goal(
         return Ok(bad_request_response(req));
     }
     let next = Chosen::settled(&config, models.clone());
+    let views = orchestration::of_goal(conn, &config, goal_id, &next, false, now).map_err(drop)?;
+    let pins = next.models().into_iter().flat_map(|m| &m.role_pins);
+    let skipped = |(role, id): (&String, &String)| {
+        let view = views.iter().find(|view| view.role == *role)?;
+        let skip = view.skipped.iter().find(|s| s.offering_id == *id)?;
+        Some(skip.reason.key)
+    };
+    let mut pins = pins.filter_map(skipped);
     let mut roles = config.routes.iter();
     let why = if models.allow_api {
         // The settings can name no route with a key yet, nor one of a free tier.
         Some(MessageKey::DisabledNoApiKey)
     } else if models.allow_free_tier {
         Some(MessageKey::DisabledNotAvailableYet)
+    } else if let Some(why) = pins.next() {
+        Some(why)
     } else if roles.any(|(role, _)| next.routes(&config, role).is_empty()) {
         Some(MessageKey::RouteSkipTurnedOff)
     } else if chosen::leaves_no_judge(conn, &config, goal_id, &next).map_err(drop)? {

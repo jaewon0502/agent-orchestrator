@@ -16,6 +16,7 @@ use orch_store::{Connection, StoreError};
 
 use super::chosen::Chosen;
 use super::engine::{Error, Result, stopped};
+use super::judging::single;
 use super::live;
 use crate::admission::{GIB, Mode};
 use crate::events;
@@ -58,9 +59,9 @@ fn active_offerings(conn: &Connection) -> Option<BTreeMap<String, Offering>> {
 }
 
 pub(super) struct Config {
-    pub workers: Vec<Offering>,
     /// The models a person chose, which the routes follow.
     pub chosen: Chosen,
+    pub workers: Vec<Offering>,
     pub verifiers: Vec<Offering>,
     pub all: Vec<Offering>,
     pub mode: Mode,
@@ -201,8 +202,8 @@ fn applied(conn: &Connection, role: &str, chosen: &Chosen, recent: &Recent) -> O
         return None;
     }
     Some(Config {
-        workers: chosen.routes(&config, role),
         chosen: chosen.clone(),
+        workers: chosen.routes(&config, role),
         verifiers: chosen.routes(&config, "verify"),
         all: active.into_values().collect(),
         mode: match config.policy.memory.mode {
@@ -247,7 +248,9 @@ pub(super) fn routes_with(conn: &Connection, role: &str, chosen: &Chosen) -> Res
 /// The routes of `card`, with the models a person chose for it and for its goal.
 pub(super) fn routes_of(conn: &Connection, card: &Card) -> Result<Config> {
     let chosen = Chosen::of_card(conn, card)?;
-    routes_with(conn, kind_str(card.spec.kind), &chosen)
+    let mut config = routes_with(conn, kind_str(card.spec.kind), &chosen)?;
+    single::keep_judged(conn, card, &mut config)?;
+    Ok(config)
 }
 
 /// What may not take work now (§4.4). An account that can go on with bought credits past its

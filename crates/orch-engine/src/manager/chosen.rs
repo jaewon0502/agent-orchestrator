@@ -136,11 +136,14 @@ impl Chosen {
         });
     }
 
-    /// Whether some work of `role` can have a judge of another model (§8.4).
-    fn judged(&self, config: &ControlConfig, role: &str) -> bool {
-        let verifiers = self.routes(config, VERIFY);
-        let workers = self.routes(config, role);
-        workers.iter().any(|w| !lacks_cross_verifier(w, &verifiers))
+    /// The routes of `role` that nobody took away. A limit or a missing login ends by itself.
+    fn left(
+        &self,
+        conn: &Connection,
+        config: &ControlConfig,
+        role: &str,
+    ) -> Result<Vec<Offering>, StoreError> {
+        single::left(conn, &self.routes(config, role), &read::active_stops(conn)?)
     }
 
     /// `models` as this goal can have them: without a pin on a company that is off for it, and
@@ -246,24 +249,32 @@ pub(crate) fn options(
     card: &Subject,
 ) -> Result<Vec<(Offering, bool)>, StoreError> {
     let goal = Chosen::of_goal(conn, &card.goal_id)?;
-    let judges = goal.routes(config, VERIFY);
-    let counts = judge_counts(conn, config, &goal, &card.goal_id, card.role)?;
+    let judges = judges_of(conn, config, &goal, &card.goal_id, card.role)?;
+    let judged = |o: &Offering| {
+        let judges = judges.as_ref();
+        judges.is_none_or(|judges| !lacks_cross_verifier(o, judges))
+    };
     let routes = config.role(card.role).iter();
-    Ok(routes
-        .map(|o| (o.clone(), !counts || !lacks_cross_verifier(o, &judges)))
-        .collect())
+    Ok(routes.map(|o| (o.clone(), judged(o))).collect())
 }
 
-/// Whether a choice for `role` may not take the last judge of another model away: there is one
-/// now, and the person has not let one model write and judge the goal.
-fn judge_counts(
+/// The judges that the work of `role` for `goal` can have with the models `chosen`, where they
+/// decide which route may take it (§8.4). `None` where no route has a judge of another model
+/// anyway, and where the person let one model write and judge the goal.
+pub(crate) fn judges_of(
     conn: &Connection,
     config: &ControlConfig,
-    now: &Chosen,
+    chosen: &Chosen,
     goal: &str,
     role: &str,
-) -> Result<bool, StoreError> {
-    Ok(JUDGED_ROLES.contains(&role) && now.judged(config, role) && !single::accepted(conn, goal)?)
+) -> Result<Option<Vec<Offering>>, StoreError> {
+    if !JUDGED_ROLES.contains(&role) || single::accepted(conn, goal)? {
+        return Ok(None);
+    }
+    let judges = chosen.left(conn, config, VERIFY)?;
+    let mut workers = chosen.left(conn, config, role)?.into_iter();
+    let judged = workers.any(|w| !lacks_cross_verifier(&w, &judges));
+    Ok(judged.then_some(judges))
 }
 
 /// Whether `next` would leave work of `goal` without a judge of another model, a card that a
@@ -275,18 +286,18 @@ pub(crate) fn leaves_no_judge(
     next: &Chosen,
 ) -> Result<bool, StoreError> {
     let now = Chosen::of_goal(conn, goal)?;
-    let judges = next.routes(config, VERIFY);
+    let judges = next.left(conn, config, VERIFY)?;
     let picks = picks_of(conn, goal)?;
     for role in JUDGED_ROLES {
-        if !judge_counts(conn, config, &now, goal, role)? {
+        let Some(before) = judges_of(conn, config, &now, goal, role)? else {
             continue;
-        }
+        };
         let mut picked = config.role(role).iter();
         let picked = picked.any(|o| {
             let picks = picks.iter().any(|(kind, id)| kind == role && *id == o.id);
-            picks && lacks_cross_verifier(o, &judges)
+            picks && lacks_cross_verifier(o, &judges) && !lacks_cross_verifier(o, &before)
         });
-        if picked || !next.judged(config, role) {
+        if picked || judges_of(conn, config, next, goal, role)?.is_none() {
             return Ok(true);
         }
     }
@@ -331,19 +342,34 @@ pub(crate) fn waiting(conn: &Connection) -> Result<Vec<Card>, StoreError> {
     Ok(rows.iter().filter_map(|r| card_from_row(r).ok()).collect())
 }
 
-/// The route a person picked for the next step of `card`, itself or with its goal: its id, and
-/// the route while the settings still have it.
-pub(crate) fn picked(
-    conn: &Connection,
-    card: &Card,
-) -> Result<Option<(String, Option<Offering>)>, StoreError> {
+/// What the next step of a card needs.
+pub(crate) struct Needs {
+    /// The route a person picked for it, themselves or with the goal: its id, and the route while
+    /// the settings still have it.
+    pub picked: Option<(String, Option<Offering>)>,
+    /// Who could judge a build, which starts only while one of them can.
+    pub judges: Vec<Offering>,
+}
+
+pub(crate) fn needs(conn: &Connection, card: &Card) -> Result<Option<Needs>, StoreError> {
+    let Some(config) = applied::control_of(conn) else {
+        return Ok(None);
+    };
     let chosen = Chosen::of_card(conn, card)?;
     let role = match card.state {
         CardState::Judging => VERIFY,
         _ => kind_str(card.spec.kind),
     };
-    let picked = chosen.pick(role).zip(applied::control_of(conn));
-    Ok(picked.map(|(id, config)| (id.to_owned(), chosen.routes(&config, role).pop())))
+    let picked = chosen.pick(role);
+    let picked = picked.map(|id| (id.to_owned(), chosen.routes(&config, role).pop()));
+    let mut judges = Vec::new();
+    if role == kind_str(CardKind::Build) {
+        judges = chosen.routes(&config, VERIFY);
+        if let Some((_, Some(o))) = &picked {
+            judges.retain(|judge| !same_model(&judge.model, &o.model));
+        }
+    }
+    Ok(Some(Needs { picked, judges }))
 }
 
 /// Whether the share that is kept for the person holds `route` back from `card` now. A pick for
@@ -395,19 +421,17 @@ pub(crate) fn of_plan(
         let pin = pins.as_ref().and_then(|pins| pins.get(&shown.slug));
         let chosen = goal.clone().for_card(pin.cloned(), spec.size_planned);
         let role = kind_str(shown.kind);
+        let size = spec.size_planned;
+        let build = spec.acceptance.as_ref();
+        let author = build.filter(|_| shown.kind == CardKind::Build);
+        let author = author.and_then(|a| wrote.get(&a.card)).cloned();
+        let card = Card::new("", goal_id, "", "", spec, CardState::Ready);
         let Ok(mut config) = applied::routes_with(conn, role, &chosen) else {
             return Ok(());
         };
+        single::keep_judged(conn, &card, &mut config)?;
         let picked = config.workers.first().cloned();
         let picked = picked.filter(|_| chosen.pick(role).is_some());
-        let author = spec
-            .acceptance
-            .as_ref()
-            .filter(|_| shown.kind == CardKind::Build);
-        let author = author.and_then(|a| wrote.get(&a.card)).cloned();
-        let size = spec.size_planned;
-        let state = CardState::Ready;
-        let card = Card::new("", goal_id, "", "", spec, state);
         if pin.is_none() {
             claim::choose_workers(conn, &card, &mut config, now)?;
         }

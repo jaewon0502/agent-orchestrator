@@ -32,6 +32,48 @@ fn planned() -> Test<Room> {
     Ok(room)
 }
 
+/// Other routes than those of [`planned`] for these roles, applied by the person.
+fn reapply(room: &mut Room, roles: &[(&str, &[&str])]) -> Test {
+    let mut routes = String::new();
+    for (role, ids) in roles {
+        let one = |id: &&str| {
+            let parts: Vec<&str> = id.split('.').collect();
+            let effort = match parts[3] {
+                "none" => String::new(),
+                effort => format!(", effort = '{effort}'"),
+            };
+            format!(
+                "{{ harness = '{}', route = '{}', model = '{}'{effort} }}",
+                parts[0], parts[1], parts[2]
+            )
+        };
+        let ids: Vec<String> = ids.iter().map(one).collect();
+        routes += &format!("[roles.{role}]\nofferings = [{}]\n", ids.join(", "));
+    }
+    let folder = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", &routes);
+    let plan = apply::plan(&room.db, folder.path())?;
+    apply::apply(&mut room.db, folder.path(), &plan.hash, 3.0)?;
+    Ok(())
+}
+
+fn switch_off(room: &Room, route: &str) -> Test {
+    room.db.execute(
+        "UPDATE offerings SET disabled = 1, disabled_reason = 'by hand' WHERE id = ?1",
+        [route],
+    )?;
+    Ok(())
+}
+
+/// The account of this company has nothing left for now.
+fn use_up(room: &Room, vendor: &str) -> Test {
+    room.db.execute(
+        "INSERT INTO limit_state (limit_owner, window_name, exhausted_until, updated_at) \
+         VALUES (?1 || ':subscription', '', 5000.0, 1.0)",
+        [vendor],
+    )?;
+    Ok(())
+}
+
 /// The plan's card `slug` as screen 3 has it.
 fn shown(room: &Room, slug: &str) -> Test<PlanCard> {
     let (facts, now) = (EngineFacts::new("run", 1.0), room.clock.now());
@@ -92,10 +134,7 @@ fn a_plan_says_how_hard_each_card_is_and_which_route_it_takes() -> Test {
         Some("critic-model")
     );
     // Its account is used up now. The other route could start, but nobody is left to judge it.
-    room.db.execute_batch(
-        "INSERT INTO limit_state (limit_owner, window_name, exhausted_until, updated_at) \
-         VALUES ('anthropic:subscription', '', 5000.0, 1.0)",
-    )?;
+    use_up(&room, "anthropic")?;
     assert_eq!(shown(&room, "add")?.route, None);
     assert_eq!(shown(&room, "add-test")?.route.as_deref(), Some(WRITER));
     Ok(())
@@ -194,6 +233,173 @@ fn a_held_card_is_not_sent_to_a_model_that_nobody_else_could_judge() -> Test {
         let asked = answer(&Board::new(), &mut room.db, None, params, now);
         assert_eq!(why(&asked), want, "{asked:?}");
         assert_eq!(asked.status == ActionStatus::NeedsConfirm, want.is_none());
+    }
+    Ok(())
+}
+
+/// §8.4: a test card starts without asking for a judge, so the choice of one for its goal keeps
+/// it off the routes that this judge may not judge.
+#[test]
+fn a_test_card_goes_to_a_route_that_the_judge_of_its_goal_can_judge() -> Test {
+    let mut room = planned()?;
+    let two: &[&str] = &[OTHER, CRITIC];
+    let roles = ["test", "build", "verify", "chore"].map(|role| (role, two));
+    reapply(
+        &mut room,
+        &[&[("plan", &[CRITIC][..])][..], &roles].concat(),
+    )?;
+    assert_eq!(shown(&room, "add-test")?.route.as_deref(), Some(OTHER));
+    let done = choose(&mut room, &ALL, &[("verify", OTHER)]);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    assert_eq!(shown(&room, "add-test")?.route.as_deref(), Some(CRITIC));
+    // The page of the goal says why the other one is passed over.
+    let goal = room.goal.clone();
+    let config = apply::applied_config(&room.db).ok_or("no settings")?;
+    let chosen = crate::manager::chosen::Chosen::of_goal(&room.db, &goal)?;
+    let roles =
+        crate::uxview::orchestration::of_goal(&room.db, &config, &goal, &chosen, false, 10.0)?;
+    let tests = roles.iter().find(|r| r.role == "test").ok_or("no role")?;
+    assert_eq!(tests.active, [CRITIC]);
+    let why = (tests.skipped.iter()).map(|s| (&*s.offering_id, s.reason.key));
+    assert_eq!(
+        why.collect::<Vec<_>>(),
+        [(OTHER, MessageKey::DisabledSingleJudge)]
+    );
+    // It waits for that one. What the other one made would only wait for a judge.
+    let made = session::launch_goal(&mut room.db, &goal, LaunchMode::Now, 10.0)
+        .map_err(|e| format!("{e:?}"))?;
+    let workers = |room: &Room| -> Test<Vec<String>> {
+        let mut cards = made.created_card_ids.iter();
+        let card = cards.find_map(|id| {
+            let row = read::get_card(&room.db, id).ok()??;
+            let card = crate::manager::codec::card_from_row(&row).ok()?;
+            (row.slug == "add-test").then_some(card)
+        });
+        let config = applied::routes_of(&room.db, &card.ok_or("no card")?)?;
+        Ok(config.workers.into_iter().map(|o| o.id).collect())
+    };
+    use_up(&room, "anthropic")?;
+    assert_eq!(workers(&room)?, [CRITIC]);
+    // One that is off does not come back by itself: the card runs and its judgment waits.
+    switch_off(&room, CRITIC)?;
+    assert_eq!(workers(&room)?, [OTHER, CRITIC]);
+    Ok(())
+}
+
+/// The last judge of another model is the last one that is on, whatever the settings list.
+#[test]
+fn a_judge_that_is_off_does_not_make_a_pick_possible() -> Test {
+    for stopped in [false, true] {
+        let mut room = planned()?;
+        let build: &[&str] = &[CRITIC, OTHER];
+        reapply(
+            &mut room,
+            &[
+                ("plan", &[CRITIC]),
+                ("test", &[CRITIC]),
+                ("build", build),
+                ("verify", &[OTHER, WRITER]),
+                ("chore", &[CRITIC]),
+            ],
+        )?;
+        let none = Some(MessageKey::DisabledSingleJudge);
+        // It comes back when its limit resets.
+        use_up(&room, "openai")?;
+        assert_eq!(pick(&mut room, "add", OTHER)?.status, ActionStatus::Done);
+        if stopped {
+            orch_store::write(&mut room.db, |tx| {
+                let vendor = orch_store::write::StopScope::Vendor;
+                orch_store::write::add_stop(tx, vendor, Some("openai"), 5.0)
+            })?;
+        } else {
+            switch_off(&room, WRITER)?;
+        }
+        assert_eq!(why(&pick(&mut room, "add", OTHER)?), none);
+        assert_eq!(why(&choose(&mut room, &ALL, &[("build", OTHER)])), none);
+        // The card lost its judge before this choice, which takes none away.
+        let done = choose(&mut room, &ALL, &[("build", CRITIC)]);
+        assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    }
+    Ok(())
+}
+
+/// §27.5: the pins of a goal as the pick of a card.
+#[test]
+fn a_goal_is_not_pinned_to_a_route_that_cannot_work_now() -> Test {
+    let mut room = planned()?;
+    use_up(&room, "google")?;
+    let refused = choose(&mut room, &ALL, &[("build", OTHER)]);
+    assert_eq!(why(&refused), Some(MessageKey::RouteSkipLimitExhausted));
+    switch_off(&room, OTHER)?;
+    let refused = choose(&mut room, &ALL, &[("build", OTHER)]);
+    assert_eq!(why(&refused), Some(MessageKey::RouteSkipTurnedOff));
+    assert!(v4::goal_models(&room.db, &room.goal)?.is_none());
+    Ok(())
+}
+
+/// §5: what a company refused is not sent there again, and the page says so.
+#[test]
+fn a_card_is_not_picked_for_a_company_that_refused_it() -> Test {
+    let mut room = planned()?;
+    let id = shown(&room, "add")?.card_id.ok_or("no id")?;
+    let goal = room.goal.clone();
+    session::launch_goal(&mut room.db, &goal, LaunchMode::Now, 10.0)
+        .map_err(|e| format!("{e:?}"))?;
+    orch_store::write(&mut room.db, |tx| {
+        let retry = work::CardRetry {
+            blocked_vendors: BTreeSet::from(["google".to_owned()]),
+            ..work::CardRetry::default()
+        };
+        work::save_card_retry(tx, &id, &retry, 11.0)
+    })?;
+    let mut pick = |route: &str| {
+        let params = ActionParams::CardSetModel {
+            card_id: id.clone(),
+            offering_id: route.to_owned(),
+        };
+        let now = room.clock.now();
+        answer(&Board::new(), &mut room.db, None, params, now)
+    };
+    assert_eq!(why(&pick(OTHER)), Some(MessageKey::RouteOffContentRefused));
+    assert_eq!(pick(CRITIC).status, ActionStatus::Done);
+    Ok(())
+}
+
+/// A build starts only while somebody can judge it, and its line says when that is what it
+/// waits for.
+#[test]
+fn a_build_whose_judge_is_out_of_limits_says_so_and_not_that_its_model_is() -> Test {
+    for (picked, judge) in [(Some(CRITIC), None), (None, Some(OTHER))] {
+        let mut room = planned()?;
+        if let Some(route) = picked {
+            assert_eq!(pick(&mut room, "add", route)?.status, ActionStatus::Done);
+        }
+        if let Some(route) = judge {
+            let done = choose(&mut room, &ALL, &[("verify", route)]);
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+        }
+        let goal = room.goal.clone();
+        session::launch_goal(&mut room.db, &goal, LaunchMode::Now, 10.0)
+            .map_err(|e| format!("{e:?}"))?;
+        room.db.execute_batch(
+            "UPDATE cards SET state = 'pinned' WHERE slug = 'add-test';
+             UPDATE cards SET state = 'ready' WHERE slug = 'add'",
+        )?;
+        use_up(&room, "google")?;
+        let (facts, now) = (EngineFacts::new("run", 1.0), room.clock.now());
+        let snap = explained(&room.db, &facts, now, &mut TodoVersions::new())?;
+        let card = snap
+            .cards
+            .into_iter()
+            .find(|c| c.state == orch_contract::CardState::Ready);
+        let card = card.ok_or("no ready card")?;
+        let stall = card.stall.ok_or("no reason")?.reason;
+        assert_eq!(stall, orch_contract::StallCode::NoRoute);
+        assert_eq!(card.route.as_deref(), picked);
+        let line = card.activity.ok_or("no line")?;
+        assert_eq!(line.verb, orch_contract::ActivityVerb::Judging);
+        let stage = line.stage.ok_or("no reason")?.key;
+        assert_eq!(stage, MessageKey::RouteSkipLimitExhausted);
     }
     Ok(())
 }

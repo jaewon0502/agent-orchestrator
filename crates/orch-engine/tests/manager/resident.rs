@@ -7252,11 +7252,17 @@ fn a_card_waits_for_the_model_picked_for_it_and_its_line_says_why() {
     let used_up = "INSERT INTO limit_state (limit_owner, window_name, exhausted_until, updated_at) \
                    VALUES ('openai:subscription', '', 9e12, 1.0)";
     let gone = format!("UPDATE cards SET pinned_offering = 'gone' WHERE id = '{CARD}'");
+    let refused = format!(
+        "INSERT INTO card_retry (card_id, blocked_vendors, avoid, not_before, judge_excluded, \
+         updated_at) VALUES ('{CARD}', '[\"openai\"]', '[]', 0, '{{}}', 1.0)"
+    );
     for (happens, why) in [
         (off("by hand"), "route.skip.turned_off"),
         (off("worker login required"), "route.skip.login_needed"),
         (used_up.to_owned(), "route.skip.limit_exhausted"),
         (gone, "route.off.model_gone"),
+        // Refused by that company before the pick could be judged by it.
+        (refused, "route.off.content_refused"),
     ] {
         let f = Registered::new();
         let pool = Script::default();
@@ -7333,12 +7339,6 @@ fn a_card_whose_goal_picked_a_model_out_of_limits_says_so() {
     assert_eq!(line_of(SIBLING), "route.skip.own_share_reserved");
 }
 
-/// What the page of a choice asks before it sends one.
-#[test]
-fn the_routes_of_a_choice_are_shown_before_it_is_made() {
-    let Some(python) = pytest::python() else {
-        return;
-    };
 /// A choice answered while the environment is probed: the worker does not start with the routes
 /// read before it.
 #[test]
@@ -7448,6 +7448,12 @@ fn a_judge_picked_while_a_check_runs_is_the_one_that_judges() {
     assert_eq!(by, SECOND);
 }
 
+/// What the page of a choice asks before it sends one.
+#[test]
+fn the_routes_of_a_choice_are_shown_before_it_is_made() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
     let f = Registered::new();
     let pool = Script::default();
     let mut measure = available;

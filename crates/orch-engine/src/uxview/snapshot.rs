@@ -1001,7 +1001,8 @@ pub(super) fn explained_since(
             continue;
         };
         let pick = picks.get(&card.card_id);
-        if let Some((route, _)) = pick.filter(|_| card.state != CardState::Judging) {
+        let route = pick.and_then(|p| p.route.as_ref());
+        if let Some(route) = route.filter(|_| card.state != CardState::Judging) {
             let kind = kind_str(card.kind);
             card.model = Some(routes.model(kind, route, &HashMap::new()));
             card.route = Some(route.clone());
@@ -1026,10 +1027,10 @@ pub(super) fn explained_since(
             (Some(step), _) => Some(step),
             (None, Stall::Next | Stall::WaitingEnv) => stage::step(conn, card, &facts.underway)?,
             (None, Stall::OneWayReview) => Some(stage::asked()),
-            (None, Stall::NoRoute) => pick.and_then(|(_, why)| {
-                let why = message((*why)?, &[]);
-                Some((ActivityVerb::WaitingLimit, why))
-            }),
+            (None, Stall::NoRoute) => {
+                let why = pick.and_then(|p| p.why);
+                why.map(|(verb, why)| (verb, message(why, &[])))
+            }
             _ => None,
         };
         let verb = match (&stalled.why, &step) {
