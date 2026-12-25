@@ -330,7 +330,10 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         CredentialMissing | AgyLogin | OfferingToken => T::KindAccount.text(l),
         NoCrossVerifier => T::KindNoCross.text(l),
         BaselineBlocked => T::KindBaseline.text(l),
-        ControlApply => T::KindControl.text(l),
+        // The other title counts the places to correct: there is nothing to confirm yet.
+        ControlApply if item.title.key != MessageKey::TodoControlApplyRefusedTitle => {
+            T::KindControl.text(l)
+        }
         DecisionConfirm => T::KindConfirm.text(l),
         ArenaResult => T::KindArena.text(l),
         LandingPending => T::KindLanding.text(l),
