@@ -7233,7 +7233,7 @@ fn a_run_records_what_it_moved_and_a_card_that_costs_too_much_is_told_once() {
     let mut resident =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
     resident.serve_humans(operate()).unwrap();
-    let mut run = |i: usize, used: f64| {
+    let mut run = |resident: &mut Resident<'_, &Script>, i: usize, used: f64| {
         resident.step(&mut judge).unwrap();
         let id = pool.starts.borrow()[i].work().attempt_id.to_owned();
         clock.0.set(clock.now() + 60.);
@@ -7276,10 +7276,18 @@ fn a_run_records_what_it_moved_and_a_card_that_costs_too_much_is_told_once() {
             .unwrap();
         (moved, handoff["spent"]["quota_pct"].clone())
     };
-    assert_eq!(run(0, 0.4), (None, json!({})));
+    assert_eq!(run(&mut resident, 0, 0.4), (None, json!({})));
     assert_eq!(costly(&f.conn), [CARD]);
+    // The next worker is there already. What a call uses that the end of the manager cuts off is
+    // in no ledger row, so what the account stood at before says nothing anymore.
+    drop(resident);
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    assert_eq!(run(&mut resident, 2, 0.43), (None, json!({})));
     let still = json!({"five_hour": 0.0});
-    assert_eq!(run(1, 0.4), (Some(still.to_string()), still));
+    let moved = run(&mut resident, 3, 0.43);
+    assert_eq!(moved, (Some(still.to_string()), still));
     assert_eq!(costly(&f.conn), [CARD]);
 }
 

@@ -792,7 +792,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         orch_store::write(&mut conn, |tx| {
-            super::worker_failure::retry_routes(tx, clock.now())
+            super::worker_failure::retry_routes(tx, clock.now())?;
+            orch_store::quota::manager_started(tx, clock.now())
         })?;
         // A screen may be there before the first step, but nobody saw the time since then.
         crate::phase0::drive::stop_unseen_launches(&mut conn)?;
