@@ -680,6 +680,11 @@ fn a_retry_notice_is_a_retry_whatever_refusal_it_quotes() {
             panic!("{refusal}")
         };
         assert_eq!(retry.error_kind, kind, "{refusal}");
+        let nested = json!({"type":"error","error":{"message":notice}}).to_string();
+        assert!(
+            matches!(one(&nested), EventBody::ApiRetry(r) if r.error_kind == kind),
+            "{nested}"
+        );
         // The same refusal without the notice is still an error.
         assert!(matches!(
             one(&json!({"type":"error","message":refusal}).to_string()),

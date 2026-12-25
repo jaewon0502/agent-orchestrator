@@ -308,3 +308,26 @@ fn an_empty_paste_changes_nothing() {
     r.idle();
     assert_eq!(r.kinds(), [ActionKind::OneWayApprove]);
 }
+
+#[test]
+fn a_change_that_cannot_be_described_is_not_let_in() {
+    for size in [SMALL, (80, 24), (110, 60)] {
+        let mut data = scenario("s4_one_way_review");
+        review(&mut data)["one_way"] = json!([]);
+        let mut r = page(&data, size);
+        let shown: String = r.draw().split_whitespace().collect();
+        let said: String = ko(T::OneWayUnread).split_whitespace().collect();
+        if size != SMALL {
+            assert!(shown.contains(&said), "{shown}");
+        }
+        for _ in 0..12 {
+            r.enter();
+            r.settle();
+        }
+        assert!(r.none_sent(), "{:?}", r.kinds());
+        // It can still be put aside.
+        r.key('x');
+        r.idle();
+        assert_eq!(r.kinds(), [ActionKind::OneWayHold]);
+    }
+}

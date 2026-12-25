@@ -2551,6 +2551,24 @@ fn an_accepted_goal_is_judged_by_the_model_that_built_it_when_no_other_is_left()
     assert_eq!(verdict.verifier_offering, verifiers[0].id);
     assert_eq!(verdict.diversity, "same_model_fresh");
     assert_eq!(f.state(CARD), "merged");
+    // The briefing names the pair that the merge went by, and not one that nobody accepted.
+    let pairs = |f: &mut Fixture| {
+        f.conn.execute("DELETE FROM briefings", []).unwrap();
+        let told = orch_engine::uxview::briefing::generate_goal_done_briefing(
+            &mut f.conn,
+            None,
+            "G1",
+            0.7,
+            Fixed.now(),
+        );
+        let pairs = told.unwrap().unwrap().stats.pairs.unwrap_or_default();
+        pairs.iter().map(|p| p.cards).sum::<i64>()
+    };
+    assert_eq!(pairs(&mut f), 1);
+    f.conn
+        .execute("UPDATE goals SET single_judge_at = NULL", [])
+        .unwrap();
+    assert_eq!(pairs(&mut f), 0);
 }
 
 #[test]

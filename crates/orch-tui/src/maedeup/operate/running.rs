@@ -373,6 +373,8 @@ fn row_params(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> Option<P> {
             let step = PromoteStep::Daemon;
             (value("step")? == step.as_str()).then_some(P::SettingsPromote { step })?
         }
+        // The engine takes no word on a change that the row cannot describe.
+        (TodoKind::OneWayReview, ActionKind::OneWayApprove) if unread(item) => return None,
         (TodoKind::OneWayReview | TodoKind::Unhold, ActionKind::OneWayApprove) => {
             P::OneWayApprove {
                 card_id: card(s, item)?.card_id.clone(),
@@ -423,6 +425,12 @@ pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> 
 /// A diagnosis exists for a held card.
 fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
     item.kind == TodoKind::Unhold && card(s, item).is_some_and(|c| c.hold.is_some())
+}
+
+/// The engine found something hard to undo and cannot read what. A held row may only lack it
+/// because an older engine sent none.
+fn unread(item: &TodoItem) -> bool {
+    item.kind == TodoKind::OneWayReview && item.one_way.is_empty()
 }
 
 /// Whether Enter on this row lets a change or a package in, so all of the row has to be read.
@@ -1156,6 +1164,10 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                 }
                 for flag in &row.one_way {
                     one_way(l, flag, None, out);
+                }
+                if unread(row) {
+                    let text = T::OneWayUnread.text(l);
+                    out.push(Line::from(span(format!("  {text}"), GOLD)));
                 }
                 for spec in &row.actions {
                     // Beside a choice it would promise that choice and do something else.
