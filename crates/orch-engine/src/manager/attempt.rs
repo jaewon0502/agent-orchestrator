@@ -42,6 +42,8 @@ pub(super) const INFRA_LIMIT: u32 = 5;
 struct Completion<'a> {
     result: Result<CheckResult>,
     evidence: Option<Evidence>,
+    /// What the counterexamples of earlier reviews say of the change.
+    earlier: String,
     paths: Option<&'a crate::state::StatePaths>,
 }
 
@@ -801,6 +803,7 @@ impl Engine<'_> {
                     Completion {
                         result: Ok(fail),
                         evidence: None,
+                        earlier: String::new(),
                         paths: Some(checks.paths),
                     },
                 )?;
@@ -933,15 +936,26 @@ impl Engine<'_> {
             required_test_ids: &required,
             proofs: proofs.as_ref(),
         };
+        let mut told = String::new();
         let (result, evidence) = if let Some(checks) = local {
             let Some(place) = checks.place.as_ref() else {
                 return Ok(());
             };
             let builds = rules::red_check_builds(c, cards);
             checks.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
+            let earlier = match blocked {
+                None => self.earlier_counterexamples(c, checks)?,
+                Some(_) => None,
+            };
             // Local checks run aside while the manager thread answers people.
             let outcome = super::ports::aside(self.pump.as_deref_mut(), self.conn, || {
-                checks.run(&job, place, &builds)
+                let outcome = checks.run(&job, place, &builds);
+                if let Some(earlier) = &earlier
+                    && matches!(&outcome, Ok(Some(r)) if r.result == CheckResult::Pass)
+                {
+                    told = earlier.on(tree);
+                }
+                outcome
             });
             let now = self.now();
             checks.save_baselines(self.conn, &c.repo_id, now)?;
@@ -989,6 +1003,7 @@ impl Engine<'_> {
             Completion {
                 result,
                 evidence,
+                earlier: told,
                 paths: local.map(|checks| checks.paths),
             },
         )
@@ -1113,6 +1128,7 @@ impl Engine<'_> {
         let Completion {
             result: report,
             evidence,
+            earlier,
             paths,
         } = completion;
         let now = self.now();
@@ -1187,6 +1203,7 @@ impl Engine<'_> {
                     if mark.is_some_and(|m| m.worker_status.is_none()) {
                         summary.push_str(" The worker did not provide a structured status.");
                     }
+                    summary.push_str(&earlier);
                     kv_set(tx, &key(c, "check_summary"), &json!(summary), now)?;
                 }
             }

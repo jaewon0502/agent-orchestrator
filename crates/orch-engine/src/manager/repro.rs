@@ -2,7 +2,7 @@
 //! that a model wrote. As with a worker's tests, it goes only into the disposable copy of a
 //! check, never into a Git tree. What it shows is told, and changes no verdict.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::checker::Checks;
-use super::engine::{Engine, Result, key, test_ids};
+use super::engine::{Engine, Error, Result, key, test_ids};
 use super::execution::file;
 use super::handoff;
 use super::line_checks;
@@ -155,6 +155,13 @@ pub(crate) fn load(
 ) -> std::result::Result<Vec<Counterexample>, StoreError> {
     let saved = read::kv_get(conn, &verdict_key(verdict))?.unwrap_or_default();
     Ok(serde_json::from_value(saved).unwrap_or_default())
+}
+
+/// The verdicts of a card, oldest first.
+fn verdicts(conn: &Connection, card: &str) -> std::result::Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare("SELECT id FROM verdicts WHERE card_id = ? ORDER BY rowid")?;
+    let ids = stmt.query_map([card], |r| r.get(0))?;
+    Ok(ids.collect::<std::result::Result<_, _>>()?)
 }
 
 /// Whether `text` quotes at least two words in a row of `sources`, what the judge was given to
@@ -371,6 +378,45 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// The counterexamples that proved a defect of an earlier change of a card.
+pub(super) struct Earlier<'a> {
+    runner: Runner<'a>,
+    tests: Vec<Counterexample>,
+}
+
+impl Earlier<'_> {
+    /// What each says of the change `tree`, a line of its check summary for the judge. No
+    /// verdict rests on it: the test may be about something this change no longer has.
+    pub fn on(&self, tree: &str) -> String {
+        let share = self.runner.share(self.tests.len());
+        let mut told = String::new();
+        for test in &self.tests {
+            let runs = self
+                .runner
+                .on_change(tree, &test.text, Instant::now() + share);
+            let says = match runs {
+                Ok(mut runs) => {
+                    for run in &mut runs {
+                        run.cases.retain(|c| test.tests.contains(&names(&[c])[0]));
+                    }
+                    match classify(&runs, || Err(())) {
+                        Err(()) => "still fails in 3 of 3 runs on this change",
+                        Ok((Shows::Flips, _)) => "fails in some of 3 runs on this change",
+                        Ok((Shows::Passes, _)) => "passes on this change",
+                        Ok(_) => "did not run on this change",
+                    }
+                }
+                Err(_) => "did not run on this change",
+            };
+            let names = test.tests.join(", ");
+            told.push_str(&format!(
+                "\n- Counterexample of an earlier review: {names} {says}."
+            ));
+        }
+        told
+    }
+}
+
 /// The names of the first of these tests, without their file and parameters.
 fn names(cases: &[&CaseResult]) -> Vec<String> {
     let mut names: Vec<_> = cases
@@ -403,7 +449,32 @@ pub(super) fn sources(goal: &str, card: &Card) -> String {
     format!("{goal}\n{}\n{}", card.spec.title, card.spec.instructions)
 }
 
-impl Engine<'_> {
+impl<'e> Engine<'e> {
+    /// The last counterexamples that proved a defect of `c`, as far as the goal and the card
+    /// still ask for what they test.
+    pub(super) fn earlier_counterexamples(
+        &self,
+        c: &Card,
+        checks: &Checks<'_>,
+    ) -> Result<Option<Earlier<'e>>> {
+        let mut tests = Vec::new();
+        for verdict in verdicts(self.conn, &c.id)? {
+            tests.extend(load(self.conn, &verdict)?);
+        }
+        tests.retain(|t| t.shows.is_some_and(Shows::proves));
+        if tests.is_empty() {
+            return Ok(None);
+        }
+        let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
+        let asked = sources(&super::planning::goal_brief(self.conn, &goal, &c.id)?, c);
+        let mut seen = HashSet::new();
+        tests.reverse();
+        tests.retain(|t| promised(&t.text, &asked) && seen.insert(t.text.clone()));
+        tests.truncate(MAX);
+        let runner = Runner::of(checks, self.git, c).filter(|_| !tests.is_empty());
+        Ok(runner.map(|runner| Earlier { runner, tests }))
+    }
+
     /// Run the counterexamples of `verdict`, which is saved, on the change `trees` that it
     /// judged, and tell the next worker and the person what they show. A stop leaves them
     /// untold.

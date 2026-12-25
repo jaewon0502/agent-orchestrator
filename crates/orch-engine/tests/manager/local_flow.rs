@@ -1574,16 +1574,21 @@ fn a_red_check_names_a_test_that_passed_before_the_work() {
     }
 }
 
-/// A verifier that fails every change with these counterexamples.
-struct Disproves(Vec<String>);
+/// A verifier that fails every change with these counterexamples, and keeps the check summaries
+/// it was shown.
+struct Disproves {
+    tests: Vec<String>,
+    summaries: Vec<String>,
+}
 
 impl LiveJudge for Disproves {
-    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+    fn try_judge(&mut self, _: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+        self.summaries.push(summary.to_owned());
         Ok(Verdict::new(VerdictValue::Fail, Some("other-model".into())))
     }
 
     fn details(&self) -> (Vec<Value>, Vec<String>) {
-        (vec![note()], self.0.clone())
+        (vec![note()], self.tests.clone())
     }
 }
 
@@ -1609,13 +1614,16 @@ fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what
         "import os; p = {:?}; n = os.path.exists(p); open(p, 'w').close(); assert n",
         seen.path().join("ran")
     );
-    let mut judge = Disproves(vec![
-        counterexample(asked, "test_neg", "assert calc.neg(2) < 0"),
-        counterexample(asked, "test_sub", "assert calc.sub(3, 2) == 1"),
-        counterexample("", "test_own_idea", "assert calc.neg(2) == -2"),
-        counterexample(asked, "test_both", "assert calc.add(2, 3) == 6"),
-        counterexample(asked, "test_flips", &flips),
-    ]);
+    let mut judge = Disproves {
+        tests: vec![
+            counterexample(asked, "test_neg", "assert calc.neg(2) < 0"),
+            counterexample(asked, "test_sub", "assert calc.sub(3, 2) == 1"),
+            counterexample("", "test_own_idea", "assert calc.neg(2) == -2"),
+            counterexample(asked, "test_both", "assert calc.add(2, 3) == 6"),
+            counterexample(asked, "test_flips", &flips),
+        ],
+        summaries: Vec::new(),
+    };
     let build = Action::Change("calc.py", BREAKS_NEG, false);
     assert_eq!(
         local_worker(&f, &python, SIBLING, build).unwrap(),
@@ -1654,6 +1662,52 @@ fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what
     assert_eq!(kept["last_verdict"], handoff["last_verdict"]);
     assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
+
+    // The stand-in worker knows one effort, which failures in a row raise.
+    let once_more = "DELETE FROM lineage_strikes; UPDATE lineages SET strikes = 0;";
+    f.conn.execute_batch(once_more).unwrap();
+    // Another change with one of the two defects: its judge is told what the tests say of it.
+    let mended = Action::Change(
+        "calc.py",
+        "def add(a, b):\n    return b + a\n\n\n\
+         def neg(a, less=False):\n    return -a\n\n\ndef sub(a, b):\n    return a\n",
+        false,
+    );
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, mended).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(
+        finish(&f, &python, SIBLING, &mut judge).unwrap(),
+        Turn::Retry
+    );
+    // The person rewrites the card: it no longer asks for what the tests quote.
+    f.conn.execute_batch(once_more).unwrap();
+    let rewritten =
+        "UPDATE cards SET spec = json_set(spec, '$.instructions', 'Sum up') WHERE id = ?";
+    assert_eq!(f.conn.execute(rewritten, [SIBLING]).unwrap(), 1);
+    let build = Action::Change("calc.py", "def add(a, b):\n    return a + b\n", false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, build).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(
+        finish(&f, &python, SIBLING, &mut judge).unwrap(),
+        Turn::Retry
+    );
+    let [first, second, third] = &judge.summaries[..] else {
+        panic!("three reviews: {:?}", judge.summaries);
+    };
+    assert!(!third.contains("Counterexample"), "{third}");
+    assert!(!first.contains("Counterexample"), "{first}");
+    for says in [
+        "test_neg passes on this change",
+        "test_sub still fails in 3 of 3 runs on this change",
+    ] {
+        assert!(second.contains(says), "{second}");
+    }
+    // Only what proved a defect is asked again.
+    assert!(!second.contains("test_both"), "{second}");
 }
 
 /// The verdict is saved before its counterexamples run, so what ends them changes nothing of it.
@@ -1665,7 +1719,10 @@ fn a_stop_during_the_counterexamples_keeps_the_fail_and_its_strike() {
     let f = pinned(&python, &[("calc.py", WITH_NEG)], false);
     let stop = f.paths.stop_request();
     let stops = format!("open({stop:?}, 'w').close(); import time; time.sleep(60)");
-    let mut judge = Disproves(vec![counterexample("", "test_stops", &stops)]);
+    let mut judge = Disproves {
+        tests: vec![counterexample("", "test_stops", &stops)],
+        summaries: Vec::new(),
+    };
     let build = Action::Change("calc.py", BREAKS_NEG, false);
     assert_eq!(
         local_worker(&f, &python, SIBLING, build).unwrap(),
