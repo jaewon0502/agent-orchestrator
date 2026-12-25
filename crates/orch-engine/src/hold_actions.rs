@@ -826,8 +826,8 @@ pub(crate) fn replaced_with(
     Ok(all)
 }
 
-/// Whether `specs` no longer ask for everything the cards `replaced` were to be checked with
-/// (§25.5 U54): a test or a driving proof is gone, or a pinned test would be written again.
+/// Whether `specs` no longer ask for every test and driving proof of the cards `replaced`
+/// (§25.5 U54): one is gone, or a pinned test would be written again.
 pub(crate) fn weakens(
     conn: &Connection,
     replaced: &[read::CardRow],
@@ -842,10 +842,6 @@ pub(crate) fn weakens(
             return Ok(true);
         }
         let Some(tests) = &old.acceptance else {
-            let gone = |c| !specs.iter().any(|s| s.done_criteria.contains(c));
-            if old.done_criteria.iter().any(gone) {
-                return Ok(true);
-            }
             continue;
         };
         // The card with the tests stays, so they are the same tests only when they are its.
@@ -1570,7 +1566,7 @@ fn load_valid_premise_replan(
     Ok(Ok((plan, report.attempt_id, report.weakens_acceptance)))
 }
 
-fn spec_of(card: &read::CardRow) -> Option<CardSpec> {
+pub(crate) fn spec_of(card: &read::CardRow) -> Option<CardSpec> {
     crate::manager::codec::spec_from_value(&card.spec).ok()
 }
 

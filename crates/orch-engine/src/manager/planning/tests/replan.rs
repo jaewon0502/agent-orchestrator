@@ -432,6 +432,38 @@ fn a_plan_waits_for_a_stopped_build_that_it_takes_the_place_of() -> Test {
 }
 
 #[test]
+fn a_check_the_person_added_goes_on_to_the_last_new_card() -> Test {
+    let script = Script::default();
+    let mut room = Room::reviewed(&script, "auto", &said(&[], ""))?;
+    let extra = json!({
+        "runner": "pytest",
+        "argv": ["python", "-m", "pytest", "tests/slow"],
+        "expect": {"tests_min": 4, "failed": 0, "skipped": 0},
+    });
+    room.db.execute(
+        "UPDATE cards SET spec = json_insert(spec, '$.done_criteria[#]', json(?2)) WHERE id = ?1",
+        [ADD, &extra.to_string()],
+    )?;
+    // The last card is not the last one of the answer.
+    let mut last = card("screen", "build", "M1", "screen-test", false);
+    last["depends_on"] = json!(["screen-test", "add-header"]);
+    let test = card("screen-test", "test", "M1", "screen-test", false);
+    script.say(&plan(&[test, last, again("add-header")]));
+    prove(&mut room, &script);
+    assert_eq!(script.asked().len(), 1);
+    let checks = |slug: &str| room.named(slug).spec["done_criteria"].clone();
+    let count = |slug: &str| checks(slug).as_array().map(Vec::len);
+    assert_eq!(
+        (count("screen-test"), count("add-header")),
+        (Some(1), Some(1))
+    );
+    assert_eq!(count("screen"), Some(2));
+    assert_eq!(checks("screen")[1], extra);
+    assert_eq!(room.changes(), [("auto".to_owned(), "neutral".to_owned())]);
+    Ok(())
+}
+
+#[test]
 fn a_test_card_is_planned_again_with_the_builds_that_wait_for_it() -> Test {
     let script = Script::default();
     let mut room = Room::launched(&script)?;

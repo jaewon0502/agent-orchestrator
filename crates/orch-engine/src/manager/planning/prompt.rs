@@ -214,6 +214,8 @@ the place of the replaced cards below, so that the goal still gets what they wer
 so.
 - Every card not named as replaced stays as it is. The new cards may depend on those by slug.
 - Keep every proof the replaced cards name in \"proofs\".
+- \"done_criteria\" of a replaced card may name a check beside its own tests. The manager gives it \
+to the last new card of that kind, so that card depends on the others.
 - Nothing that was asked of the replaced cards is dropped because it is hard.
 ";
 

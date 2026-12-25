@@ -368,10 +368,11 @@ fn new_plan(
     }
     let replaced = hold_actions::replaced_with(conn, card)?;
     let shown = wanted.broken.counterexample.as_ref();
-    let weakens = hold_actions::weakens(conn, &replaced, &specs)?;
+    let kept = keep_checks(&replaced, &mut specs, Stack::designed(bp));
+    let weakens = !kept || hold_actions::weakens(conn, &replaced, &specs)?;
     if weakens && shown.is_none_or(|c| c.reproduced != Some(true)) {
-        let why = "the new cards leave out or write again a test or a proof of the old one, and \
-                   no counterexample shows that it is wrong";
+        let why = "the new cards leave out or write again a test, a check or a proof of the old \
+                   one, and no counterexample shows that it is wrong";
         return Ok(Err(vec![why.to_owned()]));
     }
     let ids: Vec<String> = replaced.into_iter().map(|c| c.id).collect();
@@ -395,6 +396,31 @@ fn new_plan(
         Some(why) => Err(vec![why.to_owned()]),
         None => Ok(planned),
     })
+}
+
+/// Give the new cards every check of the `replaced` ones that the engine did not write, such as
+/// one the person added: the planner has no word for it. The last new card of the kind gets it.
+/// Whether there was one for each.
+fn keep_checks(replaced: &[CardRow], specs: &mut [CardSpec], stack: Stack) -> bool {
+    for old in replaced.iter().filter_map(hold_actions::spec_of) {
+        let tests = old.acceptance.as_ref();
+        let own = tests.and_then(|t| draft::own_tests(stack, &t.paths, &t.test_ids).ok());
+        let alike = |s: &CardSpec| (s.kind == CardKind::Test) == (old.kind == CardKind::Test);
+        let last = specs.iter().rposition(|s| {
+            let mut others = specs.iter().filter(|o| alike(o));
+            alike(s) && !others.any(|o| o.depends_on.contains(&s.slug))
+        });
+        for check in &old.done_criteria {
+            if Some(check) == own.as_ref() {
+                continue;
+            }
+            let Some(last) = last else { return false };
+            if !specs[last].done_criteria.contains(check) {
+                specs[last].done_criteria.push(check.clone());
+            }
+        }
+    }
+    true
 }
 
 /// Put the plan with the report of the review.
