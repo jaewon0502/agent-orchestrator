@@ -921,6 +921,15 @@ pub fn record_workspace_opened_with_tree(
     .map_err(Into::into)
 }
 
+/// Whether the person has a work folder of this card that they opened and did not hand back.
+///
+/// # Errors
+/// Propagates SQLite errors.
+pub fn folder_open(conn: &Connection, card_id: &str) -> Result<bool, StoreError> {
+    let ws = read::kv_get(conn, &workspace_kv_key(card_id))?;
+    Ok(ws.is_some_and(|ws| ws["path"].is_string() && ws["completed_at"].is_null()))
+}
+
 /// Keep with the open workspace of `card_id` why the fix in it was not taken, as a code. The
 /// refusals of one workspace are counted: the same reason twice does not read the same.
 pub(crate) fn refuse_workspace(

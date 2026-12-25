@@ -51,6 +51,8 @@ pub struct DiagnosisInputs {
     pub routes: Vec<RouteOption>,
     pub blocked_dependents: i64,
     pub premise_report: Option<PremiseReport>,
+    /// The person opened the work folder of the card and has not handed it back.
+    pub folder_open: bool,
 }
 
 /// Build a contract [`RouteOption`] for `(offering_id, vendor)`.
@@ -191,11 +193,13 @@ fn check_failed(stage: &str, times: Scalar) -> MessageRef {
 }
 
 /// Build the typed recovery action menu for a held card (`hold_three_strikes.json`,
-/// `s4_premise_review.json`, DESIGN.md §27.5).
+/// `s4_premise_review.json`, DESIGN.md §27.5). Handing the folder back follows opening it: until
+/// then both have the key `4`, and with `folder_open` it has one of its own (§25.5).
 #[must_use]
 pub fn diagnosis_actions(
     routes: &[RouteOption],
     premise_report: Option<&PremiseReport>,
+    folder_open: bool,
 ) -> Vec<ActionSpec> {
     let mut actions = Vec::new();
     if premise_report.is_some_and(|p| p.replan.is_some()) {
@@ -300,7 +304,7 @@ pub fn diagnosis_actions(
         action: Some(ActionKind::HoldWorkspaceDone),
         query: None,
         copy: None,
-        key: "4".to_owned(),
+        key: if folder_open { "6" } else { "4" }.to_owned(),
         label: plain(MessageKey::ActionHoldWorkspaceDoneLabel),
         human_only: true,
         needs_confirm: true,
@@ -337,7 +341,11 @@ pub fn failure_diagnosis(inputs: DiagnosisInputs) -> FailureDiagnosis {
         .collect();
     let (recommended_route, recommended_reason) = recommend_route(&inputs.routes, &inputs.attempts);
     let same_gate = detect_same_gate(&inputs.attempts, &inputs.verdict_finding_kinds);
-    let actions = diagnosis_actions(&inputs.routes, inputs.premise_report.as_ref());
+    let actions = diagnosis_actions(
+        &inputs.routes,
+        inputs.premise_report.as_ref(),
+        inputs.folder_open,
+    );
 
     FailureDiagnosis {
         card_id: inputs.card_id,
@@ -1091,6 +1099,7 @@ pub fn load_diagnosis(
         routes,
         blocked_dependents: blocked,
         premise_report,
+        folder_open: crate::hold_actions::folder_open(conn, card_id)?,
     });
     report.cause_ask = crate::cause_ask::load(conn, card_id)?;
     if dependency_skipped {
@@ -1458,6 +1467,7 @@ mod tests {
             routes: expected.routes.clone(),
             blocked_dependents: expected.blocked_dependents,
             premise_report: expected.premise_report.clone(),
+            folder_open: false,
         });
 
         assert!(valid_diagnosis(&built));
@@ -1559,6 +1569,7 @@ mod tests {
             routes: expected.routes.clone(),
             blocked_dependents: expected.blocked_dependents,
             premise_report: expected.premise_report.clone(),
+            folder_open: false,
         });
 
         assert!(valid_diagnosis(&built));
@@ -1599,6 +1610,7 @@ mod tests {
             routes: expected.routes.clone(),
             blocked_dependents: expected.blocked_dependents,
             premise_report: expected.premise_report.clone(),
+            folder_open: false,
         });
 
         assert!(valid_diagnosis(&built));

@@ -63,7 +63,7 @@ use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_attempt_id};
 use crate::hold_actions::{
     EnableOutcome, HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS,
-    WorkspaceSource, accept_replan, complete_workspace_fix_with_tree, edit_card,
+    WorkspaceSource, accept_replan, complete_workspace_fix_with_tree, edit_card, folder_open,
     record_workspace_opened_with_tree, refuse_workspace, retry_group, retry_with_hint,
     retry_with_route, skip_card, workspace_kv_key,
 };
@@ -2640,12 +2640,12 @@ impl Board {
             } if note.chars().count() > ActionParams::WORKSPACE_NOTE_MAX_CHARS => {
                 return Ok(Some(bad_request_response(req)));
             }
+            // Nothing changed on the screen: there is no folder with a fix in it yet.
             ActionParams::HoldWorkspaceDone { .. }
-                if orch_store::read::kv_get(conn, &workspace_kv_key(card_id))
-                    .map_err(drop)?
-                    .is_none() =>
+                if !folder_open(conn, card_id).map_err(drop)? =>
             {
-                return Ok(Some(crate::control::stale(req.request_id.clone())));
+                let why = message(MessageKey::HoldWorkspaceNoChanges);
+                return Ok(Some(refused_for(req, ErrorCode::Conflict, why)));
             }
             _ => {}
         }
