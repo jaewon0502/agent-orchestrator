@@ -537,8 +537,13 @@ fn told<'a>(
         // Nothing is in its way, which explains nothing.
         ("order", "next_step") => return None,
         ("environment", "waiting_env") if card.state == CardState::WaitingEnv => return None,
-        // The stage of the card says it.
-        ("person", "one_way_review") => return None,
+        // Where the card has a stage, that says it.
+        ("person", "one_way_review") => {
+            if card.activity.as_ref().is_some_and(|a| a.stage.is_some()) {
+                return None;
+            }
+            T::StallOneWay
+        }
         ("implementation", "held_strikes") => T::HeldStrikes,
         ("environment", "held_infra") => T::HeldInfra,
         ("order", "held_overlap") => T::HeldOverlap,
