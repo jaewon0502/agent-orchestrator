@@ -8,12 +8,11 @@ use std::collections::BTreeMap;
 
 use orch_contract::limits::{LimitAccount, derive_limit_row, safety_from_knowledge};
 use orch_contract::{LimitObservation, LimitRow, LimitSafety, QuotaKnowledge, QuotaSource};
+pub(crate) use orch_store::quota::SAME_RESET_S;
 use orch_store::{Connection, StoreError, v4};
 
 /// The names the CLIs give their weekly plan window.
 pub(crate) const WEEKLY: [&str; 2] = ["seven_day", "weekly"];
-/// Two readings belong to one window when their reset times are this close.
-pub(crate) const SAME_RESET_S: f64 = 60.0;
 
 /// Pairs of readings a forecast needs before it says anything (§26.13).
 const FORECAST_PAIRS: usize = 3;

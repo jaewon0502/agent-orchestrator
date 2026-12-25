@@ -67,7 +67,7 @@ fn from_opt_json<T: serde::de::DeserializeOwned>(
     text.map(|t| from_json(&t, table, column, id)).transpose()
 }
 
-fn query_all<T>(
+pub(crate) fn query_all<T>(
     conn: &Connection,
     sql: &str,
     args: &[&dyn ToSql],
@@ -2235,7 +2235,7 @@ pub struct QuotaObservationRow {
     pub source: String,
 }
 
-fn quota_obs_from_row(row: &Row<'_>) -> Result<QuotaObservationRow, StoreError> {
+pub(crate) fn quota_obs_from_row(row: &Row<'_>) -> Result<QuotaObservationRow, StoreError> {
     Ok(QuotaObservationRow {
         id: row.get("id")?,
         account: row.get("account")?,
