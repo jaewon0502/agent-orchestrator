@@ -181,20 +181,122 @@ fn an_older_log_page_that_failed_is_read_again() {
     assert!(!r.draw().contains(start(T::LogFailed)), "{}", r.draw());
 }
 
-#[test]
-fn an_attempt_that_ends_leaves_its_last_record() {
+/// Another attempt takes the place of the watched one after five seconds.
+fn replaced() -> Value {
     let mut data = scenario("peek_testing");
-    let mut card = data["snapshot"]["cards"][0].clone();
     let cards = data["snapshot"]["cards"].as_array().unwrap();
-    card.clone_from(cards.iter().find(|c| c["card_id"] == "C00012").unwrap());
+    let card = cards.iter().find(|c| c["card_id"] == "C00012");
+    let mut card = card.unwrap().clone();
     card["attempt_id"] = json!("A32");
     data["script"] = json!([{"after_s": 5, "event": {"kind": "card_upsert", "card": card}}]);
-    let mut r = on_card(&data, "C00012");
+    data
+}
+
+/// The page says that the attempt ended, also some seconds later, and promises no new reading.
+fn says_that_it_ended(r: &mut Rig) {
+    until(r, ko(T::PeekEnded));
+    for _ in 0..4 {
+        r.settle();
+        let shown = r.draw();
+        assert!(shown.contains(ko(T::PeekEnded)), "{shown}");
+        for wrong in [T::PeekFailed, T::LogFailed, T::LogNone, T::Loading] {
+            assert!(!shown.contains(ko(wrong)), "{}\n{shown}", ko(wrong));
+        }
+    }
+}
+
+#[test]
+fn an_attempt_that_ends_leaves_its_last_record() {
+    let mut r = on_card(&replaced(), "C00012");
     r.enter();
     r.until_shown("npx vitest run");
     r.advance(5.0);
     until(&mut r, ko(T::PeekEnded));
     assert!(r.draw().contains("npx vitest run"));
+}
+
+/// The link refuses every reading of an attempt that no card has, so none comes later either.
+#[test]
+fn the_log_of_an_attempt_that_ended_promises_no_new_reading() {
+    let mut r = on_card(&replaced(), "C00012");
+    r.enter();
+    r.until_shown("npx vitest run");
+    r.advance(5.0);
+    until(&mut r, ko(T::PeekEnded));
+    r.wire.lookups.lock().unwrap().clear();
+    r.key('r');
+    r.until_shown(start(T::LogTitle));
+    says_that_it_ended(&mut r);
+    let asked = r.wire.lookups.lock().unwrap().clone();
+    assert!(!asked.iter().any(|name| name == "raw_log"), "{asked:?}");
+    r.press(KeyCode::Esc);
+    r.until_shown("npx vitest run");
+}
+
+#[test]
+fn a_log_page_that_was_read_stays_after_its_attempt_ended() {
+    let mut r = on_card(&replaced(), "C00012");
+    log_page(&r, 2, 3, 20);
+    r.enter();
+    r.until_shown("npx vitest run");
+    r.key('r');
+    r.until_shown("line-2-19");
+    r.advance(5.0);
+    for _ in 0..3 {
+        r.settle();
+    }
+    assert!(r.draw().contains("line-2-19"), "{}", r.draw());
+    // Nobody read the page before it, and nobody can any more.
+    log_page(&r, 1, 3, 5);
+    r.press(KeyCode::Left);
+    says_that_it_ended(&mut r);
+    r.press(KeyCode::Right);
+    r.until_shown("line-2-19");
+}
+
+/// From now on no reading of the attempt works: an answer about another one is none.
+fn unreadable(r: &Rig) {
+    let mut peek = scenario("peek_testing")["queries"]["peek"].clone();
+    peek["attempt_id"] = json!("A99");
+    let mut answers = r.wire.answers.lock().unwrap();
+    answers.insert("peek".into(), peek);
+}
+
+#[test]
+fn the_page_that_was_read_is_found_again_when_the_last_reading_failed() {
+    let mut r = on_card(&replaced(), "C00012");
+    log_page(&r, 2, 3, 20);
+    r.enter();
+    r.until_shown("npx vitest run");
+    r.key('r');
+    r.until_shown("line-2-19");
+    unreadable(&r);
+    for _ in 0..3 {
+        r.settle();
+    }
+    r.advance(5.0);
+    r.settle();
+    r.press(KeyCode::Left);
+    says_that_it_ended(&mut r);
+    assert!(r.draw().contains("2/3"), "{}", r.draw());
+    r.press(KeyCode::Right);
+    r.until_shown("line-2-19");
+}
+
+#[test]
+fn a_reading_that_failed_before_the_attempt_ended_is_not_promised_again() {
+    let mut r = on_card(&replaced(), "C00012");
+    r.enter();
+    r.until_shown("npx vitest run");
+    unreadable(&r);
+    // While the card has the attempt, it is read again as the page says.
+    until(&mut r, ko(T::PeekFailed));
+    r.advance(5.0);
+    says_that_it_ended(&mut r);
+    assert!(r.draw().contains("npx vitest run"), "{}", r.draw());
+    r.key('r');
+    r.until_shown(start(T::LogTitle));
+    says_that_it_ended(&mut r);
 }
 
 #[test]
