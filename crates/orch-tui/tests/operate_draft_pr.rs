@@ -132,6 +132,8 @@ fn the_menu_says_why_no_draft_pr_can_be_chosen() {
         ("no_access", T::DraftNoAccess, false),
         ("no_push", T::DraftNoPush, false),
         ("one_judge", T::DraftOneJudge, false),
+        ("failed:no_login", T::DraftNoLogin, true),
+        ("not_ready", T::DraftNotReady, true),
         ("changed", T::DraftChanged, true),
         ("no_base", T::DraftNoBase, true),
         ("branch_taken", T::DraftBranchTaken, true),

@@ -147,28 +147,36 @@ fn affected_card(item: &TodoItem) -> Option<&str> {
 }
 
 /// What a landing row says of the draft PR (§25.6): why there is none to choose, or what went
-/// wrong with the last one, and whether it is the latter.
+/// wrong with the last one, and whether one went wrong.
 pub(super) fn draft_pr(item: &TodoItem) -> Option<(T, bool)> {
     if item.kind != TodoKind::LandingPending {
         return None;
     }
-    Some(
-        match item.detail.as_ref()?.text.strip_prefix("draft_pr:")? {
-            "no_remote" => (T::DraftNoRemote, false),
-            "folder_config" => (T::DraftFolderConfig, false),
-            "no_gh" => (T::DraftNoGh, false),
-            "no_login" => (T::DraftNoLogin, false),
-            "no_access" => (T::DraftNoAccess, false),
-            "no_push" => (T::DraftNoPush, false),
-            "one_judge" => (T::DraftOneJudge, false),
-            "changed" => (T::DraftChanged, true),
-            "no_base" => (T::DraftNoBase, true),
-            "branch_taken" => (T::DraftBranchTaken, true),
-            "push_failed" => (T::DraftPushFailed, true),
-            "pr_failed" => (T::DraftPrFailed, true),
-            _ => return None,
-        },
-    )
+    let code = item.detail.as_ref()?.text.strip_prefix("draft_pr:")?;
+    // One went wrong, and this is what stands in the way now.
+    if let Some(now) = code.strip_prefix("failed:") {
+        return draft_pr_word(now).map(|(why, _)| (why, true));
+    }
+    draft_pr_word(code)
+}
+
+fn draft_pr_word(word: &str) -> Option<(T, bool)> {
+    Some(match word {
+        "no_remote" => (T::DraftNoRemote, false),
+        "folder_config" => (T::DraftFolderConfig, false),
+        "no_gh" => (T::DraftNoGh, false),
+        "no_login" => (T::DraftNoLogin, false),
+        "no_access" => (T::DraftNoAccess, false),
+        "no_push" => (T::DraftNoPush, false),
+        "one_judge" => (T::DraftOneJudge, false),
+        "not_ready" => (T::DraftNotReady, true),
+        "changed" => (T::DraftChanged, true),
+        "no_base" => (T::DraftNoBase, true),
+        "branch_taken" => (T::DraftBranchTaken, true),
+        "push_failed" => (T::DraftPushFailed, true),
+        "pr_failed" => (T::DraftPrFailed, true),
+        _ => return None,
+    })
 }
 
 /// The line of a banner. After an undo one names what is still on the remote, and only its kind
