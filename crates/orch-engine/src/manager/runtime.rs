@@ -1375,6 +1375,8 @@ pub(super) fn advance(
         "merged" => Ok(Turn::Merged),
         "held" => Ok(Turn::Held),
         "ready" | "waiting" => Ok(Turn::Retry),
+        // A person skipped it while the counterexamples of the FAIL that held it ran.
+        "cancelled" => Ok(Turn::Idle),
         _ => Err(Error::Invalid("unexpected check transition")),
     }
 }

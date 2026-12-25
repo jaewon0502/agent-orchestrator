@@ -2036,6 +2036,63 @@ fn no_worker_of_the_lineage_starts_before_the_counterexamples_have_run() {
     }
 }
 
+/// The third failure in a row holds the card before its counterexamples run, and the person may
+/// skip it meanwhile. The manager goes on.
+#[test]
+fn a_card_skipped_while_its_counterexamples_run_does_not_end_the_manager() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::with_card(notes_checked());
+    super::local_flow::add_to_main(&f, NOTES);
+    let failed = work::Strike {
+        card_id: Some(SIBLING),
+        test_ids: &[],
+        attempt_id: None,
+        verdict_id: None,
+        reason: None,
+    };
+    orch_store::write(&mut f.conn, |tx| {
+        work::add_strike(tx, "L1", &failed, Fixed.now())?;
+        work::add_strike(tx, "L1", &failed, Fixed.now())
+    })
+    .unwrap();
+    let pool = Script::default();
+    let mut judge = Disproves(VerdictValue::Fail);
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let draft = one_file(&f.git, "notes.txt", b"draft\n");
+    let start = pool.starts.borrow()[0].work().start_tree.to_owned();
+    let tree = f.git.overlay(&start, &draft, &["notes.txt"]).unwrap();
+    pool.finish(
+        0,
+        WorkResult::Succeeded {
+            tree,
+            served_model: None,
+        },
+    );
+    let db = f.paths.db();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            written(
+                &db,
+                "SELECT count(*) FROM cards WHERE id='C00001' AND state='held'",
+            );
+            let mut person = orch_store::open(&db).unwrap();
+            orch_engine::hold_actions::skip_card(&mut person, CARD, Fixed.now()).unwrap();
+        });
+        assert_eq!(judged(&f, &mut resident, &mut judge), "FAIL");
+    });
+    assert_eq!(row(&f, CARD).state, "cancelled");
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD).unwrap();
+    let ran = format!("verdict:{}:repros", verdict.unwrap().id);
+    let ran = read::kv_get(&f.conn, &ran).unwrap().unwrap();
+    assert_eq!(ran[0]["shows"], "broke");
+    resident.step(&mut judge).unwrap();
+}
+
 /// §17.5: a worker is shed while a judge runs, and the judge goes on.
 #[test]
 fn a_worker_is_shed_while_a_judge_runs() {
