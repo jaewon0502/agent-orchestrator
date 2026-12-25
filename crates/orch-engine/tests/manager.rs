@@ -92,12 +92,15 @@ struct Judges {
     concurrent_main: Option<String>,
     /// What each review was told of the goal.
     briefs: Vec<String>,
+    /// The numbers of the decisions each review had.
+    told: Vec<Vec<String>>,
 }
 
 impl Judge for Judges {
     fn judge(&mut self, job: Review<'_>) -> Verdict {
         assert!(!job.diff.is_empty());
         self.briefs.push(job.goal_prompt.to_owned());
+        self.told.push(numbers(job.decisions));
         if job.card.id == CARD
             && let Some(commit) = self.concurrent_main.take()
         {

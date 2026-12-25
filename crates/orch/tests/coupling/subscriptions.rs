@@ -420,6 +420,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         diff: &diff,
         rubric: "Block a change that breaks the card.",
         acceptance_paths: &[],
+        decisions: &[],
         fix: None,
     };
     // Review as the manager does: ManagedJudge binds the offering and runs the
