@@ -9,6 +9,7 @@ use super::attempt::goal_inputs;
 use super::nonexec;
 use super::ports::Work;
 use super::pytest_collect;
+use crate::decisions::{self, Decision};
 use crate::gitops::{Canonical, CanonicalError, TreeEntry, glob_text};
 use crate::model::CardKind;
 use crate::{dependencies, protected, testfiles};
@@ -76,8 +77,7 @@ fn prepare_seed(job: &Work<'_>, seed: &str) -> Result<(String, Vec<String>), Can
     // The manager alone changes these, and may have by now (§9.3, X27).
     let changes = job.git.changes::<&str>(job.start_tree, seed, &[])?;
     globs.extend(nonexec::dependencies(job.git, &changes)?);
-    globs.extend(job.decisions.iter().flat_map(|d| d.forbid_paths.clone()));
-    let reset = restore(&mut entries, &start, &globs);
+    let reset = restore(&mut entries, &start, &globs, job.decisions);
     if reset.is_empty() {
         return Ok((seed.to_owned(), reset));
     }
@@ -109,12 +109,21 @@ pub(super) fn restrictions(job: &Work<'_>, start: Option<&Entries>) -> Vec<Strin
     )
 }
 
-fn restore(seed: &mut Entries, start: &Entries, globs: &[String]) -> Vec<String> {
+fn restore(
+    seed: &mut Entries,
+    start: &Entries,
+    globs: &[String],
+    decisions: &[Decision],
+) -> Vec<String> {
     let paths: BTreeSet<_> = seed
         .keys()
         .chain(start.keys())
         .filter(|p| seed.get(*p) != start.get(*p))
-        .filter(|p| protected::matches_any(&glob_text(p), globs, false))
+        .filter(|p| {
+            let path = glob_text(p);
+            protected::matches_any(&path, globs, false)
+                || decisions::forbidding(decisions, &path).is_some()
+        })
         .cloned()
         .collect();
     let mut reset = Vec::with_capacity(paths.len());
@@ -233,7 +242,7 @@ mod tests {
         ]);
         let globs = write_deny_globs(CardKind::Chore, &["qa/**".into()], &[], None);
         assert_eq!(
-            restore(&mut seed, &start, &globs),
+            restore(&mut seed, &start, &globs, &[]),
             ["conftest.py", "pytest.ini", "qa/extra"]
         );
         let mut expected = start;
@@ -309,7 +318,7 @@ mod tests {
             skills: "",
             decisions: &[crate::decisions::record(
                 "0001-a.md",
-                "scope = [\"**\"]\nforbid_paths = [\"old/**\"]",
+                "scope = [\"**\"]\nforbid_paths = [\"Old/**\"]",
             )
             .unwrap()],
             review: &[],
