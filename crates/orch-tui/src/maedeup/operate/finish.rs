@@ -12,7 +12,7 @@ use crate::{
     link::briefing,
     maedeup::{
         facts::product,
-        mapping::{check, model_name, notice, plain},
+        mapping::{check, model_name, notice, plain, vendor},
         theme::*,
     },
 };
@@ -546,11 +546,13 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
     outputs(l, b, out);
     heading(l, T::TrustedBase, out);
     if let Some(base) = &b.trusted_base {
-        let tests = format!(
-            "{} · {}",
-            base.acceptance_count,
-            plain(&base.acceptance_ref)
-        );
+        let (count, at) = (base.acceptance_count, &base.acceptance_ref);
+        // The refs of Git, one for each test card, say nothing to a person.
+        let tests = if at.starts_with("refs/") || at.contains(',') {
+            count.to_string()
+        } else {
+            format!("{count} · {}", plain(at))
+        };
         fact(l, T::AcceptanceTests, tests, TEXT, out);
         let none = T::NotGiven.text(l);
         fact(
@@ -560,7 +562,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
             TEXT,
             out,
         );
-        let judges = list(base.judge_vendors.iter().cloned(), none);
+        let judges = list(base.judge_vendors.iter().map(|id| vendor(l, id)), none);
         fact(l, T::Judges, judges, TEXT, out);
         for stub in &base.stubs_assumptions {
             out.push(Line::from(span(format!("  {}", notice(l, stub)), TEXT)));
@@ -589,10 +591,20 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
             let text = format!(
                 "  {} · {} · {tests} · {}",
                 plain(&a.card_id),
-                plain(&a.kind),
-                plain(&a.decided_by)
+                match &*a.kind {
+                    "weaken" => T::AmendWeaken.text(l).into(),
+                    "neutral" => T::AmendNeutral.text(l).into(),
+                    "strengthen" => T::AmendStrengthen.text(l).into(),
+                    kind => plain(kind),
+                },
+                match &*a.decided_by {
+                    "human" => T::AmendHuman.text(l).into(),
+                    "auto" => T::AmendAuto.text(l).into(),
+                    by => plain(by),
+                }
             );
-            out.push(Line::from(span(text, TEXT)));
+            let color = if a.kind == "weaken" { GOLD } else { TEXT };
+            out.push(Line::from(span(text, color)));
         }
     }
     if !b.lessons.is_empty() || !b.idle_rules.is_empty() {
