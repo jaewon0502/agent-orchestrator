@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::added::{self, MAX_SCAN_CHARS};
 use super::engine::{Error, Result};
+use super::gate_weakening::{self, Broken, Weakening};
 use super::ports::{Check, CheckResult};
 use super::pytest_collect::{self, PytestCollect};
 use super::python::PythonFile;
@@ -34,6 +35,9 @@ const MAX_LINK_BYTES: u64 = 4096;
 /// when many links lead round in circles.
 const MAX_NAMES: usize = 1000;
 
+/// Broken rules that the stored result of a check names.
+const BROKEN_KEPT: usize = 50;
+
 /// Stable rule identifiers only. A raw added line may contain sensitive data.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Inspection {
@@ -41,6 +45,10 @@ pub struct Inspection {
     /// The failures about where a file is, not what is in it, each with that path. They come
     /// first in `failures`.
     pub paths: Vec<(&'static str, String)>,
+    /// Where the change makes the checks see less (§27.8 rule 14).
+    pub weakened: Vec<Broken>,
+    /// What may be that, for the judge.
+    pub facts: Vec<Broken>,
     /// False for paths that cannot be identified losslessly (PORTING.md §6).
     pub complete: bool,
 }
@@ -230,6 +238,18 @@ fn scan(
     }
     let lossless = changes.iter().all(|c| c.path.to_str().is_some());
     let mut patch = added::parse(&git.diff_text::<&str>(start, tree, &[])?);
+    let numbers = patch.iter();
+    let numbers = numbers
+        .filter_map(|(path, lines)| Some((path.clone(), lines.numbers.clone()?)))
+        .collect();
+    let Weakening { broken, facts } = gate_weakening::of_change(
+        git,
+        spec.kind,
+        start,
+        &changes,
+        &numbers,
+        &collect.test_roots,
+    )?;
     let mut omitted = Vec::new();
     let mut python = Vec::new();
     for c in &changes {
@@ -322,6 +342,8 @@ fn scan(
     Ok(Inspection {
         failures,
         paths,
+        weakened: broken,
+        facts,
         complete: lossless,
     })
 }
@@ -341,8 +363,13 @@ pub(super) struct Checks<'a> {
     pub took: Mutex<Option<(Size, f64)>>,
 }
 
+/// Whether a check that fails at `stage` ran no test of the change: it read its text only.
+pub(super) fn before_tests(stage: &str) -> bool {
+    stage == "nonexec" || stage == gate_weakening::STAGE
+}
+
 /// What a failed check says about tests, in ids the manager already holds: required ids and
-/// ids that passed on the base tree, never other text from the run.
+/// ids that passed on the base tree, never other text from the run. And about rules, by path.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Tests {
     /// Ran, and did not do as they had to.
@@ -353,6 +380,8 @@ pub(super) struct Tests {
     pub load_error: bool,
     /// Passed without the work they are for ([`false_test`]).
     pub false_tests: BTreeSet<i64>,
+    /// Where the change breaks a rule about its text.
+    pub broken: Vec<Broken>,
 }
 
 /// A number for a test that passes without the work it is for. The event log counts such tests
@@ -389,6 +418,26 @@ impl Inspection {
     }
 
     fn failure(&self) -> Option<Report> {
+        if !self.weakened.is_empty() {
+            let mut reason = format!(
+                "the change weakens the checks ({}): {}",
+                gate_weakening::STAGE,
+                gate_weakening::listed(&self.weakened)
+            );
+            if let Some(code) = self.failures.first() {
+                reason.push_str(&format!(". Another check failed too ({code})"));
+            }
+            return Some(Report {
+                result: CheckResult::Fail(reason),
+                stage: gate_weakening::STAGE,
+                flaky: 0,
+                failures: self.weakened.len() + self.failures.len(),
+                tests: Box::new(Tests {
+                    broken: self.weakened.clone(),
+                    ..Tests::default()
+                }),
+            });
+        }
         let code = self.failures.first()?;
         Some(Report {
             result: CheckResult::Fail(format!("non-executing check failed ({code})")),
@@ -717,6 +766,10 @@ impl Evidence {
             report["failed_tests"] = names.into();
             report["failed_tests_left_out"] = left_out.into();
         }
+        if !self.tests.broken.is_empty() {
+            let told = &self.tests.broken[..self.tests.broken.len().min(BROKEN_KEPT)];
+            report["broken"] = serde_json::json!(told);
+        }
         put_check_result(
             tx,
             &CheckRecord {
@@ -732,7 +785,9 @@ impl Evidence {
                 checked_at: now,
             },
         )?;
-        Ok(())
+        let fired = &self.tests.broken;
+        let fired = fired.iter().map(|b| b.rule.as_str()).collect();
+        orch_store::gates::rules_fired(tx, "check", &card.goal_id, Some(attempt_id), &fired, now)
     }
 }
 

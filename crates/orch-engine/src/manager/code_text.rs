@@ -1,0 +1,490 @@
+//! What a source file says about its tests, for the checks that compare two versions of it
+//! (DESIGN.md §27.8 rules 11 and 14). Python is parsed (`python::reading`). The other languages
+//! are read here by their brackets, with comments and strings taken out first.
+
+use std::sync::LazyLock;
+
+use regex::{Match, Regex};
+
+/// One test, by the name its runner gives it in its file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Test {
+    pub name: String,
+    pub line: usize,
+    pub asserts: usize,
+    /// How many of them ask for one exact value.
+    pub exact: usize,
+    /// The widest difference it lets pass.
+    pub tolerance: Option<f64>,
+    /// Some of what it asserts may stand in a helper, or in one body for many rows.
+    pub indirect: bool,
+    /// Its text without comments and layout. Empty for Python, which compares syntax trees.
+    pub code: String,
+}
+
+/// Something that keeps a test from running, or all others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Mark {
+    /// The test or the group it is on, empty for the file.
+    pub owner: String,
+    pub what: String,
+    pub line: usize,
+    /// It depends on where the test runs.
+    pub conditional: bool,
+}
+
+/// What one version of a file holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Source {
+    pub tests: Vec<Test>,
+    pub marks: Vec<Mark>,
+    /// The first and the last line of each handler that lets every error pass in silence.
+    pub swallowed: Vec<(usize, usize)>,
+    /// The comments, and in Rust the lines with attributes, each with its line.
+    pub comments: Vec<(usize, String)>,
+}
+
+impl Source {
+    /// Read a file in `lang`, a name of `testfiles::language`. `None` when it does not parse.
+    pub fn read(lang: &str, data: &[u8]) -> Option<Self> {
+        if lang == "python" {
+            return super::python::reading::read(data);
+        }
+        let text = std::str::from_utf8(data).ok()?;
+        let masked = Masked::new(lang, text);
+        let mut found = match lang {
+            "js" => js(text, &masked),
+            "go" => go(&masked),
+            _ => rust(&masked),
+        };
+        found.comments.extend(masked.comments(text));
+        Some(found)
+    }
+}
+
+/// A text of the same length and lines, with spaces in the place of comments and of what is
+/// inside strings. The quotes stay.
+struct Masked {
+    code: String,
+    /// The same with its strings, and without its comments.
+    plain: String,
+    comments: Vec<(usize, usize)>,
+}
+
+impl Masked {
+    fn new(lang: &str, text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut out = bytes.to_vec();
+        let mut comments = Vec::new();
+        let mut blank = |from: usize, to: usize| {
+            for b in &mut out[from..to] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+        };
+        let find = |from: usize, what: &str| {
+            text.get(from..)
+                .and_then(|rest| rest.find(what))
+                .map_or(bytes.len(), |at| from + at)
+        };
+        let mut at = 0;
+        // The last character of code that is no space, for what a `/` starts in JavaScript.
+        let mut before = b'(';
+        while at < bytes.len() {
+            let c = bytes[at];
+            let next = bytes.get(at + 1).copied();
+            let end = match (c, next) {
+                (b'/', Some(b'/')) => {
+                    let end = find(at, "\n");
+                    comments.push((at, end));
+                    blank(at, end);
+                    end
+                }
+                (b'/', Some(b'*')) => {
+                    let end = (find(at + 2, "*/") + 2).min(bytes.len());
+                    comments.push((at, end));
+                    blank(at, end);
+                    end
+                }
+                (b'`', _) if lang != "rust" => {
+                    let end = quoted(bytes, at, lang == "js", false);
+                    blank(at + 1, end.saturating_sub(1).max(at + 1));
+                    end
+                }
+                (b'r', Some(b'"' | b'#')) if lang == "rust" && !word(before) => {
+                    let hashes = bytes[at + 1..].iter().take_while(|b| **b == b'#').count();
+                    let open = at + 1 + hashes;
+                    if bytes.get(open) == Some(&b'"') {
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        let end = (find(open + 1, &close) + close.len()).min(bytes.len());
+                        blank(open + 1, end.saturating_sub(close.len()).max(open + 1));
+                        end
+                    } else {
+                        at + 1
+                    }
+                }
+                // A lifetime is no character: 'a has no quote after it.
+                (b'\'', _)
+                    if lang == "rust"
+                        && next != Some(b'\\')
+                        && bytes.get(at + 2) != Some(&b'\'') =>
+                {
+                    at + 1
+                }
+                (b'"' | b'\'', _) => {
+                    let end = quoted(bytes, at, true, lang != "rust");
+                    blank(at + 1, end.saturating_sub(1).max(at + 1));
+                    end
+                }
+                (b'/', _) if lang == "js" && b"(,=:[!&|?{};+-*%<>~^".contains(&before) => {
+                    let end = expression(bytes, at);
+                    blank(at + 1, end.saturating_sub(1).max(at + 1));
+                    end
+                }
+                _ => at + 1,
+            };
+            if !c.is_ascii_whitespace() && comments.last().is_none_or(|(from, _)| *from != at) {
+                before = bytes[end - 1];
+            }
+            at = end;
+        }
+        let mut plain = bytes.to_vec();
+        for (from, to) in &comments {
+            plain[*from..*to].copy_from_slice(&out[*from..*to]);
+        }
+        let owned = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        Self {
+            code: owned(&out),
+            plain: owned(&plain),
+            comments,
+        }
+    }
+
+    fn comments(&self, text: &str) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        for (from, to) in &self.comments {
+            let first = line(&self.code, *from);
+            let lines = text[*from..*to].lines().enumerate();
+            found.extend(lines.map(|(i, l)| (first + i, l.to_owned())));
+        }
+        found
+    }
+
+    /// The end of the bracket that opens at `at`, after its closing one.
+    fn close(&self, at: usize) -> usize {
+        let mut depth = 0usize;
+        for (i, b) in self.code.bytes().enumerate().skip(at) {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.code.len()
+    }
+
+    /// How deep in brackets `at` is, counted from `from`.
+    fn depth(&self, from: usize, at: usize) -> usize {
+        self.code[from..at]
+            .bytes()
+            .fold(0usize, |depth, b| match b {
+                b'(' | b'[' | b'{' => depth + 1,
+                b')' | b']' | b'}' => depth.saturating_sub(1),
+                _ => depth,
+            })
+    }
+}
+
+fn word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// The end of the string that opens at `at`, after its closing quote. One of a single line ends
+/// with the line.
+fn quoted(bytes: &[u8], at: usize, escapes: bool, one_line: bool) -> usize {
+    let mut i = at + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if escapes => i += 1,
+            b if b == bytes[at] => return i + 1,
+            b'\n' if one_line => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// The end of the regular expression that opens at `at`. A `/` without one is a division.
+fn expression(bytes: &[u8], at: usize) -> usize {
+    let (mut i, mut class) = (at + 1, false);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => return i + 1,
+            b'\n' => return at + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    at + 1
+}
+
+/// The number of the line that holds the byte `at`, from 1.
+pub(super) fn line(text: &str, at: usize) -> usize {
+    1 + text.as_bytes()[..at]
+        .iter()
+        .filter(|b| **b == b'\n')
+        .count()
+}
+
+fn squeezed(code: &str) -> String {
+    code.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Asserting helpers a test may call, by their usual names.
+static HELPER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:check|verify|require|expect|assert)[A-Z_]\w*\s*\(").expect("helpers")
+});
+
+fn matches(pattern: &Regex, code: &str) -> usize {
+    pattern.find_iter(code).count()
+}
+
+fn number(m: Option<Match<'_>>) -> Option<f64> {
+    m?.as_str().parse().ok()
+}
+
+fn js(text: &str, masked: &Masked) -> Source {
+    static CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?x)(?:^|[^.\w$])(?P<word>[xf]?(?:describe|it|test)|suite|context)
+            (?P<how>(?:\s*\.\s*(?:skip|only|todo|fails|failing|concurrent|sequential|each|for|skipIf|runIf)\b)*)
+            \s*(?P<open>[(`])"#,
+        )
+        .expect("test calls")
+    });
+    static ASSERT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bexpect\s*\(|\bassert(?:\.\w+)*\s*\(").expect("asserts"));
+    static EXACT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\.\s*(?:toBe|toEqual|toStrictEqual|toMatchObject|toHaveBeenCalledWith|toHaveLength)\s*\(|\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)\s*\(",
+        )
+        .expect("exact asserts")
+    });
+    static CLOSE_TO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\.\s*toBeCloseTo\s*\([^()]*,\s*(\d+)\s*\)").expect("tolerances")
+    });
+    static CATCH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\bcatch\s*(?:\([^()]*\)\s*)?\{\s*\}|\.\s*catch\s*\(\s*(?:\([^()]*\)|\w+)\s*=>\s*\{\s*\}\s*\)",
+        )
+        .expect("empty handlers")
+    });
+    static SKIPS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:t|ctx|context|this)\s*\.\s*skip\s*\(").expect("skips"));
+
+    let code = &masked.code;
+    let mut found = Source::default();
+    // The groups that are open, each with its end.
+    let mut groups: Vec<(usize, String)> = Vec::new();
+    for call in CALL.captures_iter(code) {
+        let word = &call["word"];
+        let how = &call["how"];
+        let rows = how.contains("each") || how.contains(".for");
+        let mut open = call.name("open").expect("always there").start();
+        // `each(rows)("name", ...)`: the name is in the second pair.
+        if rows {
+            let after = if code.as_bytes()[open] == b'`' {
+                quoted(code.as_bytes(), open, true, false)
+            } else {
+                masked.close(open)
+            };
+            let Some(at) = code[after..].find(|c: char| !c.is_whitespace()) else {
+                continue;
+            };
+            open = after + at;
+        } else if how.contains("If") {
+            open = masked.close(open);
+        }
+        if code.as_bytes().get(open) != Some(&b'(') {
+            continue;
+        }
+        let end = masked.close(open);
+        let start = call.name("word").expect("always there").start();
+        groups.retain(|(end, _)| *end > start);
+        let inside = &code[open + 1..end.max(open + 1)];
+        let Some(quote) = inside.find(|c: char| !c.is_whitespace()) else {
+            continue;
+        };
+        let quote = open + 1 + quote;
+        if !matches!(code.as_bytes()[quote], b'"' | b'\'' | b'`') {
+            continue;
+        }
+        let title = quoted(code.as_bytes(), quote, false, false);
+        let title = text[quote + 1..title.saturating_sub(1).max(quote + 1)].replace('\\', "");
+        let mut name: Vec<&str> = groups.iter().map(|(_, g)| g.as_str()).collect();
+        name.push(&title);
+        let name = name.join(" > ");
+        let at = line(code, start);
+        let mut marks: Vec<&str> = [
+            "skipIf", "runIf", "skip", "only", "todo", "fails", "failing",
+        ]
+        .into_iter()
+        .filter(|m| how.split('.').any(|h| h.trim() == *m))
+        .collect();
+        if word.starts_with('x') {
+            marks.push("skip");
+        } else if word.starts_with('f') {
+            marks.push("only");
+        }
+        found.marks.extend(marks.into_iter().map(|m| Mark {
+            owner: name.clone(),
+            what: m.to_owned(),
+            line: at,
+            conditional: m.ends_with("If"),
+        }));
+        let body = &code[open..end];
+        if word.ends_with("it") || word.ends_with("test") {
+            for skip in SKIPS.find_iter(body) {
+                found.marks.push(Mark {
+                    owner: name.clone(),
+                    what: "skip()".to_owned(),
+                    line: line(code, open + skip.start()),
+                    conditional: true,
+                });
+            }
+            let digits = CLOSE_TO.captures_iter(body);
+            let digits = digits.filter_map(|c| number(c.get(1)));
+            found.tests.push(Test {
+                name,
+                line: at,
+                asserts: matches(&ASSERT, body),
+                exact: matches(&EXACT, body),
+                tolerance: digits.map(|d| 0.5 * 10f64.powf(-d)).reduce(f64::max),
+                indirect: rows || HELPER.is_match(body),
+                code: squeezed(&masked.plain[open..end]),
+            });
+        } else {
+            groups.push((end, title));
+        }
+    }
+    let span = |m: Match<'_>| (line(code, m.start()), line(code, m.end()));
+    found.swallowed = CATCH.find_iter(code).map(span).collect();
+    found
+}
+
+fn go(masked: &Masked) -> Source {
+    static TEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^func\s+(Test\w*)\s*\(\s*(\w+)[^)]*\)\s*(\{)").expect("Go tests")
+    });
+    static ASSERT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b\w+\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|\b(?:assert|require)\.\w+\s*\(")
+            .expect("Go asserts")
+    });
+    static EXACT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:assert|require)\.(?:Equal|EqualValues|Exactly|JSONEq)\w*\s*\(|!=|==")
+            .expect("Go exact asserts")
+    });
+    static SKIP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b\w+\.Skip(?:f|Now)?\s*\(").expect("Go skips"));
+    static EMPTY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bif\s+(?:[^{};\n]*;\s*)?err\s*!=\s*nil\s*\{\s*\}").expect("Go handlers")
+    });
+
+    let code = &masked.code;
+    let mut found = Source::default();
+    for test in TEST.captures_iter(code) {
+        let open = test.get(3).expect("always there").start();
+        let end = masked.close(open);
+        let body = &code[open..end];
+        let name = test[1].to_owned();
+        for skip in SKIP.find_iter(body) {
+            found.marks.push(Mark {
+                owner: name.clone(),
+                what: "Skip".to_owned(),
+                line: line(code, open + skip.start()),
+                conditional: masked.depth(open, open + skip.start()) > 1,
+            });
+        }
+        found.tests.push(Test {
+            name,
+            line: line(code, open),
+            asserts: matches(&ASSERT, body),
+            exact: matches(&EXACT, body),
+            tolerance: None,
+            indirect: HELPER.is_match(body),
+            code: squeezed(&masked.plain[open..end]),
+        });
+    }
+    let span = |m: Match<'_>| (line(code, m.start()), line(code, m.end()));
+    found.swallowed = EMPTY.find_iter(code).map(span).collect();
+    found
+}
+
+fn rust(masked: &Masked) -> Source {
+    static ITEM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:(?P<attrs>(?:#\s*\[[^\]]*\]\s*)+)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn|\bmod)\s+(?P<name>\w+)[^{};]*(?P<open>\{)")
+            .expect("Rust items")
+    });
+    static IS_TEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"#\s*\[\s*(?:\w+::)*test\b|#\s*\[\s*rstest\b").expect("Rust test attribute")
+    });
+    static IGNORE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"#\s*\[\s*ignore\b").expect("Rust ignore attribute"));
+    static ASSERT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:debug_)?assert\w*\s*!|\bpanic\s*!").expect("Rust asserts")
+    });
+    static EXACT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bassert_eq\s*!").expect("Rust exact asserts"));
+
+    let code = &masked.code;
+    let mut found = Source::default();
+    let lines = (1..).zip(code.lines());
+    let attributes = lines.filter(|(_, l)| l.trim_start().starts_with('#'));
+    found.comments = attributes.map(|(at, l)| (at, l.to_owned())).collect();
+    let mut groups: Vec<(usize, String)> = Vec::new();
+    for item in ITEM.captures_iter(code) {
+        let start = item.get(0).expect("always there").start();
+        let open = item.name("open").expect("always there").start();
+        let end = masked.close(open);
+        groups.retain(|(end, _)| *end > start);
+        let Some(attrs) = item.name("attrs") else {
+            groups.push((end, item["name"].to_owned()));
+            continue;
+        };
+        if !IS_TEST.is_match(attrs.as_str()) {
+            continue;
+        }
+        let mut name: Vec<&str> = groups.iter().map(|(_, g)| g.as_str()).collect();
+        name.push(&item["name"]);
+        let name = name.join("::");
+        for ignore in IGNORE.find_iter(attrs.as_str()) {
+            found.marks.push(Mark {
+                owner: name.clone(),
+                what: "ignore".to_owned(),
+                line: line(code, attrs.start() + ignore.start()),
+                conditional: false,
+            });
+        }
+        let body = &code[open..end];
+        found.tests.push(Test {
+            name,
+            line: line(code, open),
+            asserts: matches(&ASSERT, body),
+            exact: matches(&EXACT, body),
+            tolerance: None,
+            indirect: HELPER.is_match(body),
+            code: squeezed(&masked.plain[open..end]),
+        });
+    }
+    found
+}

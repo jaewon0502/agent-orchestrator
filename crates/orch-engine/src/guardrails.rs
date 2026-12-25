@@ -1,0 +1,974 @@
+//! The guardrails of a project (DESIGN.md §25.3, §27.7 `GuardrailSpec`, §27.10): the fixed
+//! templates a new one starts with, the tools an existing one has set up already, and whether a
+//! change of their settings lets pass what they stopped before. Nothing is run here.
+
+use std::collections::BTreeMap;
+
+use orch_contract::{
+    ArtifactForm, Blueprint, Check, CommandSpec, Ecosystem, GuardrailCheck, GuardrailKind,
+    GuardrailSpec, Milestone, PackageSpec, SkeletonEntry, SkeletonKind,
+};
+use serde_json::{Map, Value};
+
+use crate::policy::schema::Guardrails;
+use crate::stacks::Stack;
+
+/// `GuardrailSpec.origin` of a rule the seed writes, and of one an existing repository has.
+pub const SEED: &str = "seed";
+pub const DETECTED: &str = "detected";
+
+/// The version of the templates, on the first line of each file they write.
+const VERSION: u32 = 1;
+/// Longest run of one tool, in seconds.
+const TOOL_TIMEOUT_S: u64 = 600;
+
+/// A tool whose settings orch knows by their files.
+struct Known {
+    tool: &'static str,
+    /// What it guards. `None` for a tool that is no guardrail, whose switches count all the same.
+    guards: Option<(GuardrailKind, &'static str, Stack)>,
+    files: &'static [&'static str],
+    /// The table it reads in `pyproject.toml`, `package.json` or `Cargo.toml`.
+    table: Option<(&'static str, &'static str)>,
+}
+
+const KNOWN: [Known; 11] = [
+    Known {
+        tool: "ruff",
+        guards: Some((GuardrailKind::Lint, "py.ruff.lint", Stack::Pytest)),
+        files: &["ruff.toml", ".ruff.toml"],
+        table: Some(("pyproject.toml", "tool.ruff")),
+    },
+    Known {
+        tool: "mypy",
+        guards: Some((GuardrailKind::Typecheck, "py.mypy.typecheck", Stack::Pytest)),
+        files: &["mypy.ini", ".mypy.ini"],
+        table: Some(("pyproject.toml", "tool.mypy")),
+    },
+    Known {
+        tool: "pyright",
+        guards: Some((
+            GuardrailKind::Typecheck,
+            "py.pyright.typecheck",
+            Stack::Pytest,
+        )),
+        files: &["pyrightconfig.json"],
+        table: Some(("pyproject.toml", "tool.pyright")),
+    },
+    Known {
+        tool: "import-linter",
+        guards: Some((
+            GuardrailKind::ImportBoundary,
+            "py.import_linter.boundary",
+            Stack::Pytest,
+        )),
+        files: &[".importlinter"],
+        table: Some(("pyproject.toml", "tool.importlinter")),
+    },
+    Known {
+        tool: "eslint",
+        guards: Some((GuardrailKind::Lint, "js.eslint.lint", Stack::Vitest)),
+        files: &[
+            "eslint.config.js",
+            "eslint.config.mjs",
+            "eslint.config.cjs",
+            "eslint.config.ts",
+            "eslint.config.mts",
+            "eslint.config.cts",
+            ".eslintrc",
+            ".eslintrc.js",
+            ".eslintrc.cjs",
+            ".eslintrc.json",
+            ".eslintrc.yml",
+            ".eslintrc.yaml",
+        ],
+        table: Some(("package.json", "eslintConfig")),
+    },
+    Known {
+        tool: "tsc",
+        guards: Some((GuardrailKind::Typecheck, "ts.typecheck", Stack::Vitest)),
+        files: &["tsconfig.json"],
+        table: None,
+    },
+    Known {
+        tool: "knip",
+        guards: Some((GuardrailKind::Unused, "js.knip.unused", Stack::Vitest)),
+        files: &["knip.json", "knip.jsonc"],
+        table: Some(("package.json", "knip")),
+    },
+    Known {
+        tool: "golangci-lint",
+        guards: Some((GuardrailKind::Lint, "go.golangci.lint", Stack::Go)),
+        files: &[
+            ".golangci.yml",
+            ".golangci.yaml",
+            ".golangci.toml",
+            ".golangci.json",
+        ],
+        table: None,
+    },
+    Known {
+        tool: "clippy",
+        guards: Some((GuardrailKind::Lint, "rs.clippy.lint", Stack::Cargo)),
+        files: &["clippy.toml", ".clippy.toml"],
+        table: Some(("Cargo.toml", "lints")),
+    },
+    Known {
+        tool: "flake8",
+        guards: None,
+        files: &[".flake8"],
+        table: None,
+    },
+    Known {
+        tool: "coverage",
+        guards: None,
+        files: &[".coveragerc"],
+        table: Some(("pyproject.toml", "tool.coverage")),
+    },
+];
+
+/// A tool a repository has set up, and the file that says so.
+pub struct Configured {
+    pub tool: &'static str,
+    /// Where its settings are: a file, or a table of one (`pyproject.toml#tool.ruff`).
+    pub config: String,
+    guards: Option<(GuardrailKind, &'static str, Stack)>,
+}
+
+/// The tools set up at the top of a repository, whose files `read` gives. Only settings are
+/// read, and nothing runs.
+#[must_use]
+pub fn configured(read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<Configured> {
+    let mut shared: BTreeMap<&str, Option<Value>> = BTreeMap::new();
+    let mut found = Vec::new();
+    for known in &KNOWN {
+        let file = known.files.iter().find(|f| read(f).is_some());
+        let config = file.map(|f| (*f).to_owned()).or_else(|| {
+            let (file, table) = known.table?;
+            let doc = shared
+                .entry(file)
+                .or_insert_with(|| settings(file, &read(file)?))
+                .as_ref()?;
+            at(doc, table).map(|_| format!("{file}#{table}"))
+        });
+        if let Some(config) = config {
+            found.push(Configured {
+                tool: known.tool,
+                config,
+                guards: known.guards,
+            });
+        }
+    }
+    found
+}
+
+/// The guardrails an existing repository has, as far as they are for the language of `stack`.
+/// One whose findings orch cannot count is listed, and off.
+#[must_use]
+pub fn detected(found: &[Configured], stack: Stack) -> Vec<GuardrailSpec> {
+    found
+        .iter()
+        .filter_map(|c| {
+            let (kind, rule, language) = c.guards?;
+            (language.language() == stack.language()).then(|| GuardrailSpec {
+                rule_id: rule.to_owned(),
+                kind,
+                tool: c.tool.to_owned(),
+                enabled: command(c.tool).is_some(),
+                origin: DETECTED.to_owned(),
+                config_paths: vec![c.config.split('#').next().unwrap_or_default().to_owned()],
+                warn_until: None,
+            })
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------------------ the templates
+
+/// A rule of the template of a new Python project, with the codes its tool gives what it finds.
+struct Template {
+    rule: &'static str,
+    kind: GuardrailKind,
+    tool: &'static str,
+    file: &'static str,
+    codes: &'static [&'static str],
+}
+
+const PYTHON: [Template; 7] = [
+    Template {
+        rule: "py.ruff.pyflakes",
+        kind: GuardrailKind::Lint,
+        tool: "ruff",
+        file: "ruff.toml",
+        codes: &["F"],
+    },
+    Template {
+        rule: "py.ruff.unused",
+        kind: GuardrailKind::Unused,
+        tool: "ruff",
+        file: "ruff.toml",
+        codes: &["F401", "F811", "F841"],
+    },
+    Template {
+        rule: "py.ruff.bugbear",
+        kind: GuardrailKind::Lint,
+        tool: "ruff",
+        file: "ruff.toml",
+        codes: &["B"],
+    },
+    Template {
+        rule: "py.ruff.forbid_debug",
+        kind: GuardrailKind::Lint,
+        tool: "ruff",
+        file: "ruff.toml",
+        codes: &["T10"],
+    },
+    // Code left in comments, and what is marked as a hack.
+    Template {
+        rule: "py.ruff.lint",
+        kind: GuardrailKind::Lint,
+        tool: "ruff",
+        file: "ruff.toml",
+        codes: &["ERA001", "FIX004"],
+    },
+    Template {
+        rule: "py.mypy.strict",
+        kind: GuardrailKind::Typecheck,
+        tool: "mypy",
+        file: "mypy.ini",
+        codes: &[],
+    },
+    Template {
+        rule: "py.import_linter.layers",
+        kind: GuardrailKind::ImportBoundary,
+        tool: "import-linter",
+        file: ".importlinter",
+        codes: &[],
+    },
+];
+/// A printed line is what a program with a command line gives, and a leftover in the others.
+const PRINT: &str = "T20";
+
+fn prints(form: ArtifactForm) -> bool {
+    !matches!(
+        form,
+        ArtifactForm::WebApp | ArtifactForm::Bot | ArtifactForm::Library
+    )
+}
+
+/// The rules a new project starts with: all of them on, all off, or for `light` the types of the
+/// first milestone only told. A person turns single ones off on screen 1. Empty for a language
+/// without a template.
+#[must_use]
+pub fn seeded(stack: Stack, strength: Guardrails, layered: bool) -> Vec<GuardrailSpec> {
+    if stack != Stack::Pytest {
+        return Vec::new();
+    }
+    PYTHON
+        .iter()
+        .filter(|t| layered || t.kind != GuardrailKind::ImportBoundary)
+        .map(|t| GuardrailSpec {
+            rule_id: t.rule.to_owned(),
+            kind: t.kind,
+            tool: t.tool.to_owned(),
+            enabled: strength != Guardrails::Off,
+            origin: SEED.to_owned(),
+            config_paths: vec![t.file.to_owned()],
+            warn_until: (strength == Guardrails::Light && t.kind == GuardrailKind::Typecheck)
+                .then_some(Milestone::M2),
+        })
+        .collect()
+}
+
+/// The layers a design names, from the outside in, as far as its first folders are in one. Fewer
+/// than two bound nothing.
+#[must_use]
+pub fn layers(named: &[String], skeleton: &[SkeletonEntry]) -> Vec<String> {
+    let used = |name: &&String| {
+        skeleton
+            .iter()
+            .any(|e| e.layer.as_ref() == Some(name) && module(e).is_some())
+    };
+    let mut found: Vec<String> = Vec::new();
+    for name in named.iter().filter(used) {
+        if !found.contains(name) {
+            found.push(name.clone());
+        }
+    }
+    if found.len() < 2 {
+        found.clear();
+    }
+    found
+}
+
+/// The Python module of a folder of the design, below `src` or at the top.
+fn module(e: &SkeletonEntry) -> Option<String> {
+    let path = e.path.strip_prefix("src/").unwrap_or(&e.path);
+    let named = |part: &str| {
+        !part.starts_with(|c: char| c.is_ascii_digit())
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    (e.kind == SkeletonKind::Dir && path != "src" && path.split('/').all(named))
+        .then(|| path.replace('/', "."))
+}
+
+/// The files the seed writes for the rules of `bp` that are on: the settings of their tools, and
+/// what makes packages of the folders that have layers.
+#[must_use]
+pub fn files(bp: &Blueprint) -> Vec<(String, String)> {
+    let on = |t: &&Template| {
+        bp.guardrails
+            .iter()
+            .any(|g| g.enabled && g.origin == SEED && g.rule_id == t.rule)
+    };
+    let rules: Vec<&Template> = PYTHON.iter().filter(on).collect();
+    let uses = |tool: &str| rules.iter().any(|t| t.tool == tool);
+    let head = format!("# orch guardrails {VERSION}\n");
+    let mut out = Vec::new();
+    if uses("ruff") {
+        let mut select: Vec<&str> = rules.iter().flat_map(|t| t.codes).copied().collect();
+        if select.contains(&"T10") && !prints(bp.form) {
+            select.push(PRINT);
+        }
+        let has = |rule: &str| rules.iter().any(|t| t.rule == rule);
+        let quoted = |codes: &[&str]| {
+            let codes: Vec<_> = codes.iter().map(|c| format!("\"{c}\"")).collect();
+            codes.join(", ")
+        };
+        let mut text = format!("{head}[lint]\nselect = [{}]\n", quoted(&select));
+        // The codes of a rule that is off are part of a wider one that is on.
+        if has("py.ruff.pyflakes") && !has("py.ruff.unused") {
+            text.push_str(&format!("ignore = [{}]\n", quoted(PYTHON[1].codes)));
+        }
+        out.push(("ruff.toml".to_owned(), text));
+    }
+    if uses("mypy") {
+        // A test comes before the code it names, and may not have types of its own.
+        out.push((
+            "mypy.ini".to_owned(),
+            format!(
+                "{head}[mypy]\nstrict = True\nignore_missing_imports = True\nmypy_path = src\n\
+                 explicit_package_bases = True\n\
+                 exclude = (^|/)(tests?/|test_[^/]*\\.py$|[^/]*_test\\.py$|conftest\\.py$)\n"
+            ),
+        ));
+    }
+    if uses("import-linter") {
+        let folders = |layer: &String| -> Vec<String> {
+            let of_layer = bp
+                .skeleton
+                .iter()
+                .filter(|e| e.layer.as_ref() == Some(layer));
+            of_layer.filter_map(module).collect()
+        };
+        let layers: Vec<Vec<String>> = bp.layers.iter().map(folders).collect();
+        let mut roots: Vec<&str> = layers
+            .iter()
+            .flatten()
+            .filter_map(|m| m.split('.').next())
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        let mut text = format!("{head}[importlinter]\nroot_packages =\n");
+        for root in &roots {
+            text.push_str(&format!("    {root}\n"));
+        }
+        text.push_str("\n[importlinter:contract:layers]\nname = Layers\ntype = layers\nlayers =\n");
+        for modules in &layers {
+            text.push_str(&format!("    {}\n", modules.join(" : ")));
+        }
+        out.push((".importlinter".to_owned(), text));
+        out.extend(packages_of(bp));
+    }
+    out
+}
+
+/// `__init__.py` of every folder that has a layer, and of those around it.
+fn packages_of(bp: &Blueprint) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    for e in bp.skeleton.iter().filter(|e| e.layer.is_some()) {
+        if module(e).is_none() {
+            continue;
+        }
+        let mut dir = e.path.as_str();
+        while !matches!(dir, "" | "src") {
+            found.insert(format!("{dir}/__init__.py"), String::new());
+            dir = dir.rsplit_once('/').map_or("", |(up, _)| up);
+        }
+    }
+    found
+}
+
+/// The tools of the rules that are on, as packages of the project: the checks and the workers
+/// then have the same (§27.9).
+#[must_use]
+pub fn packages(rules: &[GuardrailSpec]) -> Vec<PackageSpec> {
+    ["ruff", "mypy", "import-linter"]
+        .into_iter()
+        .filter(|tool| {
+            rules
+                .iter()
+                .any(|g| g.enabled && g.origin == SEED && g.tool == *tool)
+        })
+        .map(|tool| PackageSpec {
+            ecosystem: Ecosystem::Pypi,
+            name: tool.to_owned(),
+            version_spec: None,
+            source: "blueprint".to_owned(),
+            approved_by: "blueprint_confirm".to_owned(),
+            request_id: None,
+        })
+        .collect()
+}
+
+/// What a person types to run `tool`, without what only makes its answer easier to read.
+fn command(tool: &str) -> Option<&'static [&'static str]> {
+    Some(match tool {
+        "ruff" => &["ruff", "check", "--no-cache", "."],
+        "mypy" => &["mypy", "--cache-dir=/dev/null", "."],
+        "pyright" => &["pyright"],
+        "import-linter" => &["lint-imports", "--no-cache"],
+        "eslint" => &["eslint", "."],
+        "tsc" => &["tsc", "--noEmit"],
+        _ => return None,
+    })
+}
+
+/// One check for each tool and kind of the rules that are on (§27.8 `GuardrailCheck`).
+#[must_use]
+pub fn checks(rules: &[GuardrailSpec]) -> Vec<Check> {
+    let mut found: Vec<GuardrailCheck> = Vec::new();
+    for g in rules.iter().filter(|g| g.enabled) {
+        let same = |c: &&mut GuardrailCheck| {
+            (c.guardrail_kind, &c.tool, c.warn_until) == (g.kind, &g.tool, g.warn_until)
+        };
+        if let Some(check) = found.iter_mut().find(same) {
+            check.rules.push(g.rule_id.clone());
+            continue;
+        }
+        let Some(argv) = command(&g.tool) else {
+            continue;
+        };
+        found.push(GuardrailCheck {
+            check_id: format!("{}-{}", g.kind.as_str().replace('_', "-"), g.tool),
+            guardrail_kind: g.kind,
+            tool: g.tool.clone(),
+            command: CommandSpec {
+                argv: argv.iter().map(|a| (*a).to_owned()).collect(),
+                cwd: ".".to_owned(),
+                env: Vec::new(),
+                timeout_s: TOOL_TIMEOUT_S,
+                display: argv.join(" "),
+            },
+            rules: vec![g.rule_id.clone()],
+            warn_until: g.warn_until,
+        });
+    }
+    found.into_iter().map(Check::GuardrailCheck).collect()
+}
+
+/// Which of `rules` the finding `code` of `tool` breaks: the one that names it most exactly.
+/// `None` when it is one of another check's rules.
+#[must_use]
+pub fn rule_of<'a>(rules: &'a [String], tool: &str, code: &str) -> Option<&'a String> {
+    let named = |t: &Template| {
+        let codes = t.codes.iter().copied();
+        let codes = codes.chain((t.rule == "py.ruff.forbid_debug").then_some(PRINT));
+        codes
+            .filter(|c| code.starts_with(c))
+            .map(str::len)
+            .max()
+            .map(|len| (len, t.rule))
+    };
+    let known = PYTHON.iter().filter(|t| t.tool == tool);
+    match known.filter_map(named).max() {
+        Some((_, rule)) if rules.iter().any(|r| is_template(r) && r != "py.ruff.lint") => {
+            rules.iter().find(|r| *r == rule)
+        }
+        _ => rules.first(),
+    }
+}
+
+fn is_template(rule: &str) -> bool {
+    PYTHON.iter().any(|t| t.rule == rule)
+}
+
+// ------------------------------------------------------------------------- changes of settings
+
+/// The tables of a manifest that several programs read, which say how strict the guardrails are.
+/// `None` when it cannot be read.
+fn tables(path: &str, data: Option<&[u8]>) -> Option<BTreeMap<&'static str, Value>> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some(data) = data else {
+        return Some(BTreeMap::new());
+    };
+    let doc = settings(name, data)?;
+    let tables = KNOWN
+        .iter()
+        .filter(|k| k.tool != "coverage")
+        .filter_map(|k| k.table)
+        .chain([("Cargo.toml", "workspace.lints")])
+        .filter(|(file, _)| *file == name);
+    Some(
+        tables
+            .filter_map(|(_, table)| Some((table, at(&doc, table)?.clone())))
+            .collect(),
+    )
+}
+
+/// Whether a change of a shared manifest touches the settings of a guardrail that was there
+/// (§30 X30). A tool that is set up for the first time takes nothing away.
+#[must_use]
+pub fn changed(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> bool {
+    if old == new {
+        return false;
+    }
+    match (tables(path, old), tables(path, new)) {
+        (Some(old), Some(new)) => old.iter().any(|(table, was)| new.get(table) != Some(was)),
+        // Without the old one nothing says that there was a guardrail.
+        (Some(old), None) => !old.is_empty(),
+        (None, _) => false,
+    }
+}
+
+/// The settings of the file `path` as one value, by its name. `None` for a format that is not
+/// read here, or a text that does not parse.
+fn settings(path: &str, data: &[u8]) -> Option<Value> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let text = std::str::from_utf8(data).ok()?;
+    if name.ends_with(".toml") {
+        return serde_json::to_value(toml::from_str::<toml::Table>(text).ok()?).ok();
+    }
+    if name.ends_with(".json") || name.ends_with(".jsonc") || name == ".eslintrc" {
+        return serde_json::from_str(text)
+            .ok()
+            .or_else(|| serde_json::from_str(&plain_json(text)).ok());
+    }
+    let ini = [
+        "mypy.ini",
+        ".mypy.ini",
+        ".importlinter",
+        ".flake8",
+        ".coveragerc",
+        "setup.cfg",
+        "tox.ini",
+        "pytest.ini",
+    ];
+    ini.contains(&name).then(|| ini_value(text))
+}
+
+/// JSON without the comments and the last commas that tools allow in it.
+fn plain_json(text: &str) -> String {
+    let (mut out, mut chars) = (String::new(), text.chars().peekable());
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            '"' => quoted = !quoted,
+            '/' if !quoted && chars.peek() == Some(&'/') => {
+                while chars.peek().is_some_and(|c| *c != '\n') {
+                    chars.next();
+                }
+                continue;
+            }
+            '/' if !quoted && chars.peek() == Some(&'*') => {
+                let mut before = ' ';
+                for c in chars.by_ref().skip(1) {
+                    if before == '*' && c == '/' {
+                        break;
+                    }
+                    before = c;
+                }
+                continue;
+            }
+            '}' | ']' if !quoted => {
+                let kept = out.trim_end().trim_end_matches(',').len();
+                out.truncate(kept);
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The sections of an INI file. A value of several lines, or with commas, is a list.
+fn ini_value(text: &str) -> Value {
+    let mut sections: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut section = String::new();
+    for line in text.lines() {
+        let bare = line.trim();
+        if bare.is_empty() || bare.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(name) = bare.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            name.trim().clone_into(&mut section);
+            continue;
+        }
+        let keys = sections.entry(section.clone()).or_default();
+        match line.split_once(['=', ':']) {
+            Some((key, value)) if !line.starts_with(char::is_whitespace) => {
+                keys.push((key.trim().to_ascii_lowercase(), value.trim().to_owned()));
+            }
+            _ => {
+                if let Some((_, value)) = keys.last_mut() {
+                    value.push('\n');
+                    value.push_str(bare);
+                }
+            }
+        }
+    }
+    let value = |text: String| match text.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Value::Bool(true),
+        "false" | "no" | "off" => Value::Bool(false),
+        _ if text.contains(['\n', ',']) => text
+            .split(['\n', ','])
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect(),
+        _ => text
+            .parse::<f64>()
+            .map_or_else(|_| Value::String(text.clone()), Value::from),
+    };
+    let sections = sections.into_iter().map(|(name, keys)| {
+        let keys = keys.into_iter().map(|(k, v)| (k, value(v)));
+        (name, Value::Object(keys.collect::<Map<_, _>>()))
+    });
+    Value::Object(sections.collect())
+}
+
+fn at<'a>(doc: &'a Value, table: &str) -> Option<&'a Value> {
+    table.split('.').try_fold(doc, |v, key| v.get(key))
+}
+
+/// The keys of `tsconfig.json` that decide what the compiler stops at. The others say how it
+/// builds, which any card may change.
+fn checks_types(key: &str) -> bool {
+    key.starts_with("strict")
+        || matches!(
+            key,
+            "alwaysStrict"
+                | "checkJs"
+                | "exactOptionalPropertyTypes"
+                | "noFallthroughCasesInSwitch"
+                | "noImplicitAny"
+                | "noImplicitOverride"
+                | "noImplicitReturns"
+                | "noImplicitThis"
+                | "noPropertyAccessFromIndexSignature"
+                | "noUncheckedIndexedAccess"
+                | "noUnusedLocals"
+                | "noUnusedParameters"
+                | "useUnknownInCatchVariables"
+        )
+}
+
+/// The first setting of the file `path` that lets pass what it stopped before, as its last key.
+/// `None` when there is none, and for a file whose settings are not read here.
+#[must_use]
+pub fn loosened(path: &str, old: &[u8], new: Option<&[u8]>) -> Option<String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let tables = |data: &[u8]| -> Option<Value> {
+        let mut doc = settings(name, data)?;
+        if name.starts_with("tsconfig") {
+            let options = doc["compilerOptions"].as_object_mut()?;
+            options.retain(|key, _| checks_types(key));
+            return Some(Value::Object(std::mem::take(options)));
+        }
+        let shared = KNOWN.iter().filter_map(|k| k.table);
+        let shared = shared.chain([
+            ("Cargo.toml", "workspace.lints"),
+            ("pyproject.toml", "tool.pytest"),
+            ("package.json", "jest"),
+        ]);
+        let mine: Vec<_> = shared.filter(|(file, _)| *file == name).collect();
+        if mine.is_empty() {
+            return KNOWN
+                .iter()
+                .flat_map(|k| k.files)
+                .chain(["setup.cfg", "tox.ini", "pytest.ini"].iter())
+                .any(|f| *f == name)
+                .then_some(doc);
+        }
+        let mine = mine
+            .into_iter()
+            .filter_map(|(_, table)| Some((table.to_owned(), at(&doc, table)?.clone())));
+        Some(Value::Object(mine.collect()))
+    };
+    let old = tables(old)?;
+    let new = new.map_or(Some(Value::Null), tables)?;
+    let mut found = Vec::new();
+    compare("", "", &old, &new, &mut found);
+    found.into_iter().next()
+}
+
+/// How much a word lets pass: the lower, the more.
+fn severity(v: &Value) -> Option<u8> {
+    Some(match v {
+        Value::Number(n) => u8::try_from(n.as_u64()?).ok().filter(|n| *n <= 2)? * 2,
+        Value::Array(a) => return severity(a.first()?),
+        Value::String(s) => match s.to_ascii_lowercase().as_str() {
+            "off" | "none" | "allow" => 0,
+            "information" => 1,
+            "basic" | "warn" | "warning" => 2,
+            "standard" => 3,
+            "strict" | "error" | "deny" | "forbid" => 4,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// `key` is the last one of `path`.
+fn compare(path: &str, key: &str, old: &Value, new: &Value, found: &mut Vec<String>) {
+    const NONE: &Value = &Value::Null;
+    let lower = path.to_ascii_lowercase();
+    // `warn_unused_ignores` and `disallow_any_expr` name what they ask for.
+    let asks = ["warn", "disallow", "report", "no-", "no_"]
+        .iter()
+        .any(|w| key.starts_with(w));
+    let lets = !asks
+        && ["ignore", "exclude", "disable", "omit", "skip", "allow"]
+            .iter()
+            .any(|w| lower.contains(w));
+    let loosens = match (old, new) {
+        (Value::Object(_), _) | (_, Value::Object(_)) => {
+            let keys = |v: &Value| -> Vec<String> {
+                v.as_object()
+                    .into_iter()
+                    .flat_map(Map::keys)
+                    .cloned()
+                    .collect()
+            };
+            let mut all = keys(old);
+            all.extend(keys(new).into_iter().filter(|k| old.get(k).is_none()));
+            for k in all {
+                let below = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                let side = |v: &Value| v.get(&k).cloned().unwrap_or_default();
+                compare(&below, &k, &side(old), &side(new), found);
+            }
+            false
+        }
+        _ if lower.contains("rules") && severity(old).is_some() => {
+            severity(new).unwrap_or(0) < severity(old).unwrap_or(0)
+        }
+        (Value::Array(_), _) | (_, Value::Array(_)) => {
+            let items = |v: &Value| v.as_array().cloned().unwrap_or_default();
+            let (old, new) = (items(old), items(new));
+            if lets {
+                new.iter().any(|i| !old.contains(i))
+            } else {
+                old.iter().any(|i| !new.contains(i))
+            }
+        }
+        (Value::Bool(_), _) | (_, Value::Bool(_)) => {
+            let on = |v: &Value| v == &Value::Bool(true);
+            if lets {
+                on(new) && !on(old)
+            } else {
+                on(old) && !on(new)
+            }
+        }
+        (Value::Number(_), _) => {
+            let number = |v: &Value| v.as_f64();
+            let most = ["max", "length", "limit"].iter().any(|w| lower.contains(w));
+            let least = ["min", "fail_under", "threshold", "branches", "lines"];
+            let least = least.iter().any(|w| lower.contains(w)) || lower.contains("coverage");
+            match (number(old), number(new)) {
+                (Some(old), Some(new)) => (most && new > old) || (!most && least && new < old),
+                _ => (most || least) && new == NONE,
+            }
+        }
+        (Value::String(_), _) => match (severity(old), severity(new)) {
+            (Some(old), Some(new)) => new < old,
+            _ => lets && new != NONE && old != new,
+        },
+        (Value::Null, _) => lets && new != NONE,
+    };
+    if loosens {
+        found.push(key.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loosens(path: &str, old: &str, new: &str) -> Option<String> {
+        loosened(path, old.as_bytes(), Some(new.as_bytes()))
+    }
+
+    #[test]
+    fn a_setting_that_lets_more_pass_is_named_and_a_stricter_one_is_not() {
+        let ruff = "[lint]\nselect = [\"F\", \"B\"]\nignore = [\"B008\"]\n\
+                    [lint.mccabe]\nmax-complexity = 10\n";
+        for (new, key) in [
+            (ruff.replace(", \"B\"", ""), Some("select")),
+            (
+                ruff.replace("\"B008\"", "\"B008\", \"F401\""),
+                Some("ignore"),
+            ),
+            (ruff.replace("= 10", "= 30"), Some("max-complexity")),
+            (ruff.replace("\"B\"", "\"B\", \"E\""), None),
+            (ruff.replace("\"B008\"", ""), None),
+            (ruff.replace("= 10", "= 5"), None),
+            (
+                format!("{ruff}[lint.per-file-ignores]\n\"src/a.py\" = [\"F\"]\n"),
+                Some("src/a.py"),
+            ),
+        ] {
+            assert_eq!(loosens("ruff.toml", ruff, &new).as_deref(), key, "{new}");
+        }
+
+        let pyproject = |rest: &str| format!("[project]\nname = \"a\"\n{rest}");
+        let mypy = pyproject("[tool.mypy]\nstrict = true\nwarn_unused_ignores = false\n");
+        for (rest, key) in [
+            ("[tool.mypy]\nstrict = false\n", Some("strict")),
+            ("", Some("strict")),
+            (
+                "[tool.mypy]\nstrict = true\nignore_errors = true\n",
+                Some("ignore_errors"),
+            ),
+            (
+                "[tool.mypy]\nstrict = true\nwarn_unused_ignores = true\n",
+                None,
+            ),
+        ] {
+            let new = pyproject(rest);
+            assert_eq!(
+                loosens("pyproject.toml", &mypy, &new).as_deref(),
+                key,
+                "{rest}"
+            );
+        }
+        let cover = |n: u32| pyproject(&format!("[tool.coverage.report]\nfail_under = {n}\n"));
+        assert!(loosens("pyproject.toml", &cover(80), &cover(60)).is_some());
+        assert!(loosens("pyproject.toml", &cover(60), &cover(80)).is_none());
+
+        let ini = "[mypy]\nstrict = True\n";
+        let excused = format!("{ini}[mypy-app.*]\nignore_errors = True\n");
+        assert!(loosens("mypy.ini", ini, &excused).is_some());
+        assert!(loosens("mypy.ini", ini, "[mypy]\n").is_some());
+        // The file itself went away.
+        assert!(loosened("mypy.ini", ini.as_bytes(), None).is_some());
+
+        let eslint = r#"{"rules": {"no-eval": "error", "eqeqeq": ["error", "always"]}}"#;
+        let off = eslint.replace("\"error\", \"al", "\"off\", \"al");
+        assert_eq!(
+            loosens(".eslintrc.json", eslint, &off).as_deref(),
+            Some("eqeqeq")
+        );
+    }
+
+    #[test]
+    fn a_tsconfig_is_free_to_change_how_it_builds() {
+        let old = "{\n  // strict from the start\n  \"compilerOptions\": {\"strict\": true, \
+                   \"target\": \"es2020\", \"skipLibCheck\": false},\n}";
+        let built = old.replace("es2020", "es2022").replace("false", "true");
+        assert_eq!(loosens("web/tsconfig.json", old, &built), None);
+        let loose = old.replace("\"strict\": true", "\"strict\": false");
+        assert_eq!(
+            loosens("web/tsconfig.json", old, &loose).as_deref(),
+            Some("strict")
+        );
+    }
+
+    #[test]
+    fn the_settings_of_a_repository_name_its_tools_and_only_those_that_count_are_on() {
+        let files = [
+            (
+                "pyproject.toml",
+                "[tool.ruff]\nline-length = 100\n[tool.black]\n",
+            ),
+            (".importlinter", "[importlinter]\nroot_package = app\n"),
+            ("tsconfig.json", "{}"),
+            ("clippy.toml", ""),
+        ];
+        let read = |name: &str| {
+            let found = files.iter().find(|(file, _)| *file == name);
+            found.map(|(_, text)| text.as_bytes().to_vec())
+        };
+        let found = configured(&read);
+        let names: Vec<_> = found.iter().map(|c| (c.tool, c.config.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("ruff", "pyproject.toml#tool.ruff"),
+                ("import-linter", ".importlinter"),
+                ("tsc", "tsconfig.json"),
+                ("clippy", "clippy.toml"),
+            ]
+        );
+        let rules = |stack| -> Vec<_> {
+            let rules = detected(&found, stack);
+            rules.into_iter().map(|g| (g.rule_id, g.enabled)).collect()
+        };
+        assert_eq!(
+            rules(Stack::Pytest),
+            [
+                ("py.ruff.lint".to_owned(), true),
+                ("py.import_linter.boundary".to_owned(), true)
+            ]
+        );
+        assert_eq!(rules(Stack::Jest), [("ts.typecheck".to_owned(), true)]);
+        // orch cannot count what clippy finds, and says so by the rule that is off.
+        assert_eq!(rules(Stack::Cargo), [("rs.clippy.lint".to_owned(), false)]);
+    }
+
+    #[test]
+    fn a_finding_belongs_to_the_rule_that_names_it_most_exactly() {
+        let rules: Vec<String> = seeded(Stack::Pytest, Guardrails::Strict, true)
+            .into_iter()
+            .map(|g| g.rule_id)
+            .collect();
+        let of = |code: &str| rule_of(&rules, "ruff", code).map(String::as_str);
+        assert_eq!(of("F821"), Some("py.ruff.pyflakes"));
+        assert_eq!(of("F401"), Some("py.ruff.unused"));
+        assert_eq!(of("T201"), Some("py.ruff.forbid_debug"));
+        // Each of two checks of one tool takes its own findings.
+        let lint = vec!["py.ruff.pyflakes".to_owned()];
+        assert_eq!(rule_of(&lint, "ruff", "F401"), None);
+        // An existing repository has one rule for all that its tool finds.
+        let own = vec!["py.ruff.lint".to_owned()];
+        assert_eq!(rule_of(&own, "ruff", "F401"), Some(&own[0]));
+    }
+
+    #[test]
+    fn strength_says_which_rules_a_new_project_starts_with() {
+        let light = seeded(Stack::Pytest, Guardrails::Light, false);
+        assert!(light.iter().all(|g| g.enabled));
+        let told: Vec<_> = light.iter().filter(|g| g.warn_until.is_some()).collect();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].rule_id, "py.mypy.strict");
+        let off = seeded(Stack::Pytest, Guardrails::Off, true);
+        assert!(off.iter().all(|g| !g.enabled));
+        assert!(checks(&off).is_empty() && packages(&off).is_empty());
+        assert!(seeded(Stack::Go, Guardrails::Strict, true).is_empty());
+
+        let all = seeded(Stack::Pytest, Guardrails::Strict, true);
+        let named: Vec<_> = checks(&all)
+            .into_iter()
+            .filter_map(|c| match c {
+                Check::GuardrailCheck(c) => Some(c.check_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "lint-ruff",
+                "unused-ruff",
+                "typecheck-mypy",
+                "import-boundary-import-linter"
+            ]
+        );
+    }
+}

@@ -5,7 +5,7 @@
 //! unseen-vendor route recommendation (`U26`), repeated-gate notice (`U54`), and typed
 //! recovery menu satisfy every invariant checked by `orch-tui` (`link::diagnosis`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use orch_contract::ids::{Kind, parse_id};
 use orch_contract::{
@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use super::shown;
 use crate::diff::{MAX_FILES, valid_relative_path};
+use crate::manager::gate_weakening::Broken;
 use crate::manager::pytest_collect::path_args;
 use crate::router::Offering;
 
@@ -40,6 +41,8 @@ pub struct DiagnosisInputs {
     /// Primary judge finding category per `attempt_id` (e.g., `"missing_error_handling"`),
     /// used by `detect_same_gate` (U54) because `AttemptBrief` does not carry finding categories.
     pub verdict_finding_kinds: BTreeMap<String, String>,
+    /// The rules about the text of the change that each `attempt_id` broke.
+    pub broken: BTreeMap<String, BrokenRules>,
     pub judge_notes: Vec<String>,
     /// Number of judge findings recorded on the latest judged attempt, if known.
     pub latest_verdict_findings: i64,
@@ -53,6 +56,68 @@ pub struct DiagnosisInputs {
     pub premise_report: Option<PremiseReport>,
     /// The person opened the work folder of the card and has not handed it back.
     pub folder_open: bool,
+}
+
+/// What a check of the change's text found, and how often in all.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BrokenRules {
+    pub first: Vec<Broken>,
+    pub count: i64,
+}
+
+impl BrokenRules {
+    /// The first of them for a person, by the stage it failed at. `None` when nothing is stored
+    /// of it, or a newer version stored it.
+    fn message(&self, num: i64, stage: &str) -> Option<MessageRef> {
+        use MessageKey as K;
+        let first = self.first.first()?;
+        let int = |n: usize| Scalar::Int(i64::try_from(n).unwrap_or(i64::MAX));
+        let attempt = ("attempt", Scalar::Int(num));
+        let path = vec![("path", shown(&first.path, TextOrigin::Worker))];
+        let count = ("count", Scalar::Int(self.count));
+        let key = match (stage, first.rule.as_str()) {
+            ("gate_weakening", rule) => {
+                let key = match rule {
+                    "gate_weakening.skip_added" => K::DiagnosisCheckGateWeakeningSkipAdded,
+                    "gate_weakening.assert_weakened" => {
+                        K::DiagnosisCheckGateWeakeningAssertWeakened
+                    }
+                    "gate_weakening.exception_swallowed" => {
+                        K::DiagnosisCheckGateWeakeningExceptionSwallowed
+                    }
+                    "gate_weakening.rule_disabled" => K::DiagnosisCheckGateWeakeningRuleDisabled,
+                    "gate_weakening.escape_hatch" => K::DiagnosisCheckGateWeakeningEscapeHatch,
+                    _ => return None,
+                };
+                return Some(msg(key, &[attempt, ("line", int(first.line))], path));
+            }
+            ("ratchet_regressed", _) => {
+                let (before, after) = first.counts?;
+                let args = [
+                    ("after", int(after)),
+                    attempt,
+                    ("before", int(before)),
+                    ("rule_id", Scalar::Str(first.what.clone())),
+                ];
+                return Some(msg(K::DiagnosisCheckRatchetRegressed, &args, path));
+            }
+            ("import_boundary", _) => {
+                let (from, to) = first.layers.clone()?;
+                let args = [
+                    attempt,
+                    count,
+                    ("from_layer", Scalar::Str(from)),
+                    ("to_layer", Scalar::Str(to)),
+                ];
+                return Some(msg(K::DiagnosisCheckGuardrailImportBoundary, &args, vec![]));
+            }
+            ("lint", _) => K::DiagnosisCheckGuardrailLint,
+            ("typecheck", _) => K::DiagnosisCheckGuardrailTypecheck,
+            ("unused", _) => K::DiagnosisCheckGuardrailUnused,
+            _ => return None,
+        };
+        Some(msg(key, &[attempt, count], vec![]))
+    }
 }
 
 /// Build a contract [`RouteOption`] for `(offering_id, vendor)`.
@@ -594,6 +659,7 @@ struct Cause {
     /// The tests that failed in it, and how many more did.
     tests: Vec<String>,
     left_out: i64,
+    broken: BrokenRules,
     /// The FAIL verdict of the strike, which can be of an earlier attempt or another card.
     verdict: Option<String>,
     /// The strike's reason, unless a FAIL verdict says more.
@@ -636,6 +702,7 @@ fn cause(
                 stage: None,
                 tests: Vec::new(),
                 left_out: 0,
+                broken: BrokenRules::default(),
                 verdict,
                 reason: None,
             });
@@ -646,6 +713,7 @@ fn cause(
         mut stage,
         tests: named,
         left_out,
+        broken,
     } = failed.unwrap_or_default();
     if stage.is_none() && struck {
         // These strikes can come without a stored check.
@@ -692,6 +760,7 @@ fn cause(
         stage,
         tests,
         left_out,
+        broken,
         verdict: None,
         reason,
     })
@@ -715,6 +784,7 @@ struct FailedCheck {
     /// The tests it names, and how many more failed.
     tests: Vec<String>,
     left_out: i64,
+    broken: BrokenRules,
 }
 
 /// How the last check of an attempt, or its recheck at merge, failed.
@@ -757,6 +827,10 @@ fn failed_check(
         stage: stage.map(str::to_owned),
         tests: tests.collect(),
         left_out,
+        broken: BrokenRules {
+            first: serde_json::from_value(report["broken"].clone()).unwrap_or_default(),
+            count: report["failures"].as_i64().unwrap_or(0),
+        },
     }))
 }
 
@@ -856,6 +930,7 @@ struct LoadedAttempt {
     verdict: Option<VerdictSummary>,
     log: Vec<String>,
     premise: Option<PremiseReport>,
+    broken: BrokenRules,
 }
 
 /// The attempt a counted failure is of, among all of its card.
@@ -896,6 +971,7 @@ pub(crate) fn same_gate(conn: &Connection, a: &Struck, b: &Struck) -> Result<boo
     let mut briefs = Vec::new();
     let mut kinds = BTreeMap::new();
     let mut reasons = Vec::new();
+    let mut rules = Vec::new();
     for s in [a, b] {
         let none = HashMap::new();
         let loaded = load_attempt(conn, &s.card, &s.attempts, s.at, &none, &[], true)?;
@@ -904,9 +980,13 @@ pub(crate) fn same_gate(conn: &Connection, a: &Struck, b: &Struck) -> Result<boo
         }
         briefs.push(loaded.brief);
         reasons.push(loaded.log);
+        let broken = loaded.broken.first.into_iter().map(|b| b.rule);
+        rules.push(broken.collect::<BTreeSet<_>>());
     }
-    // One stage runs many rules, and only the reason names the one that failed.
-    let one_rule = briefs[0].check_stage.as_deref() != Some("nonexec") || reasons[0] == reasons[1];
+    // One stage runs many rules. Some are stored with the check, and the others are named only by
+    // the reason.
+    let one_rule = rules[0] == rules[1]
+        && (briefs[0].check_stage.as_deref() != Some("nonexec") || reasons[0] == reasons[1]);
     Ok(one_rule && detect_same_gate(&briefs, &kinds).is_some())
 }
 
@@ -1018,6 +1098,7 @@ fn load_attempt(
         verdict,
         log,
         premise,
+        broken: cause.broken,
     })
 }
 
@@ -1058,6 +1139,7 @@ pub fn load_diagnosis(
     let raw_attempts = read::list_attempts_for_card(conn, card_id)?;
     let mut attempts = Vec::with_capacity(raw_attempts.len());
     let mut verdict_finding_kinds = BTreeMap::new();
+    let mut broken = BTreeMap::new();
     let mut judge_notes = Vec::new();
     let mut latest_verdict_findings = 0i64;
     let mut log_tail = Vec::new();
@@ -1087,6 +1169,7 @@ pub fn load_diagnosis(
             add_verdict(v);
         }
         log_tail.extend(loaded.log);
+        broken.insert(row.id.clone(), loaded.broken);
         attempts.push(loaded.brief);
     }
 
@@ -1103,6 +1186,7 @@ pub fn load_diagnosis(
             add_verdict(v);
         }
         log_tail = loaded.log;
+        broken.insert(loaded.brief.attempt_id.clone(), loaded.broken);
         lineage_cause = Some((i64::try_from(at + 1).unwrap_or(i64::MAX), loaded.brief));
     }
 
@@ -1150,6 +1234,7 @@ pub fn load_diagnosis(
         attempts,
         lineage_cause,
         verdict_finding_kinds,
+        broken,
         judge_notes,
         latest_verdict_findings,
         diff,
@@ -1293,11 +1378,16 @@ pub(super) fn last_result(
     let loaded = load_attempt(conn, &card, &attempts, last, offerings, &[], has_v4)?;
     let findings = loaded.verdict.map_or(0, |v| v.findings_count);
     let num = i64::try_from(last + 1).unwrap_or(i64::MAX);
-    Ok(turned_down(num, &loaded.brief, findings))
+    Ok(turned_down(num, &loaded.brief, findings, &loaded.broken))
 }
 
 /// The check or the judge that turned attempt `num` down.
-fn turned_down(num: i64, attempt: &AttemptBrief, findings: i64) -> Option<MessageRef> {
+fn turned_down(
+    num: i64,
+    attempt: &AttemptBrief,
+    findings: i64,
+    broken: &BrokenRules,
+) -> Option<MessageRef> {
     let failed = |key, test: &DisplayText| {
         msg(
             key,
@@ -1320,7 +1410,10 @@ fn turned_down(num: i64, attempt: &AttemptBrief, findings: i64) -> Option<Messag
             ],
             Vec::new(),
         )),
-        (Some(stage), _) => Some(check_failed(stage, Scalar::Int(1))),
+        (Some(stage), _) => {
+            let named = broken.message(num, stage);
+            named.or_else(|| Some(check_failed(stage, Scalar::Int(1))))
+        }
         _ => None,
     }
 }
@@ -1364,25 +1457,33 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
         })
     } else {
         match last_worker.or(inputs.lineage_cause.as_ref().map(|(num, a)| (*num, a))) {
-            Some((attempt_num, last)) => turned_down(attempt_num, last, latest_verdict_findings)
-                .unwrap_or_else(|| {
-                    if matches!(
-                        last.outcome,
-                        Outcome::Transient
-                            | Outcome::TimeoutInfra
-                            | Outcome::HarnessDrift
-                            | Outcome::ResourcePressure
-                            | Outcome::ResourceLeak
-                    ) {
-                        msg(
-                            MessageKey::DiagnosisCheckNotRunRunnerCrashed,
-                            &[("attempt", Scalar::Int(attempt_num))],
-                            Vec::new(),
-                        )
-                    } else {
-                        on_hold()
-                    }
-                }),
+            Some((attempt_num, last)) => turned_down(
+                attempt_num,
+                last,
+                latest_verdict_findings,
+                inputs
+                    .broken
+                    .get(&last.attempt_id)
+                    .unwrap_or(&BrokenRules::default()),
+            )
+            .unwrap_or_else(|| {
+                if matches!(
+                    last.outcome,
+                    Outcome::Transient
+                        | Outcome::TimeoutInfra
+                        | Outcome::HarnessDrift
+                        | Outcome::ResourcePressure
+                        | Outcome::ResourceLeak
+                ) {
+                    msg(
+                        MessageKey::DiagnosisCheckNotRunRunnerCrashed,
+                        &[("attempt", Scalar::Int(attempt_num))],
+                        Vec::new(),
+                    )
+                } else {
+                    on_hold()
+                }
+            }),
             None => on_hold(),
         }
     };
@@ -1521,6 +1622,7 @@ mod tests {
             attempts: expected.attempts.clone(),
             lineage_cause: None,
             verdict_finding_kinds: BTreeMap::new(),
+            broken: BTreeMap::new(),
             judge_notes: expected
                 .judge_notes
                 .iter()
@@ -1623,6 +1725,7 @@ mod tests {
             attempts: expected.attempts.clone(),
             lineage_cause: None,
             verdict_finding_kinds: BTreeMap::new(),
+            broken: BTreeMap::new(),
             judge_notes: expected
                 .judge_notes
                 .iter()
@@ -1664,6 +1767,7 @@ mod tests {
             attempts: expected.attempts.clone(),
             lineage_cause: None,
             verdict_finding_kinds: BTreeMap::new(),
+            broken: BTreeMap::new(),
             judge_notes: expected
                 .judge_notes
                 .iter()

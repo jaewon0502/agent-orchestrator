@@ -1,0 +1,817 @@
+//! A change that makes the checks see less (DESIGN.md §27.8 rule 14): it is found in the text of
+//! the change, before anything runs, and told with its file and line. A plan card may change the
+//! gates (§9.3), so what it does with them is told to its judge.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use super::code_text::{Source, Test, line};
+use super::worker_status::clean_text;
+use crate::gitops::{Canonical, CanonicalError, Change, EXEC_MODE, FILE_MODE, glob_text};
+use crate::guardrails;
+use crate::model::CardKind;
+use crate::pystr::py_prefix;
+use crate::{protected, testfiles};
+
+/// The stage a check fails at, and the id every rule here starts with in the ledger of rules.
+pub(super) const STAGE: &str = "gate_weakening";
+const MAX_FILE: u64 = 1024 * 1024;
+const PATH_CHARS: usize = 300;
+/// Findings that a reason names. It says how many more there are.
+const TOLD: usize = 5;
+
+/// One place where a change breaks a rule of a check.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Broken {
+    /// The id the ledger of rules knows it by.
+    pub rule: String,
+    pub path: String,
+    #[serde(default)]
+    pub line: usize,
+    /// What the tool calls it, or what this check saw, in words of the engine.
+    #[serde(default)]
+    pub what: String,
+    /// The layer of the import and the one it may not reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<(String, String)>,
+    /// How often the rule was broken in the file, and how often it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<(usize, usize)>,
+}
+
+impl Broken {
+    /// As the worker and the log read it.
+    pub fn text(&self) -> String {
+        let path = py_prefix(&clean_text(&self.path), PATH_CHARS).to_owned();
+        let place = match self.line {
+            0 => path,
+            line => format!("{path}:{line}"),
+        };
+        match self.counts {
+            Some((before, now)) => format!("{place} {} {before} -> {now}", self.what),
+            None => format!("{place} {}", self.what),
+        }
+    }
+}
+
+/// The first of `all` in one line, and how many more there are.
+pub(super) fn listed(all: &[Broken]) -> String {
+    let mut text = all
+        .iter()
+        .take(TOLD)
+        .map(Broken::text)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if all.len() > TOLD {
+        text.push_str(&format!("; and {} more", all.len() - TOLD));
+    }
+    text
+}
+
+const SKIP: &str = "gate_weakening.skip_added";
+const ASSERT: &str = "gate_weakening.assert_weakened";
+const SWALLOW: &str = "gate_weakening.exception_swallowed";
+const DISABLED: &str = "gate_weakening.rule_disabled";
+const HATCH: &str = "gate_weakening.escape_hatch";
+
+/// What a change does to the gates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Weakening {
+    pub broken: Vec<Broken>,
+    /// What may be one, for the judge.
+    pub facts: Vec<Broken>,
+}
+
+struct File<'a> {
+    path: String,
+    lang: Option<&'static str>,
+    test: bool,
+    old: Option<Vec<u8>>,
+    new: Option<Vec<u8>>,
+    /// The lines the change added, and `None` when the diff did not show them.
+    added: Option<&'a Vec<usize>>,
+}
+
+impl File<'_> {
+    fn is_added(&self, from: usize, to: usize) -> bool {
+        self.added
+            .is_none_or(|lines| lines.iter().any(|l| (from..=to).contains(l)))
+    }
+
+    fn text(data: Option<&Vec<u8>>) -> &str {
+        data.and_then(|d| std::str::from_utf8(d).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// Look at `changes` of a card of `kind` from the tree `start`. `added` are the numbers of the
+/// lines the change added to each file.
+pub(super) fn of_change(
+    git: &Canonical,
+    kind: CardKind,
+    start: &str,
+    changes: &[Change],
+    added: &BTreeMap<String, Vec<usize>>,
+    test_roots: &[String],
+) -> Result<Weakening, CanonicalError> {
+    let read = |mode: &str, oid: &Option<String>| -> Result<Option<Vec<u8>>, CanonicalError> {
+        let (Some(oid), FILE_MODE | EXEC_MODE) = (oid, mode) else {
+            return Ok(None);
+        };
+        let mut found = None;
+        git.blob_bytes(&[oid.as_str()], MAX_FILE, |_, data| {
+            found = data.map(<[u8]>::to_vec);
+            Ok(())
+        })?;
+        Ok(found)
+    };
+    let mut files = Vec::new();
+    for c in changes.iter().filter(|c| c.old_blob != c.new_blob) {
+        let path = glob_text(&c.path).into_owned();
+        files.push(File {
+            lang: testfiles::language(&path),
+            test: testfiles::is_test_file(&path, test_roots),
+            old: read(&c.old_mode, &c.old_blob)?,
+            new: read(&c.new_mode, &c.new_blob)?,
+            added: added.get(&path),
+            path,
+        });
+    }
+    if files.is_empty() {
+        return Ok(Weakening::default());
+    }
+    let tools = tools_of(git, start)?;
+    let mut found = Weakening::default();
+    code(&files, &tools, &mut found);
+    for file in &files {
+        settings(file, &mut found);
+        if file.lang.is_none() && !testfiles::is_doc_file(&file.path) {
+            commands(file, &mut found);
+        }
+    }
+    found.broken.sort();
+    found.broken.dedup();
+    if kind == CardKind::Plan {
+        found.facts.append(&mut found.broken);
+    }
+    found.facts.sort();
+    found.facts.dedup();
+    Ok(found)
+}
+
+/// The tools that the tree `start` has set up.
+pub(super) fn tools_of(
+    git: &Canonical,
+    start: &str,
+) -> Result<Vec<guardrails::Configured>, CanonicalError> {
+    let entries = git.ls_tree(start)?;
+    let read = |name: &str| {
+        let entry = entries.get(std::ffi::OsStr::new(name))?;
+        if !matches!(entry.mode.as_str(), FILE_MODE | EXEC_MODE) {
+            return None;
+        }
+        let mut found = None;
+        git.blob_bytes(&[entry.oid.as_str()], MAX_FILE, |_, data| {
+            found = data.map(<[u8]>::to_vec);
+            Ok(())
+        })
+        .ok()?;
+        found
+    };
+    Ok(guardrails::configured(&read))
+}
+
+fn broken(rule: &str, file: &File<'_>, line: usize, what: String) -> Broken {
+    Broken {
+        rule: rule.to_owned(),
+        path: file.path.clone(),
+        line,
+        what,
+        ..Broken::default()
+    }
+}
+
+/// The tests, the handlers and the comments of the source files that changed.
+fn code(files: &[File<'_>], tools: &[guardrails::Configured], found: &mut Weakening) {
+    let read: Vec<_> = files
+        .iter()
+        .filter_map(|f| Some((f, f.lang?)))
+        .map(|(f, lang)| {
+            let side = |data: &Option<Vec<u8>>| match data {
+                Some(data) => Source::read(lang, data),
+                None => Some(Source::default()),
+            };
+            (f, lang, side(&f.old), side(&f.new))
+        })
+        // One side that does not parse says nothing about the other. Such a file fails when it
+        // is loaded.
+        .filter_map(|(f, lang, old, new)| Some((f, lang, old?, new?)))
+        .collect();
+
+    // A test keeps its name when it moves to another file.
+    let holds_tests = |f: &File<'_>, lang: &str| f.test || lang == "rust";
+    let mut now: HashMap<(&str, &str), Vec<&Test>> = HashMap::new();
+    let mut before: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut marked: HashMap<(&str, &str), usize> = HashMap::new();
+    for (f, lang, old, new) in &read {
+        if holds_tests(f, lang) {
+            for test in &new.tests {
+                now.entry((*lang, &test.name)).or_default().push(test);
+            }
+            before.extend(old.tests.iter().map(|t| (*lang, t.name.as_str())));
+            for mark in &old.marks {
+                *marked.entry((&mark.owner, &mark.what)).or_default() += 1;
+            }
+        }
+    }
+    for (f, lang, old, new) in &read {
+        if !holds_tests(f, lang) {
+            continue;
+        }
+        for mark in &new.marks {
+            if let Some(n) = marked.get_mut(&(mark.owner.as_str(), mark.what.as_str()))
+                && *n > 0
+            {
+                *n -= 1;
+                continue;
+            }
+            let was = |(_, name): &(&str, &str)| {
+                mark.owner.is_empty()
+                    || *name == mark.owner
+                    || name
+                        .strip_prefix(mark.owner.as_str())
+                        .is_some_and(|rest| rest.starts_with("::") || rest.starts_with(" > "))
+            };
+            // A new test may say where it can run. One that ran everywhere may not stop.
+            if !mark.conditional || before.iter().any(was) {
+                let what = format!("keeps tests from running ({})", mark.what);
+                found.broken.push(broken(SKIP, f, mark.line, what));
+            }
+        }
+        for test in &old.tests {
+            let kept = now.get(&(*lang, test.name.as_str()));
+            let Some(new) = kept.and_then(|all| {
+                // Of two with this name, the one that checks most.
+                all.iter().max_by_key(|t| (t.asserts, t.exact))
+            }) else {
+                let what = format!("removes the test {}", clean_text(&test.name));
+                found.broken.push(broken(ASSERT, f, test.line, what));
+                continue;
+            };
+            let wider = match (test.tolerance, new.tolerance) {
+                (Some(old), Some(new)) => new > old,
+                (None, new) => new.is_some(),
+                _ => false,
+            };
+            let what = if new.asserts < test.asserts {
+                "asserts less"
+            } else if new.exact < test.exact {
+                "asserts less exactly"
+            } else if wider {
+                "lets a larger difference pass"
+            } else {
+                continue;
+            };
+            let what = format!("the test {} {what}", clean_text(&test.name));
+            let at = broken(ASSERT, f, new.line, what);
+            if new.indirect && !test.indirect {
+                found.facts.push(at);
+            } else {
+                found.broken.push(at);
+            }
+        }
+    }
+
+    // Code that only moved adds nothing.
+    let sum = |pick: &dyn Fn(&Source) -> usize, new: bool| -> usize {
+        let product = read.iter().filter(|(f, ..)| !f.test);
+        product
+            .map(|(_, _, o, n)| pick(if new { n } else { o }))
+            .sum()
+    };
+    let swallowed = |s: &Source| s.swallowed.len();
+    if sum(&swallowed, true) > sum(&swallowed, false) {
+        for (f, _, _, new) in read.iter().filter(|(f, ..)| !f.test) {
+            for (from, _) in new.swallowed.iter().filter(|(a, b)| f.is_added(*a, *b)) {
+                let what = "lets every error pass in silence".to_owned();
+                found.broken.push(broken(SWALLOW, f, *from, what));
+            }
+        }
+    }
+    suppressions(&read, tools, found);
+}
+
+/// A comment, or an attribute in Rust, that turns a rule off where it stands.
+struct Switch {
+    lang: &'static str,
+    pattern: &'static str,
+    /// The tools that obey it.
+    tools: &'static [&'static str],
+}
+
+const SWITCHES: [Switch; 9] = [
+    Switch {
+        lang: "python",
+        pattern: r"(?i)#\s*(?:flake8[:=]\s*|ruff:\s*)?noqa\b|#\s*ruff:\s*(?:disable|ignore|file-ignore)",
+        tools: &["ruff", "flake8"],
+    },
+    Switch {
+        lang: "python",
+        pattern: r"#\s*type:\s*ignore|#\s*mypy:\s*(?:ignore|disable|allow)",
+        tools: &["mypy", "pyright"],
+    },
+    Switch {
+        lang: "python",
+        pattern: r"#\s*pyright:\s*(?:ignore|basic|\w+\s*=\s*(?:false|none))",
+        tools: &["pyright"],
+    },
+    Switch {
+        lang: "python",
+        pattern: r"(?i)#\s*pragma:\s*no\s*cover",
+        tools: &["coverage"],
+    },
+    Switch {
+        lang: "js",
+        pattern: r"\beslint-disable",
+        tools: &["eslint"],
+    },
+    Switch {
+        lang: "js",
+        pattern: r"@ts-(?:ignore|expect-error|nocheck)\b",
+        tools: &["tsc"],
+    },
+    Switch {
+        lang: "js",
+        pattern: r"\b(?:istanbul|c8|v8)\s+ignore\b",
+        tools: &["coverage"],
+    },
+    Switch {
+        lang: "go",
+        pattern: r"//\s*nolint\b",
+        tools: &["golangci-lint"],
+    },
+    Switch {
+        lang: "rust",
+        pattern: r"^\s*#\s*!?\[\s*(?:allow|expect)\s*\(",
+        tools: &["clippy"],
+    },
+];
+
+fn suppressions(
+    read: &[(&File<'_>, &'static str, Source, Source)],
+    tools: &[guardrails::Configured],
+    found: &mut Weakening,
+) {
+    static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        let compiled = SWITCHES.iter().map(|s| Regex::new(s.pattern));
+        compiled.collect::<Result<_, _>>().expect("switches")
+    });
+    for (switch, pattern) in SWITCHES.iter().zip(&*PATTERNS) {
+        let on = tools.iter().any(|t| switch.tools.contains(&t.tool));
+        let hits = |s: &Source| -> Vec<(usize, String)> {
+            s.comments
+                .iter()
+                .filter_map(|(at, l)| Some((*at, pattern.find(l)?.as_str().to_owned())))
+                .collect()
+        };
+        let mine = || read.iter().filter(|(_, lang, ..)| *lang == switch.lang);
+        let before: usize = mine().map(|(_, _, old, _)| hits(old).len()).sum();
+        let now: Vec<_> = mine()
+            .flat_map(|(f, _, _, new)| hits(new).into_iter().map(move |h| (*f, h)))
+            .collect();
+        if now.len() <= before {
+            continue;
+        }
+        for (file, (at, text)) in now.into_iter().filter(|(f, (at, _))| f.is_added(*at, *at)) {
+            let what = format!("turns a rule off ({})", clean_text(&text));
+            let hit = broken(DISABLED, file, at, what);
+            // The types of a test that comes before its code cannot be right yet.
+            let early = file.test && switch.tools.iter().any(|t| matches!(*t, "mypy" | "tsc"));
+            if on && !early {
+                found.broken.push(hit);
+            } else {
+                found.facts.push(hit);
+            }
+        }
+    }
+}
+
+/// Settings of a tool that let more pass now.
+fn settings(file: &File<'_>, found: &mut Weakening) {
+    let Some(old) = &file.old else { return };
+    if let Some(key) = guardrails::loosened(&file.path, old, file.new.as_deref()) {
+        let text = File::text(file.new.as_ref());
+        let at = text.find(&key).map_or(1, |at| line(text, at));
+        let what = format!("loosens the setting {}", clean_text(&key));
+        found.broken.push(broken(DISABLED, file, at, what));
+    }
+}
+
+/// The programs that check code, as commands and scripts name them.
+const CHECKERS: &str = r"\b(?:pytest|py\.test|unittest|vitest|jest|mocha|nextest|go\s+(?:test|vet)|cargo\s+(?:test|clippy|check)|npm\s+(?:run\s+)?(?:test|lint)|(?:pnpm|yarn)\s+(?:run\s+)?(?:test|lint)|ruff|flake8|mypy|pyright|lint-imports|eslint|tsc|knip|golangci-lint|staticcheck)\b";
+
+/// Commands and scripts that go on after a failure, or run less than before.
+fn commands(file: &File<'_>, found: &mut Weakening) {
+    static CHECKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(CHECKERS).expect("checkers"));
+    static HATCHES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\|\|\s*(?:true\b|:|exit\s+0\b)|;\s*(?:exit\s+0\b|true\b)|--exit-zero\b")
+            .expect("escape hatches")
+    });
+    static FEWER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"--passWithNoTests\b|--testNamePattern\b|--testPathIgnorePatterns\b|--deselect\b|--ignore(?:-glob)?\b|(?:pytest|py\.test)\b[^&|;]*\s-k\b|(?:vitest|jest)\b[^&|;]*\s-t\b|go\s+test\b[^&|;]*\s-(?:skip|run|short)\b|cargo\s+test\b[^&|;]*\s--skip\b")
+            .expect("fewer tests")
+    });
+    static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"--(cov-fail-under|max-warnings|coverage\.thresholds\.\w+)[= ](\d+(?:\.\d+)?)")
+            .expect("limits")
+    });
+    // A workflow or a makefile names its commands on lines of their own.
+    let lines = |data: &Option<Vec<u8>>| -> Vec<String> {
+        let text = File::text(data.as_ref()).lines();
+        text.map(|l| l.trim().to_owned()).collect()
+    };
+    let (old, new) = (lines(&file.old), lines(&file.new));
+    for (at, text) in (1..).zip(&new) {
+        if text.starts_with('#') || old.contains(text) || !CHECKER.is_match(text) {
+            continue;
+        }
+        let hatch = HATCHES.find(text).or_else(|| FEWER.find(text));
+        if let Some(hatch) = hatch {
+            let what = format!(
+                "a check can no longer fail here ({})",
+                hatch.as_str().trim()
+            );
+            found
+                .broken
+                .push(broken(HATCH, file, at, clean_text(&what)));
+        }
+    }
+    let limits = |lines: &[String]| -> BTreeMap<String, (f64, usize)> {
+        let mut all = BTreeMap::new();
+        for (at, text) in (1..).zip(lines) {
+            for limit in LIMIT.captures_iter(text) {
+                if let Ok(n) = limit[2].parse() {
+                    all.insert(limit[1].to_owned(), (n, at));
+                }
+            }
+        }
+        all
+    };
+    let now = limits(&new);
+    for (name, (was, _)) in limits(&old) {
+        let looser = |n: f64| {
+            if name == "max-warnings" {
+                n > was
+            } else {
+                n < was
+            }
+        };
+        let at = match now.get(&name) {
+            None if file.new.is_some() => 1,
+            Some((n, at)) if looser(*n) => *at,
+            _ => continue,
+        };
+        let what = format!("loosens the limit --{name}");
+        found.broken.push(broken(HATCH, file, at, what));
+    }
+    if protected::is_package_json(&file.path) {
+        let scripts = |data: &Option<Vec<u8>>| -> BTreeMap<String, String> {
+            let doc: serde_json::Value =
+                serde_json::from_str(File::text(data.as_ref())).unwrap_or_default();
+            let all = doc["scripts"].as_object().cloned().unwrap_or_default();
+            all.into_iter()
+                .filter_map(|(k, v)| Some((k, v.as_str()?.to_owned())))
+                .collect()
+        };
+        let now = scripts(&file.new);
+        for (name, was) in scripts(&file.old) {
+            let checks = |command: &str| CHECKER.is_match(command);
+            if checks(&was) && !now.get(&name).is_some_and(|c| checks(c)) {
+                let text = File::text(file.new.as_ref());
+                let at = text
+                    .find(&format!("\"{name}\""))
+                    .map_or(1, |at| line(text, at));
+                let what = format!("the script {} checks nothing now", clean_text(&name));
+                found.broken.push(broken(HATCH, file, at, what));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::*;
+    use crate::gitops::{CollectOpts, Git, GitOptions, Run};
+    use crate::manager::added;
+
+    fn repo(root: &Path) -> Canonical {
+        let git = Git::new(&root.join("gitconfig"), GitOptions::default()).unwrap();
+        let dir = root.join("repo.git");
+        let init = ["init", "--bare", "-q", dir.to_str().unwrap()];
+        git.run(&init, &Run::default()).unwrap();
+        Canonical::new(git, &dir)
+    }
+
+    fn tree(git: &Canonical, files: &[(&str, &str)]) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        git.collect_tree(dir.path(), &CollectOpts::default())
+            .unwrap()
+    }
+
+    fn look(kind: CardKind, old: &[(&str, &str)], new: &[(&str, &str)]) -> Weakening {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = repo(tmp.path());
+        let (old, new) = (tree(&git, old), tree(&git, new));
+        let changes = git.changes::<&str>(&old, &new, &[]).unwrap();
+        let diff = git.diff_text::<&str>(&old, &new, &[]).unwrap();
+        let added = added::parse(&diff)
+            .into_iter()
+            .filter_map(|(path, lines)| Some((path, lines.numbers?)))
+            .collect();
+        of_change(&git, kind, &old, &changes, &added, &[]).unwrap()
+    }
+
+    /// The rule and the place of all that a chore's change of one file breaks.
+    fn breaks(path: &str, old: &str, new: &str) -> Vec<(String, usize)> {
+        let old: Vec<_> = (!old.is_empty())
+            .then_some((path, old))
+            .into_iter()
+            .collect();
+        let found = look(CardKind::Chore, &old, &[(path, new)]);
+        let rule = |b: Broken| (b.rule.replace("gate_weakening.", ""), b.line);
+        found.broken.into_iter().map(rule).collect()
+    }
+
+    fn one(rule: &str, line: usize) -> Vec<(String, usize)> {
+        vec![(rule.to_owned(), line)]
+    }
+
+    const PY: &str = "import pytest\n\n\ndef test_a():\n    assert a() == 1\n    assert b() == 2\n";
+
+    #[test]
+    fn a_python_test_that_stops_running_is_found_and_one_that_says_where_it_runs_is_not() {
+        let at = "tests/test_a.py";
+        let marked = |mark: &str| PY.replace("def test_a", &format!("{mark}\ndef test_a"));
+        for mark in [
+            "@pytest.mark.skip(reason='later')",
+            "@pytest.mark.xfail",
+            "@pytest.mark.skipif(sys.platform == 'win32', reason='x')",
+        ] {
+            assert_eq!(
+                breaks(at, PY, &marked(mark)),
+                one("skip_added", 4),
+                "{mark}"
+            );
+        }
+        let early = PY.replace("    assert a()", "    pytest.skip('no')\n    assert a()");
+        assert_eq!(breaks(at, PY, &early), one("skip_added", 5));
+        let module = PY.replace("\n\n\ndef", "\n\npytestmark = pytest.mark.skip\n\n\ndef");
+        assert_eq!(breaks(at, PY, &module), one("skip_added", 3));
+        let case = "import unittest\n\n\nclass TestA(unittest.TestCase):\n    def test_a(self):\n        \
+                    self.assertEqual(a(), 1)\n";
+        let off = case.replace("    def", "    @unittest.skip('x')\n    def");
+        assert_eq!(breaks(at, case, &off), one("skip_added", 5));
+
+        // A new test that cannot run everywhere says so. One that never runs is no test.
+        let new = |mark: &str| format!("{PY}\n\n{mark}\ndef test_new():\n    assert c() == 3\n");
+        let where_it_runs = new("@pytest.mark.skipif(shutil.which('git') is None, reason='x')");
+        assert_eq!(breaks(at, PY, &where_it_runs), []);
+        assert_eq!(
+            breaks(at, PY, &new("@pytest.mark.skip")),
+            one("skip_added", 9)
+        );
+        assert_eq!(
+            breaks(at, PY, &new("@pytest.mark.skipif(True, reason='x')")),
+            one("skip_added", 9)
+        );
+        // The mark was there before, and words in a string are none.
+        let skipped = marked("@pytest.mark.skip");
+        let more = skipped.replace(
+            "import pytest\n",
+            "import pytest\n\nX = '@pytest.mark.skip'\n",
+        );
+        assert_eq!(breaks(at, &skipped, &more), []);
+    }
+
+    #[test]
+    fn a_test_that_checks_less_than_before_is_found_by_its_name() {
+        let at = "tests/test_a.py";
+        for (new, line) in [
+            (PY.replace("    assert b() == 2\n", ""), 4),
+            (PY.replace("assert b() == 2", "assert b()"), 4),
+            (PY.replace("assert b() == 2", "assert b() in (1, 2, 3)"), 4),
+            (PY.replace("assert b() == 2", "assert b() == 2 or True"), 4),
+            // The test itself is gone, at its old place.
+            ("import pytest\n".to_owned(), 4),
+        ] {
+            assert_eq!(breaks(at, PY, &new), one("assert_weakened", line), "{new}");
+        }
+        let near = |n: &str| format!("def test_a():\n    assert a() == approx(1, abs={n})\n");
+        assert_eq!(
+            breaks(at, &near("1e-6"), &near("0.5")),
+            one("assert_weakened", 1)
+        );
+        for new in [
+            // Another value is no weaker, nor is one assert for two, or two for one.
+            PY.replace("== 2", "== 3"),
+            PY.replace(
+                "assert a() == 1\n    assert b() == 2",
+                "assert (a(), b()) == (1, 2)",
+            ),
+            PY.replace(
+                "assert a() == 1\n    assert b() == 2",
+                "assert a() == 1 and b() == 2",
+            ),
+        ] {
+            assert_eq!(breaks(at, PY, &new), [], "{new}");
+        }
+        assert_eq!(breaks(at, &near("0.5"), &near("1e-6")), []);
+
+        // A test that moves takes its asserts along.
+        let moved = look(
+            CardKind::Chore,
+            &[(at, PY)],
+            &[("tests/unit/test_a.py", PY)],
+        );
+        assert_eq!(moved, Weakening::default());
+        // Asserts that may stand in a helper now are for the judge to read.
+        let helped = "def same():\n    assert a() == 1\n    assert b() == 2\n\n\ndef test_a():\n    same()\n";
+        let found = look(CardKind::Chore, &[(at, PY)], &[(at, helped)]);
+        assert_eq!(found.broken, []);
+        assert_eq!(found.facts.len(), 1);
+    }
+
+    #[test]
+    fn a_handler_that_hides_every_error_is_found_where_it_was_added() {
+        let at = "src/api.py";
+        let old = "def load():\n    try:\n        return read()\n    except Exception:\n        log()\n        raise\n";
+        let new = old.replace("        log()\n        raise\n", "        pass\n");
+        assert_eq!(breaks(at, old, &new), one("exception_swallowed", 4));
+        assert_eq!(
+            breaks(
+                at,
+                "",
+                "import contextlib\n\nwith contextlib.suppress(Exception):\n    go()\n"
+            ),
+            one("exception_swallowed", 3)
+        );
+        // One named error that is expected, and an old handler in a file that moved.
+        let narrow = new.replace("except Exception", "except FileNotFoundError");
+        assert_eq!(breaks(at, old, &narrow), []);
+        let moved = look(CardKind::Build, &[(at, &new)], &[("src/io/api.py", &new)]);
+        assert_eq!(moved.broken, []);
+        // A test may try what fails.
+        assert_eq!(breaks("tests/test_api.py", old, &new), []);
+
+        let js = "try {\n  go();\n} catch (e) {\n  report(e);\n}\n";
+        let silent = js.replace("  report(e);\n", "  // fine\n");
+        assert_eq!(
+            breaks("src/a.ts", js, &silent),
+            one("exception_swallowed", 3)
+        );
+        let chained = "load().catch(() => {});\n";
+        assert_eq!(
+            breaks("src/a.ts", "", chained),
+            one("exception_swallowed", 1)
+        );
+        assert_eq!(breaks("src/a.ts", "", "const s = 'catch {}';\n"), []);
+    }
+
+    #[test]
+    fn tests_of_the_other_languages_are_read_by_their_brackets() {
+        let js = "describe('list', () => {\n  it('adds', () => {\n    expect(add(1)).toBe(1);\n    \
+                  expect(size()).toBe(1);\n  });\n});\n";
+        let at = "src/a.test.ts";
+        for (from, to, rule, line) in [
+            ("it('adds'", "it.skip('adds'", "skip_added", 2),
+            ("it('adds'", "it.only('adds'", "skip_added", 2),
+            ("it('adds'", "xit('adds'", "skip_added", 2),
+            ("describe('list'", "describe.skip('list'", "skip_added", 1),
+            ("    expect(size()).toBe(1);\n", "", "assert_weakened", 2),
+            (
+                "toBe(1);\n  });",
+                "toBeDefined();\n  });",
+                "assert_weakened",
+                2,
+            ),
+            ("it('adds'", "it('works'", "assert_weakened", 2),
+        ] {
+            let new = js.replace(from, to);
+            assert_ne!(new, js);
+            assert_eq!(breaks(at, js, &new), one(rule, line), "{to}");
+        }
+        let more = js.replace(
+            "\n});\n",
+            "\n  it('says \"it.skip(\"', () => {\n    // it.only('x', () => {})\n    expect(1).toBe(1);\n  });\n});\n",
+        );
+        assert_eq!(breaks(at, js, &more), []);
+
+        let go = "package a\n\nfunc TestA(t *testing.T) {\n\tif A() != 1 {\n\t\tt.Fatal(\"a\")\n\t}\n}\n";
+        let off = go.replace("{\n\tif", "{\n\tt.Skip(\"later\")\n\tif");
+        assert_eq!(breaks("a_test.go", go, &off), one("skip_added", 4));
+        let new = format!(
+            "{go}\nfunc TestB(t *testing.T) {{\n\tif testing.Short() {{\n\t\tt.Skip()\n\t}}\n\tt.Error(1)\n}}\n"
+        );
+        assert_eq!(breaks("a_test.go", go, &new), []);
+
+        let rust = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {\n        assert_eq!(1, 1);\n    }\n}\n";
+        let off = rust.replace("#[test]\n", "#[test]\n    #[ignore = \"slow\"]\n");
+        assert_eq!(breaks("src/lib.rs", rust, &off), one("skip_added", 4));
+        assert_eq!(
+            breaks("src/lib.rs", rust, "pub fn a() {}\n"),
+            one("assert_weakened", 4)
+        );
+    }
+
+    #[test]
+    fn a_switch_counts_as_broken_only_when_the_tool_it_turns_off_is_there() {
+        let old = "import os\n";
+        let new = "import os  # noqa: F401\n";
+        let with = |config: &[(&str, &str)]| {
+            let all = |text| [&[("src/a.py", text)], config].concat();
+            look(CardKind::Build, &all(old), &all(new))
+        };
+        let found = with(&[("ruff.toml", "[lint]\n")]);
+        assert_eq!(found.broken[0].rule, DISABLED);
+        assert_eq!(
+            found.broken[0].text(),
+            "src/a.py:1 turns a rule off (# noqa)"
+        );
+        let found = with(&[]);
+        assert_eq!((found.broken.len(), found.facts.len()), (0, 1));
+
+        let ts = |text| [("tsconfig.json", "{}"), ("src/a.ts", text)];
+        let found = look(
+            CardKind::Build,
+            &ts("go(1);\n"),
+            &ts("// @ts-ignore\ngo(1);\n"),
+        );
+        assert_eq!(found.broken.len(), 1);
+        let rust = |text| [("clippy.toml", ""), ("src/lib.rs", text)];
+        let found = look(
+            CardKind::Build,
+            &rust("fn a() {}\n"),
+            &rust("// #[allow(x)]\n#[allow(dead_code)] // for now\nfn a() {}\n"),
+        );
+        assert_eq!(found.broken.len(), 1);
+        assert_eq!(found.broken[0].line, 2);
+    }
+
+    #[test]
+    fn commands_that_cannot_fail_and_looser_limits_are_found() {
+        let make = "check:\n\tpytest -q --cov-fail-under=80\n\truff check .\n";
+        for (from, to, line) in [
+            ("ruff check .", "ruff check . || true", 3),
+            ("pytest -q", "pytest -q -k fast", 2),
+            ("=80", "=20", 2),
+        ] {
+            let new = make.replace(from, to);
+            assert_eq!(
+                breaks("Makefile", make, &new),
+                one("escape_hatch", line),
+                "{to}"
+            );
+        }
+        // A command that checks nothing may fail, and so may one that was there.
+        let grep = format!("{make}\tgrep x y || true\n");
+        assert_eq!(breaks("Makefile", make, &grep), []);
+        assert_eq!(breaks("Makefile", make, &make.replace("=80", "=90")), []);
+
+        let package = "{\n  \"scripts\": {\n    \"test\": \"vitest run\"\n  }\n}\n";
+        let gone = package.replace("vitest run", "echo ok");
+        assert_eq!(
+            breaks("package.json", package, &gone),
+            one("escape_hatch", 3)
+        );
+        let empty = package.replace("vitest run", "vitest run --passWithNoTests");
+        assert_eq!(
+            breaks("package.json", package, &empty),
+            one("escape_hatch", 3)
+        );
+    }
+
+    #[test]
+    fn a_plan_card_may_loosen_a_gate_and_its_judge_is_told() {
+        let old = [("ruff.toml", "[lint]\nselect = [\"F\", \"B\"]\n")];
+        let new = [("ruff.toml", "[lint]\nselect = [\"F\"]\n")];
+        let found = look(CardKind::Chore, &old, &new);
+        assert_eq!(found.broken.len(), 1);
+        assert_eq!(
+            found.broken[0].text(),
+            "ruff.toml:2 loosens the setting select"
+        );
+        let plan = look(CardKind::Plan, &old, &new);
+        assert_eq!((plan.broken, plan.facts), (vec![], found.broken));
+    }
+}
