@@ -211,6 +211,25 @@ fn w_shows_every_role_with_its_routes_and_what_it_passed_over() {
 }
 
 #[test]
+fn w_says_whether_more_workers_would_help_once_it_is_known() {
+    let shown = |width: serde_json::Value| {
+        let mut data = still("orch_mixed_models");
+        data["snapshot"]["orchestration"]["effective_width"] = width;
+        let mut r = Rig::home(&data);
+        r.key('w');
+        r.settle();
+        r.draw()
+    };
+    let line = |text: T, n: &str| ko_with(text, &[("now", "3"), ("n", n)]);
+    let room = shown(json!(6.4));
+    assert!(room.contains(&line(T::MakeupWidthRoom, "6")), "{room}");
+    let full = shown(json!(3.9));
+    assert!(full.contains(&line(T::MakeupWidthFull, "3")), "{full}");
+    let unknown = shown(json!(null));
+    assert!(!unknown.contains(ko(T::MakeupWidth)), "{unknown}");
+}
+
+#[test]
 fn a_goal_shows_its_playbook_its_milestone_and_a_metric_that_is_not_isolated() {
     let mut r = Rig::home(&still("home_metric_isolation_weak"));
     r.size = (130, 50);

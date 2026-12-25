@@ -93,6 +93,16 @@ pub(super) fn sheet(v: &Side) -> Sheet {
         T::MakeupShareTitle.text(l),
         share(l, T::MakeupShareLong, &o.verify_share),
     ));
+    if let Some(width) = o.effective_width {
+        let (now, room) = (s.counters.running, width.floor().max(1.0));
+        let text = if (now as f64) < room {
+            T::MakeupWidthRoom
+        } else {
+            T::MakeupWidthFull
+        };
+        let values = [("now", &*now.to_string()), ("n", &*room.to_string())];
+        lines.push(fact(T::MakeupWidth.text(l), text.fill(l, &values)));
+    }
     for r in &o.roles {
         role(l, r, &mut lines);
     }
