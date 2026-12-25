@@ -1761,10 +1761,11 @@ impl Operate {
                 return false;
             }
             if self.began_early(code) {
-                self.ahead = Some(Ahead {
-                    typed: true,
-                    ..Ahead::new(KeyCode::Null, now)
-                });
+                // The Enter of a text that was pasted before is still to come.
+                let ahead = self
+                    .ahead
+                    .get_or_insert_with(|| Ahead::new(KeyCode::Null, now));
+                (ahead.typed, ahead.at) = (true, now);
                 self.drop_typed();
                 return false;
             }
