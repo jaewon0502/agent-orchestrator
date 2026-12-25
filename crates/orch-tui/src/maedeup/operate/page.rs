@@ -46,6 +46,8 @@ pub(super) struct View<'a> {
 pub(super) enum Look {
     /// One of `orch_client::QUERIES`. The module decodes the answer.
     Query(&'static str, Value),
+    /// `orchestration` with these arguments as `view`, beside the answer to `settings`.
+    Models(Value),
     /// The diagnosis of a held card's row. It changes with the row's version.
     Diagnosis(Box<TodoItem>),
 }
