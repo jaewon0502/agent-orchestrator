@@ -1316,6 +1316,72 @@ pub(super) fn feedback(
     Ok((specs, taken.collect()))
 }
 
+/// How a milestone whose proofs failed is repaired.
+pub(super) enum Repair {
+    /// The result is wrong: its cards as [`cards`] reads them.
+    Cards(Result<Vec<CardSpec>, Vec<IntakeError>>),
+    /// The result is right: what stores the data that the failed proof shows.
+    Commands(Vec<ProofStep>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepairDraft {
+    cards: Vec<Value>,
+    #[serde(default)]
+    commands: Vec<ProofDraft>,
+}
+
+pub(super) fn repair_schema() -> String {
+    let paths: Vec<_> = ProofPath::ALL.iter().map(|p| p.as_str()).collect();
+    let command = object(json!({
+        "path": choice(&paths),
+        "argv": list(text()),
+        "stdin": optional(text()),
+        "exit_code": {"type": "integer"},
+        "stdout_contains": list(text()),
+    }));
+    object(json!({"cards": cards_shape(), "commands": list(command)})).to_string()
+}
+
+/// `failed` is the milestone of the design `bp` that failed.
+pub(super) fn repair(
+    answer: &str,
+    bp: &Blueprint,
+    failed: Milestone,
+    python: &Path,
+) -> Result<Repair, Malformed> {
+    let draft: RepairDraft = read(answer)?;
+    let stack = Stack::designed(bp);
+    if draft.commands.is_empty() {
+        let file = json!({"cards": draft.cards}).to_string();
+        let proofs = &bp.contracts.verification.proofs;
+        return Ok(Repair::Cards(cards(&file, stack, proofs)?));
+    }
+    if !draft.cards.is_empty() {
+        return Err(Malformed("a repair has cards or commands, not both"));
+    }
+    let python = python
+        .to_str()
+        .ok_or(Malformed("the interpreter path is not UTF-8"))?;
+    let name = failed.as_str().to_ascii_lowercase();
+    let mut stages = bp.contracts.work.milestones.iter();
+    let known = stages.find(|m| m.milestone == failed);
+    let known = known.map_or(0, |m| m.proofs.len());
+    draft
+        .commands
+        .iter()
+        .zip(known + 1..)
+        .map(|(p, n)| {
+            if serves(p) || p.metric.is_some() {
+                return Err(Malformed("a command before a proof ends by itself"));
+            }
+            proof(p, &format!("{name}-cli-{n}"), stack, python)
+        })
+        .collect::<Result<_, _>>()
+        .map(Repair::Commands)
+}
+
 /// The cards of a draft, through the same reader as a card file a person writes (§3.1). The
 /// engine writes `done_criteria`: the design's runner on the card's own test files, one passing
 /// test for each named one, and the driving proofs of the design the card is to pass by itself.
