@@ -1,6 +1,6 @@
 //! Estimate the wait for new builds from completed merges (§12, core.py).
 
-use orch_store::Connection;
+use orch_store::{Connection, StoreError};
 use serde::Deserialize;
 
 use super::oneway;
@@ -42,33 +42,57 @@ pub(super) fn blocked(conn: &Connection, repo: &str, policy: &str) -> Option<boo
         return Some(false);
     }
 
+    let per = merge_time(conn, repo).ok()?.unwrap_or(300.0);
+    Some(queued as f64 * per > minutes as f64 * 60.0)
+}
+
+/// Merges, and attempts, before their median says anything.
+const ENOUGH: usize = 3;
+
+fn median(mut times: Vec<f64>) -> Option<f64> {
+    times.sort_by(f64::total_cmp);
+    let n = times.len();
+    (n >= ENOUGH).then(|| f64::midpoint(times[(n - 1) / 2], times[n / 2]))
+}
+
+/// The seconds one of the last ten merges took once its turn had come, `None` with too few.
+fn merge_time(conn: &Connection, repo: &str) -> Result<Option<f64>, StoreError> {
     // The eleventh row bounds the oldest of the ten service times.
-    let mut query = conn
-        .prepare(
-            "SELECT enqueued_at, merged_at FROM merges WHERE repo_id = ? AND status = 'merged'
-             AND merged_at IS NOT NULL ORDER BY merged_at DESC LIMIT 11",
-        )
-        .ok()?;
+    let mut query = conn.prepare(
+        "SELECT enqueued_at, merged_at FROM merges WHERE repo_id = ? AND status = 'merged'
+         AND merged_at IS NOT NULL ORDER BY merged_at DESC LIMIT 11",
+    )?;
     let rows = query
-        .query_map([repo], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)))
-        .ok()?
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    let per = if rows.len() < 3 {
-        300.0
-    } else {
-        let mut times = Vec::new();
-        for (i, &(enqueued, merged)) in rows.iter().take(10).enumerate() {
+        .query_map([repo], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let times = rows
+        .iter()
+        .take(10)
+        .enumerate()
+        .map(|(i, &(enqueued, merged))| {
             let start = rows
                 .get(i + 1)
                 .map_or(enqueued, |prev| enqueued.max(prev.1));
-            times.push((merged - start).max(0.0));
-        }
-        times.sort_by(f64::total_cmp);
-        let n = times.len();
-        (times[(n - 1) / 2] + times[n / 2]) / 2.0
+            (merged - start).max(0.0)
+        });
+    Ok(median(times.collect()))
+}
+
+/// How many workers the merges of `repo` can keep up with (§12): merges go one at a time, so
+/// that many an attempt's time holds. `None` with too little history.
+pub(crate) fn effective_width(conn: &Connection, repo: &str) -> Result<Option<f64>, StoreError> {
+    let Some(merge) = merge_time(conn, repo)?.filter(|per| *per > 0.0) else {
+        return Ok(None);
     };
-    Some(queued as f64 * per > minutes as f64 * 60.0)
+    let mut query = conn.prepare(
+        "SELECT ended_at - started_at FROM attempts WHERE outcome = 'succeeded'
+         AND card_id IN (SELECT card_id FROM merges WHERE repo_id = ? AND status = 'merged'
+             ORDER BY merged_at DESC LIMIT 10)",
+    )?;
+    let took = query
+        .query_map([repo], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(median(took).map(|attempt| attempt / merge))
 }
 
 #[cfg(test)]
@@ -136,6 +160,44 @@ mod tests {
         db.execute("UPDATE goals SET approval_mode = 'auto'", [])
             .unwrap();
         assert_eq!(blocked(&db, "R1", policy), Some(true));
+    }
+
+    /// §12: a merge at a time, so an attempt's time holds as many merges as workers it pays to run.
+    #[test]
+    fn the_width_is_the_merges_in_the_time_of_an_attempt() {
+        let mut db = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut db).unwrap();
+        db.execute_batch(
+            "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at)
+                VALUES ('R1', 'src', 'r.git', 'main', 1);
+            INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, updated_at)
+                VALUES ('G1', 'R1', 'goal', 'active', '[]', 1, 1);
+            INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at)
+                VALUES ('L1', 'R1', '[]', '[]', 1, 1);",
+        )
+        .unwrap();
+        let merged = |n: u32, took: f64, merging: f64| {
+            let done = f64::from(n) * 10_000.0;
+            db.execute_batch(&format!(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state,
+                    created_at, updated_at)
+                    VALUES ('C{n}', 'G1', 'R1', 'L1', 'c{n}', 'build', '{{}}', 'merged', 1, 1);
+                INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha,
+                    start_tree, started_at, ended_at, outcome)
+                    VALUES ('A{n}', 'C{n}', 'L1', 'build', 'o', 'h', '', '', 5, {took} + 5,
+                        'succeeded'),
+                        ('F{n}', 'C{n}', 'L1', 'build', 'o', 'h', '', '', 1, 2, 'transient');
+                INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at, merged_at)
+                    VALUES ('M{n}', 'R1', 'C{n}', 'merged', {done} - {merging}, 1, {done});"
+            ))
+            .unwrap();
+        };
+        merged(1, 900.0, 200.0);
+        merged(2, 4000.0, 100.0);
+        assert_eq!(effective_width(&db, "R1").unwrap(), None);
+        merged(3, 1000.0, 9.0);
+        assert_eq!(effective_width(&db, "R1").unwrap(), Some(10.0));
+        assert_eq!(effective_width(&db, "R2").unwrap(), None);
     }
 
     #[test]
