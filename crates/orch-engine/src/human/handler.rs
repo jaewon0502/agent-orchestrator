@@ -1275,8 +1275,15 @@ impl Board {
                 .is_some_and(|card| oneway::held(&card)),
             _ => false,
         };
-        // Read here first, so that a database that cannot be read asks nothing.
-        one_way_change(conn, &req.params).map_err(|()| WireError::new(ErrorCode::Internal))?;
+        // Read here first, so that a database that cannot be read asks nothing, and git does not
+        // run with the gate held.
+        let kept = match &req.params {
+            ActionParams::Confirm { challenge_id } => lock(&self.gate).asked(challenge_id),
+            _ => None,
+        };
+        let decided = kept.as_ref().map_or(&req.params, |r| &r.params);
+        let change = one_way_change(conn, decided, &self.folder_guard)
+            .map_err(|()| WireError::new(ErrorCode::Internal))?;
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
             let admitted = lock(&self.gate).admit(
                 req,
@@ -1297,9 +1304,7 @@ impl Board {
                             },
                             releases_one_way_hold: releases_one_way,
                         },
-                        about: repository
-                            .filter(|_| accepts)
-                            .or_else(|| one_way_change(conn, &original.params).ok().flatten()),
+                        about: repository.filter(|_| accepts).or(change),
                     }
                 },
                 now,
@@ -3891,11 +3896,31 @@ fn one_way_card_id(params: &ActionParams) -> Option<&str> {
 /// person confirms, the card can have another attempt, or main can have moved so that the same one
 /// does more. They were shown neither.
 ///
-/// The same for the approval of a draft pull request: the commit, the remote and who reads it.
-fn one_way_change(conn: &Connection, params: &ActionParams) -> Result<Option<Value>, ()> {
+/// The same for the choice and the approval of a draft pull request: the commit, how many come
+/// with it, the remote and who reads it.
+fn one_way_change(
+    conn: &Connection,
+    params: &ActionParams,
+    guard: &FolderGuard,
+) -> Result<Option<Value>, ()> {
     if let Some(goal_id) = publishes(params) {
         let asked = draft_pr::asked(conn, goal_id).map_err(drop)?;
         return Ok(asked.and_then(|draft| serde_json::to_value(draft.order).ok()));
+    }
+    if let ActionParams::LandingApply {
+        goal_id,
+        target: LandingTarget::DraftPr,
+        branch,
+    } = params
+    {
+        let Some(mut start) = Start::of(conn, goal_id, guard).map_err(drop)? else {
+            return Ok(None);
+        };
+        if let Some(branch) = branch {
+            start = start.on(conn, branch).map_err(drop)?;
+        }
+        let order = draft_pr::order(conn, &start, guard).map_err(drop)?;
+        return Ok(order.and_then(|order| serde_json::to_value(order).ok()));
     }
     let ActionParams::OneWayApprove { card_id } = params else {
         return Ok(None);

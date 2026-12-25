@@ -104,6 +104,11 @@ impl ConfirmGate {
         self.pending.values().filter(|p| now < p.expires_at).count()
     }
 
+    /// The request that the challenge `challenge_id` asks about, while it is open.
+    pub(super) fn asked(&self, challenge_id: &str) -> Option<ActionRequest> {
+        self.pending.get(challenge_id).map(|p| p.request.clone())
+    }
+
     /// Decide what happens to `req`.
     ///
     /// `state` computes what the engine currently knows of the stop, hold or setting touched by

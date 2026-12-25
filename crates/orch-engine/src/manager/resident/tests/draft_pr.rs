@@ -576,6 +576,38 @@ fn a_push_that_fails_is_told_and_can_be_tried_again() -> Test {
     })
 }
 
+/// What else is merged or found while the question is open is not what the person read.
+#[test]
+fn a_yes_counts_only_for_the_push_that_was_asked_about() -> Test {
+    let world = World::new("PRIVATE")?;
+    world.managed(|m| {
+        let asked = m.question(Some(TodoKind::LandingPending), draft(None))?;
+        assert_eq!(asked.op_label.args["commits"], Scalar::Int(1));
+        let sha = world.merge("other.txt")?;
+        assert_eq!(m.yes(asked)?, ActionStatus::Stale);
+        assert!(draft_pr::of_goal(&m.resident.conn, "G3")?.is_none());
+
+        let asked = m.question(Some(TodoKind::LandingPending), draft(None))?;
+        assert_eq!(asked.op_label.args["commits"], Scalar::Int(2));
+        let slug = |slug: &str| -> Test {
+            let sql = "UPDATE kv SET value = json_set(value, '$.slug', ?1) \
+                       WHERE key = 'repo:R1:remote'";
+            assert_eq!(world.db.execute(sql, [slug])?, 1);
+            Ok(())
+        };
+        slug("me/other")?;
+        assert_eq!(m.yes(asked)?, ActionStatus::Stale);
+        slug("me/app")?;
+        assert_eq!(world.pushes(), 0);
+        assert!(rev(&world.source, "orch/G3").is_none());
+
+        assert_eq!(m.choose()?, ActionStatus::Accepted);
+        m.settled()?;
+        assert!(world.refs().contains(&format!("refs/heads/orch/G3 {sha}")));
+        Ok(())
+    })
+}
+
 /// The connection ends after GitHub took the commits, or after it opened the pull request.
 #[test]
 fn an_answer_that_is_lost_makes_nothing_twice() -> Test {
