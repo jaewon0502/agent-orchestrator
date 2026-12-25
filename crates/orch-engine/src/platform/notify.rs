@@ -172,9 +172,13 @@ fn event_notice(
     let (key, arg, level) = match e.kind.as_str() {
         "goal_state" if policy.notify_on_goal_complete && e.payload["state"] == "done" => {
             // A goal of Screen 0 still runs after its last merge: it is complete with the event
-            // that says what became of its `briefing`.
+            // that says that its `briefing` was made.
             let briefed = "SELECT goal_id FROM phase0_sessions WHERE goal_id = ?1";
-            if one(briefed, subject("goal"))?.is_some() == e.payload["briefing"].is_null() {
+            let complete = match one(briefed, subject("goal"))? {
+                Some(_) => e.payload["briefing"] == true,
+                None => e.payload["briefing"].is_null(),
+            };
+            if !complete {
                 return Ok(None);
             }
             (
@@ -563,6 +567,7 @@ mod tests {
         for (payload, told) in [
             (json!({"state": "done", "cards": 11}), 0),
             (json!({"state": "done", "cards": 13}), 0),
+            (json!({"state": "done", "briefing": false}), 0),
             (json!({"state": "done", "briefing": true}), 1),
         ] {
             emit(&mut conn, "goal_state", ("goal", "G1"), payload);
