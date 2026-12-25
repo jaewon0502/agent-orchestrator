@@ -1,8 +1,10 @@
-//! Which functions of a Python file a change wrote (DESIGN.md §27.8 rule 11).
+//! Which functions of a Python file a change wrote, and whether a file has names that it does
+//! not show (DESIGN.md §27.8 rule 11).
 
 use std::collections::BTreeSet;
 
 use ruff_python_ast::comparable::ComparableStmt;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::{ExceptHandler, ModModule, Stmt};
 
 use super::{encoding, on_big_stack, source};
@@ -49,6 +51,27 @@ fn collect<'a>(prefix: &str, body: &'a [Stmt], out: &mut Vec<(String, &'a Stmt)>
             _ => {}
         }
     }
+}
+
+/// Whether a file takes in whatever another module holds (`from x import *`), at any depth and
+/// however it is laid out. A file that cannot be read may do so.
+pub(in crate::manager) fn takes_unknown_names(data: &[u8]) -> bool {
+    struct Star(bool);
+    impl StatementVisitor<'_> for Star {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let Stmt::ImportFrom(import) = stmt {
+                self.0 |= import.names.iter().any(|name| &name.name == "*");
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    on_big_stack(|| {
+        module(data).is_none_or(|module| {
+            let mut star = Star(false);
+            star.visit_body(&module.body);
+            star.0
+        })
+    })
 }
 
 /// For each of the `new` files, the functions that none of the `old` ones holds under the same

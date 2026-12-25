@@ -7,6 +7,7 @@ use std::ffi::OsString;
 
 use serde::Serialize;
 
+use super::python::functions::takes_unknown_names;
 use crate::gitops::{Canonical, CanonicalError, EXEC_MODE, FILE_MODE, TreeEntry, glob_text};
 use crate::junit::PYTEST;
 use crate::model::DoneCriterion;
@@ -26,6 +27,8 @@ const VALUE_OPTIONS: &[&str] = &[
 
 /// The settings that say which functions of a test file are tests.
 const NAMES: &[&str] = &["python_functions", "python_classes"];
+/// How the name of every hook of pytest begins, and that of its list of plugins.
+const HOOK: &[u8] = b"pytest_";
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PytestCollect {
@@ -86,13 +89,14 @@ pub(super) fn from_entries<'a>(
         if !matches!(entry.mode.as_str(), FILE_MODE | EXEC_MODE) {
             continue;
         }
-        if name == "conftest.py" {
+        if name == "conftest.py" && !result.own_names {
             // A hook or a plugin, its own or one it takes in, can do what the settings do.
-            let blob = git.blob_text(&entry.oid, MAX_PYPROJECT_BYTES)?;
-            let hooks = ["pytest_", "import *"]
-                .iter()
-                .any(|s| blob.text.contains(s));
-            result.own_names |= blob.truncated || blob.binary || hooks;
+            git.blob_bytes(&[&entry.oid], MAX_PYPROJECT_BYTES, |_, data| {
+                result.own_names = data.is_none_or(|data| {
+                    data.windows(HOOK.len()).any(|w| w == HOOK) || takes_unknown_names(data)
+                });
+                Ok(())
+            })?;
         }
         if !(INI_FILES.contains(&name) || TOML_FILES.contains(&name)) {
             continue;
@@ -511,6 +515,58 @@ fn in_class(chars: &str, target: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gitops::{CollectOpts, Git, GitOptions};
+
+    /// Whether a `conftest.py` with this text can make any function a test.
+    #[test]
+    fn a_conftest_that_nobody_can_be_sure_of_may_have_its_own_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo.git");
+        let git = Git::new(&temp.path().join("gitconfig"), GitOptions::default()).unwrap();
+        let init = ["init", "--bare", "-q", repo.to_str().unwrap()];
+        git.run(&init, &Default::default()).unwrap();
+        let git = Canonical::new(git, &repo);
+        let own_names = |text: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("tests")).unwrap();
+            std::fs::write(dir.path().join("tests/conftest.py"), text).unwrap();
+            let tree = git.collect_tree(dir.path(), &CollectOpts::default());
+            let found = pytest_collect(&git, &tree.unwrap(), &[]).unwrap();
+            found.own_names
+        };
+        for text in [
+            "def pytest_configure(config):\n    pass\n",
+            "pytest_plugins = ['hooks']\n",
+            "from hooks import pytest_configure\n",
+            "from hooks import *\n",
+            "from hooks import  *\n",
+            "from hooks import\t*\n",
+            "from hooks import*\n",
+            "from .hooks import \\\n  *\n",
+            "import os; from hooks import  *\n",
+            "if True:\n    pass\nelse:\n    from hooks import  *\n",
+            "try:\n    import a\nexcept ImportError:\n    from hooks import  *\n",
+            "try:\n    pass\nfinally:\n    from hooks import  *\n",
+            "with a:\n    for b in c:\n        from hooks import  *\n",
+            // Python itself, or orch, cannot read these.
+            "def broken(:\n",
+            "# -*- coding: cp1252 -*-\nimport os\n",
+            "x = '\0'\n",
+        ] {
+            assert!(own_names(text.as_bytes()), "{text:?}");
+        }
+        assert!(own_names(b"x = '\xff'\n"));
+        let long = usize::try_from(MAX_PYPROJECT_BYTES).unwrap() + 1;
+        assert!(own_names(&vec![b'#'; long]));
+        for text in [
+            "",
+            "import pytest\n\n@pytest.fixture\ndef calc():\n    return 2 * 3\n",
+            "from hooks import calc\n",
+            "# from hooks import *\nTEXT = 'from hooks import *'\n",
+        ] {
+            assert!(!own_names(text.as_bytes()), "{text:?}");
+        }
+    }
 
     #[test]
     fn toml_config_rejects_bom_toml_1_1_and_out_of_range_datetimes() {
