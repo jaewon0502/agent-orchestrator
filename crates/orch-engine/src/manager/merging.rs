@@ -990,6 +990,7 @@ impl Engine<'_> {
                             |r| r.get::<_, bool>(0),
                         )?;
                     work::set_goal_state(tx, &goal.id, "done", now)?;
+                    super::finish::lands_alone(tx, &goal.id, now)?;
                     if running {
                         orch_store::v4::set_goal_phase(tx, &goal.id, "running", now)?;
                     }
