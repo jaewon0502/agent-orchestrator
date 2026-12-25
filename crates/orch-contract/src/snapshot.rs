@@ -1067,6 +1067,11 @@ pub struct OrchestrationView {
     pub roles: Vec<RoleRouteView>,
     pub workers_by_model: Vec<ModelCount>,
     pub verify_share: VerifyShare,
+    /// How many workers the merges keep up with (§12): the merges in the time of an attempt.
+    /// `None`: too little history. Added after the contract was fixed (§27.1).
+    #[serde(serialize_with = "crate::json::finite_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_width: Option<f64>,
 }
 
 /// DESIGN.md §27.3 `RecoveryBanner`.

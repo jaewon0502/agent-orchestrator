@@ -3424,6 +3424,7 @@ class OrchestrationView:
     roles: tuple[RoleRouteView, ...]
     workers_by_model: tuple[ModelCount, ...]
     verify_share: VerifyShare          # 열린 목표 전체 합산. "실행 구성" 줄과 `w` 화면(§26.12)
+    effective_width: float | None = None   # 병합이 따라갈 수 있는 작업자 수(§12). None이면 기록이 모자람. 판 고정 뒤
 
 class RecoveryBanner: goal_ids: tuple[str, ...]; cards_left: int; cause: str   # "restart" | "lease_lost"
 class Banner: banner_id: str; kind: str; message: MessageRef; expires_at: float | None   # 영수증, 자리 비움 요약 등. expires_at이 지나면 스냅숏에서 빠진다(§27.6)
@@ -4524,7 +4525,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 패키지 요청 | `TodoItem(package_request)`, `PackageRequest`(`change` 포함), `package_decide` | `package_request_review`(추가와 올림. 올림 제목은 `todo.package_request.upgrade.title`), `package_auto_logged` |
 | 개인 스킬 확인·자동 매칭(`U35`, `U42`) | `PersonalSkill`(`host_only_hint`), `SkillState`, `skills_confirm`, `Blueprint.applied_skills` | `skills_confirm_batch`, `skills_auto_matched`(지금 내용을 확인한 스킬만 자동 적용), `skills_host_only`(호스트 도구가 필요한 스킬은 확인했어도 "이 환경에서 못 씀"으로 자동 매칭에서 빠짐) |
 | Live Peek | `PeekView`, `RawLogPage` | `peek_testing` |
-| 실행 구성 줄, `w` 화면 | `OrchestrationView`(`verify_share` 포함), `ModelInfo`, `orchestration` 이벤트 | `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet` |
+| 실행 구성 줄, `w` 화면 | `OrchestrationView`(`verify_share` 포함, `effective_width`는 `home_notices`), `ModelInfo`, `orchestration` 이벤트 | `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet` |
 | 3탭 진단 | `FailureDiagnosis`(`recommended_route`·`recommended_reason`), `hold_*`, `WorkspacePath`, `CauseExplain` | `hold_three_strikes`, `hold_blocked`, `s4_ask_ai_explain`(`5`를 누를 때만 묻고 답은 보기 전용, 사람이 고친 힌트도 사람 전용 확인), `s4_recommend_unseen_vendor`(카드 작업자가 아직 안 써 본 회사를 추천), `hold_same_cause`(같은 이유로 보류된 카드 셋을 한 행의 `covers`로 묶어 `hold_retry_group` 한 번으로 다시 시도, 카드마다 `cause_ask`. 직접 고치는 폴더의 `put_back`·`moved_to`, 메모를 붙인 반납, 고친 것이 없을 때의 `hold.workspace.no_changes`, 카드 밖의 파일을 고쳤을 때의 `hold.workspace.broken_rule`) |
 | 게이트 약화 감지(3탭 진단, `U55`) | `FailureDiagnosis`, `AttemptBrief.check_stage`(검사 코드 `gate_weakening`·`ratchet_regressed`, 파일·줄 사실) | `s4_gate_weakening` |
 | 전제 재점검(홈, 3탭 진단, `U54`) | `AttemptMode.PREMISE_REVIEW`, `CardRow.attempt_mode`, `premise_review_started`, `PremiseReport`, `PremiseBroken`(`Counterexample`·`weakens_acceptance`), `SpecAmendment`, `FailureDiagnosis.premise_report`, `hold_accept_replan` | `s4_premise_review`, `s4_premise_amendment_weaken`(기준 약화 재계획안이 Auto에서도 자동 적용되지 않고 사람 전용 확인을 기다림) |
