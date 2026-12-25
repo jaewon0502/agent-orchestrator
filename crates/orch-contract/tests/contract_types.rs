@@ -162,7 +162,7 @@ fn contract_sources() -> Vec<(String, String)> {
 
 /// The fields added after the contract was fixed (§27.1), by source file and line: two of one
 /// name in one file are two entries.
-const ADDED_LATER: [(&str, &str); 55] = [
+const ADDED_LATER: [(&str, &str); 56] = [
     ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
     ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
     ("src/todo.rs", "pub covers: Option<Vec<String>>,"),
@@ -227,6 +227,7 @@ const ADDED_LATER: [(&str, &str); 55] = [
     ("src/action.rs", "put_back: Option<Vec<String>>,"),
     ("src/action.rs", "put_back_left_out: Option<i64>,"),
     ("src/action.rs", "moved_to: Option<String>,"),
+    ("src/env.rs", "pub system: Option<SystemPackage>,"),
 ];
 
 /// The five of them the engine does not send to a screen: `orch status --json` has no peer, and
@@ -288,7 +289,7 @@ fn an_older_peer_gets_everything_but_the_fields_added_later() {
             workspace_path.as_object_mut().unwrap().extend(m);
         }
     }
-    let types: [(&str, Value, Sent); 19] = [
+    let types: [(&str, Value, Sent); 20] = [
         (
             "GoalRow",
             json(serde_json::to_value(samples::goal_row())),
@@ -306,6 +307,15 @@ fn an_older_peer_gets_everything_but_the_fields_added_later() {
                 ("snapshot", "/todo/decide_now/*"),
                 ("snapshot", "/todo/fyi/*"),
                 ("todo_upsert", "/item"),
+            ],
+        ),
+        (
+            "PackageRequest",
+            json(serde_json::to_value(samples::package_request())),
+            &[
+                ("snapshot", "/todo/decide_now/*/package"),
+                ("snapshot", "/todo/fyi/*/package"),
+                ("todo_upsert", "/item/package"),
             ],
         ),
         (
@@ -517,6 +527,11 @@ fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
         ("key", line("action.blueprint_hold.label"), false),
         ("key", line("value.vendor.google"), true),
         ("key", line("value.vendor.openai"), false),
+        // Without its choice the yes to a system package cannot be sent.
+        ("key", line("value.package.install"), false),
+        ("key", line("value.package.ran"), false),
+        ("key", line("value.package.reject"), true),
+        ("key", line("phase0.no_questions"), false),
         ("action", action(json!("settings_pin"), Value::Null), true),
         (
             "action",

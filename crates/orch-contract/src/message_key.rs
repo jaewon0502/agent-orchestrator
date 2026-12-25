@@ -1240,10 +1240,36 @@ pub enum MessageKey {
     RouteSkipInfraRest,
     #[serde(rename = "one_way.held")]
     OneWayHeld,
+    #[serde(rename = "phase0.no_questions")]
+    Phase0NoQuestions,
+    #[serde(rename = "value.package.install")]
+    ValuePackageInstall,
+    #[serde(rename = "value.package.ran")]
+    ValuePackageRan,
+    #[serde(rename = "package.by_hand.no_brew")]
+    PackageByHandNoBrew,
+    #[serde(rename = "package.by_hand.not_root")]
+    PackageByHandNotRoot,
+    #[serde(rename = "package.by_hand.other_system")]
+    PackageByHandOtherSystem,
+    #[serde(rename = "package.by_hand.version")]
+    PackageByHandVersion,
+    #[serde(rename = "package.by_hand.remove")]
+    PackageByHandRemove,
+    #[serde(rename = "package.failed.error")]
+    PackageFailedError,
+    #[serde(rename = "package.failed.timed_out")]
+    PackageFailedTimedOut,
+    #[serde(rename = "package.failed.not_started")]
+    PackageFailedNotStarted,
+    #[serde(rename = "package.failed.not_found")]
+    PackageFailedNotFound,
+    #[serde(rename = "package.failed.still_there")]
+    PackageFailedStillThere,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 612] = [
+    pub const ALL: [MessageKey; 625] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1856,6 +1882,19 @@ impl MessageKey {
         MessageKey::ViolationNoSuccessProof,
         MessageKey::RouteSkipInfraRest,
         MessageKey::OneWayHeld,
+        MessageKey::Phase0NoQuestions,
+        MessageKey::ValuePackageInstall,
+        MessageKey::ValuePackageRan,
+        MessageKey::PackageByHandNoBrew,
+        MessageKey::PackageByHandNotRoot,
+        MessageKey::PackageByHandOtherSystem,
+        MessageKey::PackageByHandVersion,
+        MessageKey::PackageByHandRemove,
+        MessageKey::PackageFailedError,
+        MessageKey::PackageFailedTimedOut,
+        MessageKey::PackageFailedNotStarted,
+        MessageKey::PackageFailedNotFound,
+        MessageKey::PackageFailedStillThere,
     ];
 
     /// The JSON value.
@@ -2533,6 +2572,19 @@ impl MessageKey {
             MessageKey::ViolationNoSuccessProof => "violation.no_success_proof",
             MessageKey::RouteSkipInfraRest => "route.skip.infra_rest",
             MessageKey::OneWayHeld => "one_way.held",
+            MessageKey::Phase0NoQuestions => "phase0.no_questions",
+            MessageKey::ValuePackageInstall => "value.package.install",
+            MessageKey::ValuePackageRan => "value.package.ran",
+            MessageKey::PackageByHandNoBrew => "package.by_hand.no_brew",
+            MessageKey::PackageByHandNotRoot => "package.by_hand.not_root",
+            MessageKey::PackageByHandOtherSystem => "package.by_hand.other_system",
+            MessageKey::PackageByHandVersion => "package.by_hand.version",
+            MessageKey::PackageByHandRemove => "package.by_hand.remove",
+            MessageKey::PackageFailedError => "package.failed.error",
+            MessageKey::PackageFailedTimedOut => "package.failed.timed_out",
+            MessageKey::PackageFailedNotStarted => "package.failed.not_started",
+            MessageKey::PackageFailedNotFound => "package.failed.not_found",
+            MessageKey::PackageFailedStillThere => "package.failed.still_there",
         }
     }
 
@@ -3186,6 +3238,19 @@ impl MessageKey {
             MessageKey::ViolationNoSuccessProof => &["milestone"],
             MessageKey::RouteSkipInfraRest => &[],
             MessageKey::OneWayHeld => &[],
+            MessageKey::Phase0NoQuestions => &["goal_id"],
+            MessageKey::ValuePackageInstall => &[],
+            MessageKey::ValuePackageRan => &[],
+            MessageKey::PackageByHandNoBrew => &[],
+            MessageKey::PackageByHandNotRoot => &[],
+            MessageKey::PackageByHandOtherSystem => &[],
+            MessageKey::PackageByHandVersion => &[],
+            MessageKey::PackageByHandRemove => &[],
+            MessageKey::PackageFailedError => &[],
+            MessageKey::PackageFailedTimedOut => &[],
+            MessageKey::PackageFailedNotStarted => &[],
+            MessageKey::PackageFailedNotFound => &[],
+            MessageKey::PackageFailedStillThere => &[],
         }
     }
 
@@ -3806,6 +3871,19 @@ impl MessageKey {
             MessageKey::ViolationNoSuccessProof => &[],
             MessageKey::RouteSkipInfraRest => &[],
             MessageKey::OneWayHeld => &[],
+            MessageKey::Phase0NoQuestions => &[],
+            MessageKey::ValuePackageInstall => &[],
+            MessageKey::ValuePackageRan => &[],
+            MessageKey::PackageByHandNoBrew => &[],
+            MessageKey::PackageByHandNotRoot => &[],
+            MessageKey::PackageByHandOtherSystem => &[],
+            MessageKey::PackageByHandVersion => &[],
+            MessageKey::PackageByHandRemove => &[],
+            MessageKey::PackageFailedError => &[],
+            MessageKey::PackageFailedTimedOut => &[],
+            MessageKey::PackageFailedNotStarted => &[],
+            MessageKey::PackageFailedNotFound => &[],
+            MessageKey::PackageFailedStillThere => &[],
         }
     }
 }

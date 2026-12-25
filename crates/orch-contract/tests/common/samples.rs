@@ -1122,6 +1122,16 @@ pub fn package_request() -> PackageRequest {
         reason: DisplayText::new("t", TextOrigin::Model),
         state: "s".to_owned(),
         decided_by: Some("s".to_owned()),
+        system: Some(system_package()),
+    }
+}
+
+pub fn system_package() -> SystemPackage {
+    SystemPackage {
+        command: Some("s".to_owned()),
+        by_hand: Some(message_ref()),
+        failed: Some(message_ref()),
+        said: Some(DisplayText::new("t", TextOrigin::Worker)),
     }
 }
 
@@ -2863,7 +2873,8 @@ pub fn check_every_type() {
     super::checks::check_struct::<Toolchain>(&toolchain(), &[]);
     super::checks::check_struct::<PackageSpec>(&package_spec(), &["request_id"]);
     super::checks::check_enum::<PackageChange>(&PackageChange::ALL.map(|v| (v, v.as_str())));
-    super::checks::check_struct::<PackageRequest>(&package_request(), &[]);
+    super::checks::check_struct::<PackageRequest>(&package_request(), &["system"]);
+    super::checks::check_struct::<SystemPackage>(&system_package(), &[]);
     super::checks::check_struct::<LocalEnv>(&local_env(), &[]);
     super::checks::check_struct::<DockerEnv>(&docker_env(), &[]);
     super::checks::check_struct::<EnvPolicy>(&env_policy(), &[]);

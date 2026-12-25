@@ -118,6 +118,29 @@ pub struct PackageRequest {
     pub state: String,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub decided_by: Option<String>,
+    /// How a package of the machine gets there, while its request waits. Added after the contract
+    /// was fixed, so `None` writes no key (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<SystemPackage>,
+}
+
+/// DESIGN.md §27.9 `SystemPackage`: what a yes to a request of the ecosystem `system` does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemPackage {
+    /// The line orch runs after a yes, or with `by_hand` the one the person runs. `None`: orch
+    /// does not know the package tool of this machine.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub command: Option<String>,
+    /// Why the person has to run it. A yes then says that they did.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub by_hand: Option<MessageRef>,
+    /// Why the package is not there after the last yes.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub failed: Option<MessageRef>,
+    /// The end of what the package tool said then, with secrets masked.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub said: Option<DisplayText>,
 }
 
 /// DESIGN.md §27.9 `LocalEnv`.

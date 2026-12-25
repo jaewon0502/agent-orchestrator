@@ -60,6 +60,7 @@ const SESSION: Later = Later {
         ("plan", &PLAN),
     ],
 };
+const PACKAGE: Later = later(&["system"]);
 const TODO: Later = Later {
     keys: &[
         "proof",
@@ -69,7 +70,11 @@ const TODO: Later = Later {
         "route_off",
         "violations",
     ],
-    inside: &[("one_way/*", &ONE_WAY), ("premise_report/replan", &PLAN)],
+    inside: &[
+        ("one_way/*", &ONE_WAY),
+        ("package", &PACKAGE),
+        ("premise_report/replan", &PLAN),
+    ],
 };
 const STATS: Later = later(&["check_counts", "change_size", "pairs"]);
 const TRUSTED_BASE: Later = later(&["protected_changes", "false_tests_blocked"]);
