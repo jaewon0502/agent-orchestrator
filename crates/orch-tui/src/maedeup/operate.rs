@@ -2082,7 +2082,7 @@ impl Operate {
         };
         let named = match &params {
             P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
-                Some(mapping::plain(offering_id))
+                Some(mapping::route_and_id(self.locale(), offering_id))
             }
             // Only the release of a hold is asked about, and another row may be selected by then.
             P::OneWayApprove { .. } => self.snapshot().and_then(|s| {

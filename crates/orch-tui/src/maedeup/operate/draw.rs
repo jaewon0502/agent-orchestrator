@@ -17,7 +17,7 @@ use crate::{
     input::Focus,
     interaction::editor::Editor,
     maedeup::{
-        mapping::{files_left_out, marked, notice, plain, playbook, worded},
+        mapping::{files_left_out, marked, notice, plain, playbook, route, worded},
         theme::*,
     },
 };
@@ -187,10 +187,11 @@ fn route_wait(l: Locale, wait: &PlanningWait, out: &mut Vec<Line<'static>>) {
         text_args: BTreeMap::new(),
     };
     out.push(Line::from(span(notice(l, &title), GOLD)));
+    let routes: Vec<_> = wait.skipped.iter().map(|s| &*s.offering_id).collect();
     for skip in &wait.skipped {
         let row = format!(
             "  {} · {}",
-            plain(&skip.offering_id),
+            route(l, &skip.offering_id, &routes),
             notice(l, &skip.reason)
         );
         out.push(Line::from(span(row, TEXT)));

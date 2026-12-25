@@ -6,7 +6,10 @@ use super::{
     over::{Move, Side},
     page::{Lines, Request, Step},
 };
-use crate::maedeup::{mapping::plain, theme::*};
+use crate::maedeup::{
+    mapping::{plain, route, vendor},
+    theme::*,
+};
 use orch_contract::{CardState, Locale, Snapshot, TargetRef, ids::Kind};
 use ratatui::{crossterm::event::KeyCode, text::Line};
 use std::collections::BTreeSet;
@@ -70,11 +73,15 @@ fn targets(s: &Snapshot, l: Locale) -> Vec<Target> {
             ],
         ),
     }));
+    let among: Vec<_> = groups[0].2.iter().copied().collect();
     for (scope, text, ids) in groups {
         all.extend(ids.into_iter().map(|id| Target {
             scope,
             id: id.into(),
-            text: text.fill(l, &[("name", &plain(id))]),
+            text: match scope {
+                "vendor" => text.fill(l, &[("name", &vendor(l, id))]),
+                _ => text.fill(l, &[("name", &route(l, id, &among))]),
+            },
         }));
     }
     all.retain(|t| t.scope == "all" || !stopped(t.scope, &t.id));

@@ -10,7 +10,7 @@ use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
     GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
     PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Scalar, Snapshot,
-    TextOrigin, TodoItem, TodoKind, ids::Kind,
+    StopState, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -138,6 +138,47 @@ fn finding(l: Locale, kind: &str) -> String {
     name.text(l).to_owned()
 }
 
+pub(super) fn vendor(l: Locale, id: &str) -> String {
+    let key = match id {
+        "anthropic" => MessageKey::ValueVendorAnthropic,
+        "google" => MessageKey::ValueVendorGoogle,
+        "openai" => MessageKey::ValueVendorOpenai,
+        _ => return plain(id),
+    };
+    word(l, key)
+}
+
+/// A route in words: its CLI, its model and how hard it works. The alias of a model is the
+/// person's own name, except for the two that orch ships. The part that says which login or
+/// key pays stands only where another route of `among` would read the same.
+pub(super) fn route(l: Locale, id: &str, among: &[&str]) -> String {
+    let parts = |id: &str| <[String; 4]>::try_from(id.split('.').map(plain).collect::<Vec<_>>());
+    let Ok([cli, account, alias, effort]) = parts(id) else {
+        return plain(id);
+    };
+    let mut others = among.iter().filter_map(|other| parts(other).ok());
+    let twin = others.any(|[c, a, m, e]| a != account && [&c, &m, &e] == [&cli, &alias, &effort]);
+    let model = match alias.as_str() {
+        "default" => T::RouteDefault.text(l),
+        "alt_tier" => T::RouteAltTier.text(l),
+        own => own,
+    };
+    let account = if twin {
+        format!("{account} · ")
+    } else {
+        String::new()
+    };
+    format!("{cli} · {account}{model} · {effort}")
+}
+
+/// A route by its name and its id, where the person matches it to `routes.toml`.
+pub(super) fn route_and_id(l: Locale, id: &str) -> String {
+    match (route(l, id, &[]), plain(id)) {
+        (name, id) if name == id => id,
+        (name, id) => format!("{name} ({id})"),
+    }
+}
+
 pub(super) fn proof_kind(l: Locale, kind: ProofKind) -> String {
     let key = match kind {
         ProofKind::Screenshot => MessageKey::ProofScreenshot,
@@ -205,6 +246,22 @@ fn passed_over<'a>(item: &TodoItem, snapshot: &'a Snapshot) -> &'a [RouteSkip] {
         .map_or(&[], |wait| &wait.skipped)
 }
 
+/// One target of a stop, in words.
+pub(super) fn stopped(s: &Snapshot, stop: &StopState, target: &str) -> String {
+    let l = s.modes.locale;
+    let (text, name) = match stop.scope.as_str() {
+        "vendor" => (T::StopVendor, vendor(l, target)),
+        "offering" => {
+            let routes = s.engine.stops.iter().filter(|s| s.scope == "offering");
+            let routes: Vec<_> = routes.flat_map(|s| &s.targets).map(|t| &**t).collect();
+            (T::StopRoute, route(l, target, &routes))
+        }
+        "repo" => (T::StopRepo, plain(target)),
+        _ => return plain(target),
+    };
+    text.fill(l, &[("name", &name)])
+}
+
 /// What a stop covers that has no card of its own on the row. The id of the row has only its
 /// target; the stops of the engine have the scope too.
 fn stopped_part(item: &TodoItem, snapshot: &Snapshot) -> String {
@@ -212,12 +269,7 @@ fn stopped_part(item: &TodoItem, snapshot: &Snapshot) -> String {
     let target = id.split_once(':').map_or(id.as_str(), |(_, target)| target);
     let mut stops = snapshot.engine.stops.iter();
     let stop = stops.find(|s| s.targets.iter().any(|t| t == target));
-    let text = match stop.map(|s| s.scope.as_str()) {
-        Some("vendor") => T::StopVendor,
-        Some("offering") => T::StopRoute,
-        _ => return plain(target),
-    };
-    text.fill(snapshot.modes.locale, &[("name", &plain(target))])
+    stop.map_or_else(|| plain(target), |stop| stopped(snapshot, stop, target))
 }
 
 pub(super) fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
@@ -315,9 +367,12 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         }
         detail.push_str(&plain(&text.text));
     }
-    for skip in passed_over(item, snapshot) {
-        let why = notice(snapshot.modes.locale, &skip.reason);
-        detail.push_str(&format!(" · {}: {why}", plain(&skip.offering_id)));
+    let passed = passed_over(item, snapshot);
+    let routes: Vec<_> = passed.iter().map(|skip| &*skip.offering_id).collect();
+    for skip in passed {
+        let why = notice(l, &skip.reason);
+        let route = route(l, &skip.offering_id, &routes);
+        detail.push_str(&format!(" · {route}: {why}"));
     }
     let mut fields = vec![];
     for flag in &item.one_way {
@@ -1255,16 +1310,18 @@ mod tests {
             (
                 Locale::Ko,
                 "쓸 수 있는 AI가 없어 기다리는 중",
-                "G1 · claude-plan: 사용 한도 소진 · agy-plan: 로그인 필요",
+                "G1 · claude · 기본 모델 · high: 사용 한도 소진 · agy-plan: 로그인 필요",
             ),
             (
                 Locale::En,
                 "Waiting for an available AI",
-                "G1 · claude-plan: Usage limit reached · agy-plan: Sign-in required",
+                "G1 · claude · main model · high: Usage limit reached · agy-plan: Sign-in required",
             ),
         ] {
             let mut snapshot = mock.state().clone();
             snapshot.modes.locale = locale;
+            let wait = snapshot.phase0[0].waiting.as_mut().unwrap();
+            wait.skipped[0].offering_id = "claude.claude_plan.default.high".into();
             let item = &snapshot.todo.decide_now[0];
             let row = decision(item, &snapshot);
             assert_eq!((row.title.as_str(), row.detail.as_str()), (title, detail));
@@ -1748,8 +1805,14 @@ mod tests {
         let mock = MockEngine::load("home_stopped").unwrap();
         let mut snap = mock.state().clone();
         for (scope, target, name) in [
-            ("vendor", "google", "회사 google"),
+            ("vendor", "google", "회사 Google"),
             ("offering", "claude-plan", "실행 경로 claude-plan"),
+            (
+                "offering",
+                "claude.claude_plan.default.high",
+                "실행 경로 claude · 기본 모델 · high",
+            ),
+            ("repo", "R1", "저장소 R1"),
             ("card", "C00077", "C00077"),
         ] {
             let item = &mut snap.todo.decide_now[0];
@@ -1771,6 +1834,41 @@ mod tests {
             let row = decision(item, mock.state());
             assert_eq!((&*row.detail, &*row.subject), ("", title));
         }
+    }
+
+    #[test]
+    fn a_route_reads_as_its_cli_its_model_and_its_effort() {
+        let plan = "claude.claude_plan.default.high";
+        let key = "claude.anthropic_api.default.high";
+        let other = "claude.claude_plan.alt_tier.high";
+        for (id, among, shown) in [
+            (plan, &[plan, other][..], "claude · 기본 모델 · high"),
+            (other, &[plan, other], "claude · 보조 모델 · high"),
+            // Only what pays for them tells these two apart.
+            (
+                plan,
+                &[plan, key],
+                "claude · claude_plan · 기본 모델 · high",
+            ),
+            (
+                key,
+                &[plan, key],
+                "claude · anthropic_api · 기본 모델 · high",
+            ),
+            // An alias that the person made is the person's word.
+            (
+                "codex.codex_chatgpt.writer.high",
+                &[],
+                "codex · writer · high",
+            ),
+            ("claude-plan", &[plan], "claude-plan"),
+            ("a.b.c.d.e", &[], "a.b.c.d.e"),
+        ] {
+            assert_eq!(route(Locale::Ko, id, among), shown);
+        }
+        let named = format!("claude · main model · high ({plan})");
+        assert_eq!(route_and_id(Locale::En, plan), named);
+        assert_eq!(route_and_id(Locale::En, "claude-plan"), "claude-plan");
     }
 
     #[test]
