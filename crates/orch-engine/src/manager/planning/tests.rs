@@ -116,9 +116,11 @@ impl Planner for Script {
             std::thread::sleep(Duration::from_millis(2));
             next = self.answers.lock().unwrap().pop_front();
         }
+        let answer = next.unwrap_or(Err(WorkerFailure::Transient));
+        let ran = answer != Err(WorkerFailure::SeatBusy);
         PlanReply {
-            answer: next.unwrap_or(Err(WorkerFailure::Transient)),
-            usage: Some(Usage {
+            answer,
+            usage: ran.then(|| Usage {
                 input: 10,
                 output: 5,
                 past_limit: self.past_limit.map(Box::new),
@@ -1546,6 +1548,27 @@ fn an_account_that_fails_three_times_in_a_row_gives_way_to_the_next_one() -> Tes
         }
         assert_eq!(room.phase(), GoalPhase::Questioning);
     }
+    Ok(())
+}
+
+/// The one login home of an account is in use while a worker or a judge runs on it.
+#[test]
+fn an_account_whose_login_home_is_in_use_is_asked_again_each_minute() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::default();
+    let (failed, busy) = (WorkerFailure::Transient, WorkerFailure::SeatBusy);
+    let answers = [failed, busy, failed, busy, busy].map(Err);
+    script.answers.lock().unwrap().extend(answers);
+    script.say(QUESTIONS);
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    for (calls, now) in (1..).zip([10.0, 71.0, 132.0, 193.0, 254.0, 315.0]) {
+        room.clock.0.set(now);
+        settle(&mut resident);
+        assert_eq!(script.asked().len(), calls);
+        assert!(calls == 6 || room.rows().is_empty(), "nobody has to act");
+    }
+    assert_eq!(room.phase(), GoalPhase::Questioning);
     Ok(())
 }
 
