@@ -149,6 +149,8 @@ open_list! {
         Paused = "paused",
         /// As many workers run as the person allowed (`memory.max_workers`, §27.10).
         WorkerLimit = "worker_limit",
+        /// A person has to let its hard-to-undo change merge (`TodoKind::OneWayReview`).
+        OneWayReview = "one_way_review",
         /// The person switched the Mac off for workers (`hosts.toml`).
         MacOff = "mac_off",
         HeldCardProblem = "held_card_problem",
@@ -194,6 +196,7 @@ impl StallCode {
             | Self::Stopped
             | Self::Paused
             | Self::WorkerLimit
+            | Self::OneWayReview
             | Self::MacOff => StallClass::Person,
             Self::HeldCardProblem
             | Self::HeldBlocked

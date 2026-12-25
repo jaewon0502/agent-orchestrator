@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 /// The list by hand: whose matter each reason is, and whether it names another card. The engine
 /// gives each of them (`manager/stall.rs`), except `worker_limit`, which comes with the setting
 /// `memory.max_workers`.
-const REASONS: [(&str, &str, bool); 32] = [
+const REASONS: [(&str, &str, bool); 33] = [
     ("held_strikes", "implementation", false),
     ("held_infra", "environment", false),
     ("lease_lost", "environment", false),
@@ -41,6 +41,7 @@ const REASONS: [(&str, &str, bool); 32] = [
     ("stopped", "person", false),
     ("paused", "person", false),
     ("worker_limit", "person", false),
+    ("one_way_review", "person", false),
     ("mac_off", "person", false),
     ("held_card_problem", "card", false),
     ("held_blocked", "card", false),

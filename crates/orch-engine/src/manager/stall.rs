@@ -207,7 +207,7 @@ impl Stall {
             Self::WorkerLimit => StallCode::WorkerLimit,
             Self::MacOff => StallCode::MacOff,
             Self::UndoChecks => StallCode::UndoChecks,
-            Self::OneWayReview => other("one_way_review"),
+            Self::OneWayReview => StallCode::OneWayReview,
             Self::WaitingEnv => StallCode::WaitingEnv,
             Self::Dispatch(why) => match why.as_str() {
                 "environment_check_failed" => StallCode::EnvironmentCheckFailed,
@@ -227,11 +227,8 @@ impl Stall {
             | Self::Behind(id) => Some(id.clone()),
             _ => None,
         };
-        // Its own words name what the contract has none for: a person's word, or the machine.
-        let class = reason.class().unwrap_or(match self {
-            Self::OneWayReview => StallClass::Person,
-            _ => StallClass::Environment,
-        });
+        // Its own words name what the contract has none for: the machine.
+        let class = reason.class().unwrap_or(StallClass::Environment);
         Some(StallReason {
             class,
             reason,
