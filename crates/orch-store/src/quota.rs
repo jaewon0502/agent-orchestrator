@@ -1,10 +1,13 @@
 //! How much of its account's limits one call used (DESIGN.md §12, `ledger.quota_pct`), from what
-//! the CLIs reported about the account before the call and at its end. A CLI tells what the whole
-//! account has used, so nothing is recorded for a call that another one ran beside.
+//! Codex reported about the account at the end of the call before and of this one. A CLI tells what
+//! the whole account has used, so nothing is recorded for a call that another one ran beside.
+//! `claude -p` tells after its first answer and agy before a turn: neither says where a call left
+//! the account, so theirs stay empty.
 
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::json;
 
 use crate::StoreError;
 use crate::v4::{QuotaObservationRow, query_all, quota_obs_from_row};
@@ -26,7 +29,7 @@ pub(crate) fn record_moved(tx: &Transaction<'_>, id: i64) -> Result<(), StoreErr
         .query_row(
             "SELECT o.limit_owner, l.ts - l.duration_s, l.ts \
              FROM ledger l JOIN offerings o ON o.id = l.offering_id \
-             WHERE l.id = ?1 AND l.duration_s IS NOT NULL",
+             WHERE l.id = ?1 AND l.duration_s IS NOT NULL AND o.harness = 'codex'",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -40,7 +43,8 @@ pub(crate) fn record_moved(tx: &Transaction<'_>, id: i64) -> Result<(), StoreErr
          AND offering_id IN (SELECT id FROM offerings WHERE limit_owner = ?1)",
         params![account, began, ended],
     )?;
-    let others = others(tx, id, &account, began - READING_HOLDS_S)?;
+    let since = began - READING_HOLDS_S;
+    let others = others(tx, id, &account, since)?;
     // A reading says where the account stood at `began` when nothing was used in between but by
     // the call that made it.
     let stood = |at: f64| {
@@ -52,7 +56,7 @@ pub(crate) fn record_moved(tx: &Transaction<'_>, id: i64) -> Result<(), StoreErr
         }
     };
     let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
-    for seen in readings(tx, &account, began - READING_HOLDS_S, ended)? {
+    for seen in readings(tx, &account, since, ended)? {
         let side = if seen.observed_at <= began {
             &mut before
         } else {
@@ -77,7 +81,7 @@ pub(crate) fn record_moved(tx: &Transaction<'_>, id: i64) -> Result<(), StoreErr
     if !moved.is_empty() {
         tx.execute(
             "UPDATE ledger SET quota_pct = ?1 WHERE id = ?2",
-            params![serde_json::json!(moved).to_string(), id],
+            params![json!(moved).to_string(), id],
         )?;
     }
     Ok(())
@@ -96,8 +100,7 @@ fn others(conn: &Connection, id: i64, account: &str, since: f64) -> Result<Vec<S
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// What the CLIs told while they worked. A `probe` is a check before a turn: it says nothing
-/// about what that turn used.
+/// What the workers of `account` told of it.
 fn readings(
     conn: &Connection,
     account: &str,
@@ -106,7 +109,7 @@ fn readings(
 ) -> Result<Vec<QuotaObservationRow>, StoreError> {
     query_all(
         conn,
-        "SELECT * FROM quota_observations WHERE account = ? AND source = 'passive' \
+        "SELECT * FROM quota_observations WHERE account = ? \
          AND observed_at BETWEEN ? AND ? ORDER BY observed_at, id",
         &[&account, &from, &to],
         quota_obs_from_row,

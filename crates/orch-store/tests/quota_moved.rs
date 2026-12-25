@@ -14,25 +14,31 @@ impl Account {
         db.execute_batch(
             "INSERT INTO offerings (id, harness, route, model_alias, model, model_vendor,
                  limit_owner, updated_at)
-             VALUES ('a1', 'claude', 'r', 'm', 'm', 'anthropic', 'anthropic:subscription', 1),
-                    ('a2', 'claude', 'r', 'n', 'n', 'anthropic', 'anthropic:subscription', 1),
-                    ('b1', 'codex', 'r', 'm', 'm', 'openai', 'openai:subscription', 1);",
+             VALUES ('a1', 'codex', 'r', 'm', 'm', 'openai', 'openai:subscription', 1),
+                    ('a2', 'codex', 'r', 'n', 'n', 'openai', 'openai:subscription', 1),
+                    ('b1', 'claude', 'r', 'm', 'm', 'anthropic', 'anthropic:subscription', 1),
+                    ('c1', 'agy', 'r', 'm', 'm', 'google', 'google:subscription', 1);",
         )
         .unwrap();
         Self(db)
     }
 
-    fn told(&mut self, at: f64, window: &str, used: f64, resets_at: f64, source: &str) {
+    fn told(&mut self, vendor: &str, at: f64, window: &str, used: f64, resets_at: f64) {
+        let account = format!("{vendor}:subscription");
+        let source = if vendor == "google" {
+            "probe"
+        } else {
+            "passive"
+        };
         write(&mut self.0, |tx| {
-            let account = "anthropic:subscription";
-            v4::record_quota_observation(tx, account, window, used, Some(resets_at), at, source)
+            v4::record_quota_observation(tx, &account, window, used, Some(resets_at), at, source)
         })
         .unwrap();
     }
 
-    /// The CLI of a worker told what the short window has used.
+    /// Codex told with the end of a worker's turn what the short window has used.
     fn said(&mut self, at: f64, used: f64) {
-        self.told(at, "five_hour", used, 90_000.0, "passive");
+        self.told("openai", at, "five_hour", used, 90_000.0);
     }
 
     fn ran(&mut self, offering: &str, from: f64, to: f64) -> i64 {
@@ -56,18 +62,17 @@ impl Account {
 }
 
 #[test]
-fn a_call_moved_a_window_from_the_report_before_it_to_its_last_one() {
+fn a_call_moved_a_window_from_the_report_before_it_to_its_own() {
     let mut a = Account::new();
-    a.said(110.0, 0.40);
-    a.told(110.0, "seven_day", 0.10, 500_000.0, "passive");
+    a.said(119.0, 0.40);
+    a.told("openai", 119.0, "seven_day", 0.10, 500_000.0);
     let first = a.ran("a1", 100.0, 120.0);
     // Nothing told where the account stood before the first call.
     assert_eq!(a.moved(first), None);
-    a.said(131.0, 0.41);
-    a.said(150.0, 0.435);
+    a.said(159.0, 0.435);
     // The reset is the same one, rounded.
-    a.told(150.0, "seven_day", 0.10, 500_001.0, "passive");
-    a.told(150.0, "seven_day_opus", 0.2, 500_000.0, "passive");
+    a.told("openai", 159.0, "seven_day", 0.10, 500_001.0);
+    a.told("openai", 159.0, "10m", 0.2, 500_000.0);
     // What runs on another account changes nothing.
     a.ran("b1", 105.0, 155.0);
     let second = a.ran("a2", 130.0, 160.0);
@@ -82,51 +87,64 @@ fn a_call_moved_a_window_from_the_report_before_it_to_its_last_one() {
 fn a_call_whose_reports_do_not_tell_stays_empty() {
     // The call ran without a report of its own.
     let mut a = Account::new();
-    a.said(110.0, 0.4);
+    a.said(119.0, 0.4);
     a.ran("a1", 100.0, 120.0);
     let id = a.ran("a1", 130.0, 160.0);
     assert_eq!(a.moved(id), None);
 
     // The window began anew in between.
     let mut a = Account::new();
-    a.said(110.0, 0.4);
+    a.said(119.0, 0.4);
     a.ran("a1", 100.0, 120.0);
-    a.told(150.0, "five_hour", 0.5, 108_000.0, "passive");
+    a.told("openai", 159.0, "five_hour", 0.5, 108_000.0);
     let id = a.ran("a1", 130.0, 160.0);
     assert_eq!(a.moved(id), None);
 
     // The last report is from long before: the person may have used the account since.
     let mut a = Account::new();
-    a.said(110.0, 0.4);
+    a.said(119.0, 0.4);
     a.ran("a1", 100.0, 120.0);
-    a.said(2150.0, 0.5);
+    a.said(2159.0, 0.5);
     let id = a.ran("a1", 2100.0, 2160.0);
     assert_eq!(a.moved(id), None);
 
     // A judge, whose reports are not kept, used the account in between.
     let mut a = Account::new();
-    a.said(110.0, 0.4);
+    a.said(119.0, 0.4);
     a.ran("a1", 100.0, 120.0);
     a.ran("a2", 121.0, 129.0);
-    a.said(150.0, 0.5);
+    a.said(159.0, 0.5);
     let id = a.ran("a1", 130.0, 160.0);
     assert_eq!(a.moved(id), None);
+}
 
-    // agy is asked before a turn alone, so its report is of the calls before.
+/// A report from early in a call leaves out what the call went on to use, so the next one's own
+/// report would have that in it.
+#[test]
+fn a_cli_that_does_not_tell_at_the_end_of_a_call_leaves_it_empty() {
+    // `claude -p` tells once, after its first answer. The run before moved the ten points.
     let mut a = Account::new();
-    a.told(101.0, "weekly", 0.4, 90_000.0, "probe");
-    a.ran("a1", 100.0, 120.0);
-    a.told(131.0, "weekly", 0.5, 90_000.0, "probe");
-    let id = a.ran("a1", 130.0, 160.0);
+    a.told("anthropic", 103.0, "five_hour", 0.40, 90_000.0);
+    a.ran("b1", 100.0, 1300.0);
+    a.told("anthropic", 1363.0, "five_hour", 0.50, 90_000.0);
+    let id = a.ran("b1", 1360.0, 1900.0);
+    assert_eq!(a.moved(id), None);
+
+    // agy is asked before a turn.
+    let mut a = Account::new();
+    a.told("google", 101.0, "weekly", 0.4, 90_000.0);
+    a.ran("c1", 100.0, 120.0);
+    a.told("google", 131.0, "weekly", 0.5, 90_000.0);
+    let id = a.ran("c1", 130.0, 160.0);
     assert_eq!(a.moved(id), None);
 }
 
 #[test]
 fn calls_that_ran_beside_each_other_stay_empty() {
     let mut a = Account::new();
-    a.said(110.0, 0.4);
+    a.said(119.0, 0.4);
     a.ran("a1", 100.0, 120.0);
-    a.said(150.0, 0.5);
+    a.said(159.0, 0.5);
     let id = a.ran("a1", 130.0, 160.0);
     assert!(a.moved(id).is_some());
     // A judge that began meanwhile ends later, and only then is it in the ledger.
@@ -150,7 +168,7 @@ fn calls_that_ran_beside_each_other_stay_empty() {
     )
     .unwrap();
     a.said(165.0, 0.5);
-    a.said(220.0, 0.6);
+    a.said(229.0, 0.6);
     let id = a.ran("a1", 200.0, 230.0);
     assert_eq!(a.moved(id), None);
 }
