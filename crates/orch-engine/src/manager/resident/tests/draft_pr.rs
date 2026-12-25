@@ -655,6 +655,41 @@ fn what_stands_in_the_way_now_is_told_before_an_older_failure() -> Test {
     })
 }
 
+/// The approval names a branch that the person has checked out by the time they give it.
+#[test]
+fn an_approval_that_cannot_be_carried_out_gives_the_menu_back() -> Test {
+    let world = World::new("PUBLIC")?;
+    let approve = |m: &mut Manager<'_>| {
+        m.resident.step(&mut Nothing::default())?;
+        let asked = m.question(Some(TodoKind::Se4Approval), decide("approve"))?;
+        m.yes(asked)
+    };
+    world.managed(|m| {
+        world.flag("down")?;
+        assert_eq!(m.choose()?, ActionStatus::Accepted);
+        assert_eq!(approve(m)?, ActionStatus::Accepted);
+        m.settled()?;
+        world.unflag("down")?;
+
+        assert_eq!(m.choose()?, ActionStatus::Accepted);
+        git(&world.source, &["switch", "-q", "orch/G3"]);
+        assert_eq!(approve(m)?, ActionStatus::Rejected);
+        m.resident.step(&mut Nothing::default())?;
+        assert!(m.row(TodoKind::Se4Approval)?.is_none());
+        let told = m.landing()?.ok_or("no banner")?.message;
+        assert_eq!(told.args["suggest"], Scalar::Str("orch/G3-2".into()));
+
+        let there = draft(Some("orch/G3-2"));
+        let asked = m.question(Some(TodoKind::LandingPending), there)?;
+        assert_eq!(m.yes(asked)?, ActionStatus::Accepted);
+        assert_eq!(approve(m)?, ActionStatus::Accepted);
+        m.settled()?;
+        assert_eq!(m.draft()?.order.branch, "orch/G3-2");
+        assert_eq!(m.draft()?.url.as_deref(), Some(URL));
+        Ok(())
+    })
+}
+
 /// The connection ends after GitHub took the commits, or after it opened the pull request.
 #[test]
 fn an_answer_that_is_lost_makes_nothing_twice() -> Test {

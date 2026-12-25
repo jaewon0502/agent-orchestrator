@@ -296,6 +296,10 @@ fn begin(
             ..
         }) => {
             let mut events = orch_store::write(conn, |tx| {
+                // An approval of this branch can never be carried out: the menu has another name.
+                if let Some(draft) = asked(tx, start.goal_id())? {
+                    withdraw(tx, start.goal_id(), draft, now)?;
+                }
                 finish::record(tx, start, &[(draft_pr, ref_name.clone(), None)], now)
             })?;
             events.push(finish::branch_moved(
