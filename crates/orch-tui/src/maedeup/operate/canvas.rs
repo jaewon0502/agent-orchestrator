@@ -24,7 +24,7 @@ use crate::{
 use orch_contract::Locale;
 use ratatui::{
     buffer::Buffer,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::Rect,
     style::Color,
     text::Line,
@@ -182,6 +182,10 @@ impl Operate {
         self.compose.as_ref()?;
         if self.sent.is_some() || !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
             return None;
+        }
+        let pressed = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+        if pressed && self.take_suggestion(key.code) {
+            return Some(false);
         }
         match key.code {
             KeyCode::Enter if key.modifiers.is_empty() => Some(self.run_alone(alone?, now)),
@@ -366,6 +370,8 @@ impl Operate {
                 clipped(b, a, y, T::CanvasStarts.text(l), MUTED);
             }
             row(b, a, y + u16::from(title), self.starts(l, compose, started));
+        } else if let Some(line) = self.suggestion_line(l) {
+            row(b, a, y, line);
         }
         y += 1 + u16::from(title) + gaps[2];
         Paragraph::new(folder)

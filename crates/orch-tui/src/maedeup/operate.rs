@@ -31,6 +31,7 @@ mod running;
 mod settings;
 mod skills;
 mod stop;
+mod suggest;
 mod summaries;
 
 pub use by_hand::Job;
@@ -924,6 +925,7 @@ impl Operate {
         self.follow_settings();
         self.follow_alone(now);
         self.keep_canvas(now);
+        self.follow_suggestions();
         self.see_rows(now);
         self.follow_events(now);
         self.look_up(now);

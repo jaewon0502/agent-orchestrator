@@ -8,6 +8,7 @@ use super::{
     canvas, find,
     page::{Found, Look, Request},
     running,
+    suggest::Suggest,
 };
 use crate::interaction::editor::Editor;
 use orch_client::intent::{self, Intent};
@@ -44,6 +45,7 @@ pub(super) struct Compose {
     pub mode: ApprovalMode,
     /// The files the sentence names, as they were read.
     pub files: Vec<Attached>,
+    pub suggest: Suggest,
 }
 
 impl Compose {
@@ -119,6 +121,7 @@ impl Operate {
             choosing: false,
             mode,
             files: Vec::new(),
+            suggest: Suggest::default(),
         });
         self.draft.replace(Some(Draft {
             goal: String::new(),

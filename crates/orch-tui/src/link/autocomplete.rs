@@ -63,6 +63,12 @@ impl InputFrame {
         self.choices.as_ref().filter(|_| self.writable())
     }
 
+    /// `list` while what it offers can still go on the line of this drawing.
+    pub(crate) fn current<'a>(&self, list: &'a Option<Completions>) -> Option<&'a Completions> {
+        let mine = |list: &&Completions| self.writable() && self.same_grant(&list.grant);
+        list.as_ref().filter(mine)
+    }
+
     pub fn candidates(&self, prefix: &str) -> &[AutocompleteCandidate] {
         self.choices().map_or(&[], |list| list.matching(prefix))
     }

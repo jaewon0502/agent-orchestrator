@@ -460,7 +460,9 @@ impl Operate {
     fn sheet(&self, l: Locale) -> Option<Sheet> {
         if let Some(compose) = &self.compose {
             self.frame.as_ref()?;
-            return Some(self.compose_sheet(l, compose));
+            let mut sheet = self.compose_sheet(l, compose);
+            sheet.lines.splice(0..0, self.suggestion_line(l));
+            return Some(sheet);
         }
         if !self.over.is_empty() {
             return self.over_sheet();
@@ -1339,6 +1341,7 @@ impl Operate {
     }
 
     pub(super) fn draw_draft(&self, l: Locale, r: Rect, b: &mut Buffer) {
+        let ghost = self.ghost();
         let mut draft = self.draft.borrow_mut();
         let Some(draft) = draft.as_mut() else { return };
         let title = match draft.purpose {
@@ -1398,6 +1401,10 @@ impl Operate {
         );
         if inner.contains(at) && self.dialog.is_none() && self.leaving.is_none() && !self.asking() {
             self.cursor.set(Some(at));
+            if let Some(rest) = ghost {
+                let free = Rect::new(at.x, at.y, inner.right() - at.x, 1);
+                clipped(b, free, 0, &rest, MUTED);
+            }
         }
     }
 }

@@ -1064,6 +1064,8 @@ screen_text! {
     AskResumeAll = "ask.resume_all",
     AskResume = "ask.resume",
     AskNewGoal = "ask.goal",
+    SuggestFill = "suggest.fill",
+    SuggestPick = "suggest.pick",
     NotHeld = "not_held",
     NothingStopped = "nothing_stopped",
     StoppedInPart = "stopped_in_part",
