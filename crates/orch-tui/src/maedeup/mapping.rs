@@ -301,7 +301,10 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     let kind = match item.kind {
         ResumeAll => T::KindResumeAll.text(l),
         ResumePause => T::KindResumePause.text(l),
-        ResumeScope => T::KindResumeScope.text(l),
+        // The other title says that the repository changed outside orch.
+        ResumeScope if item.title.key == MessageKey::TodoResumeScopeTitle => {
+            T::KindResumeScope.text(l)
+        }
         Unhold => T::KindUnhold.text(l),
         PackageRequest => match item.package.as_ref().map(|request| request.change) {
             Some(PackageChange::Add) => T::KindPackageAdd.text(l),
@@ -320,10 +323,9 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         PlanFailed => T::KindPlan.text(l),
         Se4Approval | Se4Unknown => T::KindOutside.text(l),
         CredentialMissing if lost_login(item).is_none() => T::KindNoRoute.text(l),
-        CredentialMissing | TokenAge | AgyLogin | OfferingToken => T::KindAccount.text(l),
+        CredentialMissing | AgyLogin | OfferingToken => T::KindAccount.text(l),
         NoCrossVerifier => T::KindNoCross.text(l),
         BaselineBlocked => T::KindBaseline.text(l),
-        CliStopped => T::KindCli.text(l),
         ControlApply => T::KindControl.text(l),
         DecisionConfirm => T::KindConfirm.text(l),
         ArenaResult => T::KindArena.text(l),
@@ -1979,6 +1981,32 @@ mod tests {
             id: "G3".into(),
         });
         assert_eq!(decision(&row, &snap).detail, "G3");
+    }
+
+    #[test]
+    fn a_row_that_names_no_target_says_in_its_title_what_it_is_about() {
+        let mock = MockEngine::load("home_notices").unwrap();
+        let snap = mock.state();
+        let row = |kind| snap.todo.decide_now.iter().find(|row| row.kind == kind);
+        let mut row = row(TodoKind::CliStopped).unwrap().clone();
+        let shown = decision(&row, snap);
+        let title = "agy 실행 중단";
+        assert_eq!((&*shown.title, &*shown.subject), (title, title));
+        (row.kind, row.item_id) = (TodoKind::TokenAge, "token_age:claude-setup-token".into());
+        row.title = MessageRef {
+            key: MessageKey::TodoTokenAgeTitle,
+            args: Default::default(),
+            text_args: Default::default(),
+        };
+        let title = "Claude 로그인 유지용 토큰 만료일 확인 필요";
+        assert_eq!(decision(&row, snap).title, title);
+        // The target of this one is a repository, whose id alone says nothing.
+        let mock = MockEngine::load("home_repo_changed").unwrap();
+        let board = project(mock.state());
+        let title = "orch 밖에서 바뀐 저장소 R1 확인";
+        assert_eq!(board.decisions[0].title, title);
+        let blockers = &board.blockers;
+        assert!(blockers[0].starts_with(title), "{blockers:?}");
     }
 
     #[test]

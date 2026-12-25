@@ -922,7 +922,6 @@ screen_text! {
     KindNoRoute = "kind.no_route",
     KindNoCross = "kind.no_cross",
     KindBaseline = "kind.baseline",
-    KindCli = "kind.cli",
     KindControl = "kind.control",
     KindConfirm = "kind.confirm",
     KindArena = "kind.arena",
