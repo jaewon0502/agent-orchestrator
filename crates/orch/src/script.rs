@@ -12,8 +12,8 @@ use std::time::Duration;
 use orch_client::ClientError;
 use orch_contract::ids::{Kind, parse_id};
 use orch_contract::{
-    ActionParams, DisplayText, EventPage, EventRow, GoalRow, RawLogPage, Snapshot, TodoItem,
-    TodoKind,
+    ActionParams, CardState, DisplayText, EventPage, EventRow, GoalRow, RawLogPage, Snapshot,
+    TodoItem, TodoKind,
 };
 use serde_json::{Value, json};
 
@@ -167,6 +167,19 @@ fn goal(id: &str, json: bool) -> Reply {
     for card in &view.cards {
         let (id, state) = (plain(&card.card_id), wire(json!(card.state)));
         out += &format!("  {id} {state}  {}\n", short(&card.title));
+    }
+    // The snapshot has no cancelled card, and of the merged ones only the latest.
+    let shown = |merged: bool| {
+        let cards = view.cards.iter();
+        let count = cards.filter(|c| (c.state == CardState::Merged) == merged);
+        i64::try_from(count.count()).unwrap_or(i64::MAX)
+    };
+    let merged = goal.cards_merged - shown(true);
+    let cancelled = goal.cards_total - goal.cards_merged - shown(false);
+    if merged + cancelled > 0 {
+        let [merged, cancelled] = [merged, cancelled].map(|n| n.to_string());
+        let args = [("merged", &*merged), ("cancelled", &*cancelled)];
+        out += &line(locale(), Msg::GoalLeftOut, &args);
     }
     Reply::out(0, out)
 }

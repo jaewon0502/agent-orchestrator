@@ -158,6 +158,7 @@ script_form = "There is no such form of orch {word}. If this is a sentence that 
 read_at_terminal = "Could not show it: it is shown only in a terminal a person uses, or the manager's answer cannot be read."
 read_failed = "Could not show it. {why}"
 goal_row = "{goal} {phase} cards {merged}/{total}  {title}"
+goal_left_out = "  Not listed: {merged} merged earlier, {cancelled} cancelled."
 goal_unknown = "There is no goal {goal}. orch goal list names those there are."
 log_gone = "There is no log of {attempt}. Only recent attempts of the manager that runs now have one."
 policy_same = "There are no changes to apply."

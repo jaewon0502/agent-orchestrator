@@ -249,7 +249,7 @@ v4에서 경로, 설정 스키마, 전체 `orch` CLI, 설치와 VM 준비 명세
 |---|---|---|
 | `orch status [--json]` | 지금 상태 요약 | 어디서나 |
 | `orch goal list [--json]` | 목표 목록. 끝난 목표도 나옵니다 | 어디서나 |
-| `orch goal show <목표 id> [--json]` | 목표 하나와 그 카드. 합친 카드는 저장소 전체에서 가장 최근의 20개 안에 든 것만 나옵니다 | 어디서나 |
+| `orch goal show <목표 id> [--json]` | 목표 하나와 그 카드. 취소된 카드는 나오지 않고, 합친 카드는 저장소 전체에서 가장 최근의 20개 안에 든 것만 나옵니다. 빠진 카드가 있으면 몇 개인지 마지막 줄에 적습니다 | 어디서나 |
 | `orch policy diff` | 고쳤지만 아직 적용하지 않은 설정 파일의 변경. 고칠 곳이 있으면 그 자리를 알려 주고 1로 끝납니다 | 어디서나 |
 | `orch events [-f] [--level warn\|high] [--json]` | 최근 이벤트 100개까지, 오래된 것부터. `-f`는 새 이벤트를 2초마다 이어서 보여 주고, `--level`은 그 등급 이상만 보여 줍니다 | 터미널 |
 | `orch log attempt <시도 id>` | 시도의 로그. 지금 떠 있는 관리 프로그램이 최근에 돌린 시도만 볼 수 있습니다 | 터미널 |
@@ -279,5 +279,5 @@ v4에서 경로, 설정 스키마, 전체 `orch` CLI, 설치와 VM 준비 명세
 |---|---|
 | `orch status --json` | `StatusJson` 하나 (DESIGN.md §27.4) |
 | `orch goal list --json` | `{"contract_version", "at", "goals"}` 하나. `goals`는 `GoalRow`의 목록 (§27.3) |
-| `orch goal show <목표 id> --json` | `{"contract_version", "at", "goal", "cards"}` 하나. `goal`은 `GoalRow`, `cards`는 `CardRow`의 목록 (§27.3) |
+| `orch goal show <목표 id> --json` | `{"contract_version", "at", "goal", "cards"}` 하나. `goal`은 `GoalRow`, `cards`는 `CardRow`의 목록 (§27.3). `cards`에 빠진 카드가 있어도 `goal`의 `cards_total`과 `cards_merged`는 모두 센 수입니다. 합친 것 말고 빠진 카드는 취소된 카드입니다 |
 | `orch events --json` | 한 줄에 `EventRow` 하나씩 (§27.10). `n`은 이벤트마다 커지는 번호입니다 |

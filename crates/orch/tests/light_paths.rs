@@ -812,6 +812,24 @@ fn the_goals_are_listed_and_shown_with_their_cards() {
     assert_eq!(asked.lock().unwrap().len(), sent);
 }
 
+/// The snapshot counts the cards that it leaves out, and so does what is shown of a goal.
+#[test]
+fn a_goal_says_how_many_of_its_cards_are_not_listed() {
+    let mut view = scenario(include_str!("../../orch-mock/scenarios/home_running.json"));
+    let cards = view["cards"].as_array().unwrap();
+    let merged = cards.iter().filter(|c| c["state"] == "merged").count();
+    let count = cards.len();
+    view["goals"][0]["cards_merged"] = json!(merged + 2);
+    view["goals"][0]["cards_total"] = json!(count + 2 + 3);
+    let root = Root::new();
+    answering(&root, "readonly", move |_| view.clone());
+    let out = root.command(&["goal", "show", "G3"]).output().unwrap();
+    let left_out = ko("goal_left_out", &[("merged", "2"), ("cancelled", "3")]);
+    let text = said(out.stdout);
+    assert_eq!(text.lines().count(), 1 + count + 1, "{text}");
+    assert_eq!(text.lines().last(), Some(&*left_out));
+}
+
 /// §27.5: what needs a person's word is asked for and then not done where nobody can give it.
 #[test]
 fn what_a_person_confirms_is_not_done_without_a_terminal() {
