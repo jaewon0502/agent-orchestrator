@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use orch_contract::ids::Kind as Id;
 use orch_contract::{CardState, GoalPhase, UxEventBody};
 use orch_store::v4::{self, FeedbackRow};
+use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, Transaction, read, work};
 use serde_json::{Value, json};
 
@@ -40,8 +41,11 @@ pub(super) enum Next {
 }
 
 /// The cards of the goal: the ones that have not started and may change, and the others. A test
-/// card whose build is held stays as that build knows it.
-fn cards_of(conn: &Connection, goal_id: &str) -> Result<(Vec<Card>, Vec<Card>)> {
+/// card with a held build stays as that build knows it.
+fn cards_of(
+    conn: &Connection,
+    goal_id: &str,
+) -> std::result::Result<(Vec<Card>, Vec<Card>), StoreError> {
     let goal = read::get_goal(conn, goal_id)?.ok_or(StoreError::Invalid("missing_goal"))?;
     let mut cards = session::stored(conn, &goal)?.0;
     cards.retain(|c| c.goal_id == goal_id && c.state != CardState::Cancelled);
@@ -218,6 +222,8 @@ fn store(
     taken: &draft::Taken,
     now: f64,
 ) -> Checked<Vec<UxEventBody>> {
+    let left = cards_of(tx, goal_id)?.1;
+    let left: Vec<&String> = left.iter().map(|c| &c.id).collect();
     let mut ids: HashMap<String, String> = HashMap::new();
     if !specs.is_empty() {
         match revise(tx, goal_id, specs, paths, now)? {
@@ -249,6 +255,7 @@ fn store(
         cards.sort();
         cards.dedup();
         told.extend(events(feedback::apply_in(tx, id, &cards, &kept, now)?)?);
+        kv_set(tx, &feedback::left_key(id), &json!(left), now)?;
         event(
             tx,
             "goal_state",

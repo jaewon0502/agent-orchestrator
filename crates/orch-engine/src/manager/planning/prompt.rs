@@ -494,6 +494,21 @@ pub(super) fn cards(
     out
 }
 
+/// The feedback the cards took in after the design was confirmed, the oldest first.
+fn taken_in(out: &mut String, taken: &[FeedbackRow], marker: &str) {
+    if taken.is_empty() {
+        return;
+    }
+    out.push_str(
+        "\nFeedback of the person that the cards took in since. It wins over the design, and a \
+         later piece over an earlier one:\n",
+    );
+    for f in taken {
+        let text = section(&f.text, ANSWERS_MAX, marker);
+        wrap(out, "taken-feedback", marker, text.lines());
+    }
+}
+
 /// The repair of a milestone whose proofs failed on `main`. The transcripts are what the
 /// product printed, so they are marked like every other text of a worker.
 pub(super) fn fix(
@@ -502,6 +517,7 @@ pub(super) fn fix(
     bp: &Blueprint,
     failed: &ProofBundle,
     slugs: &[String],
+    taken: &[FeedbackRow],
     problems: &[String],
 ) -> String {
     let marker = marker();
@@ -514,6 +530,7 @@ pub(super) fn fix(
     outside(&mut out, bp);
     goal(&mut out, session, state_root, &marker);
     blueprint(&mut out, "design", bp, &marker);
+    taken_in(&mut out, taken, &marker);
     for a in &failed.artifacts {
         if !a.required || (a.status == "pass" && !a.flaky) {
             continue;
@@ -551,6 +568,7 @@ pub(super) fn feedback(
     state_root: &Path,
     bp: &Blueprint,
     (open, started): &(Value, Value),
+    taken: &[FeedbackRow],
     batch: &[FeedbackRow],
     problems: &[String],
 ) -> String {
@@ -559,6 +577,7 @@ pub(super) fn feedback(
     outside(&mut out, bp);
     goal(&mut out, session, state_root, &marker);
     blueprint(&mut out, "design", bp, &marker);
+    taken_in(&mut out, taken, &marker);
     let mut block = |label, text: &str, limit| {
         let text = section(text, limit, &marker);
         wrap(&mut out, label, &marker, text.lines());

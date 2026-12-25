@@ -445,7 +445,7 @@ impl Engine<'_> {
         }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
         // What the person confirmed, the same text the worker got (§8.2).
-        let mut brief = super::planning::goal_brief(self.conn, &goal)?;
+        let mut brief = super::planning::goal_brief(self.conn, &goal, &c.id)?;
         if let Some(note) = crate::hold_actions::fix_note(self.conn, &c.id, &a.id)? {
             brief.push_str("\n\nThe person made this change by hand and says of it:\n");
             brief.push_str(&note);

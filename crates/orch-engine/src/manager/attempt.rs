@@ -413,7 +413,7 @@ impl Engine<'_> {
         Ok(Scheduled::Issued(Box::new(Inputs {
             cards: Arc::clone(cards),
             index,
-            goal_prompt: super::planning::goal_brief(self.conn, &goal)?,
+            goal_prompt: super::planning::goal_brief(self.conn, &goal, &c.id)?,
             full_test,
             mocks: crate::loopback::mocks(self.conn, self.repo)?,
             handoff,

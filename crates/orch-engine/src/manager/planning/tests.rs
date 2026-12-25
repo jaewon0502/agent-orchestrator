@@ -3684,8 +3684,12 @@ impl Room {
     }
 
     fn brief(&self) -> String {
+        self.brief_for("C1")
+    }
+
+    fn brief_for(&self, card: &str) -> String {
         let goal = read::get_goal(&self.db, &self.goal).unwrap().unwrap();
-        goal_brief(&self.db, &goal).unwrap()
+        goal_brief(&self.db, &goal, card).unwrap()
     }
 }
 

@@ -349,7 +349,8 @@ fn feedback_is_handled_once_by_the_manager_that_comes_after_a_stop() -> Test {
     let asked = calls(&script);
     assert_eq!(asked.len(), 3);
     assert!(asked[1].contains("Use blue") && !asked[1].contains("Use red"));
-    assert!(asked[2].contains("Use red") && !asked[2].contains("Use blue"));
+    let of_third = asked[2].split(" from=feedback>>").nth(1).unwrap();
+    assert!(of_third.contains("Use red") && !of_third.contains("Use blue"));
     assert_eq!(room.row("whole-test").spec["instructions"], "Red");
     assert_eq!(room.became("F2").0, "applied");
     Ok(())
@@ -423,5 +424,40 @@ fn feedback_keeps_a_criterion_its_new_tests_do_not_cover() -> Test {
     prove(&mut room, &script);
     let criteria = &room.row("whole-test").spec["done_criteria"];
     assert!(criteria.as_array().unwrap().contains(&own), "{criteria}");
+    Ok(())
+}
+
+/// The worker and the judge of a card read the feedback as they read the design it changes. A
+/// card that was under way when it came is still judged by what it was given.
+#[test]
+fn the_brief_puts_feedback_ahead_of_the_design_for_the_cards_it_reaches() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    room.put("add-test", "pinned")?;
+    room.put("add", "running")?;
+    for text in ["Make the notes blue", "No, make them green"] {
+        let id = room.says(text);
+        let mut whole = card("whole-test", "test", "M3", "whole-test", true);
+        whole["instructions"] = json!(text);
+        script.say(&answer(&[whole], &[(&id, &["whole-test"])]));
+        prove(&mut room, &script);
+        assert_eq!(room.became(&id).0, "applied");
+    }
+    let later = room.says("Fly to the moon");
+    script.say(&answer(&[], &[(&later, &[])]));
+    prove(&mut room, &script);
+
+    let of = |slug: &str| room.brief_for(&room.row(slug).id);
+    let brief = of("whole-test");
+    let green = at(&brief, "Feedback: No, make them green");
+    let blue = at(&brief, "Feedback: Make the notes blue");
+    assert!(green < blue && blue < at(&brief, KEPT) && blue < at(&brief, "Result: Notes"));
+    assert!(!brief.contains("moon"), "it was not taken in");
+    assert!(!of("add").contains("Feedback"), "{}", of("add"));
+    // A card made later is told, and so is the next planning call.
+    assert!(room.brief_for("C99999").contains("No, make them green"));
+    let asked = calls(&script);
+    assert!(!asked[0].contains(" from=taken-feedback>>"));
+    assert!(asked[2].contains(" from=taken-feedback>>"));
     Ok(())
 }

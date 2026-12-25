@@ -1,14 +1,18 @@
 //! What the worker and the judge are told the person asked for: the answers of screen 0 and
-//! the confirmed design (§25), ahead of the goal's own words. The planner's cards are its
-//! reading of these; a requirement it leaves off every card still reaches both this way.
+//! the confirmed design (§25), ahead of the goal's own words, and first of all the feedback that
+//! was taken in since. The planner's cards are its reading of these; a requirement it leaves off
+//! every card still reaches both this way.
 //!
 //! Nothing here comes from a worker, and nothing says which model wrote the design, so the
 //! judge stays blind (§8.2). The text is bounded; whatever does not fit is named.
 
 use orch_contract::{AnswerChoice, BasePolarity, Blueprint, Check, ProofStep, Question};
+use orch_store::v4::FeedbackRow;
 use orch_store::{Connection, read, v4};
+use serde_json::Value;
 
 use super::super::engine::Result;
+use crate::feedback;
 use crate::model::{Card, CardKind};
 use crate::phase0::blueprint::{load_blueprint, same_design};
 use crate::phase0::drive;
@@ -26,6 +30,8 @@ const FRAME: usize = 300;
 
 const LEAD: &str = "Confirmed requirements. Where they differ from the original request at the \
                     end, they win.";
+const SINCE: &str = "Feedback the person gave while the work was under way, the newest first. Where \
+                     they differ, the newer one wins, and each wins over everything below:";
 const WORDS: &str = "Original request:";
 
 /// `text` cut to `max` bytes, saying how much is gone.
@@ -199,13 +205,18 @@ fn heading(bp: &Blueprint, answered: bool, by_person: bool) -> String {
     }
 }
 
-/// The answers and the confirmed design as list lines, each cut to `max` bytes.
+/// The feedback, the answers and the confirmed design as list lines, each cut to `max` bytes.
 fn confirmed_items(
+    feedback: &[FeedbackRow],
     questions: Option<&[Question]>,
     bp: Option<(&Blueprint, bool)>,
     max: usize,
 ) -> Vec<String> {
     let mut items = Vec::new();
+    if !feedback.is_empty() {
+        items.push(SINCE.to_owned());
+        items.extend(feedback.iter().map(|f| item("Feedback", &f.text, max)));
+    }
     let mut any = false;
     match questions {
         Some(questions) => {
@@ -225,9 +236,23 @@ fn confirmed_items(
     items
 }
 
-/// The goal as the worker and the judge read it. A goal without screens 0 and 1, such as one
-/// made from a card file, is its own words.
-pub(crate) fn goal_brief(conn: &Connection, goal: &read::GoalRow) -> Result<String> {
+/// The feedback that counts for `card_id`, the newest first. A card that was past changing when
+/// it was taken in still does what it was given: the change is the work of another card.
+fn feedback_for(conn: &Connection, goal_id: &str, card_id: &str) -> Result<Vec<FeedbackRow>> {
+    let mut rows = Vec::new();
+    for f in feedback::applied(conn, goal_id)?.into_iter().rev() {
+        let left = read::kv_get(conn, &feedback::left_key(&f.id))?;
+        let left = left.as_ref().and_then(Value::as_array);
+        if !left.is_some_and(|ids| ids.iter().any(|id| id == card_id)) {
+            rows.push(f);
+        }
+    }
+    Ok(rows)
+}
+
+/// The goal as the worker and the judge of `card_id` read it. A goal without screens 0 and 1,
+/// such as one made from a card file, is its own words.
+pub(crate) fn goal_brief(conn: &Connection, goal: &read::GoalRow, card_id: &str) -> Result<String> {
     if orch_store::user_version(conn)? < 4 {
         return Ok(goal.prompt.clone());
     }
@@ -246,10 +271,11 @@ pub(crate) fn goal_brief(conn: &Connection, goal: &read::GoalRow) -> Result<Stri
         }
         None => None,
     };
+    let feedback = feedback_for(conn, &goal.id, card_id)?;
     let room = BRIEF_MAX - FRAME - goal.prompt.len().min(WORDS_FLOOR);
     let lines = |max| {
         let bp = bp.as_ref().map(|(bp, by_person)| (bp, *by_person));
-        confirmed_items(questions.as_deref().ok(), bp, max)
+        confirmed_items(&feedback, questions.as_deref().ok(), bp, max)
     };
     let mut items = lines(usize::MAX);
     if items.iter().map(|line| line.len() + 1).sum::<usize>() > room {

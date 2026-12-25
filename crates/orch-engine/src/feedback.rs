@@ -273,6 +273,21 @@ pub(crate) fn waiting(
     Ok(rows)
 }
 
+/// The feedback on `goal_id` that its cards took in, the oldest first.
+pub(crate) fn applied(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Vec<v4::FeedbackRow>, StoreError> {
+    let mut rows = list_goal_feedbacks(conn, goal_id)?;
+    rows.retain(|f| f.state == FeedbackState::Applied.as_str());
+    Ok(rows)
+}
+
+/// Where the cards are noted that could not change any more when `feedback_id` was taken in.
+pub(crate) fn left_key(feedback_id: &str) -> String {
+    format!("feedback:left:{feedback_id}")
+}
+
 /// The banner of each piece of feedback that waits, which a new manager shows again.
 pub(crate) fn waiting_banners(conn: &Connection) -> Result<Vec<Banner>, StoreError> {
     if orch_store::user_version(conn)? < 4 {

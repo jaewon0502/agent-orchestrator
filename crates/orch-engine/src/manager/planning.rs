@@ -640,9 +640,10 @@ impl Planning {
                 .into_iter()
                 .map(|c| c.slug)
                 .collect();
+                let taken = crate::feedback::applied(conn, &s.goal_id)?;
                 (
                     draft::cards_schema(),
-                    prompt::fix(s, root, bp, &failed, &slugs, &state.problems),
+                    prompt::fix(s, root, bp, &failed, &slugs, &taken, &state.problems),
                 )
             }
             Step::Feedback => {
@@ -651,9 +652,10 @@ impl Planning {
                 };
                 let batch = feedback::batch(conn, &s.goal_id, &mut state, now)?;
                 let cards = feedback::shown(conn, &s.goal_id)?;
+                let taken = crate::feedback::applied(conn, &s.goal_id)?;
                 (
                     draft::feedback_schema(),
-                    prompt::feedback(s, root, bp, &cards, &batch, &state.problems),
+                    prompt::feedback(s, root, bp, &cards, &taken, &batch, &state.problems),
                 )
             }
         };
