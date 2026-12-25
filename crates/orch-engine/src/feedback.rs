@@ -11,6 +11,7 @@ use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{Banner, MessageKey, MessageRef, Receipt, Scalar, UxEventBody};
 use orch_store::{Connection, StoreError, Transaction, read, v4};
 
+use crate::phase0::gate::unbriefed_goals;
 use crate::redact::redact;
 
 /// Maximum UTF-8 bytes accepted for one feedback submission (§26.10: 256 KiB).
@@ -82,7 +83,7 @@ pub enum TransitionOutcome {
     AlreadyTerminal,
 }
 
-/// Submit human feedback for an active goal, allocating the next sequential `F<n>` receipt ID
+/// Submit human feedback for a goal that runs, allocating the next sequential `F<n>` receipt ID
 /// and persisting sanitized text in schema 4 `feedbacks`.
 ///
 /// # Errors
@@ -114,7 +115,9 @@ pub fn submit_feedback(
         let Some(goal) = read::get_goal(tx, goal_id)? else {
             return Ok(SubmitOutcome::GoalNotFound);
         };
-        if goal.state != "active" {
+        // One that waits for its completion briefing still runs. No card is left that could take
+        // the feedback in, so it is kept for a later goal.
+        if goal.state != "active" && !unbriefed_goals(tx, None)?.contains(&goal.id) {
             return Ok(SubmitOutcome::GoalNotActive);
         }
         let next_id = next_feedback_id(tx)?;
