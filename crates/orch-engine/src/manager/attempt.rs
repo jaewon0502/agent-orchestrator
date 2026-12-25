@@ -880,6 +880,7 @@ impl Engine<'_> {
             // Hand over the earlier FAIL's findings: the worker repeated that change (DN-01).
             let mut feedback = self.handoff(c, a, "verifier_fail")?;
             feedback.verdict(&fail.verdict, &fail.findings, &fail.repro_tests);
+            feedback.counterexamples(&super::repro::load(self.conn, &fail.id)?);
             write(self.conn, |tx| {
                 if local.is_some_and(|checks| super::runtime::pending_stop(checks.paths)) {
                     return Ok(());

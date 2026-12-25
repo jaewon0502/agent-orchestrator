@@ -1,0 +1,606 @@
+//! The manager runs the counterexamples of a judge itself (DESIGN.md §8.3): each a test file
+//! that a model wrote. As with a worker's tests, it goes only into the disposable copy of a
+//! check, never into a Git tree. What it shows is told, and changes no verdict.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use orch_store::read;
+use orch_store::{Connection, StoreError, write, write::kv_set};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::checker::Checks;
+use super::engine::{Engine, Result, key, test_ids};
+use super::execution::file;
+use super::handoff;
+use super::line_checks;
+use super::local::{Local, Problem};
+use super::premise::left_key;
+use super::worker_status::clean_text;
+use crate::criteria::{self, DoneCriterion, Expect};
+use crate::gitops::Canonical;
+use crate::junit::{self, CaseResult, CaseStatus, JunitReport};
+use crate::model::Card;
+use crate::redact::redact;
+use crate::stacks::Stack;
+
+/// How many files of one verdict are run.
+pub(super) const MAX: usize = 5;
+/// How often each runs on the change (§8.3).
+const RUNS: usize = 3;
+/// How a file names the words of the goal or the card that ask for what it tests.
+const PROMISE: &str = "# promise:";
+const ERROR_MAX_CHARS: usize = 300;
+
+/// What the runs of a counterexample show, the strongest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Shows {
+    /// It fails every time on the change and passes on main.
+    Broke,
+    /// It fails every time on the change, and main does not have the code it tests.
+    NewCode,
+    /// One of these two, but it quotes nothing that asks for what it tests.
+    NotPromised,
+    FailsOnMain,
+    Flips,
+    Passes,
+    NotRun,
+}
+
+impl Shows {
+    pub fn proves(self) -> bool {
+        matches!(self, Self::Broke | Self::NewCode)
+    }
+
+    fn says(self) -> &'static str {
+        match self {
+            Self::Broke => {
+                "fails in 3 of 3 runs on this change and passes on main. It proves a defect"
+            }
+            Self::NewCode => {
+                "fails in 3 of 3 runs on this change, and main does not have the code it tests. \
+                 It proves a defect"
+            }
+            Self::NotPromised => {
+                "fails in 3 of 3 runs on this change, but quotes no words of the goal or the card \
+                 that ask for what it tests. It proves nothing"
+            }
+            Self::FailsOnMain => {
+                "fails on this change, but does not pass on main either. It proves nothing"
+            }
+            Self::Flips => {
+                "fails in some of 3 runs on this change and not in others. It proves nothing"
+            }
+            Self::Passes => "passes on this change. It proves nothing",
+            Self::NotRun => "did not run. It proves nothing",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Counterexample {
+    /// The file as the judge wrote it.
+    text: String,
+    /// `None` until the manager ran it.
+    pub shows: Option<Shows>,
+    /// The names of the tests in it that this is about.
+    pub tests: Vec<String>,
+    /// How the first of them failed, or why none ran.
+    error: String,
+}
+
+impl Counterexample {
+    /// For the next worker and for the person. The names and the error are a model's and a
+    /// test's words.
+    pub fn told(&self) -> Option<String> {
+        let names = match self.tests.as_slice() {
+            [] => String::new(),
+            names => format!(" {}", names.join(", ")),
+        };
+        let mut told = format!("Counterexample{names}: {}.", self.shows?.says());
+        if !self.error.is_empty() {
+            told.push_str(&format!(" {}", self.error));
+        }
+        Some(told)
+    }
+
+    fn found(&mut self, shows: Shows, tests: Vec<String>, error: &str) {
+        self.shows = Some(shows);
+        self.tests = tests;
+        self.error = clean_text(error).chars().take(ERROR_MAX_CHARS).collect();
+    }
+}
+
+/// The first of a judge's `repro_tests`, before any of them ran. One with a secret in it is
+/// neither kept nor run.
+pub(super) fn of_verdict(tests: &[String]) -> Vec<Counterexample> {
+    let kept = |text: &String| {
+        let masked = redact(text);
+        let mut test = Counterexample {
+            shows: None,
+            tests: Vec::new(),
+            error: String::new(),
+            text: masked,
+        };
+        if test.text != *text {
+            test.found(Shows::NotRun, Vec::new(), "It holds secret-shaped text.");
+        }
+        test
+    };
+    tests.iter().take(MAX).map(kept).collect()
+}
+
+fn verdict_key(verdict: &str) -> String {
+    format!("verdict:{verdict}:repros")
+}
+
+pub(super) fn save(
+    tx: &orch_store::Transaction<'_>,
+    verdict: &str,
+    tests: &[Counterexample],
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    kv_set(tx, &verdict_key(verdict), &json!(tests), now)
+}
+
+/// The counterexamples that came with a verdict, with what they showed.
+pub(crate) fn load(
+    conn: &Connection,
+    verdict: &str,
+) -> std::result::Result<Vec<Counterexample>, StoreError> {
+    let saved = read::kv_get(conn, &verdict_key(verdict))?.unwrap_or_default();
+    Ok(serde_json::from_value(saved).unwrap_or_default())
+}
+
+/// Whether `text` quotes at least two words in a row of `sources`, what the judge was given to
+/// judge the change by.
+fn promised(text: &str, sources: &str) -> bool {
+    let words = |text: &str| {
+        let text = clean_text(text).to_lowercase();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let sources = words(sources);
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix(PROMISE))
+        .map(|quote| words(quote.trim().trim_matches(['"', '\''])))
+        .any(|quote| quote.contains(' ') && sources.contains(&quote))
+}
+
+/// The code that a failure says is not there.
+fn missing(text: &str) -> Option<String> {
+    // An object of no class of the product is what the code returned, not code.
+    static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:module|type object) '[^'\n]+' has no attribute '[^'\n]+'",
+            r"|'[A-Z][^'\n]*' object has no attribute '[^'\n]+'",
+        ))
+        .expect("missing attribute pattern")
+    });
+    if let Some((module, name)) = junit::import_error(text) {
+        return Some(format!("{module} {name}"));
+    }
+    let found = ATTRIBUTE.find(text)?.as_str();
+    (!found.starts_with("'NoneType'")).then(|| found.to_owned())
+}
+
+/// What a file shows by its `runs` on the change, and on main when it fails in all of them. The
+/// cases are those of its tests that show it.
+fn classify<'a, E>(
+    runs: &'a [JunitReport],
+    on_main: impl FnOnce() -> std::result::Result<JunitReport, E>,
+) -> std::result::Result<(Shows, Vec<&'a CaseResult>), E> {
+    let fails = |c: &CaseResult| c.status == CaseStatus::Failed && !c.xpass_strict;
+    let mut failed: BTreeMap<&str, Vec<&CaseResult>> = BTreeMap::new();
+    for case in runs.iter().flat_map(|r| &r.cases).filter(|c| fails(c)) {
+        failed.entry(&case.id).or_default().push(case);
+    }
+    let first = |of: Vec<Vec<&'a CaseResult>>| of.into_iter().map(|cases| cases[0]).collect();
+    let (always, at_times): (Vec<_>, Vec<_>) = failed
+        .into_values()
+        .partition(|cases| cases.len() == runs.len());
+    if always.is_empty() {
+        if !at_times.is_empty() {
+            return Ok((Shows::Flips, first(at_times)));
+        }
+        let passed = runs[0].cases.iter();
+        let passed: Vec<_> = passed.filter(|c| c.status == CaseStatus::Passed).collect();
+        let shows = if passed.is_empty() {
+            Shows::NotRun
+        } else {
+            Shows::Passes
+        };
+        return Ok((shows, passed));
+    }
+    let main = on_main()?;
+    let there = main.by_id();
+    let of = |case: &CaseResult| {
+        let now = missing(&case.message);
+        let absent = match there.get(case.id.as_str()) {
+            Some(c) if c.status == CaseStatus::Passed => return Shows::Broke,
+            Some(c) => missing(&c.message),
+            None => (main.collection_missing.first()).map(|(_, m, name)| format!("{m} {name}")),
+        };
+        // Without a package of its own the test never comes to the code.
+        if absent.is_some() && absent != now && junit::import_error(&case.message).is_none() {
+            Shows::NewCode
+        } else {
+            Shows::FailsOnMain
+        }
+    };
+    let always: Vec<_> = first(always);
+    let shows = always.iter().map(|c| of(c)).min();
+    let shows = shows.expect("one test at least");
+    Ok((
+        shows,
+        always.into_iter().filter(|c| of(c) == shows).collect(),
+    ))
+}
+
+/// Why a file showed nothing, by the first of its runs.
+fn why_not_run(run: &JunitReport) -> String {
+    if let Some((_, module, name)) = run.collection_missing.first() {
+        return match name.as_str() {
+            "" => format!("It needs {module}, which is not here."),
+            name => format!("It needs {name} of {module}, which is not here."),
+        };
+    }
+    let case = run.cases.iter().find(|c| !c.message.is_empty());
+    match case {
+        Some(case) => case.message.clone(),
+        None if run.collection_errors.is_empty() => "It holds no test.".into(),
+        None => "It could not be loaded.".into(),
+    }
+}
+
+/// Where and by what the files run.
+struct Runner<'a> {
+    local: Local,
+    git: &'a Canonical,
+    /// The folder of the card's own tests, so that a file sees the same settings and helpers.
+    folder: String,
+}
+
+impl<'a> Runner<'a> {
+    /// `None` for a card whose tests pytest does not run.
+    fn of(checks: &Checks<'_>, git: &'a Canonical, card: &Card) -> Option<Self> {
+        let commands = card.spec.done_criteria.iter().chain(&checks.full_test);
+        commands
+            .into_iter()
+            .find(|c| Stack::of(&c.runner) == Some(Stack::Pytest))?;
+        let folder = test_ids(card)
+            .first()
+            .and_then(|id| file(id).rsplit_once('/'));
+        Some(Self {
+            local: checks.local.clone()?,
+            git,
+            folder: folder.map_or_else(String::new, |(folder, _)| format!("{folder}/")),
+        })
+    }
+
+    fn run(
+        &self,
+        tree: &str,
+        text: &str,
+        by: Instant,
+    ) -> std::result::Result<JunitReport, Problem> {
+        let hash = crate::hex::encode(&Sha256::digest(text)[..6]);
+        let path = format!("{}test_orch_repro_{hash}.py", self.folder);
+        let alone = DoneCriterion {
+            runner: junit::PYTEST.into(),
+            argv: vec!["pytest".into(), format!("./{path}")],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        let mut local = self.local.clone();
+        local.timeout = by.saturating_duration_since(Instant::now());
+        let run = local.run_with(self.git, tree, &alone, false, Some((&path, text)))?;
+        Ok(run.report)
+    }
+
+    /// The runs on the change, as many as there are to be.
+    fn on_change(
+        &self,
+        tree: &str,
+        text: &str,
+        by: Instant,
+    ) -> std::result::Result<Vec<JunitReport>, Problem> {
+        if !line_checks::scan(
+            "test_orch_repro.py",
+            &text.lines().map(str::to_owned).collect::<Vec<_>>(),
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .is_empty()
+        {
+            return Err(Problem::Invalid);
+        }
+        (0..RUNS).map(|_| self.run(tree, text, by)).collect()
+    }
+
+    /// Run each of `tests` that has not run. All of them together get the time that one run of
+    /// a check gets. `None` after a stop.
+    fn all(
+        &self,
+        (from, tree): (&str, &str),
+        mut tests: Vec<Counterexample>,
+        sources: &str,
+    ) -> Option<Vec<Counterexample>> {
+        let share = self.share(tests.len());
+        for test in tests.iter_mut().filter(|t| t.shows.is_none()) {
+            let by = Instant::now() + share;
+            let runs = self.on_change(tree, &test.text, by);
+            let result = runs.and_then(|runs| {
+                let (shows, cases) = classify(&runs, || self.run(from, &test.text, by))?;
+                let error = match shows {
+                    Shows::NotRun => why_not_run(&runs[0]),
+                    _ => cases[0].message.clone(),
+                };
+                Ok((shows, names(&cases), error))
+            });
+            if self.local.interrupted() {
+                return None;
+            }
+            match result {
+                Ok((shows, names, error)) => {
+                    let shows = if shows.proves() && !promised(&test.text, sources) {
+                        Shows::NotPromised
+                    } else {
+                        shows
+                    };
+                    test.found(shows, names, &error);
+                }
+                Err(problem) => test.found(Shows::NotRun, Vec::new(), no_result(problem)),
+            }
+        }
+        Some(tests)
+    }
+
+    fn share(&self, tests: usize) -> Duration {
+        self.local.timeout / u32::try_from(tests.max(1)).unwrap_or(u32::MAX)
+    }
+}
+
+/// The names of the first of these tests, without their file and parameters.
+fn names(cases: &[&CaseResult]) -> Vec<String> {
+    let mut names: Vec<_> = cases
+        .iter()
+        .map(|c| criteria::strip_params(&c.id))
+        .map(|id| id.split_once("::").map_or(id, |(_, name)| name).to_owned())
+        .collect();
+    names.dedup();
+    names.truncate(handoff::NAMES_MAX);
+    handoff::names(&names)
+}
+
+fn no_result(problem: Problem) -> &'static str {
+    match problem {
+        Problem::Invalid => "The checks refuse its text.",
+        Problem::TimedOut => "It did not end within its time.",
+        Problem::Failed | Problem::Killed(_) => "It gave no result.",
+        Problem::Infra | Problem::NoRunner => "The local checks could not run it.",
+    }
+}
+
+/// `last_verdict.counterexamples` of a handoff.
+pub(super) fn for_worker(tests: &[Counterexample]) -> Value {
+    let told: Vec<_> = tests.iter().filter_map(Counterexample::told).collect();
+    json!(told)
+}
+
+/// What the judge of `card` is given to judge a change by.
+pub(super) fn sources(goal: &str, card: &Card) -> String {
+    format!("{goal}\n{}\n{}", card.spec.title, card.spec.instructions)
+}
+
+impl Engine<'_> {
+    /// Run the counterexamples of `verdict`, which is saved, on the change `trees` that it
+    /// judged, and tell the next worker and the person what they show. A stop leaves them
+    /// untold.
+    pub(super) fn run_counterexamples(
+        &mut self,
+        c: &Card,
+        attempt: &str,
+        trees: (&str, &str),
+        verdict: &str,
+        mut tests: Vec<Counterexample>,
+        sources: &str,
+    ) -> Result<()> {
+        let Some(checks) = self.local.filter(|checks| checks.local.is_some()) else {
+            return Ok(());
+        };
+        if let Some(runner) = Runner::of(checks, self.git, c) {
+            let turn = checks.underway.judge(&c.id);
+            let ran = super::ports::aside(self.pump.as_deref_mut(), self.conn, || {
+                runner.all(trees, tests, sources)
+            });
+            drop(turn);
+            let Some(ran) = ran else {
+                return Ok(());
+            };
+            tests = ran;
+        } else {
+            for test in &mut tests {
+                let why = "The tests of this card do not run with pytest.";
+                test.found(Shows::NotRun, Vec::new(), why);
+            }
+        }
+        let now = self.now();
+        write(self.conn, |tx| {
+            save(tx, verdict, &tests, now)?;
+            // The card's handoff, and the one its failure keeps. A person who took the card over
+            // meanwhile left another one, without a verdict.
+            for key in [key(c, "handoff"), left_key(attempt)] {
+                if let Some(mut left) = read::kv_get(tx, &key)?
+                    && left["last_verdict"].is_object()
+                {
+                    left["last_verdict"]["counterexamples"] = for_worker(&tests);
+                    kv_set(tx, &key, &left, now)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gitops::{CollectOpts, Git, GitOptions};
+
+    /// The report of a run of one test, which ends with `end`: a word for a pass, a skip or a
+    /// setup error, and anything else as the message of its failure.
+    fn ran(end: &str) -> JunitReport {
+        let case = match end {
+            "passes" => String::new(),
+            "skips" => "<skipped message=\"not here\"/>".into(),
+            "setup" => "<error message=\"no such fixture\"/>".into(),
+            message => format!("<failure message=\"{message}\"/>"),
+        };
+        let xml = match end.strip_prefix("load: ") {
+            Some(why) => format!(
+                "<testcase classname=\"\" name=\"test_a\"><error message=\"collection \
+                 failure\">{why}</error></testcase>"
+            ),
+            None => format!("<testcase classname=\"test_a\" name=\"test_it\">{case}</testcase>"),
+        };
+        let xml = format!("<testsuites><testsuite name=\"pytest\">{xml}</testsuite></testsuites>");
+        junit::parse_junit(xml.as_bytes(), Some(junit::PYTEST), junit::MAX_JUNIT_BYTES).unwrap()
+    }
+
+    #[test]
+    fn only_what_fails_every_time_and_not_on_main_proves_a_defect() {
+        let wrong = "assert 1 == 2";
+        let no_name = "ImportError: cannot import name 'sub' from 'calc'";
+        let no_module = "ModuleNotFoundError: No module named 'calc'";
+        let no_attribute = "AttributeError: module 'calc' has no attribute 'sub'";
+        let no_method = "AttributeError: 'Calc' object has no attribute 'sub'";
+        let none = "AttributeError: 'NoneType' object has no attribute 'sub'";
+        let load = |why: &str| format!("load: {why}");
+        for (runs, main, shows) in [
+            ([wrong; 3], "passes", Shows::Broke),
+            // Main has no code for it: the file does not load, or the test itself says so.
+            ([wrong; 3], &load(no_module), Shows::NewCode),
+            ([wrong; 3], &load(no_name), Shows::NewCode),
+            ([wrong; 3], no_name, Shows::NewCode),
+            ([wrong; 3], no_attribute, Shows::NewCode),
+            ([wrong; 3], no_method, Shows::NewCode),
+            // What the code of main returned is not code that it lacks.
+            ([wrong; 3], none, Shows::FailsOnMain),
+            ([wrong; 3], "assert 0 == 2", Shows::FailsOnMain),
+            ([wrong; 3], "setup", Shows::FailsOnMain),
+            // The same is missing with the change, or a package that neither has.
+            ([no_attribute; 3], no_attribute, Shows::FailsOnMain),
+            (
+                ["No module named 'numpy'"; 3],
+                &load(no_name),
+                Shows::FailsOnMain,
+            ),
+            ([wrong, "passes", wrong], "passes", Shows::Flips),
+            (["passes"; 3], "passes", Shows::Passes),
+            (["skips"; 3], "passes", Shows::NotRun),
+            (["setup"; 3], "passes", Shows::NotRun),
+            ([&load(no_name); 3], "passes", Shows::NotRun),
+            (["[XPASS(strict)] it"; 3], "passes", Shows::NotRun),
+        ] {
+            let reports = runs.map(ran);
+            let (found, cases) = classify(&reports, || Ok::<_, Problem>(ran(main))).unwrap();
+            assert_eq!(found, shows, "{runs:?} and {main} on main");
+            assert_eq!(shows != Shows::NotRun, names(&cases) == ["test_it"]);
+        }
+    }
+
+    #[test]
+    fn a_file_quotes_the_words_that_ask_for_what_it_tests() {
+        let asked = "Add up <two> numbers.\nNegative numbers\ncount too.";
+        for (line, valid) in [
+            ("# promise: negative numbers count too", true),
+            ("  # promise: \"up <two> numbers\"", true),
+            // Not in the text, too short to say anything, and no quote.
+            ("# promise: numbers may be complex", false),
+            ("# promise: numbers", false),
+            ("# promise:", false),
+            ("# negative numbers count too", false),
+        ] {
+            let text = format!("import calc\n{line}\n");
+            assert_eq!(promised(&text, asked), valid, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_secret_is_neither_kept_nor_run() {
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let [kept] = &of_verdict(&[format!("KEY = '{secret}'")])[..] else {
+            panic!("one counterexample");
+        };
+        assert!(!json!(kept).to_string().contains(&secret));
+        assert_eq!(kept.shows, Some(Shows::NotRun));
+    }
+
+    #[test]
+    fn real_files_run_beside_the_tests_of_the_card_and_leave_nothing_in_git() {
+        let Some(here) = super::super::local::test_local() else {
+            return;
+        };
+        let mut local = here.clone();
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo.git");
+        let git = Git::new(&temp.path().join("gitconfig"), GitOptions::default()).unwrap();
+        let init = ["init", "--bare", "-q", repo.to_str().unwrap()];
+        git.run(&init, &Default::default()).unwrap();
+        let git = Canonical::new(git, &repo);
+        let tree = |add: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("tests")).unwrap();
+            let fixture = "import pytest\n\n@pytest.fixture\ndef two():\n    return 2\n";
+            std::fs::write(dir.path().join("tests/conftest.py"), fixture).unwrap();
+            let code = format!("def add(a, b):\n    return {add}\n");
+            std::fs::write(dir.path().join("calc.py"), code).unwrap();
+            git.collect_tree(dir.path(), &CollectOpts::default())
+                .unwrap()
+        };
+        let (main, change) = (tree("a + b"), tree("a - b"));
+        let objects = || {
+            let all = ["cat-file", "--batch-all-objects", "--batch-check"];
+            git.run(&all, Default::default()).unwrap().stdout
+        };
+        let before = objects();
+        local.timeout = Duration::from_secs(20);
+        let runner = Runner {
+            local,
+            git: &git,
+            folder: "tests/".into(),
+        };
+        let test = |body: &str| {
+            format!("# promise: add numbers\nfrom calc import add\n\ndef test_it({body}\n")
+        };
+        let files = [
+            test("two):\n    assert add(two, 2) == 4"),
+            test("):\n    while True:\n        pass"),
+            test("):\n    import os\n    os._exit(3)"),
+            "def broken(:\n".to_owned(),
+        ];
+        let ran = runner.all((&main, &change), of_verdict(&files), "Add numbers");
+        let ran = ran.unwrap();
+        let shows: Vec<_> = ran.iter().map(|t| t.shows.unwrap()).collect();
+        assert_eq!(shows[0], Shows::Broke, "{:?}", ran[0]);
+        assert_eq!(shows[1..], [Shows::NotRun; 3]);
+        assert_eq!(ran[0].tests, ["test_it"]);
+        assert!(ran[0].error.contains("assert 0 == 4"), "{}", ran[0].error);
+        assert_eq!(ran[1].error, "It did not end within its time.");
+        assert_eq!(ran[2].error, "It gave no result.");
+        assert_eq!(ran[3].error, "It could not be loaded.");
+        assert_eq!(objects(), before);
+    }
+}

@@ -145,7 +145,7 @@ fn makers(conn: &Connection, attempt: &AttemptRow) -> Result<Vec<(String, String
     Ok(names.map(|m| (vendor.to_owned(), m.to_owned())).collect())
 }
 
-fn left_key(attempt: &str) -> String {
+pub(super) fn left_key(attempt: &str) -> String {
     format!("attempt:{attempt}:handoff")
 }
 

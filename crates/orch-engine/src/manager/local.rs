@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -287,6 +287,19 @@ impl CopyDir {
         // repository, so none is built and then removed.
         git.write_files(tree, &self.work)
             .map_err(|_| Problem::Infra)?;
+        Ok(())
+    }
+
+    /// Write a file that is in no tree. It never replaces one that is.
+    fn add(&self, path: &str, text: &str) -> Result<(), Problem> {
+        let path = self.work.join(path);
+        let folder = path.parent().ok_or(Problem::Invalid)?;
+        fs::create_dir_all(folder)?;
+        // The tree may hold a link that leads out of the copy.
+        if !folder.canonicalize()?.starts_with(&self.work) {
+            return Err(Problem::Invalid);
+        }
+        File::create_new(&path)?.write_all(text.as_bytes())?;
         Ok(())
     }
 
@@ -726,13 +739,28 @@ impl Local {
         criterion: &DoneCriterion,
         baseline: bool,
     ) -> Result<Run, Problem> {
+        self.run_with(git, tree, criterion, baseline, None)
+    }
+
+    /// As [`Self::run`], with one more file in the copy: its path and its text.
+    pub(super) fn run_with(
+        &self,
+        git: &Canonical,
+        tree: &str,
+        criterion: &DoneCriterion,
+        baseline: bool,
+        extra: Option<(&str, &str)>,
+    ) -> Result<Run, Problem> {
         let stack = Stack::of(&criterion.runner).ok_or(Problem::Invalid)?;
         if !cards::criterion_problems(criterion, CardKind::Chore).is_empty() {
             return Err(Problem::Invalid);
         }
         let dir = CopyDir::new()?;
+        dir.export(git, tree)?;
+        if let Some((path, text)) = extra {
+            dir.add(path, text)?;
+        }
         if stack != Stack::Pytest {
-            dir.export(git, tree)?;
             let found = self.packages(stack, &dir.work);
             let lacking = matches!(found, Some(Err(_)));
             if lacking && matches!(stack, Stack::Vitest | Stack::Jest) {
@@ -752,7 +780,6 @@ impl Local {
             Some("python" | "python3") => 3,
             _ => return Err(Problem::Invalid),
         };
-        dir.export(git, tree)?;
         let found = self
             .packages(stack, &dir.work)
             .map(|made| Self::new(&made.ok()?.python()?).ok());

@@ -1573,3 +1573,111 @@ fn a_red_check_names_a_test_that_passed_before_the_work() {
         );
     }
 }
+
+/// A verifier that fails every change with these counterexamples.
+struct Disproves(Vec<String>);
+
+impl LiveJudge for Disproves {
+    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        Ok(Verdict::new(VerdictValue::Fail, Some("other-model".into())))
+    }
+
+    fn details(&self) -> (Vec<Value>, Vec<String>) {
+        (vec![note()], self.0.clone())
+    }
+}
+
+const WITH_NEG: &str = "def add(a, b):\n    return 0\n\n\ndef neg(a, less=False):\n    return -a\n";
+/// Adds up, but breaks what main does and adds a function that is wrong.
+const BREAKS_NEG: &str = "def add(a, b):\n    return a + b\n\n\n\
+     def neg(a, less=False):\n    return a if less < 1 else -a\n\n\ndef sub(a, b):\n    return a\n";
+
+fn counterexample(promise: &str, name: &str, body: &str) -> String {
+    format!("{promise}\nimport calc\n\n\ndef {name}():\n    {body}\n")
+}
+
+#[test]
+fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what_they_show() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[("calc.py", WITH_NEG)], false);
+    let main = f.git.rev_parse(MAIN).unwrap();
+    let seen = tempfile::tempdir().unwrap();
+    let asked = "# promise: Implement addition";
+    let flips = format!(
+        "import os; p = {:?}; n = os.path.exists(p); open(p, 'w').close(); assert n",
+        seen.path().join("ran")
+    );
+    let mut judge = Disproves(vec![
+        counterexample(asked, "test_neg", "assert calc.neg(2) < 0"),
+        counterexample(asked, "test_sub", "assert calc.sub(3, 2) == 1"),
+        counterexample("", "test_own_idea", "assert calc.neg(2) == -2"),
+        counterexample(asked, "test_both", "assert calc.add(2, 3) == 6"),
+        counterexample(asked, "test_flips", &flips),
+    ]);
+    let build = Action::Change("calc.py", BREAKS_NEG, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, build).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(
+        finish(&f, &python, SIBLING, &mut judge).unwrap(),
+        Turn::Retry
+    );
+    let handoff = build_handoff(&f);
+    let told = &handoff["last_verdict"]["counterexamples"];
+    let told: Vec<_> = (0..5).map(|i| told[i].as_str().unwrap()).collect();
+    for (line, (name, says)) in told.iter().zip([
+        ("test_neg", "passes on main. It proves a defect"),
+        (
+            "test_sub",
+            "main does not have the code it tests. It proves a defect",
+        ),
+        ("test_own_idea", "ask for what it tests. It proves nothing"),
+        (
+            "test_both",
+            "does not pass on main either. It proves nothing",
+        ),
+        ("test_flips", "and not in others. It proves nothing"),
+    ]) {
+        assert!(line.contains(name) && line.contains(says), "{line}");
+    }
+    // How it failed, cleaned like every text of a test.
+    assert!(told[0].contains("assert 2 \u{2039} 0"), "{}", told[0]);
+    let saved = work::latest_verdict_for_card(&f.conn, SIBLING).unwrap();
+    let saved = &saved.unwrap().repro_tests[0];
+    assert!(saved.contains("calc.neg(2) \u{2039} 0"), "{saved}");
+    // The handoff kept for a premise review says the same.
+    let kept = format!("attempt:{}:handoff", attempt(&f, SIBLING));
+    let kept = read::kv_get(&f.conn, &kept).unwrap().unwrap();
+    assert_eq!(kept["last_verdict"], handoff["last_verdict"]);
+    assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
+}
+
+/// The verdict is saved before its counterexamples run, so what ends them changes nothing of it.
+#[test]
+fn a_stop_during_the_counterexamples_keeps_the_fail_and_its_strike() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[("calc.py", WITH_NEG)], false);
+    let stop = f.paths.stop_request();
+    let stops = format!("open({stop:?}, 'w').close(); import time; time.sleep(60)");
+    let mut judge = Disproves(vec![counterexample("", "test_stops", &stops)]);
+    let build = Action::Change("calc.py", BREAKS_NEG, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, build).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(
+        finish(&f, &python, SIBLING, &mut judge).unwrap(),
+        Turn::Retry
+    );
+    assert!(stop.exists());
+    let left = build_handoff(&f);
+    assert_eq!(left["last_verdict"]["verdict"], "FAIL");
+    assert!(left["last_verdict"]["counterexamples"].is_null());
+    assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+}

@@ -50,6 +50,7 @@ pub mod pytest_collect;
 mod python;
 mod readiness;
 mod recovery;
+pub(crate) mod repro;
 pub mod resident;
 pub mod rules;
 pub mod runtime;
