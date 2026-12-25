@@ -109,6 +109,12 @@ pub(crate) fn valid_thread_id(id: &str) -> bool {
         })
 }
 
+/// A status is three digits. Rust also reads "0429" and "+529" as numbers.
+fn status_code(text: &str) -> Option<u16> {
+    let whole = text.len() == 3 && text.bytes().all(|b| b.is_ascii_digit());
+    whole.then(|| text.parse().ok())?
+}
+
 fn temporary_http_refusal(text: &str) -> Option<ErrorKind> {
     let words = text.split_ascii_whitespace();
     words
@@ -121,10 +127,10 @@ fn temporary_http_refusal(text: &str) -> Option<ErrorKind> {
             ) {
                 return None;
             }
-            match status.trim_end_matches([':', ',', '.', ')', ']']).parse() {
-                Ok(429) => Some(ErrorKind::RateLimit),
-                Ok(529) => Some(ErrorKind::Overloaded),
-                Ok(500..=599) => Some(ErrorKind::Server),
+            match status_code(status.trim_end_matches([':', ',', '.', ')', ']'])) {
+                Some(429) => Some(ErrorKind::RateLimit),
+                Some(529) => Some(ErrorKind::Overloaded),
+                Some(500..=599) => Some(ErrorKind::Server),
                 _ => None,
             }
         })
@@ -267,8 +273,9 @@ pub(crate) fn stream_error(event: &Value) -> (ErrorKind, Option<u16>) {
         .into_iter()
         .map(field)
         .filter_map(|v| {
-            let number = v.as_u64().or_else(|| v.as_str()?.parse().ok())?;
-            (100..=599).contains(&number).then_some(number as u16)
+            let number = v.as_u64().and_then(|n| u16::try_from(n).ok());
+            let number = number.or_else(|| status_code(v.as_str()?))?;
+            (100..=599).contains(&number).then_some(number)
         });
     let status = statuses
         .clone()
@@ -296,9 +303,11 @@ pub(crate) fn stream_error(event: &Value) -> (ErrorKind, Option<u16>) {
 /// Whether an `error` event with this kind is a retry of the CLI's own. It goes on after a
 /// "Reconnecting..." notice, so the refusal quoted there is not the end of the turn.
 pub(crate) fn is_retry(event: &Value, kind: ErrorKind) -> bool {
-    let notice = |m: &str| m.starts_with("Reconnecting...");
+    let notice = |m: &Value| m.as_str().is_some_and(|m| m.starts_with("Reconnecting..."));
     event["type"] == "error"
-        && (failure(kind) == Failure::Transient || event["message"].as_str().is_some_and(notice))
+        && (failure(kind) == Failure::Transient
+            || notice(&event["message"])
+            || notice(&event["error"]["message"]))
 }
 
 impl Turn {
@@ -370,8 +379,9 @@ impl Turn {
             }
             "turn.started" if self.thread.is_some() && !self.started => self.started = true,
             // A warning of the CLI, not work of the turn: those of its start come before
-            // `turn.started`.
-            "item.completed" if self.thread.is_some() && v["item"]["type"] == "error" => {}
+            // `turn.started`. None comes after the turn: the CLI stops reading at its end.
+            "item.completed"
+                if self.thread.is_some() && !self.completed && v["item"]["type"] == "error" => {}
             "item.started" | "item.updated" | "item.completed"
                 if self.started && !self.completed =>
             {
@@ -602,6 +612,9 @@ mod tests {
             (r#"{"code":"529"}"#, Failure::Transient),
             (r#"{"status_code":429}"#, Failure::Transient),
             (r#"{"status_code":4290}"#, Failure::TaskFailed),
+            (r#"{"status":"0429"}"#, Failure::TaskFailed),
+            (r#"{"code":"+529"}"#, Failure::TaskFailed),
+            (r#"{"message":"HTTP 0429"}"#, Failure::TaskFailed),
             (
                 r#"{"code":"usage_limit_reached","message":"HTTP 429"}"#,
                 Failure::LimitReached,
@@ -794,6 +807,9 @@ mod tests {
         for message in [
             "request 429",
             "HTTP 4290",
+            "HTTP 0429",
+            "HTTP +529",
+            "unexpected status 0503:",
             "status 1529",
             "HTTP 529abc",
             "request 503",
@@ -902,14 +918,23 @@ mod tests {
             "unexpected status 401 Unauthorized: Unknown error",
             "unexpected status 404 Not Found: Model not found test-model",
         ] {
-            let notice =
-                format!(r#"{{"type":"error","message":"Reconnecting... 1/5 ({refusal})"}}"#);
+            let message = format!(r#""message":"Reconnecting... 1/5 ({refusal})""#);
+            for notice in [
+                format!(r#"{{"type":"error",{message}}}"#),
+                format!(r#"{{"type":"error","error":{{{message}}}}}"#),
+            ] {
+                let mut turn = Turn::default();
+                turn.feed(format!("{BEGIN}{notice}\n").as_bytes(), false)
+                    .unwrap();
+                assert!(turn.reconnecting, "{notice}");
+                turn.feed(br#"{"type":"turn.completed"}"#, true).unwrap();
+                assert_eq!(turn.failure, None, "{notice}");
+            }
+            // The end of the turn is not a notice, whatever it quotes.
             let mut turn = Turn::default();
-            turn.feed(format!("{BEGIN}{notice}\n").as_bytes(), false)
-                .unwrap();
-            assert!(turn.reconnecting, "{refusal}");
-            turn.feed(br#"{"type":"turn.completed"}"#, true).unwrap();
-            assert_eq!(turn.failure, None, "{refusal}");
+            let end = format!(r#"{BEGIN}{{"type":"turn.failed","error":{{{message}}}}}"#);
+            turn.feed(end.as_bytes(), true).unwrap();
+            assert!(turn.failure.is_some_and(|f| f != Failure::Transient));
         }
     }
 
@@ -989,6 +1014,10 @@ mod tests {
             (
                 completed,
                 r#"{"type":"item.started","item":{"type":"command_execution","id":"t1","command":"ls"}}"#,
+            ),
+            (
+                completed,
+                r#"{"type":"item.completed","item":{"id":"item_9","type":"error","message":"late"}}"#,
             ),
         ] {
             let mut turn = Turn::default();
