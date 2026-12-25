@@ -3065,6 +3065,8 @@ impl<'a, P: Pool> Resident<'a, P> {
                             .start_attempt(&id, &card.id, None);
                         let stage = crate::uxview::reviewing(&self.conn, &id)?;
                         self.live.start(&card.id, &id, stage, self.clock.now());
+                        self.live
+                            .read_anew(&running.claim.work().offering.limit_owner);
                     }
                     self.running.insert(id, running);
                 }
