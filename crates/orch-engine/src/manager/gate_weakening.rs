@@ -9,7 +9,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::added::MAX_SCAN_CHARS;
-use super::code_text::{Source, Test, line};
+use super::code_text::{Mark, Source, Test, line};
 use super::worker_status::clean_text;
 use crate::gitops::{Canonical, CanonicalError, Change, EXEC_MODE, FILE_MODE, glob_text};
 use crate::guardrails;
@@ -223,18 +223,21 @@ fn code(files: &[File<'_>], tools: &[guardrails::Configured], found: &mut Weaken
         .filter_map(|(f, lang, old, new)| Some((f, lang, old?, new?)))
         .collect();
 
-    // A test keeps its name when it moves to another file.
+    // Many files have a test of one name. One that is gone from its own file may have moved to
+    // another, which had none of that name.
     let holds_tests = |f: &File<'_>, lang: &str| f.test || lang == "rust";
-    let mut now: HashMap<(&str, &str), Vec<&Test>> = HashMap::new();
-    let mut before: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let named = |s: &Source, name: &str| s.tests.iter().any(|t| t.name == name);
+    let mut left: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut came: HashMap<(&str, &str), Vec<&Test>> = HashMap::new();
     let mut marked: HashMap<(&str, &str), usize> = HashMap::new();
     for (f, lang, old, new) in &read {
         if holds_tests(f, lang) {
-            for test in &new.tests {
-                now.entry((*lang, &test.name)).or_default().push(test);
+            for test in new.tests.iter().filter(|t| !named(old, &t.name)) {
+                came.entry((*lang, &test.name)).or_default().push(test);
             }
-            before.extend(old.tests.iter().map(|t| (*lang, t.name.as_str())));
-            for mark in &old.marks {
+            let gone = old.tests.iter().filter(|t| !named(new, &t.name));
+            left.extend(gone.map(|t| (*lang, t.name.as_str())));
+            for mark in old.marks.iter().filter(|m| !covers(m, &new.tests)) {
                 *marked.entry((&mark.owner, &mark.what)).or_default() += 1;
             }
         }
@@ -243,53 +246,45 @@ fn code(files: &[File<'_>], tools: &[guardrails::Configured], found: &mut Weaken
         if !holds_tests(f, lang) {
             continue;
         }
+        let mut here: Vec<(&str, &str)> = old.marks.iter().map(Mark::key).collect();
         for mark in &new.marks {
-            if let Some(n) = marked.get_mut(&(mark.owner.as_str(), mark.what.as_str()))
+            if let Some(at) = here.iter().position(|was| *was == mark.key()) {
+                here.swap_remove(at);
+                continue;
+            }
+            if let Some(n) = marked.get_mut(&mark.key())
                 && *n > 0
             {
                 *n -= 1;
                 continue;
             }
-            let was = |(_, name): &(&str, &str)| {
-                mark.owner.is_empty() && !old.tests.is_empty()
-                    || *name == mark.owner
-                    || name
-                        .strip_prefix(mark.owner.as_str())
-                        .is_some_and(|rest| rest.starts_with("::") || rest.starts_with(" > "))
-            };
             // A new test may say where it can run. One that ran everywhere may not stop.
-            if !mark.conditional || before.iter().any(was) {
+            let moved = || left.iter().any(|(_, name)| mark.is_on(name));
+            if !mark.conditional || covers(mark, &old.tests) || moved() {
                 let what = format!("keeps tests from running ({})", mark.what);
                 found.broken.push(broken(SKIP, f, mark.line, what));
             }
         }
         for test in &old.tests {
-            let kept = now.get(&(*lang, test.name.as_str()));
-            let Some(new) = kept.and_then(|all| {
-                // Of two with this name, the one that checks most.
-                all.iter().max_by_key(|t| (t.asserts, t.exact))
+            // Of two with this name in the file, the one that checks most.
+            let same = new.tests.iter().filter(|t| t.name == test.name);
+            let kept = same.max_by_key(|t| (t.asserts, t.exact));
+            let Some(new) = kept.or_else(|| {
+                let came = came.get_mut(&(*lang, test.name.as_str()))?;
+                let as_good = (0..came.len()).filter(|i| weaker(test, came[*i]).is_none());
+                let nearest = as_good.min_by_key(|i| (came[*i].asserts, came[*i].exact));
+                (!came.is_empty()).then(|| came.swap_remove(nearest.unwrap_or(0)))
             }) else {
                 let what = format!("removes the test {}", clean_text(&test.name));
                 found.broken.push(broken(ASSERT, f, test.line, what));
                 continue;
             };
-            let wider = match (test.tolerance, new.tolerance) {
-                (Some(old), Some(new)) => new > old,
-                (None, new) => new.is_some(),
-                _ => false,
-            };
-            let what = if new.asserts < test.asserts {
-                "asserts less"
-            } else if new.exact < test.exact {
-                "asserts less exactly"
-            } else if wider {
-                "lets a larger difference pass"
-            } else {
+            let Some((what, sure)) = weaker(test, new) else {
                 continue;
             };
             let what = format!("the test {} {what}", clean_text(&test.name));
             let at = broken(ASSERT, f, new.line, what);
-            if new.indirect && !test.indirect {
+            if new.indirect && !test.indirect || !sure {
                 found.facts.push(at);
             } else {
                 found.broken.push(at);
@@ -314,6 +309,32 @@ fn code(files: &[File<'_>], tools: &[guardrails::Configured], found: &mut Weaken
         }
     }
     suppressions(&read, tools, found);
+}
+
+/// Whether `mark` is on one of `tests`, or on the file they are in.
+fn covers(mark: &Mark, tests: &[Test]) -> bool {
+    mark.owner.is_empty() && !tests.is_empty() || tests.iter().any(|t| mark.is_on(&t.name))
+}
+
+/// In what `new` checks less than `old`, and `false` when the text does not say how much less.
+fn weaker(old: &Test, new: &Test) -> Option<(&'static str, bool)> {
+    if new.asserts < old.asserts {
+        return Some(("asserts less", true));
+    }
+    if new.exact < old.exact {
+        return Some(("asserts less exactly", true));
+    }
+    // Each comparison of the old one needs one in the new that is at least as close. Those that
+    // became something else are counted above.
+    let sorted = |t: &Test| {
+        let mut within = t.within.clone();
+        within.sort_by(f64::total_cmp);
+        within
+    };
+    let (old, new) = (sorted(old), sorted(new));
+    let gone = old.len().saturating_sub(new.len());
+    let wider = old[gone..].iter().zip(&new).find(|(old, new)| new > old);
+    wider.map(|(_, new)| ("lets a larger difference pass", new.is_finite()))
 }
 
 /// A comment, or an attribute in Rust, that turns a rule off where it stands.
@@ -707,6 +728,25 @@ mod tests {
         }
         assert_eq!(breaks(at, &near("0.5"), &near("1e-6")), []);
 
+        // What comes beside the old asserts takes nothing from them.
+        let and = |text: &str| PY.replace("== 2\n", &format!("== 2\n    {text}\n"));
+        for more in [
+            "assert c() == approx(0.3, abs=0.01)",
+            "assert isclose(c(), 0.3, rel_tol=0.01)",
+            "counter.move(delta=2)",
+        ] {
+            assert_eq!(breaks(at, PY, &and(more)), [], "{more}");
+        }
+        let one_near = and("assert c() == approx(0.3, abs=0.01)");
+        let two_near = one_near.replace("0.01)\n", "0.01)\n    assert d() == approx(1, abs=0.5)\n");
+        assert_eq!(breaks(at, &one_near, &two_near), []);
+        let loose = PY.replace("assert b() == 2", "assert b() == approx(2, abs=0.5)");
+        assert_eq!(breaks(at, PY, &loose), one("assert_weakened", 4));
+        // How far a name lets it go is for the judge to read.
+        let named = near("LIMIT");
+        let found = look(CardKind::Chore, &[(at, &near("1e-6"))], &[(at, &named)]);
+        assert_eq!((found.broken.len(), found.facts.len()), (0, 1));
+
         // A test that moves takes its asserts along.
         let moved = look(
             CardKind::Chore,
@@ -719,6 +759,50 @@ mod tests {
         let found = look(CardKind::Chore, &[(at, PY)], &[(at, helped)]);
         assert_eq!(found.broken, []);
         assert_eq!(found.facts.len(), 1);
+    }
+
+    #[test]
+    fn a_test_is_held_against_the_one_of_its_name_in_its_own_file() {
+        let (users, orders) = ("tests/test_users.py", "tests/test_orders.py");
+        let more = PY.replace("== 2\n", "== 2\n    assert c() == 3\n");
+        let less = PY.replace("    assert b() == 2\n", "");
+        let gone = "import pytest\n";
+        let old = [(users, PY), (orders, more.as_str())];
+        let changed = |new: &[(&str, &str)]| look(CardKind::Chore, &old, new).broken;
+        let noted = more.replace("import pytest\n", "import pytest  # why\n");
+        for text in [less.as_str(), gone] {
+            for other in [noted.as_str(), more.as_str()] {
+                let found = changed(&[(users, text), (orders, other)]);
+                assert_eq!(found.len(), 1, "{found:?}");
+                assert_eq!((found[0].path.as_str(), found[0].line), (users, 4));
+            }
+        }
+        // Nor does a new file hide it, unless the test went there.
+        let new = "tests/test_new.py";
+        let found = changed(&[(users, &less), (orders, &more), (new, &more)]);
+        assert_eq!(found.len(), 1);
+        // Two of one name that move are told apart by what they check.
+        let found = changed(&[("tests/a/test_a.py", &more), ("tests/b/test_b.py", PY)]);
+        assert_eq!(found, []);
+        let found = changed(&[("tests/a/test_a.py", &less), ("tests/b/test_b.py", &more)]);
+        assert_eq!(found.len(), 1);
+
+        // The same holds for what keeps them from running.
+        let skipped = PY.replace("def test_a", "@pytest.mark.skip\ndef test_a");
+        let found = look(
+            CardKind::Chore,
+            &[(users, &skipped), (orders, PY)],
+            &[(users, PY), (orders, &skipped)],
+        );
+        assert_eq!(found.broken.len(), 1);
+        let here = PY.replace(
+            "def test_a",
+            "@pytest.mark.skipif(no_git(), reason='x')\ndef test_a",
+        );
+        assert_eq!(
+            changed(&[(users, &noted), (orders, &more), (new, &here)]),
+            []
+        );
     }
 
     #[test]
@@ -775,6 +859,12 @@ mod tests {
                 2,
             ),
             ("it('adds'", "it('works'", "assert_weakened", 2),
+            (
+                "toBe(1);\n  });",
+                "toBeCloseTo(1, 1);\n  });",
+                "assert_weakened",
+                2,
+            ),
         ] {
             let new = js.replace(from, to);
             assert_ne!(new, js);
@@ -785,6 +875,17 @@ mod tests {
             "\n  it('says \"it.skip(\"', () => {\n    // it.only('x', () => {})\n    expect(1).toBe(1);\n  });\n});\n",
         );
         assert_eq!(breaks(at, js, &more), []);
+        let near =
+            |how: &str| js.replace("  });", &format!("    expect(sum(1, 2)).{how};\n  }});"));
+        let five = near("toBeCloseTo(add(3, 0), 5)");
+        assert_eq!(breaks(at, js, &five), []);
+        for wide in ["toBeCloseTo(add(3, 0), 1)", "toBeCloseTo(add(3, 0))"] {
+            assert_eq!(breaks(at, &five, &near(wide)), one("assert_weakened", 2));
+        }
+        // A text that ends in the middle of a call is read as far as it goes.
+        for cut in ["toBeCloseTo(", "toBeCloseTo(\u{e9}"] {
+            breaks(at, "", &format!("it('a', () => {{ expect(1).{cut}"));
+        }
 
         let go = "package a\n\nfunc TestA(t *testing.T) {\n\tif A() != 1 {\n\t\tt.Fatal(\"a\")\n\t}\n}\n";
         let off = go.replace("{\n\tif", "{\n\tt.Skip(\"later\")\n\tif");

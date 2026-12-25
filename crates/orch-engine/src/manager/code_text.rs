@@ -14,8 +14,9 @@ pub(super) struct Test {
     pub asserts: usize,
     /// How many of them ask for one exact value.
     pub exact: usize,
-    /// The widest difference it lets pass.
-    pub tolerance: Option<f64>,
+    /// The difference that each of those which compare two values lets pass: 0 for an exact one,
+    /// and infinite where the text does not say it.
+    pub within: Vec<f64>,
     /// Some of what it asserts may stand in a helper, or in one body for many rows.
     pub indirect: bool,
     /// Its text without comments and layout. Empty for Python, which compares syntax trees.
@@ -31,6 +32,20 @@ pub(super) struct Mark {
     pub line: usize,
     /// It depends on where the test runs.
     pub conditional: bool,
+}
+
+impl Mark {
+    /// What it is called on which test.
+    pub fn key(&self) -> (&str, &str) {
+        (&self.owner, &self.what)
+    }
+
+    /// Whether it is on the test `name`, or on a group around it.
+    pub fn is_on(&self, name: &str) -> bool {
+        name.strip_prefix(self.owner.as_str()).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with("::") || rest.starts_with(" > ")
+        })
+    }
 }
 
 /// What one version of a file holds.
@@ -189,6 +204,23 @@ impl Masked {
         self.code.len()
     }
 
+    /// What stands between the commas of the bracket that opens at `at`. Empty when nothing
+    /// closes it.
+    fn arguments(&self, at: usize) -> Vec<&str> {
+        let inside = self.code.get(at + 1..self.close(at) - 1);
+        let inside = inside.unwrap_or_default();
+        let commas = inside.match_indices(',').map(|(i, _)| i);
+        let commas = commas.filter(|i| self.depth(at, at + 1 + i) == 1);
+        let mut from = 0;
+        let mut found = Vec::new();
+        for to in commas.chain([inside.len()]) {
+            found.push(inside[from..to].trim());
+            from = to + 1;
+        }
+        found.retain(|a| !a.is_empty());
+        found
+    }
+
     /// How deep in brackets `at` is, counted from `from`.
     fn depth(&self, from: usize, at: usize) -> usize {
         self.code[from..at]
@@ -259,8 +291,9 @@ fn matches(pattern: &Regex, code: &str) -> usize {
     pattern.find_iter(code).count()
 }
 
-fn number(m: Option<Match<'_>>) -> Option<f64> {
-    m?.as_str().parse().ok()
+/// How far apart two numbers may be that are the same to so many digits.
+pub(super) fn half_of_digit(digits: f64) -> f64 {
+    0.5 * 10f64.powf(-digits)
 }
 
 fn js(text: &str, masked: &Masked) -> Source {
@@ -280,9 +313,8 @@ fn js(text: &str, masked: &Masked) -> Source {
         )
         .expect("exact asserts")
     });
-    static CLOSE_TO: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\.\s*toBeCloseTo\s*\([^()]*,\s*(\d+)\s*\)").expect("tolerances")
-    });
+    static CLOSE_TO: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\.\s*toBeCloseTo\s*\(").expect("tolerances"));
     static CATCH: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"\bcatch\s*(?:\([^()]*\)\s*)?\{\s*\}|\.\s*catch\s*\(\s*(?:\([^()]*\)|\w+)\s*=>\s*\{\s*\}\s*\)",
@@ -362,14 +394,20 @@ fn js(text: &str, masked: &Masked) -> Source {
                     conditional: true,
                 });
             }
-            let digits = CLOSE_TO.captures_iter(body);
-            let digits = digits.filter_map(|c| number(c.get(1)));
+            let exact = matches(&EXACT, body);
+            let near = CLOSE_TO.find_iter(body).map(|m| {
+                let from = open + m.end() - 1;
+                match masked.arguments(from).get(1) {
+                    Some(digits) => digits.parse().map_or(f64::INFINITY, half_of_digit),
+                    None => half_of_digit(2.0),
+                }
+            });
             found.tests.push(Test {
                 name,
                 line: at,
                 asserts: matches(&ASSERT, body),
-                exact: matches(&EXACT, body),
-                tolerance: digits.map(|d| 0.5 * 10f64.powf(-d)).reduce(f64::max),
+                exact,
+                within: near.chain(std::iter::repeat_n(0.0, exact)).collect(),
                 indirect: rows || HELPER.is_match(body),
                 code: squeezed(&masked.plain[open..end]),
             });
@@ -420,7 +458,7 @@ fn go(masked: &Masked) -> Source {
             line: line(code, open),
             asserts: matches(&ASSERT, body),
             exact: matches(&EXACT, body),
-            tolerance: None,
+            within: Vec::new(),
             indirect: HELPER.is_match(body),
             code: squeezed(&masked.plain[open..end]),
         });
@@ -481,7 +519,7 @@ fn rust(masked: &Masked) -> Source {
             line: line(code, open),
             asserts: matches(&ASSERT, body),
             exact: matches(&EXACT, body),
-            tolerance: None,
+            within: Vec::new(),
             indirect: HELPER.is_match(body),
             code: squeezed(&masked.plain[open..end]),
         });

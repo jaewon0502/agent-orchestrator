@@ -10,7 +10,7 @@ use ruff_text_size::{Ranged, TextSize};
 
 use super::functions::collect;
 use super::{encoding, on_big_stack, source};
-use crate::manager::code_text::{Mark, Source, Test, line};
+use crate::manager::code_text::{Mark, Source, Test, half_of_digit, line};
 
 pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
     on_big_stack(|| {
@@ -105,6 +105,46 @@ fn float(e: &Expr) -> Option<f64> {
     }
 }
 
+/// Up to here a difference is one of rounding, as `pytest.approx` allows by itself.
+const ROUNDING: f64 = 1e-5;
+
+/// The difference that a call of `name` lets pass, when it compares two numbers that need not be
+/// the same. Infinite when the text does not say it.
+fn tolerance(name: &str, call: &ExprCall) -> Option<f64> {
+    let digits = name.contains("lmost");
+    let close = matches!(
+        name,
+        "approx" | "isclose" | "allclose" | "assert_allclose" | "assert_close" | "assertAllClose"
+    );
+    if !digits && !close {
+        return None;
+    }
+    let mut widest = 0f64;
+    let mut take = |e: &Expr, places: bool| {
+        let n = float(e).unwrap_or(f64::INFINITY);
+        widest = widest.max(if places && n.is_finite() {
+            half_of_digit(n)
+        } else {
+            n
+        });
+    };
+    let values = if name == "approx" { 1 } else { 2 };
+    let more = call.arguments.args.iter().skip(values);
+    for e in more.take(if digits { 1 } else { 2 }) {
+        take(e, digits);
+    }
+    for keyword in &call.arguments.keywords {
+        match keyword.arg.as_ref().map_or("", |n| n.as_str()) {
+            "abs" | "rel" | "abs_tol" | "rel_tol" | "delta" | "atol" | "rtol" => {
+                take(&keyword.value, false);
+            }
+            "places" | "decimal" => take(&keyword.value, true),
+            _ => {}
+        }
+    }
+    Some(if widest > ROUNDING { widest } else { 0.0 })
+}
+
 /// Counts what one test asserts.
 #[derive(Default)]
 struct Look<'a> {
@@ -131,16 +171,23 @@ impl Look<'_> {
                     .max(c.ops.len());
                 self.test.asserts += n;
                 if c.ops.iter().all(|op| matches!(op, CmpOp::Eq | CmpOp::Is)) {
-                    self.test.exact += n;
+                    self.exact(n, &c.operands);
                 }
             }
             _ => self.test.asserts += 1,
         }
     }
 
-    fn wider(&mut self, tolerance: f64) {
-        let now = self.test.tolerance.unwrap_or(0.0);
-        self.test.tolerance = Some(now.max(tolerance));
+    /// `n` pairs of values in `sides` have to be the same, but for what a call in them allows.
+    fn exact(&mut self, n: usize, sides: &[Expr]) {
+        let mut look = Look::default();
+        for side in sides {
+            look.visit_expr(side);
+        }
+        let near = look.test.within.iter().filter(|t| **t > 0.0).count();
+        self.test.exact += n;
+        let same = std::iter::repeat_n(0.0, n.saturating_sub(near));
+        self.test.within.extend(same);
     }
 
     fn call(&mut self, call: &ExprCall) {
@@ -149,23 +196,18 @@ impl Look<'_> {
         if last.starts_with("assert") {
             self.test.asserts += 1;
             let exact = ["Equal", "equal", "Is", "called_once_with", "called_with"];
-            let loose = last.contains("Not") || last.contains("Almost");
-            self.test.exact += usize::from(!loose && exact.iter().any(|e| last.ends_with(e)));
+            let loose = last.contains("Not") || last.contains("lmost");
+            if !loose && exact.iter().any(|e| last.ends_with(e)) {
+                self.exact(1, &call.arguments.args);
+            }
         } else if matches!(last, "raises" | "warns" | "fail") {
             self.test.asserts += 1;
         } else if self.helpers.is_some_and(|h| h.contains(last)) || last == "parametrize" {
             self.test.indirect = true;
         }
-        for keyword in &call.arguments.keywords {
-            let named = keyword.arg.as_ref().map_or("", |n| n.as_str());
-            match (named, float(&keyword.value)) {
-                ("abs" | "rel" | "abs_tol" | "rel_tol" | "delta" | "atol" | "rtol", Some(n)) => {
-                    self.wider(n);
-                }
-                ("places", Some(n)) => self.wider(0.5 * 10f64.powf(-n)),
-                _ => {}
-            }
-        }
+        // One of `approx` that allows no more than rounding is as good as the value itself.
+        let allows = tolerance(last, call).filter(|t| last != "approx" || *t > 0.0);
+        self.test.within.extend(allows);
     }
 }
 
