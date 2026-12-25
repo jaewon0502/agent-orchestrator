@@ -2371,11 +2371,23 @@ mod tests {
         let own = [TODAY, old, conftest];
         let why = check(&own, &own, &[DONE, old, conftest, quiet]).unwrap();
         assert!(why.contains(PASSES_ON_BASE), "{why}");
+        // So can a module whose names it takes in, however that is written.
         let hooks = ("hooks.py", conftest.1);
-        let conftest = ("conftest.py", "from hooks import *\n");
-        let own = [TODAY, old, conftest, hooks];
-        let why = check(&own, &own, &[DONE, old, conftest, hooks, quiet]).unwrap();
-        assert!(why.contains(PASSES_ON_BASE), "{why}");
+        for text in [
+            "from hooks import *\n",
+            "from hooks import  *\n",
+            "from hooks import\t*\n",
+            "from hooks import \\\n    *\n",
+            "if True:\n    from hooks import  *\n",
+            "try:\n    from hooks import  *\nexcept ImportError:\n    pass\n",
+            // Python knows this encoding and orch does not.
+            "# -*- coding: cp1252 -*-\nfrom hooks import  *\n",
+        ] {
+            let conftest = ("conftest.py", text);
+            let own = [TODAY, old, conftest, hooks];
+            let why = check(&own, &own, &[DONE, old, conftest, hooks, quiet]);
+            assert!(why.is_some_and(|w| w.contains(PASSES_ON_BASE)), "{text:?}");
+        }
         // A test in a block of the module is one too.
         for block in [
             "match 1:\n    case 1:\n        def test_silent():\n            assert True\n",
