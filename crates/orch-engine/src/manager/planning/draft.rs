@@ -1345,11 +1345,17 @@ pub(super) fn repair_schema() -> String {
     object(json!({"cards": cards_shape(), "commands": list(command)})).to_string()
 }
 
-/// `failed` is the milestone of the design `bp` that failed.
+/// The start of the ids of the commands that a repair puts before the proof `failed`. By it the
+/// next repair of that proof tells them from the optional proofs of the design.
+pub(super) fn stored_for(failed: &str) -> String {
+    format!("{failed}-data-")
+}
+
+/// `failed` is the first proof of the design `bp` that failed.
 pub(super) fn repair(
     answer: &str,
     bp: &Blueprint,
-    failed: Milestone,
+    failed: &str,
     python: &Path,
 ) -> Result<Repair, Malformed> {
     let draft: RepairDraft = read(answer)?;
@@ -1362,10 +1368,17 @@ pub(super) fn repair(
     if !draft.cards.is_empty() {
         return Err(Malformed("a repair has cards or commands, not both"));
     }
+    let scored = |p: &ProofStep| p.proof_id == failed && p.expect.metric_check.is_some();
+    if proofs.iter().any(scored) {
+        return Err(Malformed(
+            "a command that the manager scores runs in a copy of its own and sees nothing of the \
+             commands before it: repair it with cards",
+        ));
+    }
     let python = python
         .to_str()
         .ok_or(Malformed("the interpreter path is not UTF-8"))?;
-    let name = format!("{}-cli-", failed.as_str().to_ascii_lowercase());
+    let name = stored_for(failed);
     let numbers = proofs
         .iter()
         .filter_map(|p| p.proof_id.strip_prefix(&name)?.parse::<usize>().ok());

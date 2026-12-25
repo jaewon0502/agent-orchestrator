@@ -2475,6 +2475,12 @@ fn a_goal_of_a_number_is_designed_with_the_scripts_there_are() -> Test {
             && p.expect.metric_check.as_ref() == Some(&check.check_id)
     }));
 
+    // Its command runs in a copy of its own, so no command before it repairs it.
+    let add = command(&["python", "-m", "spam", "prepare"]).to_string();
+    let python = Path::new("/opt/python");
+    let refused = draft::repair(&add, &bp, "m1-metric-1", python).err();
+    assert!(refused.is_some_and(|e| e.0.contains("repair it with cards")));
+
     // The goal says where it is scored, which the badge of its row shows.
     let mut db = orch_store::open(paths.db())?;
     let scoring = |db: &Connection| -> Test<Option<String>> {
@@ -3676,7 +3682,7 @@ fn a_proof_without_its_data_gets_the_command_that_stores_it() -> Test {
     assert!(asked[asked.len() - 2].contains("cards or commands, not both"));
     assert!(asked[asked.len() - 1].contains("starts the program that a proof of the design"));
 
-    let shown = said(&[("m2-cli-2", "pass"), ("m2-cli-1", "pass")]);
+    let shown = said(&[("m2-cli-1-data-1", "pass"), ("m2-cli-1", "pass")]);
     assert_eq!(room.searched()?, shown);
     let now = room.proof(Milestone::M2).ok_or("no proof")?;
     assert_eq!(now.sha, failed.sha);
@@ -3692,9 +3698,9 @@ fn a_proof_without_its_data_gets_the_command_that_stores_it() -> Test {
     let mut after = room.goal().blueprint.ok_or("no design")?;
     assert_eq!(after.confirmed, before.confirmed);
     assert_eq!(after.version, before.version + 1);
-    assert!(room.brief().contains("m2-cli-2"));
+    assert!(room.brief().contains("m2-cli-1-data-1"));
     let proofs = &mut after.contracts.verification.proofs;
-    proofs.retain(|p| p.proof_id != "m2-cli-2");
+    proofs.retain(|p| p.proof_id != "m2-cli-1-data-1");
     assert_eq!(*proofs, before.contracts.verification.proofs);
     Ok(())
 }
@@ -3707,7 +3713,7 @@ fn a_wrong_command_before_a_proof_does_not_stay_in_the_way() -> Test {
     let mut room = Room::searching(&script)?;
     let store = command(&["python", "-m", "notes", "store", "milk"]);
     room.repair(&script, "r-1", &[store])?;
-    let shown = said(&[("m2-cli-2", "fail"), ("m2-cli-1", "fail")]);
+    let shown = said(&[("m2-cli-1-data-1", "fail"), ("m2-cli-1", "fail")]);
     assert_eq!(room.searched()?, shown);
     assert_eq!(room.rows(), [TodoKind::ProofFailed]);
 
@@ -3721,17 +3727,54 @@ fn a_wrong_command_before_a_proof_does_not_stay_in_the_way() -> Test {
     assert!(last.contains("no command store"), "{last}");
     // The search passes, whatever the useless command beside the right one does.
     let shown = said(&[
-        ("m2-cli-3", "pass"),
-        ("m2-cli-4", "fail"),
+        ("m2-cli-1-data-2", "pass"),
+        ("m2-cli-1-data-3", "fail"),
         ("m2-cli-1", "pass"),
     ]);
     assert_eq!(room.searched()?, shown);
     assert!(room.rows().is_empty() && !gate::holds_briefing(&room.db, &room.goal)?);
     let design = room.goal().blueprint.ok_or("no design")?;
     let ids = &design.contracts.work.milestones[1].proofs;
-    assert_eq!(ids, &["m2-cli-3", "m2-cli-4", "m2-cli-1"]);
+    assert_eq!(ids, &["m2-cli-1-data-2", "m2-cli-1-data-3", "m2-cli-1"]);
     let mut proofs = design.contracts.verification.proofs.iter();
-    assert!(!proofs.any(|p| p.proof_id == "m2-cli-2"));
+    assert!(!proofs.any(|p| p.proof_id == "m2-cli-1-data-1"));
+    Ok(())
+}
+
+/// A proof that the person confirmed as optional is no command of a repair, also right before the
+/// proof that failed.
+#[test]
+fn a_repair_leaves_the_optional_proofs_of_the_design() -> Test {
+    let script = Script::default();
+    let mut room = Room::searching(&script)?;
+    let mut bp = room.goal().blueprint.ok_or("no design")?;
+    let proofs = &mut bp.contracts.verification.proofs;
+    let at = proofs.iter().position(|p| p.proof_id == "m2-cli-1");
+    let at = at.ok_or("no search")?;
+    let optional = orch_contract::ProofStep {
+        proof_id: "m2-cli-9".into(),
+        required: false,
+        ..proofs[at].clone()
+    };
+    proofs.insert(at, optional);
+    let stage = &mut bp.contracts.work.milestones[1].proofs;
+    stage.insert(0, "m2-cli-9".into());
+    bp.version += 1;
+    bp.hash.clear();
+    save_blueprint(&mut room.db, &bp).map_err(|e| format!("{e:?}"))?;
+
+    for (id, word, added) in [("r-1", "store", "1"), ("r-2", "add", "2")] {
+        let answer = command(&["python", "-m", "notes", word, "milk"]);
+        room.repair(&script, id, &[answer])?;
+        let added = format!("m2-cli-1-data-{added}");
+        let design = room.goal().blueprint.ok_or("no design")?;
+        let ids = ["m2-cli-9", added.as_str(), "m2-cli-1"];
+        assert_eq!(design.contracts.work.milestones[1].proofs, ids);
+        let proofs = design.contracts.verification.proofs.iter();
+        let of_m2 = proofs.filter(|p| p.proof_id.starts_with("m2-"));
+        assert!(of_m2.map(|p| p.proof_id.as_str()).eq(ids));
+    }
+    assert!(room.rows().is_empty());
     Ok(())
 }
 
