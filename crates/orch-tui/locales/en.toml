@@ -571,6 +571,7 @@ package.failed.timed_out = "Last time the command took too long and was stopped.
 package.failed.not_started = "Last time the command could not be started."
 package.failed.not_found = "orch looked, and it is not on this computer yet."
 package.failed.still_there = "orch looked, and it is still on this computer."
+package.failed.partly = "Homebrew has it, but its installation may not have finished. Remove it in a terminal with `brew uninstall`, then install it again."
 size.files = "Files changed {count}"
 size.lines = "Lines changed {count}"
 size.binary = "Binary files {count}"

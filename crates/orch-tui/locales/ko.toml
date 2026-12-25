@@ -571,6 +571,7 @@ package.failed.timed_out = "지난번에는 명령이 너무 오래 걸려 멈�
 package.failed.not_started = "지난번에는 명령을 시작하지 못했어요."
 package.failed.not_found = "확인해 보니 이 컴퓨터에 아직 없어요."
 package.failed.still_there = "확인해 보니 이 컴퓨터에 아직 남아 있어요."
+package.failed.partly = "Homebrew에 들어 있지만 설치가 끝까지 되지 않았을 수 있어요. 터미널에서 `brew uninstall`로 지운 뒤 다시 설치해 주세요."
 size.files = "바뀐 파일 {count}개"
 size.lines = "바뀐 줄 {count}줄"
 size.binary = "바이너리 파일 {count}개"
