@@ -63,7 +63,10 @@ impl World {
             &bin.join("ssh"),
             &format!(
                 "for last; do :; done\n\
-                 [ -e '{here}/down' ] && echo 'no route, ghp_{key}' >&2 && exit 255\n\
+                 if [ -e '{here}/down' ]; then\n\
+                   [ -e '{here}/leaving' ] && touch '{here}/logged-out'\n\
+                   echo 'no route, ghp_{key}' >&2; exit 255\n\
+                 fi\n\
                  [ -e '{here}/hang' ] && touch '{here}/hung' && exec sleep 600\n\
                  cd '{here}' && eval \"'{real}' ${{last#git-}}\" || exit\n\
                  case $last in *receive-pack*) [ ! -e '{here}/cut' ];; esac\n"
@@ -78,7 +81,7 @@ impl World {
                    exit 4\n\
                  fi\n\
                  case \"$1 $2\" in\n\
-                 'repo view') cat repo.json ;;\n\
+                 'repo view') [ -e view-lost ] && rm view-lost && exit 1; cat repo.json ;;\n\
                  'pr list') if [ -e prs.json ]; then cat prs.json; else echo '[]'; fi ;;\n\
                  'pr create')\n\
                    [ -e pr-down ] && exit 1\n\
@@ -604,6 +607,50 @@ fn a_yes_counts_only_for_the_push_that_was_asked_about() -> Test {
         assert_eq!(m.choose()?, ActionStatus::Accepted);
         m.settled()?;
         assert!(world.refs().contains(&format!("refs/heads/orch/G3 {sha}")));
+        Ok(())
+    })
+}
+
+/// GitHub does not answer the one time it counts, and does right after.
+#[test]
+fn a_try_that_ended_before_its_push_is_told_although_the_remote_is_fine_again() -> Test {
+    let world = World::new("PRIVATE")?;
+    world.managed(|m| {
+        world.flag("view-lost")?;
+        assert_eq!(m.choose()?, ActionStatus::Accepted);
+        m.settled()?;
+        let looks = || {
+            let calls = world.log("gh.log");
+            calls.iter().filter(|c| c.starts_with("repo view")).count()
+        };
+        m.until(|_| Ok(looks() == 3))?;
+        for _ in 0..20 {
+            m.resident.step(&mut Nothing::default())?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (choices, said) = m.offered()?;
+        assert!(choices.contains(&"draft_pr".to_owned()));
+        assert_eq!(said.as_deref(), Some("draft_pr:not_ready"));
+        assert_eq!(world.pushes(), 0);
+
+        assert_eq!(m.choose()?, ActionStatus::Accepted);
+        m.settled()?;
+        assert_eq!(m.draft()?.url.as_deref(), Some(URL));
+        Ok(())
+    })
+}
+
+#[test]
+fn what_stands_in_the_way_now_is_told_before_an_older_failure() -> Test {
+    let world = World::new("PRIVATE")?;
+    world.flag("down")?;
+    world.flag("leaving")?;
+    world.managed(|m| {
+        assert_eq!(m.choose()?, ActionStatus::Accepted);
+        m.settled()?;
+        m.until(|m| Ok(m.offered()?.0 == ["branch", "main"]))?;
+        let said = m.offered()?.1;
+        assert_eq!(said.as_deref(), Some("draft_pr:failed:no_login"));
         Ok(())
     })
 }

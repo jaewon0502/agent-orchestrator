@@ -47,6 +47,8 @@ pub(crate) enum Why {
     NoAccess,
     /// The login cannot write to it, or it is archived.
     NoPush,
+    /// Something that a look finds stood in the way of a push, and the last look finds nothing.
+    NotReady,
     /// The remote is not the one the person said yes to, or everyone can read it now.
     Changed,
     /// The branch the pull request goes to is not there.
@@ -61,15 +63,24 @@ pub(crate) enum Why {
 }
 
 impl Why {
-    /// The word the screens know it by.
-    pub(crate) fn code(self) -> String {
+    fn word(self) -> String {
         let word = serde_json::to_value(self).ok();
-        let word = word.as_ref().and_then(Value::as_str).unwrap_or_default();
-        format!("draft_pr:{word}")
+        let word = word.as_ref().and_then(Value::as_str);
+        word.unwrap_or_default().to_owned()
+    }
+
+    /// What the screens know it by.
+    pub(super) fn code(self) -> String {
+        format!("draft_pr:{}", self.word())
+    }
+
+    /// The same, for one that holds now and had a try fail before.
+    pub(super) fn code_after_a_try(self) -> String {
+        format!("draft_pr:failed:{}", self.word())
     }
 
     /// Whether a look at the remote finds it, so that the last look knows better than the last
-    /// push whether it still holds.
+    /// push whether it still holds. Nothing was pushed then: a push looks first.
     pub(super) fn seen_by_looking(self) -> bool {
         matches!(
             self,

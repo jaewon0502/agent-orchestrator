@@ -113,8 +113,8 @@ pub(crate) fn of_goal(conn: &Connection, goal_id: &str) -> Result<Option<Draft>,
     stored(conn, &key(goal_id))
 }
 
-/// Whether the landing menu of `goal_id` offers a draft pull request, and the code of why not or
-/// of what went wrong the last time.
+/// Whether the landing menu of `goal_id` offers a draft pull request, and the code of why not,
+/// marked when the last try failed too, or else of what went wrong with that try.
 pub(crate) fn offer(
     conn: &Connection,
     goal_id: &str,
@@ -123,7 +123,6 @@ pub(crate) fn offer(
         return Ok((false, None));
     };
     let failed = of_goal(conn, goal_id)?.and_then(|d| d.why);
-    let failed = failed.filter(|why| !why.seen_by_looking());
     let why_not = if v4::single_judges(conn)?.contains_key(goal_id) {
         Some(Why::OneJudge)
     } else {
@@ -132,7 +131,14 @@ pub(crate) fn offer(
             None => return Ok((false, None)),
         }
     };
-    Ok((why_not.is_none(), failed.or(why_not).map(Why::code)))
+    let said = match (why_not, failed) {
+        (Some(why), None) => Some(why.code()),
+        (Some(why), Some(_)) => Some(why.code_after_a_try()),
+        // It is gone by now, so its own words would not be true any more.
+        (None, Some(why)) if why.seen_by_looking() => Some(Why::NotReady.code()),
+        (None, failed) => failed.map(Why::code),
+    };
+    Ok((why_not.is_none(), said))
 }
 
 /// Whether a push of `repo_id` is under way.
