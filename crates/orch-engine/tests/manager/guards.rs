@@ -258,6 +258,40 @@ fn a_rule_that_only_warns_in_the_first_milestone_holds_from_the_second() {
 }
 
 #[test]
+fn what_the_first_milestone_left_is_not_the_doing_of_a_later_card() {
+    let Some(m) = Machine::new(true) else { return };
+    let mut card = chore(CARD);
+    card.owns_paths = vec!["ui.py".into()];
+    card.milestone = Some("M2".into());
+    let mut f = Registered::with_card(card);
+    add_to_main(
+        &f,
+        &[("store.py", "eval(x)  # B006\n"), ("ui.py", "x = 1\n")],
+    );
+    f.conn
+        .execute("UPDATE r2_places SET preflight_ok = 0", [])
+        .unwrap();
+    let mut rules = seeded(Guardrails::Light);
+    for g in &mut rules {
+        g.warn_until = Some(Milestone::M2);
+    }
+    design(&mut f, rules);
+    let python = m.python();
+    let worse = "eval(x)  # B006\neval(y)  # B006\n";
+    assert_eq!(change(&f, &python, "ui.py", worse), Turn::Retry);
+    let check = told(&f);
+    assert_eq!(check["stage"], "lint", "{check}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains("ui.py:1 ruff B006 0 "), "{detail}");
+    assert!(!detail.contains("store.py"), "{detail}");
+    let line = said(&f);
+    assert_eq!(line.key, MessageKey::DiagnosisCheckGuardrailLint);
+    assert_eq!(line.args["count"], orch_contract::Scalar::Int(2));
+    assert_eq!(fired(&f), ["py.ruff.bugbear"]);
+    assert_eq!(change(&f, &python, "ui.py", "x = 2\n"), Turn::Judging);
+}
+
+#[test]
 fn a_tool_that_is_not_there_is_told_and_never_passes() {
     let Some(m) = Machine::new(false) else { return };
     // The tools of this machine are found by their name, so one with a name of its own is not.

@@ -67,7 +67,7 @@ impl Noted {
         }
         for (check, tool) in &self.not_run {
             out.push_str(&format!(
-                "\n- The {check} check did not run: {tool} is not on this machine"
+                "\n- The {check} check did not run: {tool} is not on this machine, or gave no answer"
             ));
         }
         out
@@ -189,8 +189,12 @@ impl Guards {
                     }
                     Err(_) => return Ok(Guarded::Undecided),
                 };
-                let ended = if self.ratchet {
-                    self.ratcheted(&look, job, check, &found, &mut noted)?
+                // What a rule only warned of was let on main, and is not the next card's doing.
+                let holds_now = check
+                    .warn_until
+                    .is_some_and(|until| self.milestone >= until);
+                let ended = if self.ratchet || holds_now {
+                    self.compared(&look, job, check, &found, &mut noted)?
                 } else {
                     self.clean(check, &found, &mut noted)
                 };
@@ -232,9 +236,9 @@ impl Guards {
         Some(Guarded::Broken(stage, why, broken.len(), broken))
     }
 
-    /// No rule may be broken more often in a file than the baseline says. What was on main
-    /// before the card, by a person's own commit or an undo, is not its doing.
-    fn ratcheted(
+    /// No rule may be broken more often in a file than the baseline says, or than before the card
+    /// where there is none.
+    fn compared(
         &self,
         look: &Look<'_>,
         job: &Check<'_>,
@@ -242,70 +246,43 @@ impl Guards {
         found: &[Hit],
         noted: &mut Noted,
     ) -> std::result::Result<Option<Guarded>, CanonicalError> {
-        let now = counted(&check.tool, found);
-        let before = |pair: &(String, String)| self.baseline.get(pair).copied().unwrap_or(0);
-        let mut grown: Vec<_> = now.iter().filter(|(pair, n)| **n > before(pair)).collect();
-        if !grown.is_empty() {
-            let base = base_of(job)?;
-            let there = match look.at(&base, check) {
-                Ok(there) => counted(&check.tool, &there),
-                Err(_) => return Ok(Some(Guarded::Undecided)),
-            };
-            // A file that moved takes what is wrong in it along.
-            let changes = job.git.changes::<&str>(&base, job.tree, &[])?;
-            let mut moved: BTreeMap<&str, i64> = BTreeMap::new();
-            let mut new = BTreeSet::new();
-            for change in &changes {
-                let path = glob_text(&change.path).into_owned();
-                if change.old_blob.is_none() {
-                    new.insert(path);
-                } else if change.new_blob.is_none() {
-                    for ((rule, _), n) in there.iter().filter(|((_, at), _)| *at == path) {
-                        *moved.entry(rule).or_default() += n;
-                    }
-                }
-            }
-            grown.retain(|(pair, n)| {
-                let over = **n - before(pair).max(there.get(pair).copied().unwrap_or(0));
-                if over <= 0 {
-                    return false;
-                }
-                match moved.get_mut(pair.0.as_str()) {
-                    Some(left) if new.contains(&pair.1) && *left >= over => {
-                        *left -= over;
-                        false
-                    }
-                    _ => true,
-                }
-            });
-            if !grown.is_empty() {
-                let count = |n: i64| usize::try_from(n).unwrap_or(0);
-                let spot = |pair: &(String, String)| {
-                    let mut hits = found.iter().filter(|h| pair_of(&check.tool, h) == *pair);
-                    hits.next().map_or(0, |h| h.line)
-                };
-                let broken: Vec<_> = grown
-                    .iter()
-                    .map(|(pair, n)| Broken {
-                        rule: check.rules.first().cloned().unwrap_or_default(),
-                        path: pair.1.clone(),
-                        line: spot(pair),
-                        what: pair.0.clone(),
-                        layers: None,
-                        counts: Some((
-                            count(before(pair).max(there.get(pair).copied().unwrap_or(0))),
-                            count(**n),
-                        )),
-                    })
-                    .collect();
-                let why = format!(
-                    "more findings than before the change ({RATCHET}): {}. Run `{}`",
-                    listed(&broken),
-                    check.command.display
+        let broken = match self.grown(look, job, check, found)? {
+            Ok(broken) => broken,
+            // The change repaired what kept the tool from an answer.
+            Err(Problem::Failed) => {
+                let what = format!(
+                    "is one of {} places that {} names. It gave no answer before this change, so \
+                     nothing says which of them are new",
+                    found.len(),
+                    check.tool
                 );
-                return Ok(Some(Guarded::Broken(RATCHET, why, broken.len(), broken)));
+                noted.facts.extend(found.first().map(|first| Broken {
+                    rule: check.rules.first().cloned().unwrap_or_default(),
+                    path: first.path.clone(),
+                    line: first.line,
+                    what,
+                    ..Broken::default()
+                }));
+                Vec::new()
             }
+            Err(_) => return Ok(Some(Guarded::Undecided)),
+        };
+        if !broken.is_empty() {
+            let (stage, count) = if self.ratchet {
+                (RATCHET, broken.len())
+            } else {
+                let more = broken.iter().filter_map(|b| b.counts);
+                let more = more.map(|(before, now)| now - before);
+                (check.guardrail_kind.as_str(), more.sum())
+            };
+            let why = format!(
+                "more findings than before the change ({stage}): {}. Run `{}`",
+                listed(&broken),
+                check.command.display
+            );
+            return Ok(Some(Guarded::Broken(stage, why, count, broken)));
         }
+        let now = counted(&check.tool, found);
         let mine = format!("{} ", check.tool);
         for ((rule, path), was) in &self.baseline {
             let n = now.get(&(rule.clone(), path.clone())).copied().unwrap_or(0);
@@ -314,6 +291,80 @@ impl Guards {
             }
         }
         Ok(None)
+    }
+
+    /// Where the rules of `check` are broken more often than the baseline says. What was on main
+    /// before the card, by a person's own commit or an undo, is not its doing.
+    fn grown(
+        &self,
+        look: &Look<'_>,
+        job: &Check<'_>,
+        check: &GuardrailCheck,
+        found: &[Hit],
+    ) -> std::result::Result<std::result::Result<Vec<Broken>, Problem>, CanonicalError> {
+        let rule = |h: &Hit| guardrails::rule_of(&check.rules, &check.tool, &h.code);
+        // The first place of each kind of finding in each file, with its rule.
+        let mut first: BTreeMap<(String, String), (&String, usize)> = BTreeMap::new();
+        for h in found {
+            if let Some(rule) = rule(h) {
+                first
+                    .entry(pair_of(&check.tool, h))
+                    .or_insert((rule, h.line));
+            }
+        }
+        let now = counted(&check.tool, found);
+        let before = |pair: &(String, String)| self.baseline.get(pair).copied().unwrap_or(0);
+        let mut grown: Vec<_> = now
+            .iter()
+            .filter_map(|(pair, n)| Some((pair, *n, *first.get(pair)?)))
+            .filter(|(pair, n, _)| *n > before(pair))
+            .collect();
+        if grown.is_empty() {
+            return Ok(Ok(Vec::new()));
+        }
+        let base = base_of(job)?;
+        let there = match look.at(&base, check) {
+            Ok(there) => counted(&check.tool, &there),
+            Err(problem) => return Ok(Err(problem)),
+        };
+        let was = |pair: &(String, String)| before(pair).max(there.get(pair).copied().unwrap_or(0));
+        // A file that moved takes what is wrong in it along.
+        let changes = job.git.changes::<&str>(&base, job.tree, &[])?;
+        let mut moved: BTreeMap<&str, i64> = BTreeMap::new();
+        let mut new = BTreeSet::new();
+        for change in &changes {
+            let path = glob_text(&change.path).into_owned();
+            if change.old_blob.is_none() {
+                new.insert(path);
+            } else if change.new_blob.is_none() {
+                for ((rule, _), n) in there.iter().filter(|((_, at), _)| *at == path) {
+                    *moved.entry(rule).or_default() += n;
+                }
+            }
+        }
+        grown.retain(|(pair, n, _)| {
+            let over = *n - was(pair);
+            if over <= 0 {
+                return false;
+            }
+            match moved.get_mut(pair.0.as_str()) {
+                Some(left) if new.contains(&pair.1) && *left >= over => {
+                    *left -= over;
+                    false
+                }
+                _ => true,
+            }
+        });
+        let count = |n: i64| usize::try_from(n).unwrap_or(0);
+        let broken = grown.into_iter().map(|(pair, n, (rule, line))| Broken {
+            rule: rule.clone(),
+            path: pair.1.clone(),
+            line,
+            what: pair.0.clone(),
+            layers: None,
+            counts: Some((count(was(pair)), count(n))),
+        });
+        Ok(Ok(broken.collect()))
     }
 }
 
@@ -447,8 +498,10 @@ mod tests {
     use crate::model::{CardSpec, CardState};
     use crate::test_program::install;
 
-    /// Finds the codes that `ruff.toml` names, where a line has one in a comment.
+    /// Finds the codes that `ruff.toml` names, where a line has one in a comment. It gives no
+    /// answer where there is a `clash.py`.
     const LINTER: &str = "import json, pathlib, re, sys\n\
+        if pathlib.Path('clash.py').exists(): sys.exit(2)\n\
         on = pathlib.Path('ruff.toml').read_text()\n\
         found = [{'code': c, 'filename': str(p.resolve()), 'location': {'row': n}}\n    \
         for p in sorted(pathlib.Path('.').rglob('*.py'))\n    \
@@ -562,6 +615,25 @@ mod tests {
         let after = [settings, ("a.py", one), ("b.py", one)];
         let copied = ratchet(CardKind::Chore, &known, [&base, &after]).unwrap();
         assert_eq!(copied.unwrap_err()[0].path, "b.py");
+    }
+
+    #[test]
+    fn a_change_that_lets_a_tool_answer_again_goes_on_and_its_judge_is_told() {
+        let settings = ("ruff.toml", "F401");
+        let old = ("a.py", "import os  # F401\nimport re  # F401\n");
+        let trees: [&[(&str, &str)]; 2] = [&[settings, old, ("clash.py", "")], &[settings, old]];
+        let Some(repaired) = ratchet(CardKind::Chore, &[], trees) else {
+            return;
+        };
+        let told = repaired.unwrap().lines();
+        assert!(
+            told.contains("a.py:1 is one of 2 places that ruff"),
+            "{told}"
+        );
+        // Without an answer on both sides the check did not run, and that is told.
+        let same: [&[(&str, &str)]; 2] = [trees[0], &[settings, old, ("clash.py", "x = 1\n")]];
+        let absent = ratchet(CardKind::Chore, &[], same).unwrap().unwrap();
+        assert_eq!(absent.not_run.len(), 1);
     }
 
     #[test]
