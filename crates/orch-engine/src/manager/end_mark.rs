@@ -91,7 +91,31 @@ pub(super) fn charge(
         let role = if review { "premise" } else { &a.role };
         orch_store::v4::set_ledger_role_tag(tx, id, Some(role))?;
     }
-    Ok(())
+    note_cost(tx, &a.card_id, now)
+}
+
+/// Tell once of a card that has cost far more than the others of its size (§12).
+pub(super) fn note_cost(tx: &Transaction<'_>, card: &str, now: f64) -> Result<(), StoreError> {
+    let Some(cost) = orch_store::slop::far_off(tx, card)? else {
+        return Ok(());
+    };
+    let told: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events \
+             WHERE kind = 'card_cost' AND json_extract(subject_ids, '$.card') = ?1)",
+        [card],
+        |r| r.get(0),
+    )?;
+    if told {
+        return Ok(());
+    }
+    event(
+        tx,
+        "card_cost",
+        Level::Warn,
+        &[("card", card)],
+        json!({"tokens": cost.tokens as i64, "usual_tokens": cost.usual as i64}),
+        now,
+    )
 }
 
 impl EndMark {

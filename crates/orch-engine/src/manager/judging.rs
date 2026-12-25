@@ -574,7 +574,7 @@ impl Engine<'_> {
                 if tagged {
                     let _ = orch_store::v4::set_ledger_role_tag(tx, ledger_id, Some("verify"))?;
                 }
-                Ok(())
+                super::end_mark::note_cost(tx, &c.id, now)
             })?;
         }
         // The person gave the goal up meanwhile: its card ends in a later step (§27.5).

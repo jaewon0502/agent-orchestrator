@@ -217,6 +217,47 @@ pub fn report(conn: &Connection, since: Option<f64>) -> Result<SlopReport, Store
     Ok(out)
 }
 
+/// Cards of one size that have to be done before one of them can cost far too much (§12).
+const COST_HISTORY: usize = 30;
+/// A card that cost more than this many times the median of its size is far off (§12).
+const COST_FAR_OFF: f64 = 10.0;
+
+/// What a card cost that is far off what the done cards of its size cost, in tokens as
+/// [`Spend::tokens`] counts them: of a subscription nothing else is paid, and a card can use
+/// both.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FarOff {
+    pub tokens: f64,
+    /// The median of the done cards.
+    pub usual: f64,
+}
+
+/// Whether the calls for `card` so far, its workers' and its judges', cost over ten times the
+/// median of the done cards of its size (§12). `None` too while fewer than thirty are done and
+/// measured.
+///
+/// # Errors
+/// A database failure.
+pub fn far_off(conn: &Connection, card: &str) -> Result<Option<FarOff>, StoreError> {
+    let spent = "SELECT TOTAL(l.tokens_in + l.tokens_out + l.cache_write_tokens) AS tokens \
+                 FROM cards c JOIN attempts a ON a.card_id = c.id \
+                 JOIN ledger l ON l.attempt_id = a.id";
+    let tokens: f64 = conn.query_row(&format!("{spent} WHERE c.id = ?1"), [card], |r| r.get(0))?;
+    let mut stmt = conn.prepare(&format!(
+        "{spent} WHERE c.id <> ?1 AND c.state IN ('merged', 'pinned') \
+             AND json_extract(c.spec, '$.size_planned') = \
+                 (SELECT json_extract(spec, '$.size_planned') FROM cards WHERE id = ?1) \
+         GROUP BY c.id HAVING tokens > 0 ORDER BY tokens"
+    ))?;
+    let done = stmt.query_map([card], |r| r.get(0))?;
+    let done: Vec<f64> = done.collect::<Result<_, _>>()?;
+    if done.len() < COST_HISTORY {
+        return Ok(None);
+    }
+    let usual = f64::midpoint(done[(done.len() - 1) / 2], done[done.len() / 2]);
+    Ok((tokens > COST_FAR_OFF * usual).then_some(FarOff { tokens, usual }))
+}
+
 /// How much of what every recorded call at or after `since` read came from a prompt cache
 /// (§12). `None` when no call was measured.
 ///
