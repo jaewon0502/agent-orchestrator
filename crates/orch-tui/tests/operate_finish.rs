@@ -737,21 +737,71 @@ fn a_held_key_repeats_nothing() {
 }
 
 #[test]
-fn a_follow_up_goal_is_requested_once_from_the_briefings_offer() {
-    let mut r = Rig::open("s5_web");
+fn a_follow_up_is_made_only_with_its_sentence() {
+    let mut data = scenario("s5_web");
+    let draft = data["responses"][1]["events"][1]["session"]["folder"].clone();
+    data["queries"]["folder"] = draft;
+    let mut r = Rig::start(&data, OPERATE);
     r.key('3');
-    r.key('3');
-    r.until("the request", |r, _| !r.sent().is_empty());
-    r.polled();
+    r.until_shown(T::AskGoal);
     r.settle();
-    assert_eq!(
-        r.sent()[0].params,
-        ActionParams::GoalFollowup {
-            goal_id: "G3".into()
-        }
-    );
-    assert_eq!(r.sent().len(), 1);
+    assert!(r.sent().is_empty());
+    // Esc leads back to the finished goal, and no goal without a name is left behind.
+    r.press(KeyCode::Esc);
+    r.settle();
+    assert_eq!(r.screen.open_goal(), Some("G3"));
+    assert!(headed(&r.draw(), T::Proofs));
+    assert!(r.sent().is_empty());
 
+    r.key('3');
+    r.until("the folder", |_, shown| {
+        shown.contains(ko(T::NewGoal)) && shown.contains("/work/demo")
+    });
+    for c in "마감일 정렬".chars() {
+        r.key(c);
+    }
+    r.settle();
+    r.press(KeyCode::Enter);
+    r.press(KeyCode::Enter);
+    r.until("the goal", |r, _| r.sent().len() == 2);
+    r.polled();
+    let sent = r.sent();
+    // The engine opens the draft that goes on from the goal, and the sentence fills it.
+    assert!(matches!(&sent[0].params, ActionParams::GoalFollowup { goal_id } if goal_id == "G3"));
+    assert!(matches!(
+        &sent[1].params,
+        ActionParams::Phase0Start { text, folder_choice, .. }
+            if text == "마감일 정렬" && folder_choice == "here"
+    ));
+    assert_eq!(sent.len(), 2);
+}
+
+#[test]
+fn a_follow_up_that_is_refused_keeps_the_sentence() {
+    let mut data = scenario("s5_web");
+    let draft = data["responses"][1]["events"][1]["session"]["folder"].clone();
+    data["queries"]["folder"] = draft;
+    data["responses"] = json!([{
+        "match": {"action": "goal_followup"},
+        "response": {"request_id": "", "status": "rejected",
+            "error": {"code": "refused", "message": {"key": "error.refused"}}},
+    }]);
+    let mut r = Rig::start(&data, OPERATE);
+    r.key('3');
+    r.until("the folder", |_, shown| shown.contains("/work/demo"));
+    for c in "sort".chars() {
+        r.key(c);
+    }
+    r.settle();
+    r.press(KeyCode::Enter);
+    r.idle();
+    assert_eq!(r.screen.notice(), Some(T::Rejected));
+    assert_eq!(r.kinds(), [ActionKind::GoalFollowup]);
+    assert!(r.draw().contains("sort"));
+}
+
+#[test]
+fn a_follow_up_needs_the_briefings_offer() {
     let mut data = scenario("s5_web");
     let actions = data["queries"]["briefing"]["actions"].as_array_mut();
     actions.unwrap().retain(|a| a["action"] != "goal_followup");
@@ -762,40 +812,42 @@ fn a_follow_up_goal_is_requested_once_from_the_briefings_offer() {
 }
 
 #[test]
-fn a_follow_up_opens_where_its_goal_is_written() {
-    let mut data = scenario("s5_web");
-    let draft = data["responses"][1]["events"][1]["session"]["folder"].clone();
-    data["queries"]["folder"] = draft;
-    let mut r = Rig::start(&data, OPERATE);
-    r.key('3');
-    // The folder is that of the goal that was finished, wherever this terminal is.
-    r.until_shown(T::NewGoal);
-    r.until("the folder", |r, _| {
-        r.asked("folder") == [json!({"path": "/work/demo"})]
-    });
-
-    // Left alone, the draft says what is missing and leads back to it.
-    r.press(KeyCode::Esc);
-    r.settle();
-    r.key('g');
-    r.until_shown(T::NoGoalYet);
-    assert!(!r.draw().contains(ko(T::MakingQuestions)));
-    r.settle();
-    r.press(KeyCode::Enter);
-    r.until("the folder", |_, shown| {
-        shown.contains(ko(T::NewGoal)) && shown.contains("/work/demo")
-    });
-    r.settle();
-    for c in "마감일 정렬".chars() {
-        r.key(c);
+fn landing_has_a_key_only_while_something_is_left_to_land() {
+    // The help below the page wraps.
+    let squash = |text: &str| text.split_whitespace().collect::<String>();
+    let mut data = scenario("s5_landing_branch");
+    data["script"] = json!([]);
+    for left in [true, false] {
+        if !left {
+            let rows = data["snapshot"]["todo"]["fyi"].as_array_mut().unwrap();
+            rows.retain(|row| row["kind"] != "landing_pending");
+        }
+        let mut r = Rig::start(&data, OPERATE);
+        let shown = squash(&r.draw());
+        assert_eq!(shown.contains(&squash(ko(T::KeysFinish))), left, "{shown}");
+        assert_eq!(shown.contains(&squash(ko(T::KeysFinished))), !left);
+        r.key('2');
+        assert_eq!(r.draw().contains(ko(T::PickLanding)), left);
+        assert!(r.sent().is_empty());
     }
-    r.press(KeyCode::Enter);
-    r.until("the goal", |r, _| r.sent().len() == 2);
-    assert!(matches!(
-        &r.sent()[1].params,
-        ActionParams::Phase0Start { text, folder_choice, .. }
-            if text == "마감일 정렬" && folder_choice == "here"
-    ));
+}
+
+/// A person reads first what the checks rest on (§25.6). The engine gives the order and the kinds.
+#[test]
+fn the_changes_name_the_kind_of_their_cards_in_the_engines_order() {
+    let mut r = Rig::open("s5_requirements");
+    r.key('d');
+    r.until("the files", |_, shown| shown.contains("src/filter.ts"));
+    let shown = r.draw();
+    let at = |text: &str| {
+        shown
+            .find(text)
+            .unwrap_or_else(|| panic!("no {text}: {shown}"))
+    };
+    assert!(at("tests/filter.spec.ts") < at("src/filter.ts"));
+    let line = |path: &str| shown.lines().find(|l| l.contains(path)).unwrap().to_owned();
+    assert!(line("tests/filter.spec.ts").contains(ko(T::ChangeTest)));
+    assert!(line("src/filter.ts").contains(ko(T::ChangeBuild)));
 }
 
 #[test]

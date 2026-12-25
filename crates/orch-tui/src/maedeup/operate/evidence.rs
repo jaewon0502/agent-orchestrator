@@ -13,7 +13,8 @@ use crate::{
     },
 };
 use orch_contract::{
-    DiffFile, DiffView, DisplayText, Locale, MetricValue, ProofArtifact, ProofBundle, ProofKind,
+    CardKind, DiffFile, DiffView, DisplayText, Locale, MetricValue, ProofArtifact, ProofBundle,
+    ProofKind,
 };
 use ratatui::{crossterm::event::KeyCode, text::Line};
 use serde_json::json;
@@ -166,6 +167,21 @@ pub fn draw(v: &View, page: Page, out: &mut Lines) -> Focus {
     }
 }
 
+/// The kinds of the cards that changed the file, as far as the engine names them.
+fn made_by(l: Locale, file: &DiffFile) -> String {
+    let kinds = file.card_kinds.iter().flatten();
+    let names = kinds.filter_map(|kind| {
+        Some(match kind {
+            CardKind::Test => T::ChangeTest,
+            CardKind::Chore => T::ChangeChore,
+            CardKind::Build => T::ChangeBuild,
+            CardKind::Plan => T::ChangePlan,
+            _ => return None,
+        })
+    });
+    names.map(|name| format!(" · {}", name.text(l))).collect()
+}
+
 /// The files, and the text of the selected one. All of them at once would hide the list.
 fn changes(l: Locale, d: &DiffView, row: usize, single: bool, out: &mut Lines) -> Focus {
     let sum = |of: fn(&DiffFile) -> i64| d.files.iter().map(of).sum::<i64>();
@@ -196,10 +212,11 @@ fn changes(l: Locale, d: &DiffView, row: usize, single: bool, out: &mut Lines) -
         let start = out.len();
         out.push(Line::from(span(
             format!(
-                "{} {} · {} · +{} −{}",
+                "{} {} · {}{} · +{} −{}",
                 if selected { "▸" } else { " " },
                 plain(&file.path),
                 plain(&file.status),
+                made_by(l, file),
                 file.added,
                 file.removed
             ),

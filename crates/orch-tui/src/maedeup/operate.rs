@@ -113,6 +113,8 @@ enum Purpose {
         about: Option<Content>,
         /// What the input line was opened with, if the person did not type all of it.
         given: Option<String>,
+        /// It may go out empty.
+        optional: bool,
     },
 }
 
@@ -294,6 +296,8 @@ pub struct Operate {
     body: Cell<(usize, u16, u16)>,
     /// The list of playbooks is open over the blueprint.
     picking: bool,
+    /// The design and the plan show more than their summary.
+    details: bool,
     /// The version whose countdown a key has asked the engine to stop, and the last such key.
     hold_asked: Option<(BlueprintRef, Instant)>,
     history: design::History,
@@ -500,6 +504,7 @@ impl Operate {
             at_input: false,
             body: Cell::new((0, 0, 0)),
             picking: false,
+            details: false,
             hold_asked: None,
             history: design::History::default(),
             hand: by_hand::Hand::default(),
@@ -1179,7 +1184,6 @@ impl Operate {
             self.tell(T::MovedOn);
         }
         self.show_started(now);
-        self.show_draft(now);
         if restarted {
             // The new process may know nothing of what the old one had only taken.
             if let Some(waited) = self.settling.take().filter(|w| w.accepted) {
@@ -1298,6 +1302,11 @@ impl Operate {
         let took =
             |r: &ActionResponse| matches!(r.status, ActionStatus::Done | ActionStatus::Accepted);
         self.hand.answered(result.as_ref().is_ok_and(took));
+        let opened =
+            |r: &ActionResponse| took(r) && matches!(r.result, Some(ActionResult::Goal { .. }));
+        if self.fill_draft(result.as_ref().is_ok_and(opened), now) {
+            return;
+        }
         let asks = |r: &ActionResponse| r.status == ActionStatus::NeedsConfirm;
         if !result.as_ref().is_ok_and(asks) {
             self.cards.answered(result.as_ref().is_ok_and(took));
@@ -1347,6 +1356,10 @@ impl Operate {
                 // Another goal or item can be on the page by now, and this says nothing about it.
                 self.result = response.result.filter(|_| here);
                 self.open_result();
+                if matches!(self.result, Some(ActionResult::WorkspacePath { .. })) {
+                    // The open folder adds a choice to the page.
+                    self.read_again();
+                }
                 if let (Some(ActionResult::Goal { goal_id }), true) =
                     (&self.result, self.compose.is_some())
                 {
@@ -1376,7 +1389,6 @@ impl Operate {
                     // The page below has its own meaning for Enter.
                     self.repaint(now);
                 }
-                self.show_draft(now);
             }
             ActionStatus::Stale => {
                 self.report(T::Stale, about);
@@ -1726,6 +1738,7 @@ impl Operate {
         self.picked = None;
         self.at_input = false;
         self.picking = false;
+        self.details = false;
         self.open.clear();
         self.result = None;
         self.fetch = None;
@@ -1776,7 +1789,11 @@ impl Operate {
             self.leaving = None;
             self.notice = None;
         } else if self.sent.is_none() && self.compose.is_some() {
+            let from = self.compose.as_mut().and_then(|c| c.from.take());
             self.close_compose(now);
+            if let Some(goal) = from {
+                self.show(goal, now);
+            }
             self.tell(T::Cancelled);
         } else if self.sent.is_none() {
             self.draft.replace(None);
@@ -1874,6 +1891,10 @@ impl Operate {
     }
 
     fn submit_request(&mut self, request: Request, from_draft: bool, now: Instant) {
+        let request = match &mut self.compose {
+            Some(compose) => compose.first(request),
+            None => request,
+        };
         let before = self.current();
         // Whatever the person did not confirm is over.
         self.cards.sent = false;
@@ -2012,7 +2033,7 @@ impl Operate {
                     about: self.asked.clone(),
                     open: self.opened(),
                     question: None,
-                    from_draft: false,
+                    from_draft: self.draft.borrow().is_some(),
                     settles: !self.at_home() && self.session().is_some(),
                     basis: self.basis(Some(&self.here())),
                     before: self.current(),
@@ -2185,6 +2206,11 @@ impl Operate {
                     self.repaint(now);
                 }
             }
+            (Phase::Blueprint | Phase::Launching, Char('s')) => {
+                self.details = !self.details;
+                self.scroll.set(0);
+                self.repaint(now);
+            }
             (Phase::Intake, Enter) => {
                 let goal = s.goal_id.clone();
                 self.open_draft(&goal, now);
@@ -2356,6 +2382,13 @@ impl Operate {
             }
             Step::ShowRow => self.show_row(now),
             Step::Over(page) => self.open_over(page, now),
+            Step::Compose => {
+                let goal = self.goal.clone();
+                self.open_compose(now);
+                if let Some(compose) = &mut self.compose {
+                    compose.from = goal;
+                }
+            }
             Step::Open(id) => {
                 let name = self.row_name();
                 self.open.push((id, self.row, name));
@@ -2387,6 +2420,7 @@ impl Operate {
                 title,
                 one_line,
                 pinned,
+                optional,
             } => {
                 let about = pinned.then(|| self.current()).flatten();
                 self.write(
@@ -2396,6 +2430,7 @@ impl Operate {
                         one_line,
                         about,
                         given: None,
+                        optional,
                     },
                     now,
                 );
@@ -2409,6 +2444,7 @@ impl Operate {
                         one_line: false,
                         about,
                         given: Some(text.clone()),
+                        optional: false,
                     },
                     now,
                 );
@@ -2558,10 +2594,13 @@ impl Operate {
             ),
             None => return,
         };
+        let optional = matches!(purpose, Purpose::Page { optional: true, .. });
         match masked {
             Ok(true) => return self.tell(T::Masked),
             Err(()) => return self.tell(T::TooLong),
-            Ok(false) if text.is_empty() && !(purpose == Purpose::Blueprint && again) => {
+            Ok(false)
+                if text.is_empty() && !(purpose == Purpose::Blueprint && again || optional) =>
+            {
                 return self.tell(T::Empty);
             }
             Ok(false) => {}

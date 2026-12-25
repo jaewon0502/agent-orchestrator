@@ -374,14 +374,16 @@ fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
     opened["moved_to"] = json!("/work/human/C00012.1");
     let mut r = Rig::start(&data, 16.0, OPERATE);
     r.diagnose();
-    r.key('4');
-    assert_eq!(r.screen.notice(), Some(T::PickAnswer));
-    // Hint, three routes, the card, skip, then the folder.
-    for _ in 0..6 {
-        r.press(KeyCode::Down);
-    }
+    // Until the folder is open its way back is only named as the next step.
+    let done = "직접 수정 완료";
+    let next = ko(T::ThenDone).replace("{next}", done);
+    let shown = r.draw();
+    assert!(shown.contains(&next), "{shown}");
+    assert_eq!(shown.matches(done).count(), 1, "{shown}");
+    r.key('6');
     r.settle();
-    r.enter();
+    assert!(r.sent().is_empty() && r.screen.cursor().is_none());
+    r.key('4');
     r.idle();
     assert_eq!(r.kinds(), [ActionKind::HoldOpenWorkspace]);
 
@@ -395,12 +397,25 @@ fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
     let shown = r.draw();
     assert!(shown.contains("보호 파일 5개"), "{shown}");
     assert!(shown.contains("/work/human/C00012.1"), "{shown}");
-    r.press(KeyCode::Down);
+    r.until_shown(&format!("6  {done}"));
+    assert!(!r.draw().contains(&next));
+    r.settle();
+    r.key('6');
+    r.settle();
+    assert!(r.draw().contains(ko(T::AskNote)));
+    for c in "시간만 늘렸어요".chars() {
+        r.key(c);
+    }
     r.settle();
     r.enter();
     r.asked();
+    let P::HoldWorkspaceDone { note, .. } = &r.sent()[1].params else {
+        panic!("{:?}", r.sent())
+    };
+    assert_eq!(note.as_deref(), Some("시간만 늘렸어요"));
     r.enter();
     r.idle();
+    assert!(r.screen.cursor().is_none(), "the note went out");
     assert_eq!(
         r.kinds(),
         [
@@ -414,14 +429,34 @@ fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
 }
 
 #[test]
+fn a_fix_without_a_note_goes_out_with_enter_alone() {
+    let mut r = Rig::load("hold_blocked", 16.0);
+    r.diagnose();
+    r.key('4');
+    r.idle();
+    r.until_shown("6  직접 수정 완료");
+    r.settle();
+    r.key('6');
+    r.settle();
+    r.press(KeyCode::Esc);
+    r.settle();
+    assert_eq!(r.sent().len(), 1, "Esc hands nothing in");
+    r.key('6');
+    r.settle();
+    r.enter();
+    r.asked();
+    let sent = r.sent();
+    assert!(
+        matches!(&sent[1].params, P::HoldWorkspaceDone { note: None, .. }),
+        "{sent:?}"
+    );
+}
+
+#[test]
 fn a_folder_on_another_computer_is_only_named() {
     let mut r = Rig::load("hold_blocked", 16.0);
     r.diagnose();
-    for _ in 0..6 {
-        r.press(KeyCode::Down);
-    }
-    r.settle();
-    r.enter();
+    r.key('4');
     r.idle();
     // The terminal is not lent for it, and no editor is to blame.
     assert!(r.screen.take_edit().is_none());

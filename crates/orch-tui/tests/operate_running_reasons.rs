@@ -834,7 +834,6 @@ fn a_number_stands_beside_the_one_choice_of_a_hold_that_it_runs() {
         K::ActionHoldEditCardLabel,
         K::ActionHoldSkipCardLabel,
         K::ActionHoldOpenWorkspaceLabel,
-        K::ActionHoldWorkspaceDoneLabel,
         K::ActionHoldAskAiLabel,
     ];
     let mut r = Rig::start(&scenario("hold_blocked"), 16.0);
@@ -856,14 +855,13 @@ fn a_number_stands_beside_the_one_choice_of_a_hold_that_it_runs() {
     let edit = format!("v  {}", wording(K::ActionHoldEditCardLabel));
     assert!(r.draw().contains(&edit), "{}", r.draw());
     assert_eq!(key_of(K::ActionHoldSkipCardLabel), Some('3'));
-    // `4` means two choices that both run here, so it picks neither.
-    assert_eq!(key_of(K::ActionHoldOpenWorkspaceLabel), None);
-    assert_eq!(key_of(K::ActionHoldWorkspaceDoneLabel), None);
+    assert_eq!(key_of(K::ActionHoldOpenWorkspaceLabel), Some('4'));
     // The page says how to pick a row with no number.
     let shown = r.draw();
     assert!(!shown.contains(ko(T::Unsupported)), "{shown}");
     assert!(shown.contains(ko(T::KeysHold)), "{shown}");
-    r.key('4');
+    // Each route has the key `2`, so that key alone picks none of them.
+    r.key('2');
     assert_eq!(r.screen.notice(), Some(T::PickAnswer));
     assert!(r.sent().is_empty());
 }
@@ -1011,17 +1009,21 @@ fn a_number_runs_its_own_choice_in_any_order_and_with_any_choice_missing() {
             r.size = (200, 80);
             r.diagnose();
             let rows = menu(&r.draw(), &labels.map(|(_, label)| label));
-            let listed: Vec<_> = sent.iter().map(|name| of(name)).collect();
+            // Behind the choice that opens the folder, handing it back is only the next step.
+            let next = |label: &K| *label == of(done) && sent.contains(&open);
+            let rows: Vec<_> = rows.into_iter().filter(|(l, _)| !next(l)).collect();
+            let listed = sent.iter().map(|name| of(name));
+            let listed: Vec<_> = listed.filter(|label| !next(label)).collect();
             assert_eq!(rows.iter().map(|(l, _)| *l).collect::<Vec<_>>(), listed);
             let numbered: Vec<_> = rows.iter().filter(|(_, k)| *k == Some(key)).collect();
             assert!(numbered.len() <= 1, "{sent:?}: {rows:?}");
             r.key(key);
             r.settle();
-            // Editing has no number: `v` opens the editor.
+            // Editing has no number: `v` opens the editor. A fix waits for its note.
             let named = numbered.first().map(|(label, _)| *label);
             assert_eq!(
                 runs(&r),
-                named.filter(|label| *label != of(edit)),
+                named.filter(|label| ![of(edit), of(done)].contains(label)),
                 "{sent:?} {key}: {rows:?}"
             );
         }

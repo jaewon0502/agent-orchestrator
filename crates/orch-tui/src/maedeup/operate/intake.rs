@@ -12,8 +12,8 @@ use super::{
 use crate::interaction::editor::Editor;
 use orch_client::intent::{self, Intent};
 use orch_contract::{
-    ActionResult, ApprovalMode, EngineState, FolderInfo, FolderKind, GoalPhase, Phase0Session,
-    PlaybookKind, TodoKind,
+    ApprovalMode, EngineState, FolderInfo, FolderKind, GoalPhase, Phase0Session, PlaybookKind,
+    TodoKind,
 };
 use ratatui::crossterm::event::KeyCode;
 use serde_json::json;
@@ -29,6 +29,12 @@ pub(super) const PLAYBOOKS: [(PlaybookKind, T); 5] = [
 ];
 
 pub(super) struct Compose {
+    /// The finished goal that this one goes on from (§25.6). Esc leads back to its page.
+    pub from: Option<String>,
+    /// The engine has opened the draft that goes on from it.
+    drafted: bool,
+    /// The sentence that goes out once it has.
+    start: Option<Request>,
     /// Where this terminal is, or the folder of a draft. The engine can run somewhere else.
     path: String,
     /// The sentence is written, and this folder needs a choice before anything is made in it.
@@ -40,6 +46,17 @@ pub(super) struct Compose {
 }
 
 impl Compose {
+    /// What goes out first for this start. The engine opens a draft that goes on from the
+    /// finished goal, and the sentence then fills it. Without a sentence nothing is opened.
+    pub fn first(&mut self, start: Request) -> Request {
+        let from = self.from.clone().filter(|_| !self.drafted);
+        let Some(goal_id) = from.filter(|_| matches!(start.params, P::Phase0Start { .. })) else {
+            return start;
+        };
+        self.start = Some(start);
+        Request::about(&goal_id.clone(), P::GoalFollowup { goal_id })
+    }
+
     pub fn look(&self) -> Look {
         Look::Query("folder", json!({ "path": self.path }))
     }
@@ -74,13 +91,6 @@ impl Operate {
         self.compose_in(path, now);
     }
 
-    /// Go on to write the follow-up that this page asked for, once the feed has it.
-    pub(super) fn show_draft(&mut self, now: Instant) {
-        if let (Some(ActionResult::Goal { goal_id }), None) = (&self.result, &self.compose) {
-            self.open_draft(&goal_id.clone(), now);
-        }
-    }
-
     fn compose_in(&mut self, path: String, now: Instant) {
         if self.busy() {
             return;
@@ -100,6 +110,9 @@ impl Operate {
         self.notice = None;
         self.scroll.set(0);
         self.compose = Some(Compose {
+            from: None,
+            drafted: false,
+            start: None,
             path,
             choosing: false,
             mode,
@@ -316,6 +329,19 @@ impl Operate {
             target: None,
             ..Request::about("", params)
         })
+    }
+
+    /// The answer to the draft that a sentence waits for. True if the sentence went out after it.
+    pub(super) fn fill_draft(&mut self, opened: bool, now: Instant) -> bool {
+        let Some(compose) = &mut self.compose else {
+            return false;
+        };
+        let Some(start) = compose.start.take().filter(|_| opened) else {
+            return false;
+        };
+        compose.drafted = true;
+        self.submit_request(start, true, now);
+        true
     }
 
     /// Go on to the questions of the goal that was just started, once the feed has it.

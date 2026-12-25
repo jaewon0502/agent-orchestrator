@@ -398,21 +398,3 @@ fn closing_an_item_selects_the_row_it_was_opened_from() {
     assert_eq!(chosen(&mut r), before);
     assert!(r.none_sent());
 }
-
-#[test]
-fn a_next_feature_does_not_take_the_screen_from_a_person_who_left() {
-    let mut r = Rig::start(&scenario("s5_web"), 35.0, OPERATE);
-    r.key('g');
-    r.until_shown(ko(T::Proofs));
-    r.settle();
-    // The engine made the goal, but the feed does not have it yet.
-    r.wire.hold_events.store(true, SeqCst);
-    r.key('3');
-    r.until_shown("G4");
-    r.press(KeyCode::Esc);
-    assert_eq!(r.screen.open_goal(), None);
-    r.wire.hold_events.store(false, SeqCst);
-    let polls = r.wire.polls.load(SeqCst);
-    r.until("the new goal", |r| r.wire.polls.load(SeqCst) > polls + 3);
-    assert!(!r.draw().contains(ko(T::KeysGoal)), "{}", r.draw());
-}

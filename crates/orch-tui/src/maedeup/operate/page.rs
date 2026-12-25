@@ -140,7 +140,11 @@ pub(super) enum Step {
         one_line: bool,
         /// Drop the text when [`Module::content`] changes. `false` if it is about the goal alone.
         pinned: bool,
+        /// Enter on an empty line sends too.
+        optional: bool,
     },
+    /// Write the sentence of another goal. Nothing is made before it goes out.
+    Compose,
     /// The input line about exactly this content, as a pinned [`Step::Write`], with `text` in it
     /// for the person to change. It does not go out as it is.
     Edit {

@@ -5,7 +5,8 @@ use super::{
     attach::Body,
     cards::About,
     chip::Folded,
-    estimate, find, first_page,
+    design::{self, Fold},
+    estimate, find, finish, first_page,
     intake::{Compose, PLAYBOOKS, draft},
     mouse::cells,
     running,
@@ -187,51 +188,102 @@ fn route_wait(l: Locale, wait: &PlanningWait, out: &mut Vec<Line<'static>>) {
     }
 }
 
-fn progress(l: Locale, s: &Phase0Session, limits: &[LimitRow], out: &mut Vec<Line<'static>>) {
-    if let Some(prepare) = &s.prepare {
-        for (step, status) in &prepare.steps {
-            let name = match step {
-                PrepareStep::Canonical => T::StepCanonical.text(l),
-                PrepareStep::SeedTree => T::StepSeedTree.text(l),
-                PrepareStep::Environment => T::StepEnvironment.text(l),
-                PrepareStep::Baseline => T::StepBaseline.text(l),
-                PrepareStep::SeedCommit => T::StepSeedCommit.text(l),
-                PrepareStep::FolderLand => T::StepFolderLand.text(l),
-                _ => step.as_str(),
-            };
-            let (mark, color) = match status {
-                StepStatus::Ok => ("✓", GEMINI),
-                StepStatus::Running => ("…", GOLD),
-                StepStatus::Failed => ("✗", RED),
-                StepStatus::Skipped => ("–", MUTED),
-                _ => ("·", MUTED),
-            };
-            out.push(Line::from(span(format!("{mark} {name}"), color)));
-        }
-        if let Some(detail) = &prepare.failed_detail {
-            out.push(Line::from(span(notice(l, detail), RED)));
-        }
-        if let Some(detail) = &prepare.skipped_detail {
-            out.push(Line::from(span(notice(l, detail), MUTED)));
-        }
-        for row in &prepare.log_tail {
-            block(l, row, out);
-        }
+/// What was made ready for the goal, step by step.
+fn prepared(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+    let Some(prepare) = &s.prepare else { return };
+    for (step, status) in &prepare.steps {
+        let name = match step {
+            PrepareStep::Canonical => T::StepCanonical.text(l),
+            PrepareStep::SeedTree => T::StepSeedTree.text(l),
+            PrepareStep::Environment => T::StepEnvironment.text(l),
+            PrepareStep::Baseline => T::StepBaseline.text(l),
+            PrepareStep::SeedCommit => T::StepSeedCommit.text(l),
+            PrepareStep::FolderLand => T::StepFolderLand.text(l),
+            _ => step.as_str(),
+        };
+        let (mark, color) = match status {
+            StepStatus::Ok => ("✓", GEMINI),
+            StepStatus::Running => ("…", GOLD),
+            StepStatus::Failed => ("✗", RED),
+            StepStatus::Skipped => ("–", MUTED),
+            _ => ("·", MUTED),
+        };
+        out.push(Line::from(span(format!("{mark} {name}"), color)));
+    }
+    if let Some(detail) = &prepare.failed_detail {
+        out.push(Line::from(span(notice(l, detail), RED)));
+    }
+    if let Some(detail) = &prepare.skipped_detail {
+        out.push(Line::from(span(notice(l, detail), MUTED)));
+    }
+    for row in &prepare.log_tail {
+        block(l, row, out);
+    }
+}
+
+fn progress(
+    l: Locale,
+    s: &Phase0Session,
+    limits: &[LimitRow],
+    details: bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    // Before it can start the plan is only a list of what is wrong with it.
+    let starts = s.phase == Phase::Launching;
+    if !starts || s.plan.is_none() {
+        prepared(l, s, out);
     }
     if let Some(plan) = &s.plan {
+        let estimates = estimate::plan(l, plan, limits);
+        if starts {
+            let [(demo, to_demo, _), (done, to_done, _), (_, limits, color)] = &estimates;
+            let mut what = vec![T::BriefCards.fill(l, &[("n", &plan.cards.len().to_string())])];
+            what.push(format!("{} {to_demo}", demo.text(l)));
+            what.push(format!("{} {to_done}", done.text(l)));
+            let first = plan.cards.iter().map(|c| c.milestone).min();
+            let first = plan.cards.iter().filter(|c| Some(c.milestone) == first);
+            let scope = match &s.blueprint {
+                Some(bp) => {
+                    what.insert(0, playbook(l, bp.playbook).to_owned());
+                    design::scope(l, bp)
+                }
+                None => list(first.map(|c| labelled(l, &c.title)), T::None.text(l)),
+            };
+            design::brief(l, what.join(" · "), scope, (limits.clone(), *color), out);
+            out.push(Line::default());
+        }
         violations(l, &plan.violations, out);
-        for (title, text, color) in estimate::plan(l, plan, limits) {
+        finish::one_way(l, plan.one_way.iter().flatten(), out);
+        let mut fold = Fold {
+            out,
+            open: details || !starts,
+            hidden: 0,
+        };
+        for (title, text, color) in estimates {
             let title = span(format!("{}  ", title.text(l)), MUTED);
-            out.push(Line::from(vec![title, span(text, color)]));
+            fold.push(false, vec![title, span(text, color)]);
         }
         for card in &plan.cards {
-            out.push(Line::from(vec![
+            // What the engine noticed about a card may need the person.
+            let notes = card.notes.as_deref().unwrap_or_default();
+            let title = vec![
                 span(format!("{}  ", card.milestone.as_str()), GEMINI),
                 span(labelled(l, &card.title), TEXT),
-            ]));
-            for note in card.notes.iter().flatten() {
-                out.push(Line::from(span(format!("      {}", notice(l, note)), GOLD)));
+            ];
+            fold.push(!notes.is_empty(), title);
+            for note in notes {
+                fold.push(true, span(format!("      {}", notice(l, note)), GOLD));
             }
+        }
+        if starts {
+            let failed = s
+                .prepare
+                .as_ref()
+                .is_some_and(|p| p.failed_detail.is_some());
+            let mut done = Vec::new();
+            prepared(l, s, &mut done);
+            done.into_iter().for_each(|line| fold.push(failed, line));
+            fold.end(l, 0);
         }
     }
     for action in s.failure.iter().flat_map(|menu| &menu.actions) {
@@ -547,7 +599,7 @@ impl Operate {
                     lines.push(Line::from(span(T::CardsKept.text(l), GOLD)));
                 }
                 let limits = self.snapshot().map_or(&[][..], |s| &s.limits);
-                progress(l, s, limits, &mut lines);
+                progress(l, s, limits, self.details, &mut lines);
             }
         }
         Sheet {

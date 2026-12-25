@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 /// The engine's own limit for a hint (§27.10 `ParamSpec.max_len`).
 const HINT_MAX: usize = 2000;
 const HINT: &str = "hint";
+const NOTE: &str = "note";
 const FEEDBACK: &str = "feedback";
 /// The page of the M1 proof. Row ids have a colon, so none is equal to it.
 const PREVIEW: &str = "m1_preview";
@@ -475,7 +476,7 @@ struct Answer<'a> {
     action: ActionKind,
     /// The route a retry takes.
     route: Option<&'a RouteOption>,
-    /// `None` for the hint and the card, which are written first.
+    /// `None` for the hint, the card and the note to a fix, which are written first.
     params: Option<P>,
 }
 
@@ -517,18 +518,20 @@ fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<
             }
             ActionKind::HoldSkipCard => add(None, Some(P::HoldSkipCard { card_id })),
             ActionKind::HoldOpenWorkspace => add(None, Some(P::HoldOpenWorkspace { card_id })),
-            ActionKind::HoldWorkspaceDone => add(
-                None,
-                Some(P::HoldWorkspaceDone {
-                    card_id,
-                    note: None,
-                }),
-            ),
+            ActionKind::HoldWorkspaceDone if after_opening(d).is_none() => add(None, None),
             ActionKind::HoldAskAi => add(None, Some(P::HoldAskAi { card_id })),
             _ => {}
         }
     }
     all
+}
+
+/// Handing the folder back while it is not open: the engine then gives it the key that opens the
+/// folder, as the step after that (§25.5). It is no choice yet.
+fn after_opening(d: &FailureDiagnosis) -> Option<&ActionSpec> {
+    let find = |action| d.actions.iter().find(|a| a.action == Some(action));
+    let open = find(ActionKind::HoldOpenWorkspace)?;
+    find(ActionKind::HoldWorkspaceDone).filter(|done| done.key == open.key)
 }
 
 /// The key to show beside a choice of the diagnosis, blank where it would mislead. The engine
@@ -729,6 +732,7 @@ fn list_key(v: &View, code: KeyCode) -> Step {
             one_line: false,
             // It names the goal alone: a card that moves on must not take the text away.
             pinned: false,
+            optional: false,
         };
     }
     match code {
@@ -798,6 +802,13 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
     };
     match chosen.params {
         None if chosen.action == ActionKind::HoldEditCard => Step::EditCard(d.card_id.clone()),
+        None if chosen.action == ActionKind::HoldWorkspaceDone => Step::Write {
+            id: NOTE.into(),
+            title: T::AskNote,
+            one_line: false,
+            pinned: true,
+            optional: true,
+        },
         None => match suggested(v.locale, d) {
             Some(text) => Step::Edit {
                 id: HINT.into(),
@@ -809,6 +820,7 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
                 title: T::AskHint,
                 one_line: false,
                 pinned: true,
+                optional: false,
             },
         },
         // Accepting the new plan belongs to the board row, which carries its version (§27.5).
@@ -872,18 +884,26 @@ fn write(v: &View, id: &str, text: String) -> Result<Request, T> {
     let Some((row, d)) = open_hold(v).zip(report(v)) else {
         return Err(T::NotNow);
     };
-    let offered = answers(v, row, d)
-        .iter()
-        .any(|a| a.action == ActionKind::HoldRetryHint);
-    if id != HINT || !offered {
+    let (action, most) = match id {
+        HINT => (ActionKind::HoldRetryHint, HINT_MAX),
+        NOTE => (ActionKind::HoldWorkspaceDone, P::WORKSPACE_NOTE_MAX_CHARS),
+        _ => return Err(T::NotNow),
+    };
+    if !answers(v, row, d).iter().any(|a| a.action == action) {
         return Err(T::NotNow);
     }
-    if text.chars().count() > HINT_MAX {
+    if text.chars().count() > most {
         return Err(T::TooLong);
     }
-    let params = P::HoldRetryHint {
-        card_id: d.card_id.clone(),
-        hint: text,
+    let card_id = d.card_id.clone();
+    let params = if id == NOTE {
+        let note = Some(text).filter(|note| !note.is_empty());
+        P::HoldWorkspaceDone { card_id, note }
+    } else {
+        P::HoldRetryHint {
+            card_id,
+            hint: text,
+        }
     };
     Ok(*on_hold(row, params))
 }
@@ -1480,11 +1500,18 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
         premise(l, report, out);
     }
     let (all, mut n, mut focus) = (answers(v, row, d), 0, None);
-    for spec in &d.actions {
+    let later = after_opening(d);
+    for spec in d.actions.iter().filter(|spec| Some(*spec) != later) {
         let mut runs = false;
         for answer in all.iter().filter(|a| Some(a.action) == spec.action) {
             runs = true;
             let mut text = label(l, &spec.label);
+            if answer.action == ActionKind::HoldOpenWorkspace
+                && let Some(done) = later
+            {
+                let next = T::ThenDone.fill(l, &[("next", &label(l, &done.label))]);
+                text.push_str(&format!(" · {next}"));
+            }
             if let Some(route) = answer.route {
                 text.push_str(&format!(
                     " · {} · {}",
