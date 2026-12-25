@@ -8,7 +8,8 @@ use orch_tui::i18n::{self, Part, ScreenText as T};
 use rig::{OPERATE, Rig, ko, scenario};
 use serde_json::{Value, json};
 
-/// What the engine does today: `done`, and no event after the one that says `received`.
+/// The engine has the feedback and nothing became of it yet: `done`, and no event after the one
+/// that says `received`.
 fn stored_only() -> Value {
     let mut data = scenario("feedback_applied");
     let answer = &mut data["responses"][0];
@@ -84,7 +85,7 @@ fn the_notice_stays_true_whatever_becomes_of_it() {
 /// What is cut or wrapped in a small window is not the part that says no card changed.
 #[test]
 fn a_narrow_window_still_says_that_no_card_changed() {
-    for (locale, unchanged) in [("ko", "카드가 바뀌지 않"), ("en", "changes no card")] {
+    for (locale, unchanged) in [("ko", "카드는 바뀌지 않"), ("en", "changes no card")] {
         let mut data = stored_only();
         data["snapshot"]["modes"]["locale"] = json!(locale);
         let mut r = Rig::start(&data, 0.0, OPERATE);
