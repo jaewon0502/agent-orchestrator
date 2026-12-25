@@ -1266,10 +1266,12 @@ pub enum MessageKey {
     PackageFailedNotFound,
     #[serde(rename = "package.failed.still_there")]
     PackageFailedStillThere,
+    #[serde(rename = "package.failed.partly")]
+    PackageFailedPartly,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 625] = [
+    pub const ALL: [MessageKey; 626] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1895,6 +1897,7 @@ impl MessageKey {
         MessageKey::PackageFailedNotStarted,
         MessageKey::PackageFailedNotFound,
         MessageKey::PackageFailedStillThere,
+        MessageKey::PackageFailedPartly,
     ];
 
     /// The JSON value.
@@ -2585,6 +2588,7 @@ impl MessageKey {
             MessageKey::PackageFailedNotStarted => "package.failed.not_started",
             MessageKey::PackageFailedNotFound => "package.failed.not_found",
             MessageKey::PackageFailedStillThere => "package.failed.still_there",
+            MessageKey::PackageFailedPartly => "package.failed.partly",
         }
     }
 
@@ -3251,6 +3255,7 @@ impl MessageKey {
             MessageKey::PackageFailedNotStarted => &[],
             MessageKey::PackageFailedNotFound => &[],
             MessageKey::PackageFailedStillThere => &[],
+            MessageKey::PackageFailedPartly => &[],
         }
     }
 
@@ -3884,6 +3889,7 @@ impl MessageKey {
             MessageKey::PackageFailedNotStarted => &[],
             MessageKey::PackageFailedNotFound => &[],
             MessageKey::PackageFailedStillThere => &[],
+            MessageKey::PackageFailedPartly => &[],
         }
     }
 }
