@@ -177,7 +177,7 @@ fn a_letter_that_is_typed_on_stays_a_letter() {
         assert!(shown.contains(text) && on_canvas(&mut r), "{shown}");
         assert!(r.none_sent());
     }
-    // Taking the letter back ends it too, and so does a chord.
+    // Taking the letter back ends it too.
     let mut r = canvas();
     r.key('o');
     r.press(KeyCode::Backspace);
@@ -258,7 +258,7 @@ fn a_quick_start_fills_the_line_and_sends_nothing() {
             let mut r = canvas();
             if by_number {
                 r.key(char::from(b'1' + n as u8));
-                waits(&mut r, 1_100);
+                r.enter();
             } else {
                 for _ in 0..=n {
                     r.press(KeyCode::Tab);
@@ -400,6 +400,73 @@ fn a_pasted_sentence_is_text() {
     waits(&mut r, 60_000);
     let shown = r.draw();
     assert!(on_canvas(&mut r) && shown.contains("│ o"), "{shown}");
+}
+
+/// The letter of a home key is no longer alone once anything else was done with the line.
+#[test]
+fn whatever_follows_a_lone_letter_ends_its_key() {
+    for (key, rest) in [('o', "pen api"), ('b', " 버튼"), ('q', "uit button")] {
+        let mut r = canvas();
+        r.key(key);
+        assert!(!r.screen.handle(Event::Paste(rest.into()), r.now));
+        waits(&mut r, 60_000);
+        let shown = r.draw();
+        assert!(shown.contains(&format!("│ {key}{rest}")), "{shown}");
+        assert!(on_canvas(&mut r) && !r.screen.closed());
+    }
+    // `Ctrl+C` empties the line. Only a second one leads out.
+    let mut r = canvas();
+    r.key('q');
+    let chord = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    assert!(!r.event(chord('c')));
+    waits(&mut r, 60_000);
+    assert!(on_canvas(&mut r) && r.draw().contains(ko(T::CanvasExample)));
+    assert!(!r.screen.closed());
+    let stop = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE);
+    for other in [chord('p'), chord('t'), stop] {
+        let mut r = canvas();
+        r.key('o');
+        assert!(!r.event(other));
+        waits(&mut r, 60_000);
+        let shown = r.draw();
+        assert!(on_canvas(&mut r) && shown.contains("│ o"), "{shown}");
+    }
+}
+
+/// An `Enter` too soon after the last one does nothing, so the letter is still the key.
+#[test]
+fn a_swallowed_enter_leaves_the_letter_a_key() {
+    let mut r = canvas();
+    for key in [KeyCode::Enter, KeyCode::Char('o'), KeyCode::Enter] {
+        let key = KeyEvent::new(key, KeyModifiers::NONE);
+        assert!(!r.screen.handle(Event::Key(key), r.now));
+    }
+    assert!(on_canvas(&mut r) && r.draw().contains("│ o"));
+    waits(&mut r, 1_100);
+    assert!(squash(&r.draw()).contains(&squash(ko(T::Settings))));
+    assert!(r.none_sent());
+}
+
+/// An input method sends a syllable only when the next one begins, so the program cannot see
+/// that the person is still writing.
+#[test]
+fn a_number_waits_for_its_enter_however_slow_the_sentence_is() {
+    let mut r = canvas();
+    r.key('3');
+    waits(&mut r, 60_000);
+    let hint = [("key", "3"), ("does", ko(T::StartTidy))];
+    let shown = r.draw();
+    assert!(shown.contains(&ko_with(T::LoneKeyEnter, &hint)), "{shown}");
+    types(&mut r, "시간마다 백업해 줘");
+    r.settle();
+    r.enter();
+    r.until("the goal", |r| !r.sent().is_empty());
+    let sent = r.sent();
+    assert!(
+        matches!(&sent[0].params, ActionParams::Phase0Start { text, .. }
+            if text == "3시간마다 백업해 줘"),
+        "{sent:?}"
+    );
 }
 
 /// The number of logins is the engine's own finding. Without it nothing is claimed.

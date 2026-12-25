@@ -1476,6 +1476,7 @@ impl Operate {
     }
 
     fn paste(&mut self, text: &str, now: Instant) {
+        self.take_alone();
         if self.palette.is_some() {
             return self.paste_in_palette(text);
         }
@@ -1518,6 +1519,7 @@ impl Operate {
         // The emergency stop works on every page, over every dialog and while typing (§26.11).
         if key.code == Char('!') && modifiers.is_empty() {
             if key.kind == KeyEventKind::Press {
+                self.take_alone();
                 self.stop_all();
             }
             return false;
@@ -1536,6 +1538,7 @@ impl Operate {
         {
             return false;
         }
+        let alone = self.take_alone();
         if modifiers == KeyModifiers::CONTROL && matches!(key.code, Char('c' | 'q')) {
             return self.interrupt(key.code == Char('c'), now);
         }
@@ -1616,7 +1619,7 @@ impl Operate {
             return false;
         }
         if typing {
-            if let Some(closes) = self.canvas_key(key, now) {
+            if let Some(closes) = self.canvas_key(key, alone, now) {
                 return closes;
             }
             self.type_key(key, literal, now);

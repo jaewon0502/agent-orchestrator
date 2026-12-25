@@ -2,8 +2,8 @@
 //! sentence at once.
 //!
 //! Nobody asked for this line, so on it a letter can also be meant as a key of the home. While it
-//! is the only one on the line it is both: Enter, or a moment without another key, makes it the
-//! key, and typing on makes it a letter. After `/` every letter is text.
+//! is the only one on the line it is both: Enter, or for most a moment without another key, makes
+//! it the key, and typing on makes it a letter. After `/` every letter is text.
 use super::{
     HomePage, Operate, T, commands,
     draw::{count, mode_name, spare},
@@ -78,9 +78,11 @@ fn meaning(key: char) -> Option<T> {
     }
 }
 
-/// Whether this key asks the engine for something at once. It needs its Enter.
-fn sends(key: char) -> bool {
-    key == 'p'
+/// Whether this key waits for its Enter. A pause asks the engine for something at once, and a
+/// number can begin a Korean sentence: its next letters come only once the input method has a
+/// whole syllable.
+fn needs_enter(key: char) -> bool {
+    key == 'p' || start(key).is_some()
 }
 
 impl Operate {
@@ -145,18 +147,26 @@ impl Operate {
         self.repaint(now);
     }
 
+    /// The key that the only letter on the line can be. Whatever the person does next ends it.
+    pub(super) fn take_alone(&mut self) -> Option<char> {
+        let (key, _) = self.compose.as_mut()?.line.alone.take()?;
+        Some(key)
+    }
+
     /// A key on the line, before it is taken as text. `Some` if that is all it does, with
     /// whether the screen closes.
-    pub(super) fn canvas_key(&mut self, key: KeyEvent, now: Instant) -> Option<bool> {
-        let alone = self.compose.as_mut()?.line.alone.take();
+    pub(super) fn canvas_key(
+        &mut self,
+        key: KeyEvent,
+        alone: Option<char>,
+        now: Instant,
+    ) -> Option<bool> {
+        self.compose.as_ref()?;
         if self.sent.is_some() || !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
             return None;
         }
         match key.code {
-            KeyCode::Enter if key.modifiers.is_empty() => {
-                let (key, _) = alone?;
-                Some(self.run_alone(key, now))
-            }
+            KeyCode::Enter if key.modifiers.is_empty() => Some(self.run_alone(alone?, now)),
             KeyCode::Tab => {
                 let start = self.compose.as_ref().and_then(|c| c.line.start);
                 if self.only_started() {
@@ -192,7 +202,7 @@ impl Operate {
             self.put_start(n, now);
             return false;
         }
-        if sends(key) {
+        if key == 'p' {
             if let Some(draft) = self.draft.get_mut() {
                 draft.editor.clear();
             }
@@ -210,7 +220,7 @@ impl Operate {
     pub(super) fn follow_alone(&mut self, now: Instant) {
         let line = self.compose.as_mut().map(|c| &mut c.line);
         let due = |(key, at): &mut (char, Instant)| {
-            !sends(*key) && now.saturating_duration_since(*at) >= ALONE
+            !needs_enter(*key) && now.saturating_duration_since(*at) >= ALONE
         };
         if let Some((key, _)) = line.and_then(|line| line.alone.take_if(due)) {
             self.closed |= self.run_alone(key, now);
@@ -219,7 +229,7 @@ impl Operate {
 
     fn alone_hint(&self, l: Locale) -> Option<(String, Color)> {
         let (key, _) = self.compose.as_ref()?.line.alone?;
-        let text = if sends(key) {
+        let text = if needs_enter(key) {
             T::LoneKeyEnter
         } else {
             T::LoneKey
