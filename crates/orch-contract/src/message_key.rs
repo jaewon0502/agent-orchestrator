@@ -1240,10 +1240,14 @@ pub enum MessageKey {
     RouteSkipInfraRest,
     #[serde(rename = "one_way.held")]
     OneWayHeld,
+    #[serde(rename = "stage.repair_planning")]
+    StageRepairPlanning,
+    #[serde(rename = "place.blocked.memory_growth")]
+    PlaceBlockedMemoryGrowth,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 612] = [
+    pub const ALL: [MessageKey; 614] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1856,6 +1860,8 @@ impl MessageKey {
         MessageKey::ViolationNoSuccessProof,
         MessageKey::RouteSkipInfraRest,
         MessageKey::OneWayHeld,
+        MessageKey::StageRepairPlanning,
+        MessageKey::PlaceBlockedMemoryGrowth,
     ];
 
     /// The JSON value.
@@ -2533,6 +2539,8 @@ impl MessageKey {
             MessageKey::ViolationNoSuccessProof => "violation.no_success_proof",
             MessageKey::RouteSkipInfraRest => "route.skip.infra_rest",
             MessageKey::OneWayHeld => "one_way.held",
+            MessageKey::StageRepairPlanning => "stage.repair_planning",
+            MessageKey::PlaceBlockedMemoryGrowth => "place.blocked.memory_growth",
         }
     }
 
@@ -3186,6 +3194,8 @@ impl MessageKey {
             MessageKey::ViolationNoSuccessProof => &["milestone"],
             MessageKey::RouteSkipInfraRest => &[],
             MessageKey::OneWayHeld => &[],
+            MessageKey::StageRepairPlanning => &[],
+            MessageKey::PlaceBlockedMemoryGrowth => &[],
         }
     }
 
@@ -3806,6 +3816,8 @@ impl MessageKey {
             MessageKey::ViolationNoSuccessProof => &[],
             MessageKey::RouteSkipInfraRest => &[],
             MessageKey::OneWayHeld => &[],
+            MessageKey::StageRepairPlanning => &[],
+            MessageKey::PlaceBlockedMemoryGrowth => &[],
         }
     }
 }
