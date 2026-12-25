@@ -1,0 +1,376 @@
+//! What becomes of the sentences a person sends about a running goal (§25.5).
+
+use super::*;
+use crate::human::server::ServerOptions;
+use crate::manager::local::test_python::python;
+
+const GOAL: &str = "G2";
+
+impl Room {
+    /// The person sends `text` about the goal. Gives its receipt.
+    fn says(&mut self, text: &str) -> String {
+        let params = ActionParams::FeedbackSubmit {
+            goal_id: self.goal.clone(),
+            text: text.into(),
+        };
+        let done = self.send_to(&Board::new(), text, None, params);
+        assert_eq!(done.status, ActionStatus::Done);
+        done.receipt.unwrap().receipt_id
+    }
+
+    fn became(&self, receipt: &str) -> (String, Vec<String>) {
+        let all = v4::list_feedbacks(&self.db, GOAL).unwrap();
+        let f = all.into_iter().find(|f| f.id == receipt).unwrap();
+        (f.state, f.affected_cards)
+    }
+
+    fn row(&self, slug: &str) -> read::CardRow {
+        let of_goal = read::CardFilter {
+            goal_id: Some(GOAL),
+            ..Default::default()
+        };
+        let cards = read::list_cards(&self.db, of_goal).unwrap();
+        cards.into_iter().find(|c| c.slug == slug).unwrap()
+    }
+
+    fn put(&self, slug: &str, state: &str) -> Test {
+        let sql = "UPDATE cards SET state = ?2 WHERE slug = ?1";
+        assert_eq!(self.db.execute(sql, [slug, state])?, 1);
+        Ok(())
+    }
+
+    /// What the log says of feedback that was kept.
+    fn kept(&self) -> Test<Vec<(String, String)>> {
+        let mut q = self.db.prepare(
+            "SELECT json_extract(payload, '$.why'), json_extract(payload, '$.text') FROM events
+             WHERE json_extract(payload, '$.reason') = 'feedback kept for a later goal'
+             ORDER BY n",
+        )?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+}
+
+fn answer(cards: &[serde_json::Value], taken: &[(&str, &[&str])]) -> String {
+    let taken: Vec<_> = taken
+        .iter()
+        .map(|(id, cards)| json!({"id": id, "cards": cards}))
+        .collect();
+    json!({"cards": cards, "feedback": taken}).to_string()
+}
+
+/// The calls made for feedback.
+fn calls(script: &Script) -> Vec<String> {
+    let mut asked = script.asked();
+    asked.retain(|p| p.contains(" from=feedback>>"));
+    asked
+}
+
+fn said(script: &Script, text: &str) {
+    script.answers.lock().unwrap().clear();
+    script.say(text);
+}
+
+fn screens() -> ServerOptions {
+    let verdict = || PeerVerdict {
+        level: PeerLevel::Operate,
+        reasons: Vec::new(),
+        agent: None,
+    };
+    ServerOptions::new(Arc::new(move |_| PeerContext::new(None, verdict())))
+}
+
+fn banners(resident: &Resident<'_, Nothing>) -> Vec<MessageKey> {
+    let shown = resident.shown().unwrap().banners;
+    let receipts = shown.into_iter().filter(|b| b.kind == "receipt");
+    receipts.map(|b| b.message.key).collect()
+}
+
+#[test]
+fn one_call_turns_the_waiting_feedback_into_changed_and_new_cards() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    // A manager steps a running goal only with an interpreter that has pytest.
+    let Some(python) = python() else {
+        return Ok(());
+    };
+    room.python = python.to_path_buf();
+    let before = room.row("whole-test");
+    let first = room.says("Give the notes colours");
+    let second = room.says("Show the colours in the whole test too");
+    let mut whole = card("whole-test", "test", "M3", "whole-test", true);
+    whole["instructions"] = json!("Show the coloured notes");
+    let mut colour = card("colour", "build", "M2", "colour-test", false);
+    colour["depends_on"] = json!(["colour-test", "add"]);
+    script.say(&answer(
+        &[
+            whole,
+            card("colour-test", "test", "M2", "colour-test", true),
+            colour,
+        ],
+        &[
+            (&first, &["colour-test", "colour"]),
+            (&second, &["whole-test"]),
+        ],
+    ));
+    let spent = |room: &Room| -> Test<i64> {
+        let sql = "SELECT count(*) FROM ledger WHERE goal_id = ?1 AND role_tag = 'plan'";
+        Ok(room.db.query_row(sql, [GOAL], |r| r.get(0))?)
+    };
+    let paid = spent(&room)?;
+    {
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        resident.serve_humans(screens())?;
+        // The feedback came before this manager.
+        assert_eq!(banners(&resident), [MessageKey::ReceiptReceived; 2]);
+        settle(&mut resident);
+        assert_eq!(banners(&resident), [MessageKey::ReceiptApplied; 2]);
+    }
+    let asked = calls(&script);
+    assert_eq!(asked.len(), 1, "one call for both");
+    let feedback = asked[0].split(" from=feedback>>\n").collect::<Vec<_>>();
+    assert_eq!(feedback.len(), 3);
+    assert!(feedback[1].contains("Give the notes colours"));
+    assert!(feedback[2].contains("the whole test too"));
+    assert_eq!(spent(&room)?, paid + 1);
+
+    let after = room.row("whole-test");
+    assert_eq!(after.spec["instructions"], "Show the coloured notes");
+    assert_eq!(after.spec["end_to_end"], true);
+    assert_eq!(
+        (&after.id, &after.lineage_id),
+        (&before.id, &before.lineage_id)
+    );
+    let (test, build) = (room.row("colour-test"), room.row("colour"));
+    assert_eq!(test.spec["end_to_end"], false, "the goal has its one");
+    assert_eq!(
+        read::card_dependencies(&room.db, &build.id)?,
+        [test.id.clone(), room.row("add").id]
+    );
+    let milestone: Option<String> = room.db.query_row(
+        "SELECT milestone FROM cards WHERE id = ?1",
+        [&build.id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(milestone.as_deref(), Some("M2"));
+    assert_eq!(
+        room.became(&first),
+        ("applied".into(), vec![test.id, build.id])
+    );
+    assert_eq!(room.became(&second), ("applied".into(), vec![after.id]));
+
+    run_until_settled(&room, &script);
+    assert_eq!(calls(&script).len(), 1, "handled once");
+    Ok(())
+}
+
+/// §25.5: a started card is left alone, and the receipt names the ones that run on.
+#[test]
+fn feedback_leaves_started_cards_and_their_tests_alone() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.put("add-test", "pinned")?;
+    let id = room.says("Accept notes without a text");
+    // The tests of the open build are written: neither others nor fewer are taken.
+    let mut weaker = card("add", "build", "M1", "add-test", false);
+    weaker["tests"]["test_ids"] = json!(["tests/test_add_test.py::test_other"]);
+    script.say(&answer(&[weaker], &[(&id, &["add"])]));
+    // The test card itself has started.
+    let again = card("add-test", "test", "M1", "add-test", false);
+    script.say(&answer(&[again], &[(&id, &["add-test"])]));
+    let mut build = card("add", "build", "M1", "add-test", false);
+    build["instructions"] = json!("Take empty notes");
+    script.say(&answer(&[build], &[(&id, &["add"])]));
+    let tests = |room: &Room| {
+        let spec = room.row("add").spec;
+        (spec["acceptance"].clone(), spec["done_criteria"].clone())
+    };
+    let (before, pinned) = (tests(&room), room.row("add-test"));
+    prove(&mut room, &script);
+    let asked = calls(&script);
+    assert_eq!(asked.len(), 3);
+    assert!(asked[1].contains("add keeps its tests and proofs"));
+    assert!(asked[2].contains("slug_taken at cards.add-test"));
+    assert_eq!(room.row("add").spec["instructions"], "Take empty notes");
+    assert_eq!(tests(&room), before);
+    assert_eq!(room.row("add-test"), pinned);
+    assert_eq!(
+        room.became(&id),
+        ("applied".into(), vec![room.row("add").id])
+    );
+    Ok(())
+}
+
+#[test]
+fn feedback_no_waiting_card_can_take_is_kept_without_a_call() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    for (slug, state) in [
+        ("add-test", "pinned"),
+        ("add", "running"),
+        ("whole-test", "held"),
+    ] {
+        room.put(slug, state)?;
+    }
+    let id = room.says("Make it blue");
+    prove(&mut room, &script);
+    assert!(calls(&script).is_empty());
+    assert_eq!(room.became(&id), ("archived".into(), vec![]));
+    let why = "no waiting card can take it in".to_owned();
+    assert_eq!(room.kept()?, [(why, "Make it blue".to_owned())]);
+    Ok(())
+}
+
+/// A held card belongs to the person: its test card stays too, and the rest can still change.
+#[test]
+fn feedback_goes_past_a_held_card_and_its_tests() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.put("add", "held")?;
+    let id = room.says("Make it blue");
+    let mut whole = card("whole-test", "test", "M3", "whole-test", true);
+    whole["instructions"] = json!("Look for blue");
+    script.say(&answer(&[whole], &[(&id, &["whole-test", "whole-test"])]));
+    let before = (room.row("add"), room.row("add-test"));
+    prove(&mut room, &script);
+    assert_eq!(calls(&script).len(), 1);
+    let whole = room.row("whole-test").id;
+    assert_eq!(room.became(&id), ("applied".into(), vec![whole]));
+    assert_eq!((room.row("add"), room.row("add-test")), before);
+    Ok(())
+}
+
+/// An answer the engine cannot use costs a few calls, and never the person's words.
+#[test]
+fn feedback_the_planner_makes_nothing_of_is_kept_for_a_later_goal() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    let id = room.says("Make it blue");
+    script.say("I would rather talk about this.");
+    script.say(&answer(&[], &[]));
+    let same = card("whole-test", "test", "M3", "whole-test", true);
+    script.say(&answer(&[same], &[(&id, &["whole-test"])]));
+    let before = room.row("whole-test");
+    prove(&mut room, &script);
+    let asked = calls(&script);
+    assert_eq!(asked.len(), 3);
+    assert!(asked[2].contains(&format!("{id} needs exactly one entry")));
+    assert_eq!(room.row("whole-test"), before);
+    assert_eq!(room.became(&id), ("archived".into(), vec![]));
+    let why = "no usable answer of the planner".to_owned();
+    assert_eq!(room.kept()?, [(why, "Make it blue".to_owned())]);
+
+    // One the planner has no use for is kept at once, beside one it takes in.
+    let (moon, blue) = (room.says("Fly to the moon"), room.says("Use blue"));
+    let mut whole = card("whole-test", "test", "M3", "whole-test", true);
+    whole["instructions"] = json!("Look for blue");
+    said(
+        &script,
+        &answer(&[whole], &[(&moon, &[]), (&blue, &["whole-test"])]),
+    );
+    prove(&mut room, &script);
+    assert_eq!(calls(&script).len(), 4);
+    assert_eq!(room.became(&moon).0, "archived");
+    assert_eq!(room.became(&blue).0, "applied");
+    Ok(())
+}
+
+#[test]
+fn feedback_waits_while_the_queue_is_paused_and_before_the_launch() -> Test {
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let id = room.says("Use blue");
+    run_until_settled(&room, &script);
+    room.confirm();
+    script.say(&cards());
+    run_until_settled(&room, &script);
+    session::launch_goal(&mut room.db, &room.goal, LaunchMode::Now, 10.0)
+        .map_err(|e| format!("{e:?}"))?;
+    orch_store::write(&mut room.db, |tx| {
+        crate::control::pause(tx, 11.0).map_err(|_| orch_store::StoreError::Invalid("pause"))
+    })?;
+    run_until_settled(&room, &script);
+    assert!(calls(&script).is_empty());
+    assert_eq!(room.became(&id).0, "received");
+    // A manager steps a running goal only with an interpreter that has pytest.
+    let Some(python) = python() else {
+        return Ok(());
+    };
+    room.python = python.to_path_buf();
+
+    orch_store::write(&mut room.db, |tx| {
+        crate::control::resume(tx, "all", None, 12.0)
+            .map_err(|_| orch_store::StoreError::Invalid("resume"))
+    })?;
+    script.say(&answer(&[], &[(&id, &[])]));
+    run_until_settled(&room, &script);
+    assert_eq!(calls(&script).len(), 1);
+    Ok(())
+}
+
+/// The manager ends during the call. The next one asks about the same feedback again, and what
+/// came in meanwhile waits for a call of its own.
+#[test]
+fn feedback_is_handled_once_by_the_manager_that_comes_after_a_stop() -> Test {
+    let mut script = Script::default();
+    let mut room = Room::launched(&script)?;
+    // A manager steps a running goal only with an interpreter that has pytest.
+    let Some(python) = python() else {
+        return Ok(());
+    };
+    room.python = python.to_path_buf();
+    script.waits = true;
+    let first = room.says("Use blue");
+    {
+        let mut db = orch_store::open(room.paths.db())?;
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        while calls(&script).is_empty() {
+            resident.step(&mut Nothing::default())?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let later = crate::feedback::submit_feedback(&mut db, GOAL, "Use red", 11.0)?;
+        assert!(matches!(later, crate::feedback::SubmitOutcome::Accepted(_)));
+        resident.request_stop();
+        while resident.step(&mut Nothing::default())? != Tick::Stopped {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(room.became(&first).0, "received");
+    let whole = |text: &str| {
+        let mut whole = card("whole-test", "test", "M3", "whole-test", true);
+        whole["instructions"] = json!(text);
+        whole
+    };
+    script.say(&answer(&[whole("Blue")], &[("F1", &["whole-test"])]));
+    script.say(&answer(&[whole("Red")], &[("F2", &["whole-test"])]));
+    run_until_settled(&room, &script);
+    let asked = calls(&script);
+    assert_eq!(asked.len(), 3);
+    assert!(asked[1].contains("Use blue") && !asked[1].contains("Use red"));
+    assert!(asked[2].contains("Use red") && !asked[2].contains("Use blue"));
+    assert_eq!(room.row("whole-test").spec["instructions"], "Red");
+    assert_eq!(room.became("F2").0, "applied");
+    Ok(())
+}
+
+/// The finish briefing lists what feedback changed of the request, a dropped test first of all.
+#[test]
+fn a_test_that_feedback_drops_is_among_what_differs_from_the_request() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    let id = room.says("Leave the second check out");
+    let mut whole = card("whole-test", "test", "M3", "whole-test", true);
+    whole["tests"]["test_ids"] = json!(["tests/test_whole_test.py::test_shorter"]);
+    script.say(&answer(&[whole], &[(&id, &["whole-test"])]));
+    prove(&mut room, &script);
+    assert_eq!(room.became(&id).0, "applied");
+    let made =
+        crate::uxview::briefing::generate_goal_done_briefing(&mut room.db, None, GOAL, 0.7, 30.0)?;
+    let changed = made.ok_or("no briefing")?.amendments;
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].kind, "weaken");
+    assert_eq!(changed[0].card_id, room.row("whole-test").id);
+    Ok(())
+}

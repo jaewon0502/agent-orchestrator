@@ -415,7 +415,8 @@ pub(super) fn one_way(
 }
 
 /// What changed on the way from what was asked (§25.6): the held cards a person edited, skipped
-/// or replaced by the new plan of a premise review. The weakened ones first.
+/// or replaced by the new plan of a premise review, and the cards their feedback changed. The
+/// weakened ones first.
 pub(super) fn amendments(
     conn: &Connection,
     goal_id: &str,
@@ -423,7 +424,7 @@ pub(super) fn amendments(
     let mut stmt = conn.prepare(
         "SELECT c.id, json_extract(e.payload, '$.change') FROM events e \
          JOIN cards c ON c.id = json_extract(e.subject_ids, '$.card') \
-         WHERE e.kind = 'unheld' AND c.goal_id = ?1 \
+         WHERE e.kind IN ('unheld', 'card_state') AND c.goal_id = ?1 \
            AND json_type(e.payload, '$.change') = 'object' ORDER BY e.n",
     )?;
     let rows = stmt.query_map([goal_id], |r| {

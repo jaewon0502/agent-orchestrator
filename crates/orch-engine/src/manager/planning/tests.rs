@@ -25,6 +25,8 @@ use crate::phase0::session::StartSessionRequest;
 use crate::test_program::install;
 use crate::uxview::card_spec;
 
+mod feedback;
+
 const QUESTIONS: &str = r#"{"questions":[{"topic":"scope","prompt":"Where do notes live?","options":["A file","A database","Memory"]}]}"#;
 const NO_QUESTIONS: &str = r#"{"questions":[]}"#;
 

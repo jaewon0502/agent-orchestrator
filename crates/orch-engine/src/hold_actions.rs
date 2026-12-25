@@ -1481,7 +1481,7 @@ fn tests_of(spec: &CardSpec) -> Vec<String> {
 /// What an edit of `card` (`new`), or skipping it, changes of what was asked: the `change` of
 /// the event, which the finish briefing lists (§25.6). Weaker once a test or criterion it had
 /// is gone. Empty when only how it runs changed, such as its time limit.
-fn asked_change(card: &read::CardRow, new: Option<&CardSpec>) -> Value {
+pub(crate) fn asked_change(card: &read::CardRow, new: Option<&CardSpec>) -> Value {
     let Some(old) = spec_of(card) else {
         return json!({});
     };

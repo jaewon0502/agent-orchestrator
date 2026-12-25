@@ -1172,6 +1172,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             changed |= self.planning.advance(&mut self.conn, &cx)?;
         }
         self.underway.set_steps(self.planning.steps());
+        let told = std::mem::take(&mut self.planning.told);
+        if let Some(board) = self.board() {
+            board.emit_events(told, self.clock.now());
+        }
         Ok(changed)
     }
 

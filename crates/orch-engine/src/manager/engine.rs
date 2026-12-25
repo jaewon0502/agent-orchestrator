@@ -633,25 +633,34 @@ pub(crate) fn insert_batch(
         )?;
     }
     for a in result.cards.iter().filter(|a| a.blocked_by_hold) {
-        let reason = format!("overlaps held lineages: {}", a.held_lineages.join(", "));
-        work::hold_card(
-            tx,
-            &a.card.id,
-            &reason,
-            &work::Hold {
-                kind: Some("overlap"),
-                ..Default::default()
-            },
-            now,
-        )?;
-        kv_set(
-            tx,
-            &key(&a.card, "hold_lineages"),
-            &json!(a.held_lineages),
-            now,
-        )?;
+        hold_overlap(tx, a, now)?;
     }
     Ok(())
+}
+
+/// Hold a card that overlaps held lineages until they are released (§3.1).
+pub(super) fn hold_overlap(
+    tx: &Transaction<'_>,
+    a: &intake::AcceptedCard,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let reason = format!("overlaps held lineages: {}", a.held_lineages.join(", "));
+    work::hold_card(
+        tx,
+        &a.card.id,
+        &reason,
+        &work::Hold {
+            kind: Some("overlap"),
+            ..Default::default()
+        },
+        now,
+    )?;
+    kv_set(
+        tx,
+        &key(&a.card, "hold_lineages"),
+        &json!(a.held_lineages),
+        now,
+    )
 }
 
 pub(super) fn key(card: &Card, name: &str) -> String {

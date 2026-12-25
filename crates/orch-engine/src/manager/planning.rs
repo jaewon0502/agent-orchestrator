@@ -9,6 +9,7 @@
 mod brief;
 mod cause;
 mod draft;
+mod feedback;
 mod prepare;
 mod prompt;
 
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 use orch_contract::{
     ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LandingTarget, LimitPlan,
     LimitPreset, LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, PlaybookKind,
-    ProofBundle, Scalar, TextOrigin, Violation,
+    ProofBundle, Scalar, TextOrigin, UxEventBody, Violation,
 };
 use orch_store::routes::Unavailable;
 use orch_store::{Connection, read, v4, work};
@@ -200,6 +201,8 @@ pub(super) struct Planning {
     resting: BTreeMap<String, (f64, RouteGap)>,
     /// The CLI of a call that could not start for want of a login.
     pub(super) no_login: Option<String>,
+    /// What became of feedback, for the screens.
+    pub(super) told: Vec<UxEventBody>,
 }
 
 /// What the steps use of the resident.
@@ -249,7 +252,8 @@ impl Planning {
 
     /// The steps before a launch that go on now. A repair is planned after it.
     pub(super) fn steps(&self) -> Vec<StepRun> {
-        let call = self.task.as_ref().filter(|t| t.step != Step::Fix);
+        let call = self.task.as_ref();
+        let call = call.filter(|t| !matches!(t.step, Step::Fix | Step::Feedback));
         let call = call.map(|t| StepRun {
             goal_id: t.goal_id.clone(),
             stage: t.step.as_str(),
@@ -368,6 +372,10 @@ impl Planning {
             Step::Blueprint => take_blueprint(conn, cx, &goal, &answer, now)?,
             Step::Cards => take_cards(conn, cx, &goal, &answer, now)?,
             Step::Fix => take_fix(conn, cx, &goal, &answer, now)?,
+            Step::Feedback => {
+                let told = feedback::take(conn, cx, &goal, &answer, now)?;
+                self.told.extend(told);
+            }
         }
         Ok(true)
     }
@@ -494,6 +502,9 @@ impl Planning {
             };
             changed |= self.call(conn, cx, &goal, Step::Fix, now)?;
         }
+        for id in crate::feedback::goals_waiting(conn, cx.repo)? {
+            changed |= self.feedback(conn, cx, &id, now)?;
+        }
         Ok(changed)
     }
 
@@ -534,6 +545,33 @@ impl Planning {
             }
             GoalPhase::Launching => launch_in_time(conn, cx, goal, now),
             _ => Ok(false),
+        }
+    }
+
+    /// Take the feedback that waits on a goal a step further (§25.5).
+    fn feedback(
+        &mut self,
+        conn: &mut Connection,
+        cx: &Context<'_>,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<bool> {
+        let asked = |t: &Task| t.goal_id == goal_id && t.step == Step::Feedback;
+        if self.task.as_ref().is_some_and(asked) {
+            // The answer may still take it in, though every card started meanwhile.
+            return Ok(false);
+        }
+        let goal = load(conn, goal_id)?;
+        match (&goal, feedback::next(conn, goal_id, goal.as_ref())?) {
+            (_, feedback::Next::Wait) => Ok(false),
+            (Some(goal), feedback::Next::Ask) => self.call(conn, cx, goal, Step::Feedback, now),
+            _ => {
+                let waiting = crate::feedback::waiting(conn, goal_id)?;
+                let why = "no waiting card can take it in";
+                let told = feedback::keep(conn, goal_id, &waiting, why, now)?;
+                self.told.extend(told);
+                Ok(true)
+            }
         }
     }
 
@@ -607,6 +645,17 @@ impl Planning {
                     prompt::fix(s, root, bp, &failed, &slugs, &state.problems),
                 )
             }
+            Step::Feedback => {
+                let Some(bp) = &goal.blueprint else {
+                    return Ok(false);
+                };
+                let batch = feedback::batch(conn, &s.goal_id, &mut state, now)?;
+                let cards = feedback::shown(conn, &s.goal_id)?;
+                (
+                    draft::feedback_schema(),
+                    prompt::feedback(s, root, bp, &cards, &batch, &state.problems),
+                )
+            }
         };
         let offering = match self.route(conn, now)? {
             Ok(offering) => offering,
@@ -626,7 +675,7 @@ impl Planning {
         // The cards run on `main`, so they are planned from it.
         let source = match step {
             Step::Questions | Step::Blueprint => Source::to_read(conn, cx, s)?,
-            Step::Cards | Step::Fix => None,
+            Step::Cards | Step::Fix | Step::Feedback => None,
         };
         let mut call = PlanCall {
             git: Arc::clone(cx.git),
@@ -838,7 +887,7 @@ fn current(conn: &Connection, goal_id: &str, step: Step) -> Result<Option<String
         Step::Questions => "intake",
         Step::Blueprint => "blueprint",
         Step::Cards => "planning",
-        Step::Fix => "running",
+        Step::Fix | Step::Feedback => "running",
     };
     let Some(meta) = v4::get_goal_v4_meta(conn, goal_id)?.filter(|m| m.phase == phase) else {
         return Ok(None);

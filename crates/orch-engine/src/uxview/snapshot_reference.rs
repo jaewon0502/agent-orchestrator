@@ -405,6 +405,8 @@ fn reference_snapshot(
     } else {
         None
     };
+    let mut banners = crate::uxview::briefing::unread_banners(&snap_briefings.unread);
+    banners.extend(crate::feedback::waiting_banners(conn)?);
     let snap = Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
         run_id: facts.run_id.clone(),
@@ -421,7 +423,7 @@ fn reference_snapshot(
         todo,
         phase0,
         recovery,
-        banners: crate::uxview::briefing::unread_banners(&snap_briefings.unread),
+        banners,
         unread_briefings: crate::uxview::briefing::unread_count(&snap_briefings.unread),
     };
     finished(conn, snap, MAX_SNAPSHOT_BYTES, versions)

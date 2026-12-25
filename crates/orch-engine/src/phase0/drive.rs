@@ -36,6 +36,9 @@ pub(crate) enum Step {
     Cards,
     /// The cards that repair a failed milestone proof; `ask` names its bundle.
     Fix,
+    /// The cards that take in what the person wrote about the running goal; `ask` names the
+    /// pieces of feedback.
+    Feedback,
 }
 
 impl Step {
@@ -46,6 +49,7 @@ impl Step {
             Self::Blueprint => "blueprint",
             Self::Cards => "plan",
             Self::Fix => "fix",
+            Self::Feedback => "feedback",
         }
     }
 }
@@ -136,13 +140,17 @@ impl Drive {
     }
 }
 
-fn key(goal_id: &str) -> String {
-    format!("phase0:drive:{goal_id}")
+/// Feedback has a record of its own: it comes in while the goal's other step waits.
+fn key(goal_id: &str, step: Step) -> String {
+    match step {
+        Step::Feedback => format!("feedback:drive:{goal_id}"),
+        _ => format!("phase0:drive:{goal_id}"),
+    }
 }
 
 /// The record of `step`. One left by another step, or that cannot be read, counts as none.
 pub(crate) fn load(conn: &Connection, goal_id: &str, step: Step) -> Result<Drive, StoreError> {
-    Ok(read::kv_get(conn, &key(goal_id))?
+    Ok(read::kv_get(conn, &key(goal_id, step))?
         .and_then(|v| serde_json::from_value::<Drive>(v).ok())
         .filter(|d| d.step == step)
         .unwrap_or_else(|| Drive::new(step)))
@@ -156,11 +164,19 @@ pub(crate) fn save(
 ) -> Result<(), StoreError> {
     let value =
         serde_json::to_value(drive).map_err(|_| StoreError::Invalid("cannot encode the step"))?;
-    kv_set(tx, &key(goal_id), &value, now)
+    kv_set(tx, &key(goal_id, drive.step), &value, now)
 }
 
 pub(crate) fn clear(tx: &Transaction<'_>, goal_id: &str) -> Result<(), StoreError> {
-    tx.execute("DELETE FROM kv WHERE key = ?1", [&key(goal_id)])?;
+    remove(tx, &key(goal_id, Step::default()))
+}
+
+pub(crate) fn clear_feedback(tx: &Transaction<'_>, goal_id: &str) -> Result<(), StoreError> {
+    remove(tx, &key(goal_id, Step::Feedback))
+}
+
+fn remove(tx: &Transaction<'_>, key: &str) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
     Ok(())
 }
 

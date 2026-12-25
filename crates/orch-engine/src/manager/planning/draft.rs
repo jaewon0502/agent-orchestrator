@@ -1228,29 +1228,90 @@ struct TestsDraft {
 }
 
 pub(super) fn cards_schema() -> String {
+    object(json!({"cards": cards_shape()})).to_string()
+}
+
+fn cards_shape() -> Value {
     let stages: Vec<_> = Milestone::ALL.iter().map(|m| m.as_str()).collect();
     let mut tests = object(json!({
         "card": text(), "paths": list(text()), "test_ids": list(text()),
     }));
     tests = optional(tests);
-    object(json!({
-        "cards": list(object(json!({
-            "slug": text(),
-            "kind": choice(&["build", "test"]),
-            "title": text(),
-            "instructions": text(),
-            "milestone": choice(&stages),
-            "depends_on": list(text()),
-            "owns_paths": list(text()),
-            "tests": tests,
-            "end_to_end": {"type": "boolean"},
-            "size": choice(&["trivial", "small", "standard", "large"]),
-            "context_files": list(text()),
-            "untrusted_inputs": {"type": "boolean"},
-            "proofs": list(text()),
-        }))),
-    }))
-    .to_string()
+    list(object(json!({
+        "slug": text(),
+        "kind": choice(&["build", "test"]),
+        "title": text(),
+        "instructions": text(),
+        "milestone": choice(&stages),
+        "depends_on": list(text()),
+        "owns_paths": list(text()),
+        "tests": tests,
+        "end_to_end": {"type": "boolean"},
+        "size": choice(&["trivial", "small", "standard", "large"]),
+        "context_files": list(text()),
+        "untrusted_inputs": {"type": "boolean"},
+        "proofs": list(text()),
+    })))
+}
+
+/// A stored card in the shape of a draft.
+pub(super) fn card(spec: &CardSpec) -> Value {
+    let tests = spec.acceptance.as_ref();
+    json!({
+        "slug": spec.slug,
+        "kind": spec.kind,
+        "title": spec.title,
+        "instructions": spec.instructions,
+        "milestone": spec.milestone,
+        "depends_on": spec.depends_on,
+        "owns_paths": spec.owns_paths,
+        "tests": tests.map(|t| json!({"card": t.card, "paths": t.paths, "test_ids": t.test_ids})),
+        "end_to_end": spec.end_to_end,
+        "size": spec.size_planned.as_str(),
+        "context_files": spec.context_files,
+        "untrusted_inputs": spec.untrusted_inputs,
+        "proofs": spec.proofs,
+    })
+}
+
+/// The id of each piece of feedback with the slugs of the cards that take it in.
+pub(super) type Taken = Vec<(String, Vec<String>)>;
+
+/// What an answer to feedback holds: its cards as [`cards`] reads them, and what they are for.
+pub(super) type FeedbackAnswer = (Result<Vec<CardSpec>, Vec<IntakeError>>, Taken);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedbackDraft {
+    cards: Vec<Value>,
+    feedback: Vec<TakenDraft>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TakenDraft {
+    id: String,
+    cards: Vec<String>,
+}
+
+pub(super) fn feedback_schema() -> String {
+    let taken = object(json!({"id": text(), "cards": list(text())}));
+    object(json!({"cards": cards_shape(), "feedback": list(taken)})).to_string()
+}
+
+pub(super) fn feedback(
+    answer: &str,
+    stack: Stack,
+    proofs: &[ProofStep],
+) -> Result<FeedbackAnswer, Malformed> {
+    let draft: FeedbackDraft = read(answer)?;
+    let specs = if draft.cards.is_empty() {
+        Ok(Vec::new())
+    } else {
+        cards(&json!({"cards": draft.cards}).to_string(), stack, proofs)?
+    };
+    let taken = draft.feedback.into_iter().map(|f| (f.id, f.cards));
+    Ok((specs, taken.collect()))
 }
 
 /// The cards of a draft, through the same reader as a card file a person writes (§3.1). The

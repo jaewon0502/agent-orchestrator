@@ -29,7 +29,8 @@ use serde_json::Value;
 use crate::clean::strip_controls;
 use crate::hex;
 use crate::intake::{self, IntakeInput, IntakeResult, LineageInfo};
-use crate::model::{CardSpec, Effect};
+use crate::manager::codec::{Unreadable, card_from_row, goal_from_row};
+use crate::model::{Card, CardSpec, Effect};
 use crate::redact::redact;
 
 use super::blueprint::{BlueprintError, reopen};
@@ -1345,18 +1346,11 @@ pub(crate) fn add_cards(
     .map_err(map_store_err)
 }
 
-/// `specs` against the goal and the cards and lineages stored now (§3.2 items 1-5).
-fn run_intake(
+/// The cards and lineages of the goal's repository, for intake.
+pub(crate) fn stored(
     conn: &Connection,
     goal: &read::GoalRow,
-    specs: &[CardSpec],
-    base_paths: Option<&[String]>,
-    now: f64,
-    issue: &mut dyn intake::IssueId,
-) -> Result<intake::IntakeResult, StoreError> {
-    use crate::manager::codec::{card_from_row, goal_from_row};
-
-    let unreadable = |_| StoreError::Invalid("unreadable goal or card");
+) -> Result<(Vec<Card>, Vec<LineageInfo>), StoreError> {
     let cards = read::list_cards(
         conn,
         read::CardFilter {
@@ -1368,7 +1362,7 @@ fn run_intake(
     .map(card_from_row)
     .collect::<Result<Vec<_>, _>>()
     .map_err(unreadable)?;
-    let lineages: Vec<_> = read::list_lineages(conn, &goal.repo_id, None)?
+    let lineages = read::list_lineages(conn, &goal.repo_id, None)?
         .into_iter()
         .map(|l| LineageInfo {
             id: l.id,
@@ -1377,6 +1371,23 @@ fn run_intake(
             held: l.held,
         })
         .collect();
+    Ok((cards, lineages))
+}
+
+fn unreadable(_: Unreadable) -> StoreError {
+    StoreError::Invalid("unreadable goal or card")
+}
+
+/// `specs` against the goal and the cards and lineages stored now (§3.2 items 1-5).
+fn run_intake(
+    conn: &Connection,
+    goal: &read::GoalRow,
+    specs: &[CardSpec],
+    base_paths: Option<&[String]>,
+    now: f64,
+    issue: &mut dyn intake::IssueId,
+) -> Result<intake::IntakeResult, StoreError> {
+    let (cards, lineages) = stored(conn, goal)?;
     let input = IntakeInput {
         goal: &goal_from_row(goal).map_err(unreadable)?,
         existing_cards: &cards,
