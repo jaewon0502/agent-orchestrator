@@ -296,6 +296,14 @@ fn drawn(bytes: &[u8]) -> String {
                 let wide = matches!(c, '\u{1100}'..='\u{115f}' | '\u{2e80}'..='\u{a4cf}'
                     | '\u{ac00}'..='\u{d7a3}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ff60}');
                 if x < COLS {
+                    // A terminal blanks the half that is left of a wide character.
+                    if x > 0 && cells[y][x].is_none() {
+                        cells[y][x - 1] = Some(' ');
+                    }
+                    let end = x + usize::from(wide) + 1;
+                    if end < COLS && cells[y][end].is_none() {
+                        cells[y][end] = Some(' ');
+                    }
                     cells[y][x] = Some(c);
                 }
                 if wide && x + 1 < COLS {
@@ -971,6 +979,81 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     assert_eq!(home.git(&["rev-parse", "main"]), first);
     assert_eq!(home.git(&["status", "--porcelain"]), "");
     assert_eq!(home.calls(), CALLS);
+}
+
+const PULL: &str = "https://github.com/me/notes/pull/7";
+
+impl Home {
+    /// Give the repository a remote on GitHub that everyone can read, and the person a gh that is
+    /// logged in. Both are here: the repository is a bare one, which git reaches over an "ssh" of
+    /// this test that the person's own settings name.
+    fn on_github(&self) -> PathBuf {
+        let at = self.0.to_str().unwrap();
+        let bare = self.0.join("github/me/notes.git");
+        fs::create_dir_all(&bare).unwrap();
+        let there = bare.to_str().unwrap();
+        self.git(&["init", "-q", "--bare", "-b", "main", there]);
+        self.git(&["push", "-q", there, "main"]);
+        self.git(&["remote", "add", "origin", "git@github.com:me/notes.git"]);
+        let ssh = format!("#!/bin/sh\nfor last; do :; done\ncd '{at}/github' && eval \"$last\"\n");
+        script(&self.0.join("bin/person-ssh"), &ssh);
+        let config = self.0.join(".gitconfig");
+        let person = fs::read_to_string(&config).unwrap();
+        let own = format!("{person}[core]\n\tsshCommand = {at}/bin/person-ssh\n");
+        fs::write(config, own).unwrap();
+        self.git(&["fetch", "-q", "origin"]);
+        let gh = format!(
+            "#!/bin/sh\necho \"$1 $2\" >> '{at}/ran/gh'\n\
+             case \"$1 $2\" in\n\
+             'repo view') echo '{{\"nameWithOwner\":\"me/notes\",\"visibility\":\"PUBLIC\",\
+             \"isArchived\":false,\"viewerPermission\":\"ADMIN\",\
+             \"defaultBranchRef\":{{\"name\":\"main\"}}}}' ;;\n\
+             'pr list') echo '[]' ;;\n\
+             'pr create') cat > '{at}/ran/pull'; echo '{PULL}' ;;\n\
+             *) exit 1 ;;\n\
+             esac\n"
+        );
+        script(&self.0.join("bin/gh"), &gh);
+        bare
+    }
+}
+
+/// §25.6: the push that everyone can read is asked about on its own, and an undo leaves what is
+/// on the remote and says so.
+#[test]
+fn a_goal_lands_as_a_draft_pull_request_that_the_person_approves_on_the_real_screen() {
+    let home = Home::new();
+    let bare = home.on_github();
+    let there = |what: &str| home.git(&["--git-dir", bare.to_str().unwrap(), "rev-parse", what]);
+    let main = there("main");
+    let mut orch = home.running();
+    orch.briefed();
+    orch.goes("2", "ui.operate.finish.what.draft_pr");
+    orch.goes("2", "confirm.landing.draft_pr");
+    orch.goes("\r", "ui.operate.finish.pick.push");
+    let heads = ["--git-dir", bare.to_str().unwrap(), "branch", "--list"];
+    assert_eq!(home.git(&heads), "* main\n", "nothing before the approval");
+    let page = orch.goes("1", "ui.operate.human_only");
+    assert!(page.contains("github.com/me/notes") && page.contains("orch/G1"));
+    assert!(has(&page, "ui.operate.se4.everyone_reads"), "{page}");
+    orch.press("\r");
+    orch.until("the address", |page| page.contains(PULL));
+
+    let pushed = home.git(&["rev-parse", "orch/G1"]);
+    assert_eq!(there("orch/G1"), pushed);
+    assert_eq!(there("main"), main);
+    let calls = fs::read_to_string(home.0.join("ran/gh")).unwrap();
+    assert_eq!(calls.matches("pr create").count(), 1);
+    let body = fs::read_to_string(home.0.join("ran/pull")).unwrap();
+    assert!(body.contains(pushed.trim()), "{body}");
+
+    orch.goes("4", "ui.operate.finish.pick.undo");
+    orch.goes("2", "ui.operate.keys.dialog");
+    orch.press("\r");
+    orch.shows("ui.operate.run.hold.human_undo");
+    orch.goes("\u{1b}", "ui.operate.finish.remote_stays");
+    assert_ne!(home.git(&["rev-parse", "orch/G1"]), pushed);
+    assert_eq!(there("orch/G1"), pushed);
 }
 
 #[test]
