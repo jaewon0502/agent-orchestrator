@@ -690,6 +690,29 @@ fn an_approval_that_cannot_be_carried_out_gives_the_menu_back() -> Test {
     })
 }
 
+/// orch had moved the branch here before the push failed, so an undo takes it back.
+#[test]
+fn an_undo_after_a_failed_push_reaches_the_branch_here() -> Test {
+    let world = World::new("PRIVATE")?;
+    world.managed(|m| {
+        world.flag("down")?;
+        assert_eq!(m.choose()?, ActionStatus::Accepted);
+        m.settled()?;
+        let undo = ActionParams::UndoGoal {
+            goal_id: "G3".into(),
+        };
+        let asked = m.question(None, undo)?;
+        assert_eq!(m.yes(asked)?, ActionStatus::Accepted);
+        m.until(|_| Ok(phase(&world.db)? == "running"))?;
+        let main = rev(&world.canonical, "main");
+        assert_eq!(rev(&world.source, "orch/G3"), main);
+        let told = m.landing()?.ok_or("no banner")?.message;
+        assert_eq!(told.key, MessageKey::BriefLandingRevertedBranch);
+        assert_eq!(banner(&m.resident, "remote:G3")?, None);
+        Ok(())
+    })
+}
+
 /// The connection ends after GitHub took the commits, or after it opened the pull request.
 #[test]
 fn an_answer_that_is_lost_makes_nothing_twice() -> Test {

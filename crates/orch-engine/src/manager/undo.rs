@@ -75,6 +75,9 @@ struct PendingGoalUndo {
     /// Only the last merge is undone: the rest of the goal stays landed.
     #[serde(default)]
     last_merge_only: bool,
+    /// The landing had only its branch here: see [`ActiveLanding::failed`].
+    #[serde(default)]
+    landing_failed: bool,
 }
 
 impl PendingGoalUndo {
@@ -96,15 +99,16 @@ impl PendingGoalUndo {
             landing_old_sha: landed.map(|p| p.old_sha.clone()),
             goal_restored: false,
             last_merge_only: false,
+            landing_failed: landed.is_some_and(|p| p.failed),
         }
     }
 
     /// The state of the landing row that names the undone merge.
     fn landing_state(&self) -> &'static str {
-        if self.last_merge_only {
-            "landed"
-        } else {
-            "reverted"
+        match (self.last_merge_only, self.landing_failed) {
+            (true, false) => "landed",
+            (true, true) => "failed",
+            (false, _) => "reverted",
         }
     }
 
@@ -1027,6 +1031,8 @@ struct ActiveLanding {
     target: String,
     branch: String,
     sha: Option<String>,
+    /// A draft PR that did not open. Its branch in the source is where orch moved it.
+    failed: bool,
 }
 
 struct PreparedSourceLanding {
@@ -1036,6 +1042,7 @@ struct PreparedSourceLanding {
     full_ref: String,
     old_sha: String,
     checked_out_main: bool,
+    failed: bool,
 }
 
 struct RevertStep {
@@ -1204,6 +1211,7 @@ pub fn recover_pending_reverts(
                             target: target.to_owned(),
                             branch: branch.to_owned(),
                             sha: intent.landing_old_sha.clone(),
+                            failed: intent.landing_failed,
                         };
                         match precheck_landed_target(canonical_repo, Some(src_path), guard, &active)
                             .and_then(|prep| {
@@ -2061,6 +2069,7 @@ fn load_merge_target(
     }))
 }
 
+/// Where orch last put the goal in the person's repository, unless it took that back.
 fn active_landing_for_goal(
     conn: &Connection,
     goal_id: &str,
@@ -2068,14 +2077,17 @@ fn active_landing_for_goal(
     let landings = v4::list_landings(conn, goal_id)?;
     let Some(last) = landings.iter().rev().find(|row| {
         matches!(row.target.as_str(), "branch" | "draft_pr" | "main")
-            && matches!(row.state.as_str(), "landed" | "reverted")
+            && (matches!(row.state.as_str(), "landed" | "reverted")
+                // Its branch is moved before the push, however that ends.
+                || row.target == "draft_pr" && row.sha.is_some())
     }) else {
         return Ok(None);
     };
-    Ok((last.state == "landed").then(|| ActiveLanding {
+    Ok((last.state != "reverted").then(|| ActiveLanding {
         target: last.target.clone(),
         branch: last.branch.clone(),
         sha: last.sha.clone(),
+        failed: last.state == "failed",
     }))
 }
 
@@ -2289,6 +2301,7 @@ fn precheck_landed_target(
         full_ref,
         old_sha: current_sha,
         checked_out_main,
+        failed: landed.failed,
     })
 }
 
@@ -2944,6 +2957,54 @@ pub(super) mod tests {
             panic!("expected Undone, got {rest:?}");
         };
         assert_eq!(landed_branch(&f), new_main_sha);
+    }
+
+    /// The last landing was a draft PR whose push failed.
+    fn push_failed(f: &RepoFixture) {
+        let failed = "UPDATE landings SET target = 'draft_pr', state = 'failed' \
+                      WHERE id = (SELECT MAX(id) FROM landings)";
+        f.conn.execute(failed, []).unwrap();
+        let back = "UPDATE goals SET phase = 'briefing' WHERE id = 'G3'";
+        f.conn.execute(back, []).unwrap();
+    }
+
+    #[test]
+    fn an_undo_reaches_the_branch_of_a_draft_pr_that_failed() {
+        let mut f = RepoFixture::new();
+        f.land_to_branch();
+        push_failed(&f);
+
+        undo_last(&mut f, NOW + 5.0).unwrap();
+        assert_eq!(landed_branch(&f), canonical_main(&f));
+        // The branch moved, which opened no draft PR.
+        let last = v4::list_landings(&f.conn, "G3").unwrap().pop().unwrap();
+        assert_eq!(
+            (last.target.as_str(), last.state.as_str()),
+            ("draft_pr", "failed")
+        );
+        assert_eq!(last.sha, Some(canonical_main(&f)));
+
+        let rest =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        assert!(matches!(rest, UndoGoalOutcome::Undone { .. }), "{rest:?}");
+        assert_eq!(landed_branch(&f), canonical_main(&f));
+        let last = v4::list_landings(&f.conn, "G3").unwrap().pop().unwrap();
+        assert_eq!(last.state, "reverted");
+    }
+
+    #[test]
+    fn a_branch_that_a_failed_draft_pr_moved_is_not_taken_for_the_persons() {
+        let mut f = RepoFixture::new();
+        let landed = f.land_to_branch();
+        merge_on_canonical(&f, "more.txt");
+        f.land_to_branch_after(Some(&landed), NOW - 4.0);
+        push_failed(&f);
+        merge_on_canonical(&f, "later.txt");
+
+        let out =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0).unwrap();
+        assert!(matches!(out, UndoGoalOutcome::Undone { .. }), "{out:?}");
+        assert_eq!(landed_branch(&f), canonical_main(&f));
     }
 
     #[test]
@@ -4662,6 +4723,7 @@ pub(super) mod tests {
                 landing_old_sha: landed.clone(),
                 goal_restored: false,
                 last_merge_only: false,
+                landing_failed: false,
             };
             let value = serde_json::to_value(&intent).unwrap();
             orch_store::write(&mut conn, |tx| {
