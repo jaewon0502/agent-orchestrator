@@ -4046,6 +4046,7 @@ class VerificationSpec:
 11. **가짜 테스트 거부(red-on-base, `U55`, §30 X34, 원전 원칙 `test-behavior-not-implementation`):** build 카드는 여전히 테스트를 쓸 수 없다(§3.1, §8.1 1번). 관리 프로그램은 `kind=test`·`kind=chore` 카드가 더하거나 바꾼 모든 테스트 파일(적힌 수락 테스트 id 밖까지)을 '기준 트리 + 테스트 변경분만' 사본에서 하나씩 돌린다. v4 §3.2 6번 red 확인을 넓힌 것이고, 기준 트리에서 실패해야 하는지(기본 `MUST_FAIL`) 통과해야 하는지(`MUST_PASS`)는 그 카드 마일스톤 역할의 `BasePolarity`(`red_on_base`)가 정한다.
     - `must_fail`: 기준에서 통과하는 테스트는 `test_passes_on_base`로 FAIL이다.
     - `must_pass`(`gardening`의 `lock`): 고정 테스트는 `kind=test` 카드가 쓰고, 기준에서 수집되어(`tests_min` 이상) 통과해야 한다. 아니면 `test_fails_on_base`로 FAIL이고 §3.2 6번 확인도 '통과해야 함'으로 돈다. 고정 테스트가 M2 정리 카드의 수락 테스트가 되므로 v4 §3.2 3번("모든 build 카드에 수락 테스트 카드")은 그대로다.
+    - 카드의 명령이나 저장소의 전체 테스트가 쓰는 러너(pytest·vitest·jest·`go test`·`cargo test`)마다 그 언어의 테스트 파일을 돌린다. 제목에 값을 끼워 넣는 테스트(`adds %i`)는 값 앞까지의 제목으로 찾는다. 돌릴 명령이 없는 언어의 테스트와, 제품 코드와 한 파일에 있는 Rust 단위 테스트는 구현을 뺀 채로 돌릴 수 없어 판정자에게 사실로 알린다.
     - 교훈 카드(`U50`)의 새 가드는 기준 트리에서 통과하고, 실패한 시도에서 뽑아 고정 자료로 넣은 나쁜 예에서는 실패해야 한다(§27.5).
     - 이 검사는 "동작이 깨지면 실패"를 보고, "속만 바뀌면 계속 통과"는 판정 루브릭이 본다(규칙 13).
 12. **Feature Map 검사(`U52`, §30 X33):** `.orch/features/README.md`(목차, 위에서 아래로 훑는 순서)와 `.orch/features/<구역>.md`는 일반 카드가 코드와 함께 고친다. 그 밖의 `.orch/*`는 보호 파일이다.

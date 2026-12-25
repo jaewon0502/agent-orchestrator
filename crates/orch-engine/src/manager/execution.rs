@@ -9,6 +9,9 @@ use orch_contract::BasePolarity;
 
 use super::added::MAX_SCAN_CHARS;
 use super::checker::{Report, Tests, false_test};
+use super::code_text::Source;
+use super::gate_weakening::Broken;
+use super::guards::Noted;
 use super::local::{Local, Problem, Run};
 use super::ports::{Check, CheckResult};
 use super::proofs::Proved;
@@ -216,14 +219,28 @@ pub(super) fn run(
         }
         _ => acceptance_and_full(local, job, full_test, baselines, turn),
     }
-    .and_then(|flaky| prove(local, job, turn).map(|()| flaky));
+    .and_then(|flaky| prove(local, job, turn).map(|()| flaky))
+    .and_then(|flaky| {
+        let writes = matches!(job.card.spec.kind, CardKind::Test | CardKind::Chore);
+        let facts = match writes && !job.recheck {
+            true => unseen(job, full_test)?,
+            false => Vec::new(),
+        };
+        Ok((flaky, facts))
+    });
     match result {
-        Ok(flaky) => Report {
+        Ok((flaky, facts)) => Report {
             result: CheckResult::Pass,
             stage: "done",
             failures: 0,
             flaky,
-            tests: Box::default(),
+            tests: Box::new(Tests {
+                noted: Noted {
+                    facts,
+                    ..Noted::default()
+                },
+                ..Tests::default()
+            }),
         },
         Err(Stop::Report(report)) => report,
     }
@@ -731,7 +748,7 @@ fn red(
     let commands = spec.done_criteria.iter().chain(full_test);
     let collect =
         pytest_collect::from_entries(job.git, &job.git.ls_tree(job.from_tree)?, commands)?;
-    tests_on_base(local, job, &laid, &collect)?;
+    tests_on_base(local, job, &laid, &stacks_of(job, full_test), &collect)?;
 
     let changes = job.git.changes::<&str>(base, &tree, &[])?;
     if builds.iter().any(|b| b.state != CardState::Cancelled) {
@@ -790,10 +807,6 @@ struct Laid<'a> {
 fn chore_tests(local: &Local, job: &Check<'_>, full_test: Option<&DoneCriterion>) -> Checked<()> {
     let git = job.git;
     let commands = || job.card.spec.done_criteria.iter().chain(full_test);
-    // Nothing says that the tests of a repository without such a command are pytest's.
-    if !commands().any(|c| c.runner == PYTEST) {
-        return Ok(());
-    }
     let collect = pytest_collect::from_entries(git, &git.ls_tree(job.from_tree)?, commands())?;
     let globs: Vec<_> = git
         .changes::<&str>(job.base_tree, job.tree, &[])?
@@ -811,7 +824,7 @@ fn chore_tests(local: &Local, job: &Check<'_>, full_test: Option<&DoneCriterion>
         ran: &[],
         passing: &HashSet::new(),
     };
-    tests_on_base(local, job, &laid, &collect)
+    tests_on_base(local, job, &laid, &stacks_of(job, full_test), &collect)
 }
 
 /// Every test the card added or rewrote, the ones no build lists included, must say something
@@ -822,48 +835,55 @@ fn tests_on_base(
     local: &Local,
     job: &Check<'_>,
     laid: &Laid<'_>,
+    stacks: &BTreeSet<Stack>,
     collect: &PytestCollect,
 ) -> Checked<()> {
     let git = job.git;
     let tree = git.overlay(laid.base, job.tree, laid.globs)?;
     let must_pass = job.on_base == BasePolarity::MustPass;
-    let run_file = |tree: &str, path: &str| {
+    let run_file = |tree: &str, stack: Stack, path: &str| {
+        let argv = match stack {
+            Stack::Pytest => vec!["pytest".into(), format!("./{path}")],
+            _ => stack.on_files(&[path.to_owned()]),
+        };
         let alone = DoneCriterion {
-            runner: PYTEST.into(),
-            argv: vec!["pytest".into(), format!("./{path}")],
+            runner: stack.runner().into(),
+            argv,
             expect: criteria::Expect {
                 tests_min: 1,
                 failed: 0,
                 skipped: 0,
             },
         };
-        without_the_work(measure(local, git, tree, &alone, false), must_pass)
+        let run = measure(local, git, tree, &alone, false);
+        without_the_work(run, stack.runner(), must_pass)
     };
     let (mut wrong, mut ids) = (0, Vec::new());
-    for (path, tests) in written_tests(git, laid.base, &tree, collect)? {
-        let covered = tests.iter().all(|t| {
-            !(by_default(t) || collect.own_names) || cases_of(laid.ran, &path, t).next().is_some()
-        });
+    for (path, Written { stack, tests }) in written_tests(git, laid.base, &tree, stacks, collect)? {
+        let runs = |t: &str| stack != Stack::Pytest || by_default(t) || collect.own_names;
+        let covered = tests
+            .iter()
+            .all(|t| !runs(t) || cases_of(laid.ran, &path, t).next().is_some());
         let alone;
         let runs = if covered {
             laid.ran
         } else {
-            let Some(run) = run_file(&tree, &path)? else {
+            let Some(run) = run_file(&tree, stack, &path)? else {
                 continue;
             };
             alone = [run];
             &alone
         };
-        let mut off = off_base(runs, &path, &tests, must_pass, laid.passing);
+        let mut off = off_base(runs, (stack, &path), &tests, must_pass, laid.passing);
         if !must_pass
             && !off.is_empty()
             && let Some(undone) = laid.undone
         {
             // As in `check_red`, what fails without the goal's merged builds is a real test.
             let undone = git.overlay(undone, job.tree, laid.globs)?;
-            let run = run_file(&undone, &path)?;
+            let run = run_file(&undone, stack, &path)?;
             let still = run.map_or_else(Vec::new, |run| {
-                off_base(&[run], &path, &tests, false, laid.passing)
+                off_base(&[run], (stack, &path), &tests, false, laid.passing)
             });
             off.retain(|t| still.contains(t));
         }
@@ -907,7 +927,11 @@ fn tests_on_base(
 /// What the run of one test file on the base says. `None`: its tests kept pytest from a result
 /// there, by a crash or by not ending, as the test of a fixed crash or deadlock does. Where
 /// they have to fail, that is a failure of theirs. An end from outside says nothing of them.
-fn without_the_work(run: Result<Run, Problem>, must_pass: bool) -> Checked<Option<Run>> {
+fn without_the_work(
+    run: Result<Run, Problem>,
+    runner: &str,
+    must_pass: bool,
+) -> Checked<Option<Run>> {
     match run {
         Ok(run) => Ok(Some(run)),
         Err(Problem::Failed | Problem::TimedOut) if !must_pass => Ok(None),
@@ -918,14 +942,14 @@ fn without_the_work(run: Result<Run, Problem>, must_pass: bool) -> Checked<Optio
                 Err(infra(RED))
             }
         }
-        Err(error) => Err(stopped(error, RED, PYTEST, false)),
+        Err(error) => Err(stopped(error, RED, runner, false)),
     }
 }
 
 /// The tests among `tests` of the file `path` that do not go on the base as they must.
 fn off_base<'a>(
     runs: &[Run],
-    path: &str,
+    (stack, path): (Stack, &str),
     tests: &'a BTreeSet<String>,
     must_pass: bool,
     passing: &HashSet<String>,
@@ -938,7 +962,8 @@ fn off_base<'a>(
                 return if cases.peek().is_none() {
                     // A file that does not load ran none of its tests. In one that loads, pytest
                     // takes a function of such a name for something else, such as a fixture.
-                    by_default(test) && runs.iter().any(|r| !r.report.collection_errors.is_empty())
+                    (stack != Stack::Pytest || by_default(test))
+                        && runs.iter().any(|r| !r.report.collection_errors.is_empty())
                 } else {
                     cases.any(|c| c.status != CaseStatus::Passed)
                 };
@@ -955,7 +980,8 @@ fn off_base<'a>(
         .collect()
 }
 
-/// The cases of the test `name` in the file `path`, one for each set of its parameters.
+/// The cases of the test `name` in the file `path`, one for each set of its parameters. A title
+/// with a place for a value (`adds %i`, `adds $a`) is known up to there.
 fn cases_of<'a>(
     runs: &'a [Run],
     path: &'a str,
@@ -964,7 +990,11 @@ fn cases_of<'a>(
     runs.iter().flat_map(|r| &r.report.cases).filter(move |c| {
         criteria::strip_params(&c.id)
             .split_once("::")
-            .is_some_and(|(file, test)| file == path && test == name)
+            .is_some_and(|(file, test)| {
+                let title = name.split(['%', '$']).next().unwrap_or(name);
+                let rows = title.len() < name.len() && test.starts_with(title);
+                file == path && (test == name || rows)
+            })
     })
 }
 
@@ -975,28 +1005,68 @@ fn by_default(name: &str) -> bool {
         .is_some_and(|name| name.starts_with("test"))
 }
 
-/// The functions that the changes from `base` to `tree` wrote in Python test files, by file.
+/// The tests a card wrote in one file, and the runner that runs them alone.
+struct Written {
+    stack: Stack,
+    tests: BTreeSet<String>,
+}
+
+/// The tests that the changes from `base` to `tree` wrote in the test files of `stacks`, by
+/// file.
 fn written_tests(
     git: &Canonical,
     base: &str,
     tree: &str,
+    stacks: &BTreeSet<Stack>,
     collect: &PytestCollect,
-) -> Checked<BTreeMap<String, BTreeSet<String>>> {
-    let (mut old, mut new, mut paths) = (Vec::new(), Vec::new(), Vec::new());
-    for change in git.changes::<&str>(base, tree, &[])? {
-        let path = glob_text(&change.path).into_owned();
-        let runs = testfiles::language(&path) == Some("python")
-            && (testfiles::runs_as_test(&path)
-                || protected::matches_any(&path, &collect.test_globs, true));
-        if !runs || change.is_symlink {
-            continue;
+) -> Checked<BTreeMap<String, Written>> {
+    let mut found = BTreeMap::new();
+    let changes = git.changes::<&str>(base, tree, &[])?;
+    for stack in stacks {
+        let (mut old, mut new, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+        for change in &changes {
+            let path = glob_text(&change.path).into_owned();
+            let runs = testfiles::language(&path) == Some(source_of(*stack))
+                && (testfiles::runs_as_test(&path)
+                    || *stack == Stack::Pytest
+                        && protected::matches_any(&path, &collect.test_globs, true));
+            if !runs || change.is_symlink {
+                continue;
+            }
+            old.extend(change.old_blob.clone());
+            if let Some(blob) = &change.new_blob {
+                new.push(blob.clone());
+                paths.push(path);
+            }
         }
-        old.extend(change.old_blob);
-        if let Some(blob) = change.new_blob {
-            new.push(blob);
-            paths.push(path);
-        }
+        let tests = wrote(git, *stack, &old, &new)?;
+        let written = tests.into_iter().map(|tests| Written {
+            stack: *stack,
+            tests,
+        });
+        found.extend(paths.into_iter().zip(written));
     }
+    Ok(found)
+}
+
+/// The language of the files of a runner, as `testfiles` names it.
+fn source_of(stack: Stack) -> &'static str {
+    match stack {
+        Stack::Pytest => "python",
+        Stack::Vitest | Stack::Jest => "js",
+        Stack::Go => "go",
+        Stack::Cargo => "rust",
+    }
+}
+
+/// For each of the `new` files, the tests that none of the `old` ones holds under the same name
+/// and with the same code.
+fn wrote(
+    git: &Canonical,
+    stack: Stack,
+    old: &[String],
+    new: &[String],
+) -> Checked<Vec<BTreeSet<String>>> {
     let read = |oids: &[String]| -> Result<Vec<Vec<u8>>, CanonicalError> {
         let oids: Vec<_> = oids.iter().map(String::as_str).collect();
         // The scan already refused a Python file larger than this.
@@ -1007,8 +1077,66 @@ fn written_tests(
         })?;
         Ok(files)
     };
-    let written = functions::written(&read(&old)?, &read(&new)?);
-    Ok(paths.into_iter().zip(written).collect())
+    let (old, new) = (read(old)?, read(new)?);
+    if stack == Stack::Pytest {
+        return Ok(functions::written(&old, &new));
+    }
+    let tests = |data: &Vec<u8>| {
+        Source::read(source_of(stack), data)
+            .unwrap_or_default()
+            .tests
+    };
+    let before: Vec<_> = old.iter().flat_map(tests).collect();
+    let written = new.iter().map(|data| {
+        let mut now = tests(data);
+        now.retain(|t| {
+            !before
+                .iter()
+                .any(|was| (&was.name, &was.code) == (&t.name, &t.code))
+        });
+        now.into_iter().map(|t| t.name).collect()
+    });
+    Ok(written.collect())
+}
+
+/// The tests a card wrote that no command of its own shows without the rest of its work: those
+/// of a language it has no runner for, and those in the file they are about.
+fn unseen(job: &Check<'_>, full_test: Option<&DoneCriterion>) -> Checked<Vec<Broken>> {
+    let stacks = stacks_of(job, full_test);
+    let mut found = Vec::new();
+    for change in job.git.changes::<&str>(job.base_tree, job.tree, &[])? {
+        let path = glob_text(&change.path).into_owned();
+        let lang = testfiles::language(&path);
+        let (Some(lang), Some(new)) = (lang, change.new_blob) else {
+            continue;
+        };
+        let alone = testfiles::runs_as_test(&path);
+        let what = if alone && !stacks.iter().any(|s| source_of(*s) == lang) {
+            "holds tests of a language that no command of this card runs"
+        } else if lang == "rust" && !alone {
+            "holds new tests beside the code they are about"
+        } else {
+            continue;
+        };
+        let old: Vec<_> = change.old_blob.into_iter().collect();
+        let stack = Stack::ALL.into_iter().find(|s| source_of(*s) == lang);
+        let written = wrote(job.git, stack.unwrap_or(Stack::Pytest), &old, &[new])?;
+        if written.iter().any(|tests| !tests.is_empty()) {
+            found.push(Broken {
+                rule: PASSES_ON_BASE.to_owned(),
+                path,
+                what: format!("{what}, so nothing shows that they fail without the work"),
+                ..Broken::default()
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// The runners that the commands of a card name.
+fn stacks_of(job: &Check<'_>, full_test: Option<&DoneCriterion>) -> BTreeSet<Stack> {
+    let commands = job.card.spec.done_criteria.iter().chain(full_test);
+    commands.filter_map(|c| Stack::of(&c.runner)).collect()
 }
 
 // pipeline._removed_base_tests. Only this auxiliary comparison can be
@@ -2111,7 +2239,9 @@ mod tests {
         fn tree(&self, files: &[(&str, &str)]) -> String {
             let dir = tempfile::tempdir().unwrap();
             for (path, text) in files {
-                std::fs::write(dir.path().join(path), text).unwrap();
+                let file = dir.path().join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, text).unwrap();
             }
             self.git
                 .collect_tree(dir.path(), &crate::gitops::CollectOpts::default())
@@ -2321,11 +2451,14 @@ mod tests {
             Problem::TimedOut,
             Problem::Killed(libc::SIGSEGV),
         ] {
-            assert!(matches!(without_the_work(Err(error), false), Ok(None)));
-            assert!(without_the_work(Err(error), true).is_err());
+            assert!(matches!(
+                without_the_work(Err(error), PYTEST, false),
+                Ok(None)
+            ));
+            assert!(without_the_work(Err(error), PYTEST, true).is_err());
         }
         for error in [Problem::Infra, Problem::Invalid, Problem::Killed(9)] {
-            assert!(without_the_work(Err(error), false).is_err());
+            assert!(without_the_work(Err(error), PYTEST, false).is_err());
         }
     }
 
@@ -2414,6 +2547,170 @@ mod tests {
         assert_eq!(check(&merged, &today, &after), None);
         let after = [DONE, old, silent];
         assert!(check(&merged, &today, &after).is_some());
+    }
+
+    /// How the first check of a chore ends that turns `base` into `after`, checked by the runner
+    /// of `stack` with the programs in `tools`: the reason, or what it notes when it passes.
+    fn chore_of(
+        stack: Stack,
+        tools: Option<crate::stacks::Tools>,
+        base: &[(&str, &str)],
+        after: &[(&str, &str)],
+    ) -> Option<Result<Vec<Broken>, String>> {
+        let python = super::super::local::test_local()?;
+        let local = Local::clone(&python);
+        let local = match tools {
+            Some(tools) => local.with_tools(tools),
+            None => local,
+        };
+        let trees = Trees::new();
+        let base = trees.tree(base);
+        let mut spec = CardSpec::new("card", CardKind::Chore, "Card", "Do it");
+        spec.owns_paths.push("**".into());
+        let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Checking);
+        let job = Check {
+            git: &trees.git,
+            card: &card,
+            attempt_id: "A00001",
+            base_tree: &base,
+            red_base_tree: None,
+            on_base: BasePolarity::MustFail,
+            pin: None,
+            from_tree: &base,
+            tree: &trees.tree(after),
+            recheck: false,
+            acceptance_paths: &[],
+            test_ids: &[],
+            required_test_ids: &[],
+            proofs: None,
+            guards: None,
+        };
+        let full = stack.full_test();
+        let report = run(&local, &job, Some(&full), &[], &Default::default(), &turn());
+        Some(match report.result {
+            CheckResult::Pass => Ok(report.tests.noted.facts),
+            CheckResult::Fail(why) => Err(why),
+            other => panic!("{stack:?} {}: {other:?}", report.stage),
+        })
+    }
+
+    /// The real cargo that runs this test, on a package without dependencies.
+    #[test]
+    fn a_rust_test_that_passes_without_the_work_is_no_test_either() {
+        let manifest = "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let lib = |n: u8| format!("pub fn two() -> u8 {{\n    {n}\n}}\n");
+        let (today, done) = (lib(0), lib(2));
+        let old = "#[test]\nfn old() {\n    assert!(tiny::two() < 9);\n}\n";
+        let test = |name: &str, says: &str| format!("#[test]\nfn {name}() {{\n    {says}\n}}\n");
+        let base = [
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", &today),
+            ("tests/old.rs", old),
+        ];
+        let check = |file: &str, text: &str| {
+            let lib = match file {
+                "src/lib.rs" => format!("{done}{text}"),
+                _ => done.clone(),
+            };
+            let mut after = vec![base[0], ("src/lib.rs", lib.as_str()), base[2]];
+            if file != "src/lib.rs" {
+                after.push((file, text));
+            }
+            chore_of(Stack::Cargo, None, &base, &after)
+        };
+        let honest = test("adds", "assert_eq!(tiny::two(), 2);");
+        let Some(first) = check("tests/new.rs", &honest) else {
+            return;
+        };
+        assert_eq!(first, Ok(vec![]));
+        let silent = format!("{honest}{}", test("silent", "assert!(tiny::two() < 9);"));
+        let why = check("tests/new.rs", &silent).unwrap().unwrap_err();
+        assert!(
+            why.starts_with("1 of") && why.contains(PASSES_ON_BASE),
+            "{why}"
+        );
+        // Beside its code nothing can tell the two apart, and the judge hears so.
+        let inside = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn silent() {\n        \
+                      assert!(super::two() < 9);\n    }\n}\n";
+        let told = check("src/lib.rs", inside).unwrap().unwrap();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].text().starts_with("src/lib.rs holds new tests"));
+    }
+
+    /// vitest and Go say it in forms of their own. The stand-ins pass a test when the work is
+    /// there, or when it asks for nothing.
+    #[test]
+    fn javascript_and_go_tests_that_prove_nothing_are_refused_by_their_name() {
+        use crate::test_program::install;
+
+        let bin = tempfile::tempdir().unwrap();
+        let go = r#"for f in *_test.go; do
+  for t in $(sed -n 's/^func \(Test[A-Za-z]*\).*/\1/p' "$f"); do
+    end=fail
+    if grep -q done calc.go || grep -A1 "func $t(" "$f" | grep -q nothing; then end=pass; fi
+    echo "{\"Action\":\"run\",\"Package\":\"calc\",\"Test\":\"$t\"}"
+    echo "{\"Action\":\"$end\",\"Package\":\"calc\",\"Test\":\"$t\",\"Elapsed\":0}"
+  done
+done
+echo '{"Action":"pass","Package":"calc","Elapsed":0}'"#;
+        install(&bin.path().join("go"), &format!("#!/bin/sh\n{go}\n"));
+        install(&bin.path().join("node"), "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+        let vitest = r#"for a in "$@"; do case "$a" in --outputFile.junit=*) out="${a#*=}";; esac; done
+printf '<testsuites><testsuite name="s">' > "$out"
+for f in *.test.ts; do
+  sed -n "s/^test('\([^']*\)'.*/\1/p" "$f" | while read -r t; do
+    printf '<testcase classname="%s" name="%s" time="0">' "$f" "$t" >> "$out"
+    grep -q done calc.ts || grep "'$t'" "$f" | grep -q nothing || printf '<failure message="no"/>' >> "$out"
+    printf '</testcase>' >> "$out"
+  done
+done
+printf '</testsuite></testsuites>' >> "$out""#;
+        let tools = || crate::stacks::Tools::new(bin.path().into());
+
+        let go = |name: &str, says: &str| {
+            format!("func {name}(t *testing.T) {{\n\tcheck(t, \"{says}\")\n}}\n")
+        };
+        let ts = |name: &str, says: &str| format!("test('{name}', () => check('{says}'));\n");
+        for (stack, code, [file, old], more, [asks, silent]) in [
+            (
+                Stack::Go,
+                "calc.go",
+                ["new_test.go", "old_test.go"],
+                ("go.mod", "module calc\n\ngo 1.21\n"),
+                [go("TestAsks", "a sum"), go("TestSilent", "nothing")],
+            ),
+            (
+                Stack::Vitest,
+                "calc.ts",
+                ["new.test.ts", "old.test.ts"],
+                ("node_modules/.bin/vitest", vitest),
+                [ts("asks", "a sum"), ts("silent", "nothing")],
+            ),
+        ] {
+            let check = |text: &str| {
+                let old = (old, silent.as_str());
+                let base = [(code, "today\n"), more, old];
+                let after = [(code, "done\n"), more, old, (file, text)];
+                chore_of(stack, Some(tools()), &base, &after)
+            };
+            let Some(first) = check(&asks) else { return };
+            assert_eq!(first, Ok(vec![]), "{stack:?}");
+            let more = silent.replace("ilent", "ilently");
+            let why = check(&format!("{asks}{more}")).unwrap().unwrap_err();
+            assert!(why.starts_with("1 of"), "{stack:?}: {why}");
+        }
+        // Tests of a language that no command runs are told, and not taken for shown.
+        let base = [TODAY, ("test_old.py", KEPT)];
+        let after = [
+            base[0],
+            base[1],
+            ("web/a.test.ts", "test('asks', () => {});\n"),
+        ];
+        let told = chore_of(Stack::Pytest, None, &base, &after)
+            .unwrap()
+            .unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].path, "web/a.test.ts");
     }
 
     #[test]

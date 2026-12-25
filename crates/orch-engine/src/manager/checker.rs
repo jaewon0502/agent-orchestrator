@@ -663,6 +663,7 @@ impl Checks<'_> {
                 turn,
             );
             noted.facts.splice(0..0, inspection.facts);
+            noted.facts.append(&mut report.tests.noted.facts);
             report.tests.noted = noted;
             return Ok(Some(report));
         }
