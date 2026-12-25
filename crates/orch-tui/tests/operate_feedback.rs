@@ -82,6 +82,26 @@ fn the_notice_stays_true_whatever_becomes_of_it() {
     }
 }
 
+/// The notice stands beside the banner of the result, and the engine also keeps feedback for the
+/// next goal when cards wait. Neither says more than the engine told the screen.
+#[test]
+fn the_result_is_not_denied_and_gets_no_reason_that_nobody_gave() {
+    for (code, denies, reason) in [
+        ("ko", "아직", "대기 카드가 없어"),
+        ("en", " yet", "no waiting cards"),
+    ] {
+        for (name, id) in [("feedback_applied", "F12"), ("feedback_archived", "F13")] {
+            let mut data = scenario(name);
+            data["snapshot"]["modes"]["locale"] = json!(code);
+            let mut r = send(&data, id);
+            let shown = r.draw();
+            assert_eq!(r.screen.notice(), Some(T::FeedbackReceived));
+            assert!(!shown.contains(denies), "{name}\n{shown}");
+            assert!(!shown.contains(reason), "{name}\n{shown}");
+        }
+    }
+}
+
 /// What is cut or wrapped in a small window is not the part that says no card changed.
 #[test]
 fn a_narrow_window_still_says_that_no_card_changed() {
