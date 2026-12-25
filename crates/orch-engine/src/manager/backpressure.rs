@@ -79,13 +79,14 @@ fn merge_time(conn: &Connection, repo: &str) -> Result<Option<f64>, StoreError> 
 }
 
 /// How many workers the merges of `repo` can keep up with (§12): merges go one at a time, so
-/// that many an attempt's time holds. `None` with too little history.
+/// that many a worker's attempt holds. `None` with too little history.
 pub(crate) fn effective_width(conn: &Connection, repo: &str) -> Result<Option<f64>, StoreError> {
     let Some(merge) = merge_time(conn, repo)?.filter(|per| *per > 0.0) else {
         return Ok(None);
     };
     let mut query = conn.prepare(
         "SELECT ended_at - started_at FROM attempts WHERE outcome = 'succeeded'
+         AND offering_id <> 'human'
          AND card_id IN (SELECT card_id FROM merges WHERE repo_id = ? AND status = 'merged'
              ORDER BY merged_at DESC LIMIT 10)",
     )?;
@@ -196,6 +197,15 @@ mod tests {
         merged(2, 4000.0, 100.0);
         assert_eq!(effective_width(&db, "R1").unwrap(), None);
         merged(3, 1000.0, 9.0);
+        assert_eq!(effective_width(&db, "R1").unwrap(), Some(10.0));
+        // How long the person had the folder of a card open is no worker's time.
+        merged(4, 36_000.0, 150.0);
+        merged(5, 36_000.0, 100.0);
+        db.execute(
+            "UPDATE attempts SET offering_id = 'human', host_id = 'human' WHERE id IN ('A4', 'A5')",
+            [],
+        )
+        .unwrap();
         assert_eq!(effective_width(&db, "R1").unwrap(), Some(10.0));
         assert_eq!(effective_width(&db, "R2").unwrap(), None);
     }
