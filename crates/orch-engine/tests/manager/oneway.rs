@@ -268,6 +268,51 @@ fn a_confirmation_lets_in_no_change_made_after_it_was_asked() {
     assert!(!main_has_it(&f));
 }
 
+/// A card that passed its judge under a version without the classifier, and main as it was.
+#[test]
+fn a_change_that_nobody_looked_at_is_looked_at_before_it_merges() {
+    for auto in [false, true] {
+        let (mut f, board) = schema_card(2);
+        settle(&mut f);
+        f.conn
+            .execute("UPDATE attempts SET one_way_json = NULL", [])
+            .unwrap();
+        if auto {
+            mode(&f, ApprovalMode::Auto);
+        }
+        settle(&mut f);
+        assert_eq!(flags(&f)[0].kind, OneWayKind::DbMigration);
+        assert_eq!(main_has_it(&f), auto, "in Auto nobody is asked");
+        if auto {
+            continue;
+        }
+        assert_eq!(f.state(CARD), "queued");
+        let item = row(&shown(&f, &board), TodoKind::OneWayReview).unwrap();
+        assert_eq!(item.one_way[0].paths, ["due.sql"]);
+        let done = press(&mut f, &board, "a", REVIEW, approve());
+        assert_eq!(done.status, ActionStatus::Done);
+        settle(&mut f);
+        assert!(main_has_it(&f));
+    }
+}
+
+/// The same when main got the change another way: what it was is still said.
+#[test]
+fn an_unseen_change_that_main_has_already_is_looked_at_too() {
+    let (mut f, board) = schema_card(2);
+    settle(&mut f);
+    f.conn
+        .execute("UPDATE attempts SET one_way_json = NULL", [])
+        .unwrap();
+    let same = f.changed.clone();
+    let moved = f.next_commit(&same);
+    f.git.set_ref(MAIN, &moved).unwrap();
+    settle(&mut f);
+    assert_eq!(f.state(CARD), "queued");
+    let item = row(&shown(&f, &board), TodoKind::OneWayReview).unwrap();
+    assert_eq!(item.one_way[0].kind, OneWayKind::DbMigration);
+}
+
 /// What the merge queue does when main moved: the same attempt, classified again.
 fn reclassified(f: &Fixture, change: impl FnOnce(&mut serde_json::Value)) {
     let (attempt, flags) = orch_store::v4::last_one_way(&f.conn, CARD)

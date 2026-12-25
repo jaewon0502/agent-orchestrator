@@ -64,8 +64,18 @@ pub(super) fn of_change(
     Ok(classify(&files))
 }
 
-/// The flags an attempt keeps. One from before the classifier has none. `None`: they are of
-/// another version and cannot be read, which never means that there are none.
+/// Whether nobody looked yet at what is hard to undo in the change of `attempt`, which a version
+/// without the classifier made. That is not the empty list of a change that was looked at.
+pub(super) fn unclassified(
+    conn: &Connection,
+    attempt: &str,
+) -> std::result::Result<bool, StoreError> {
+    Ok(v4::get_attempt_v4_fields(conn, attempt)?.is_some_and(|a| a.one_way.is_none()))
+}
+
+/// The flags an attempt keeps, as far as they are known: one that is [`unclassified`] has none
+/// yet, and the merge queue classifies it before it merges. `None`: they are of another version
+/// and cannot be read, which never means that there are none.
 fn read_flags(stored: Option<Value>) -> Option<Vec<OneWayFlag>> {
     stored.map_or_else(
         || Some(Vec::new()),
