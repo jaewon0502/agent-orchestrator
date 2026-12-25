@@ -33,6 +33,9 @@ const KINDS: [GuardrailKind; 4] = [
     GuardrailKind::ImportBoundary,
 ];
 
+/// How many findings of a rule that only warns are kept.
+const WARNED: usize = 4;
+
 /// Whether `stage` is one of these checks.
 pub(super) fn is_stage(stage: &str) -> bool {
     stage == RATCHET || KINDS.iter().any(|k| k.as_str() == stage)
@@ -207,6 +210,14 @@ impl Guards {
             return None;
         }
         if check.warn_until.is_some_and(|until| self.milestone < until) {
+            let all = broken.len();
+            broken.truncate(WARNED);
+            if let Some(first) = broken.first().filter(|_| all > WARNED).cloned() {
+                broken.push(Broken {
+                    what: format!("and more: {} found {all} in all", check.tool),
+                    ..first
+                });
+            }
             noted.facts.append(&mut broken);
             return None;
         }
@@ -424,4 +435,171 @@ pub(super) fn told(report: &str) -> String {
         out = format!("\n- Guardrail checks passed: {}", ran.join(", "));
     }
     out + &noted(&report).lines()
+}
+
+#[cfg(test)]
+mod tests {
+    use orch_contract::{BasePolarity, CommandSpec};
+
+    use super::*;
+    use crate::gitops::{CollectOpts, Git, GitOptions, Run};
+    use crate::manager::local::test_python;
+    use crate::model::{CardSpec, CardState};
+    use crate::test_program::install;
+
+    /// Finds the codes that `ruff.toml` names, where a line has one in a comment.
+    const LINTER: &str = "import json, pathlib, re, sys\n\
+        on = pathlib.Path('ruff.toml').read_text()\n\
+        found = [{'code': c, 'filename': str(p.resolve()), 'location': {'row': n}}\n    \
+        for p in sorted(pathlib.Path('.').rglob('*.py'))\n    \
+        for n, line in enumerate(p.read_text().splitlines(), 1)\n    \
+        for c in re.findall('# ([A-Z]+[0-9]+)', line) if c in on]\n\
+        print(json.dumps(found))\nsys.exit(bool(found))\n";
+
+    fn check(kind: GuardrailKind) -> GuardrailCheck {
+        GuardrailCheck {
+            check_id: kind.as_str().to_owned(),
+            guardrail_kind: kind,
+            tool: "ruff".to_owned(),
+            command: CommandSpec {
+                argv: vec!["ruff".to_owned()],
+                cwd: ".".to_owned(),
+                env: vec![],
+                timeout_s: 60,
+                display: "ruff".to_owned(),
+            },
+            rules: vec!["py.ruff.lint".to_owned()],
+            warn_until: None,
+        }
+    }
+
+    /// What the ratchet says of a card of `kind` that turns `base` into `after`.
+    fn ratchet(
+        kind: CardKind,
+        baseline: &[(&str, &str, i64)],
+        [base, after]: [&[(&str, &str)]; 2],
+    ) -> Option<std::result::Result<Noted, Vec<Broken>>> {
+        let python = test_python::python()?;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("linter.py"), LINTER).unwrap();
+        let (real, linter) = (python.display(), at("linter.py"));
+        install(&at("python"), &format!("#!/bin/sh\nexec '{real}' \"$@\"\n"));
+        let ruff = format!("#!/bin/sh\nexec '{real}' -I '{}'\n", linter.display());
+        install(&at("ruff"), &ruff);
+        let local = Local::new(&at("python")).unwrap();
+
+        let git = Git::new(&at("gitconfig"), GitOptions::default()).unwrap();
+        let repo = at("repo.git");
+        let init = ["init", "--bare", "-q", repo.to_str().unwrap()];
+        git.run(&init, &Run::default()).unwrap();
+        let git = Canonical::new(git, &repo);
+        let tree = |files: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                std::fs::write(dir.path().join(name), text).unwrap();
+            }
+            git.collect_tree(dir.path(), &CollectOpts::default())
+                .unwrap()
+        };
+        let (base, after) = (tree(base), tree(after));
+        let spec = CardSpec::new("card", kind, "Card", "Do it");
+        let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Checking);
+        let baseline = baseline.iter();
+        let guards = Guards {
+            checks: vec![check(GuardrailKind::Lint)],
+            ratchet: true,
+            baseline: baseline
+                .map(|(rule, path, n)| (((*rule).to_owned(), (*path).to_owned()), *n))
+                .collect(),
+            milestone: Milestone::M1,
+            tools: BTreeMap::new(),
+        };
+        let job = Check {
+            git: &git,
+            card: &card,
+            attempt_id: "A00001",
+            base_tree: &base,
+            red_base_tree: None,
+            on_base: BasePolarity::MustFail,
+            pin: None,
+            from_tree: &base,
+            tree: &after,
+            recheck: false,
+            acceptance_paths: &[],
+            test_ids: &[],
+            required_test_ids: &[],
+            proofs: None,
+            guards: Some(&guards),
+        };
+        Some(match guards.run(&local, &job, &|| {}).unwrap() {
+            Guarded::Passed(noted) => Ok(noted),
+            Guarded::Broken(stage, _, _, broken) => {
+                assert_eq!(stage, RATCHET);
+                Err(broken)
+            }
+            Guarded::Undecided => panic!("the tool gave no answer"),
+        })
+    }
+
+    #[test]
+    fn a_file_that_moves_takes_what_is_wrong_in_it_along_and_no_more() {
+        let settings = ("ruff.toml", "F401");
+        let one = "import os  # F401\n";
+        let two = "import os  # F401\nimport re  # F401\n";
+        let known = [("ruff F401", "a.py", 1)];
+        let base = [settings, ("a.py", one)];
+        let moved = ratchet(CardKind::Chore, &known, [&base, &[settings, ("b.py", one)]]);
+        let Some(moved) = moved else { return };
+        assert_eq!(
+            moved.unwrap().sunk,
+            [("ruff F401".to_owned(), "a.py".to_owned(), 0)]
+        );
+        let after = [settings, ("b.py", two)];
+        let grown = ratchet(CardKind::Chore, &known, [&base, &after]).unwrap();
+        assert_eq!(grown.unwrap_err()[0].counts, Some((0, 2)));
+        // The old file is still there, so nothing moved.
+        let after = [settings, ("a.py", one), ("b.py", one)];
+        let copied = ratchet(CardKind::Chore, &known, [&base, &after]).unwrap();
+        assert_eq!(copied.unwrap_err()[0].path, "b.py");
+    }
+
+    #[test]
+    fn a_plan_card_that_adds_a_rule_is_not_blamed_for_the_code_that_breaks_it() {
+        let code = ("a.py", "x = 1  # E501\n");
+        let trees: [&[(&str, &str)]; 2] = [
+            &[("ruff.toml", "F401"), code],
+            &[("ruff.toml", "F401 E501"), code],
+        ];
+        let Some(planned) = ratchet(CardKind::Plan, &[], trees) else {
+            return;
+        };
+        assert!(planned.is_ok());
+        assert!(ratchet(CardKind::Chore, &[], trees).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_rule_that_only_warns_keeps_a_few_places_and_the_whole_number() {
+        let hits: Vec<_> = (1..=9)
+            .map(|line| Hit {
+                code: "arg-type".to_owned(),
+                path: "a.py".to_owned(),
+                line,
+                layers: None,
+            })
+            .collect();
+        let mut warns = check(GuardrailKind::Typecheck);
+        warns.warn_until = Some(Milestone::M2);
+        let guards = Guards {
+            checks: vec![],
+            ratchet: false,
+            baseline: Counts::new(),
+            milestone: Milestone::M1,
+            tools: BTreeMap::new(),
+        };
+        let mut noted = Noted::default();
+        assert!(guards.clean(&warns, &hits, &mut noted).is_none());
+        assert_eq!(noted.facts.len(), WARNED + 1);
+        assert!(noted.lines().contains("found 9 in all"));
+    }
 }

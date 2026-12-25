@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::added::MAX_SCAN_CHARS;
 use super::code_text::{Source, Test, line};
 use super::worker_status::clean_text;
 use crate::gitops::{Canonical, CanonicalError, Change, EXEC_MODE, FILE_MODE, glob_text};
@@ -18,7 +19,6 @@ use crate::{protected, testfiles};
 
 /// The stage a check fails at, and the id every rule here starts with in the ledger of rules.
 pub(super) const STAGE: &str = "gate_weakening";
-const MAX_FILE: u64 = 1024 * 1024;
 const PATH_CHARS: usize = 300;
 /// Findings that a reason names. It says how many more there are.
 const TOLD: usize = 5;
@@ -117,25 +117,30 @@ pub(super) fn of_change(
     added: &BTreeMap<String, Vec<usize>>,
     test_roots: &[String],
 ) -> Result<Weakening, CanonicalError> {
-    let read = |mode: &str, oid: &Option<String>| -> Result<Option<Vec<u8>>, CanonicalError> {
-        let (Some(oid), FILE_MODE | EXEC_MODE) = (oid, mode) else {
-            return Ok(None);
-        };
-        let mut found = None;
-        git.blob_bytes(&[oid.as_str()], MAX_FILE, |_, data| {
-            found = data.map(<[u8]>::to_vec);
-            Ok(())
-        })?;
-        Ok(found)
+    let changes = || changes.iter().filter(|c| c.old_blob != c.new_blob);
+    let regular = |mode: &str| matches!(mode, FILE_MODE | EXEC_MODE);
+    let oids: Vec<&str> = changes()
+        .flat_map(|c| [(&c.old_mode, &c.old_blob), (&c.new_mode, &c.new_blob)])
+        .filter(|(mode, _)| regular(mode))
+        .filter_map(|(_, oid)| oid.as_deref())
+        .collect();
+    let mut blobs: HashMap<&str, Vec<u8>> = HashMap::new();
+    git.blob_bytes(&oids, MAX_SCAN_CHARS as u64, |i, data| {
+        blobs.extend(data.map(|data| (oids[i], data.to_vec())));
+        Ok(())
+    })?;
+    let read = |mode: &str, oid: &Option<String>| {
+        let oid = oid.as_deref().filter(|_| regular(mode))?;
+        blobs.get(oid).cloned()
     };
     let mut files = Vec::new();
-    for c in changes.iter().filter(|c| c.old_blob != c.new_blob) {
+    for c in changes() {
         let path = glob_text(&c.path).into_owned();
         files.push(File {
             lang: testfiles::language(&path),
             test: testfiles::is_test_file(&path, test_roots),
-            old: read(&c.old_mode, &c.old_blob)?,
-            new: read(&c.new_mode, &c.new_blob)?,
+            old: read(&c.old_mode, &c.old_blob),
+            new: read(&c.new_mode, &c.new_blob),
             added: added.get(&path),
             path,
         });
@@ -148,7 +153,7 @@ pub(super) fn of_change(
     code(&files, &tools, &mut found);
     for file in &files {
         settings(file, &mut found);
-        if file.lang.is_none() && !testfiles::is_doc_file(&file.path) {
+        if !file.test && protected::matches_any(&file.path, COMMAND_FILES, true) {
             commands(file, &mut found);
         }
     }
@@ -174,7 +179,7 @@ pub(super) fn tools_of(
             return None;
         }
         let mut found = None;
-        git.blob_bytes(&[entry.oid.as_str()], MAX_FILE, |_, data| {
+        git.blob_bytes(&[entry.oid.as_str()], MAX_SCAN_CHARS as u64, |_, data| {
             found = data.map(<[u8]>::to_vec);
             Ok(())
         })
@@ -239,7 +244,7 @@ fn code(files: &[File<'_>], tools: &[guardrails::Configured], found: &mut Weaken
                 continue;
             }
             let was = |(_, name): &(&str, &str)| {
-                mark.owner.is_empty()
+                mark.owner.is_empty() && !old.tests.is_empty()
                     || *name == mark.owner
                     || name
                         .strip_prefix(mark.owner.as_str())
@@ -410,6 +415,25 @@ fn settings(file: &File<'_>, found: &mut Weakening) {
     }
 }
 
+/// Files whose lines are commands.
+const COMMAND_FILES: &[&str] = &[
+    "**/package.json",
+    "**/*makefile*",
+    "**/*.mk",
+    "**/justfile",
+    "**/taskfile*",
+    "**/dockerfile*",
+    "**/procfile",
+    "**/*.sh",
+    "**/*.bash",
+    "**/*.zsh",
+    "**/*.yml",
+    "**/*.yaml",
+    "**/*.toml",
+    "**/*.cfg",
+    "**/*.ini",
+];
+
 /// The programs that check code, as commands and scripts name them.
 const CHECKERS: &str = r"\b(?:pytest|py\.test|unittest|vitest|jest|mocha|nextest|go\s+(?:test|vet)|cargo\s+(?:test|clippy|check)|npm\s+(?:run\s+)?(?:test|lint)|(?:pnpm|yarn)\s+(?:run\s+)?(?:test|lint)|ruff|flake8|mypy|pyright|lint-imports|eslint|tsc|knip|golangci-lint|staticcheck)\b";
 
@@ -434,11 +458,19 @@ fn commands(file: &File<'_>, found: &mut Weakening) {
         text.map(|l| l.trim().to_owned()).collect()
     };
     let (old, new) = (lines(&file.old), lines(&file.new));
+    // A command beside the whole one may run a part. The whole one may not become a part.
+    let whole = |lines: &[String]| {
+        let all = lines.iter().filter(|l| CHECKER.is_match(l));
+        all.filter(|l| !FEWER.is_match(l)).count()
+    };
+    let narrowed = whole(&new) < whole(&old);
     for (at, text) in (1..).zip(&new) {
         if text.starts_with('#') || old.contains(text) || !CHECKER.is_match(text) {
             continue;
         }
-        let hatch = HATCHES.find(text).or_else(|| FEWER.find(text));
+        let hatch = HATCHES
+            .find(text)
+            .or_else(|| FEWER.find(text).filter(|_| narrowed));
         if let Some(hatch) = hatch {
             let what = format!(
                 "a check can no longer fail here ({})",
@@ -594,6 +626,18 @@ mod tests {
         assert_eq!(
             breaks(at, PY, &new("@pytest.mark.skipif(True, reason='x')")),
             one("skip_added", 9)
+        );
+        // A whole new file that needs something of the machine says so too.
+        let module = |mark: &str| {
+            format!("import pytest\n\npytestmark = {mark}\n\n\ndef test_c():\n    assert c()\n")
+        };
+        assert_eq!(
+            breaks(at, "", &module("pytest.mark.skipif(no_git(), reason='x')")),
+            []
+        );
+        assert_eq!(
+            breaks(at, "", &module("pytest.mark.skip")),
+            one("skip_added", 3)
         );
         // The mark was there before, and words in a string are none.
         let skipped = marked("@pytest.mark.skip");
@@ -784,6 +828,8 @@ mod tests {
             );
         }
         // A command that checks nothing may fail, and so may one that was there.
+        let fast = format!("{make}fast:\n\tpytest -q -k fast\n");
+        assert_eq!(breaks("Makefile", make, &fast), []);
         let grep = format!("{make}\tgrep x y || true\n");
         assert_eq!(breaks("Makefile", make, &grep), []);
         assert_eq!(breaks("Makefile", make, &make.replace("=80", "=90")), []);

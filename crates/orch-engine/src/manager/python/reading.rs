@@ -59,7 +59,10 @@ pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
             swallowed: &mut found.swallowed,
             at: &at,
         };
-        marks.visit_body(body);
+        for stmt in body {
+            marks.first = true;
+            marks.visit_stmt(stmt);
+        }
         Some(found)
     })
 }
@@ -185,7 +188,7 @@ impl<'a> Visitor<'a> for Look<'_> {
 /// Finds what keeps tests from running, and the handlers that swallow errors.
 struct Marks<'b> {
     owner: String,
-    /// The next statement is one of the function itself, not of a branch in it.
+    /// The next statement is one of the function or the file itself, not of a branch in it.
     first: bool,
     found: &'b mut Vec<Mark>,
     swallowed: &'b mut Vec<(usize, usize)>,
