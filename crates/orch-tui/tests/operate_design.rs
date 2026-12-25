@@ -211,6 +211,51 @@ fn a_new_version_marks_the_values_it_changed() {
     assert!(marked[3].contains("입출력"));
 }
 
+/// Enter approves what the page shows, so a rewritten text and another command are on it before
+/// `s` is pressed.
+#[test]
+fn a_new_version_folds_no_text_and_no_command_that_it_changed() {
+    let ml = scenario("s1_ml");
+    let proofs =
+        ml["script"][0]["event"]["session"]["blueprint"]["contracts"]["verification"]["proofs"]
+            .clone();
+    let (mut metric, mut limits) = (proofs[0].clone(), proofs[1].clone());
+    metric["command"]["display"] = json!("run the metric");
+    limits["command"]["display"] = json!("run the limits");
+    let ids = json!([metric["proof_id"], limits["proof_id"]]);
+    let set = |bp: &mut Value, metric: &Value| {
+        bp["contracts"]["verification"]["proofs"] = json!([metric, limits]);
+        bp["contracts"]["work"]["milestones"][0]["proofs"] = ids.clone();
+    };
+    let mut other = metric.clone();
+    other["command"]["display"] = json!("run something else");
+    let mut r = designs(|v1, v2| {
+        set(v1, &metric);
+        set(v2, &other);
+        v2["summary"]["sections"][0]["body"]["text"] = json!("todo remove");
+    });
+    let commands = |n: &str| ko_with(T::BriefCommands, &[("n", n)]);
+    let shown = r.draw();
+    assert!(!shown.contains("todo add") && !shown.contains("run the metric"));
+    assert!(shown.contains(&commands("2")), "{shown}");
+    r.advance(20.0);
+    r.until_shown("v2");
+    let shown = r.draw();
+    for text in [
+        "● [모델] 사용 예시",
+        "todo remove",
+        "M1  [모델] M1 demo",
+        "SQLite",
+    ] {
+        assert!(shown.contains(text), "{text}\n{shown}");
+    }
+    let run = shown.lines().find(|l| l.contains("run something else"));
+    assert!(run.is_some_and(|l| l.contains('●')), "{shown}");
+    // What stayed the same is still closed, and counted.
+    assert!(!shown.contains("run the limits") && !shown.contains("M2 extend"));
+    assert!(shown.contains(&commands("1")), "{shown}");
+}
+
 #[test]
 fn one_key_each_moves_the_landing_and_the_reserve_on_from_the_shown_version() {
     let answer = |key: char, available: Value, target: &str, preset: &str| {

@@ -99,7 +99,7 @@ impl Fold<'_> {
         }
     }
 
-    /// What `s` does now. The commands that this computer will run are named even when closed.
+    /// What `s` does now. The closed commands that this computer will run are counted.
     pub fn end(self, l: Locale, commands: usize) {
         let mut text = match (self.open, self.hidden) {
             (true, _) => T::BriefLess.text(l).to_owned(),
@@ -528,28 +528,36 @@ impl Operate {
             fold.push(!mark.is_empty(), span(title, GEMINI));
             let mut body = Vec::new();
             block(l, &section.body, &mut body);
-            body.into_iter().for_each(|line| fold.push(false, line));
+            body.into_iter()
+                .for_each(|line| fold.push(!mark.is_empty(), line));
         }
         let mut commands = 0;
+        let proofs = &bp.contracts.verification.proofs;
+        let old_proofs = before.map(|b| &b.contracts.verification.proofs);
         for m in &work.milestones {
+            let steps = m.proofs.iter();
+            let steps = steps.filter_map(|id| proofs.iter().find(|p| p.proof_id == *id));
+            let steps: Vec<_> = steps
+                .map(|p| (p, new_part(old_proofs.map(|old| old.contains(p)))))
+                .collect();
             let mark = new_part(old.map(|(_, milestones)| milestones.contains(m)));
             let goal = vec![
                 span(format!("{mark}{}  ", m.milestone.as_str()), GEMINI),
                 span(labelled(l, &m.goal), TEXT),
             ];
-            fold.push(!mark.is_empty(), goal);
+            let stays = !mark.is_empty() || steps.iter().any(|(_, mark)| !mark.is_empty());
+            fold.push(stays, goal);
             // The program runs these on this computer, so what a person confirms is the command.
-            let proofs = &bp.contracts.verification.proofs;
-            let steps = m.proofs.iter();
-            for p in steps.filter_map(|id| proofs.iter().find(|p| p.proof_id == *id)) {
-                let mut text = format!("    {}", proof_kind(l, p.kind));
+            for (p, mark) in steps {
+                let mut text = format!("    {mark}{}", proof_kind(l, p.kind));
                 let command = p.command.as_ref().map(|c| &c.display);
-                commands += usize::from(command.is_some());
+                commands += usize::from(command.is_some() && mark.is_empty());
                 for part in [command, p.stdin.as_ref()].into_iter().flatten() {
                     text.push_str(" · ");
                     text.push_str(&one_line(part));
                 }
-                fold.push(false, span(text, MUTED));
+                let color = if mark.is_empty() { MUTED } else { GOLD };
+                fold.push(!mark.is_empty(), span(text, color));
             }
         }
         fold.end(l, commands);
