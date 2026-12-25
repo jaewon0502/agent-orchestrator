@@ -1170,6 +1170,10 @@ impl Operate {
         {
             // It refused a key for want of this connection.
             self.notice = None;
+            // The key changed nothing about a request whose result nobody knows.
+            if let Some((_, about)) = &self.unsure {
+                self.report(T::Unknown, about.clone());
+            }
         }
         // The engine records a full stop, shows it and then ends. Only that record tells it
         // from any other loss.

@@ -164,6 +164,24 @@ fn the_newest_log_page_follows_and_an_older_one_stays() {
 }
 
 #[test]
+fn an_older_log_page_that_failed_is_read_again() {
+    let mut r = on_card(&scenario("peek_testing"), "C00012");
+    r.size = (100, 16);
+    log_page(&r, 2, 3, 20);
+    r.enter();
+    r.until_shown("npx vitest run");
+    r.key('r');
+    r.until_shown("line-2-19");
+    log_page(&r, 1, 3, 5);
+    *r.wire.slow.lock().unwrap() = Some("raw_log");
+    r.press(KeyCode::Left);
+    until(&mut r, start(T::LogFailed));
+    *r.wire.slow.lock().unwrap() = None;
+    until(&mut r, "line-1-4");
+    assert!(!r.draw().contains(start(T::LogFailed)), "{}", r.draw());
+}
+
+#[test]
 fn an_attempt_that_ends_leaves_its_last_record() {
     let mut data = scenario("peek_testing");
     let mut card = data["snapshot"]["cards"][0].clone();
