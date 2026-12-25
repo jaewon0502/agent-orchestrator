@@ -1244,10 +1244,12 @@ pub enum MessageKey {
     StageRepairPlanning,
     #[serde(rename = "place.blocked.memory_growth")]
     PlaceBlockedMemoryGrowth,
+    #[serde(rename = "notify.card_cost")]
+    NotifyCardCost,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 614] = [
+    pub const ALL: [MessageKey; 615] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1862,6 +1864,7 @@ impl MessageKey {
         MessageKey::OneWayHeld,
         MessageKey::StageRepairPlanning,
         MessageKey::PlaceBlockedMemoryGrowth,
+        MessageKey::NotifyCardCost,
     ];
 
     /// The JSON value.
@@ -2541,6 +2544,7 @@ impl MessageKey {
             MessageKey::OneWayHeld => "one_way.held",
             MessageKey::StageRepairPlanning => "stage.repair_planning",
             MessageKey::PlaceBlockedMemoryGrowth => "place.blocked.memory_growth",
+            MessageKey::NotifyCardCost => "notify.card_cost",
         }
     }
 
@@ -3196,6 +3200,7 @@ impl MessageKey {
             MessageKey::OneWayHeld => &[],
             MessageKey::StageRepairPlanning => &[],
             MessageKey::PlaceBlockedMemoryGrowth => &[],
+            MessageKey::NotifyCardCost => &["card_id"],
         }
     }
 
@@ -3818,6 +3823,7 @@ impl MessageKey {
             MessageKey::OneWayHeld => &[],
             MessageKey::StageRepairPlanning => &[],
             MessageKey::PlaceBlockedMemoryGrowth => &[],
+            MessageKey::NotifyCardCost => &[],
         }
     }
 }

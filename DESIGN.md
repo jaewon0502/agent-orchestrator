@@ -3396,6 +3396,7 @@ class OrchestrationView:
     roles: tuple[RoleRouteView, ...]
     workers_by_model: tuple[ModelCount, ...]
     verify_share: VerifyShare          # 열린 목표 전체 합산. "실행 구성" 줄과 `w` 화면(§26.12)
+    effective_width: float | None = None   # 병합이 따라갈 수 있는 작업자 수(§12). None이면 기록이 모자람. 판 고정 뒤
 
 class RecoveryBanner: goal_ids: tuple[str, ...]; cards_left: int; cause: str   # "restart" | "lease_lost"
 class Banner: banner_id: str; kind: str; message: MessageRef; expires_at: float | None   # 영수증, 자리 비움 요약 등. expires_at이 지나면 스냅숏에서 빠진다(§27.6)
