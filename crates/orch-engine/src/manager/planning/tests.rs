@@ -20,6 +20,7 @@ use crate::human::server::{Handler, PeerContext};
 use crate::manager::apply;
 use crate::manager::engine::Engine;
 use crate::manager::ports::{Check, CheckResult, Checker, Review, Verdict, Work, WorkResult};
+use crate::manager::proofs::Proofs;
 use crate::manager::resident::tests::{Nothing, StepClock, Test, apply_policy, registered};
 use crate::manager::resident::{Resident, Step as Tick};
 use crate::peercheck::{PeerLevel, PeerVerdict};
@@ -3439,10 +3440,14 @@ impl Room {
 
 /// Drive the proofs, and the planner, without the cards' own work.
 fn prove(room: &mut Room, script: &Script) {
-    let mut proofs = crate::manager::proofs::Proofs::default();
     let mut planning = Planning::default();
     planning.connect(Box::new(script.clone()));
-    let git = Arc::new(crate::manager::runtime::registered(&room.paths, &room.db, "R1").unwrap());
+    go_on(room, &mut Proofs::default(), &mut planning);
+}
+
+/// [`prove`] with what an earlier step of the same manager left.
+fn go_on(room: &mut Room, proofs: &mut Proofs, planning: &mut Planning) {
+    let git = Arc::new(crate::manager::runtime::canonical(&room.paths, &room.db, "R1").unwrap());
     let guard = FolderGuard::default();
     let mut idle = 0;
     while idle < 20 {
@@ -3623,6 +3628,53 @@ fn a_repair_says_that_it_is_planned_or_that_it_waits_for_an_account() -> Test {
     assert!(room.rows().is_empty() && room.stage() == done);
     let goal = read::get_goal(&room.db, "G2")?.ok_or("no goal")?;
     assert_eq!(goal.state, "active", "the repair is under way");
+    Ok(())
+}
+
+/// §26.4: proofs that cannot even be started are tried twice more, and then are a person's.
+#[test]
+fn proofs_that_cannot_be_run_get_the_row_after_the_third_try() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("added")?;
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let main = git.rev_parse(crate::mergeq::MAIN_REF)?;
+    room.merge(None, 20.0)?;
+    room.db
+        .execute("UPDATE merges SET candidate_sha = ?1", [&main])?;
+    let (objects, away) = (git.path.join("objects"), git.path.join("away"));
+    fs::rename(&objects, &away)?;
+    let (mut proofs, mut planning) = (Proofs::default(), Planning::default());
+    for now in [21.0, 82.0, 143.0] {
+        assert!(room.rows().is_empty() && gate::holds_briefing(&room.db, &room.goal)?);
+        room.clock.0.set(now);
+        go_on(&mut room, &mut proofs, &mut planning);
+    }
+    let [row] = &room.decide_now()[..] else {
+        return Err("not one row".into());
+    };
+    assert_eq!(row.kind, TodoKind::ProofFailed);
+    let count = |name: &str| row.title.args[name].clone();
+    assert_eq!(
+        (count("not_run"), count("failed")),
+        (Scalar::Int(1), Scalar::Int(0))
+    );
+    let shown = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(shown.sha, main);
+    // It is for the person now, also a minute later.
+    room.clock.0.set(204.0);
+    go_on(&mut room, &mut proofs, &mut planning);
+    assert_eq!(room.proof(Milestone::M1).as_ref(), Some(&shown));
+
+    fs::rename(&away, &objects)?;
+    let again = ActionParams::ProofRerun {
+        bundle_id: shown.bundle_id,
+    };
+    assert_eq!(room.decide("r-1", again).status, ActionStatus::Accepted);
+    room.clock.0.set(205.0);
+    go_on(&mut room, &mut proofs, &mut planning);
+    let now = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(now.artifacts[0].status, "pass");
     Ok(())
 }
 
