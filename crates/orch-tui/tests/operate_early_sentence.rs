@@ -198,6 +198,78 @@ fn what_follows_an_early_paste_approves_nothing() {
 }
 
 #[test]
+fn a_letter_long_after_an_early_paste_leaves_the_enter_of_the_paste() {
+    // The person reads what was pasted, goes on typing, and only then the engine answers.
+    for (waited, after) in [(1_600, "색"), (60_000, "색"), (1_600, "색을 붙여 줘")] {
+        let mut r = Rig::opening(&scenario("s4_one_way_review"), 26.0, OPERATE, false);
+        r.size = (110, 60);
+        pastes(&mut r, "검");
+        r.now += Duration::from_millis(waited);
+        begins(&mut r, after);
+        assert_eq!(r.screen.notice(), Some(T::TypedAhead));
+        connect(&mut r);
+        r.now += Duration::from_millis(1_600);
+        r.draw();
+        r.enter();
+        r.idle();
+        assert!(r.none_sent(), "{waited} {after:?}: {:?}", r.kinds());
+        // One that is meant still does.
+        r.enter();
+        r.until("the approval", |r| !r.sent().is_empty());
+        r.idle();
+        assert_eq!(r.kinds(), [ActionKind::OneWayApprove]);
+    }
+}
+
+#[test]
+fn an_early_letter_without_a_pasted_text_keeps_no_late_enter() {
+    // A paste of nothing but a color code leaves no text either.
+    for paste in ["", "\u{1b}[31m"] {
+        let mut r = Rig::opening(&scenario("s4_one_way_review"), 26.0, OPERATE, false);
+        r.size = (110, 60);
+        pastes(&mut r, paste);
+        r.now += Duration::from_millis(1_600);
+        begins(&mut r, "색");
+        connect(&mut r);
+        r.now += Duration::from_millis(1_600);
+        r.draw();
+        r.enter();
+        r.until("the approval", |r| !r.sent().is_empty());
+        r.idle();
+        assert_eq!(r.kinds(), [ActionKind::OneWayApprove], "{paste:?}");
+    }
+
+    // Who may only read sends nothing at all.
+    let mut r = Rig::opening(&scenario("s4_one_way_review"), 26.0, READ_ONLY, false);
+    r.size = (110, 60);
+    pastes(&mut r, "검");
+    r.now += Duration::from_millis(1_600);
+    begins(&mut r, "색");
+    connect(&mut r);
+    r.now += Duration::from_millis(1_600);
+    r.draw();
+    r.enter();
+    r.enter();
+    r.idle();
+    assert!(r.none_sent(), "{:?}", r.kinds());
+}
+
+#[test]
+fn a_letter_long_after_an_early_paste_keeps_the_line_for_the_whole_sentence() {
+    let mut r = opening();
+    pastes(&mut r, "검");
+    r.now += Duration::from_millis(1_600);
+    begins(&mut r, "색");
+    connect(&mut r);
+    types(&mut r, "을 붙여 줘");
+    r.now += Duration::from_millis(800);
+    r.enter();
+    r.idle();
+    assert_eq!(goals(&r), [""; 0]);
+    again(&mut r, "검색을 붙여 줘");
+}
+
+#[test]
 fn an_early_paste_leaves_the_other_keys_alone() {
     let settings = |r: &mut Rig| r.draw().contains(ko(T::Settings));
     // After a pause the keys of the home are keys again, with or without an engine.
