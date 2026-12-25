@@ -4,7 +4,7 @@
 //! reason or other text of a worker or a model is ever part of it.
 
 use orch_contract::{
-    AutocompleteCandidate, GoalPhase, Locale, MessageKey, Snapshot, TodoItem, TodoKind,
+    AutocompleteCandidate, CardState, GoalPhase, Locale, MessageKey, Snapshot, TodoItem, TodoKind,
 };
 
 use super::message;
@@ -76,7 +76,7 @@ pub(crate) fn candidates(
         }
     }
     let on = |target: &String| targets().all(|stopped| stopped != target);
-    let at_work = s.cards.iter().filter(|c| c.attempt_id.is_some());
+    let at_work = s.cards.iter().filter(|c| c.state == CardState::Running);
     for card in at_work.map(|c| &c.card_id).filter(|id| on(id)) {
         offer(MessageKey::AutocompleteWordtable, "stop", card);
     }
