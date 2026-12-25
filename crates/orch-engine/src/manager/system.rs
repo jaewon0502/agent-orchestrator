@@ -3,11 +3,11 @@
 //! [`super::worker_status`] checked it, and here it is one argument that no tool reads as an
 //! option, a file or a pattern. orch never asks for administrator rights.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use orch_contract::{MessageKey, PackageChange};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::envcache::{command, tail};
 use super::local::{Output, Problem, TAIL, execute};
@@ -27,6 +28,8 @@ use crate::state::StatePaths;
 
 /// The limit of a question about what is installed.
 const LOOK: Duration = Duration::from_secs(60);
+/// The most of its answer: every package of the machine, for dpkg.
+const ANSWER_MAX: usize = 8 * 1024 * 1024;
 const SAID_MAX_CHARS: usize = 600;
 
 /// The machine that packages are installed on.
@@ -65,6 +68,12 @@ pub(super) enum Seen {
     Gone,
     /// No tool here could tell.
     Unknown,
+}
+
+impl Seen {
+    fn here(version: &str) -> Self {
+        Self::Here(py_prefix(clean_text(version).trim(), 100).to_owned())
+    }
 }
 
 /// Why a package is not there after a yes.
@@ -126,8 +135,10 @@ impl Machine {
                 argv.push("--only-upgrade");
             }
             if by_hand.is_none() {
-                // Without the second a name that apt does not know is a pattern of others.
-                argv.extend(["--yes", "-o", "APT::Cmd::Pattern-Only=true"]);
+                // A yes to this package is none to the removal of others. Without the last a
+                // name that apt does not know is a pattern of others.
+                argv.extend(["--yes", "--no-remove"]);
+                argv.extend(["-o", "APT::Cmd::Pattern-Only=true"]);
             }
         } else {
             argv.push("brew");
@@ -152,31 +163,61 @@ impl Machine {
         Some(command(&self.tools.find(program)?, Path::new("/")))
     }
 
-    fn look(&self, name: &str, stopped: &dyn Fn() -> bool) -> Seen {
-        let brew = self.os == "macos";
-        let ask = if brew { "brew" } else { "dpkg-query" };
-        let Some(mut cmd) = self.command(ask) else {
+    fn ask(&self, program: &str, args: &[&str], stopped: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+        let mut cmd = self.command(program)?;
+        cmd.args(args);
+        let output = execute(cmd, LOOK, ANSWER_MAX, false, stopped).ok()?;
+        (output.exit == 0).then_some(output.stdout)
+    }
+
+    /// What Homebrew has of `name`, or why that is not enough. A version is in its folder before
+    /// it can be used: the link comes last, and a keg-only formula never gets one.
+    fn brew(&self, name: &str, stopped: &dyn Fn() -> bool) -> Result<Seen, MessageKey> {
+        let told = self.ask("brew", &["info", "--json=v2", "--formula", name], stopped);
+        let told: Value = told
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .unwrap_or_default();
+        let formula = &told["formulae"][0];
+        let Some(versions) = formula["installed"].as_array() else {
+            return Ok(Seen::Unknown);
+        };
+        let Some(last) = versions.last() else {
+            return Ok(Seen::Gone);
+        };
+        let usable = match formula["linked_keg"].as_str() {
+            None if formula["keg_only"] == true => last["version"].as_str(),
+            linked => linked,
+        };
+        usable.map_or(Err(MessageKey::PackageFailedPartly), |v| Ok(Seen::here(v)))
+    }
+
+    /// What dpkg has of `name`. With `provided` another package that provides it counts too: apt
+    /// installs one for a name that is no package itself.
+    fn dpkg(&self, name: &str, provided: bool, stopped: &dyn Fn() -> bool) -> Seen {
+        let format = "--showformat=${db:Status-Status} ${Version} ${Package} ${Provides}\\n";
+        let Some(told) = self.ask("dpkg-query", &["--show", format], stopped) else {
             return Seen::Unknown;
         };
-        if brew {
-            cmd.args(["list", "--versions", "--formula", name]);
-        } else {
-            cmd.args([
-                "--show",
-                "--showformat=${db:Status-Status} ${Version}\\n",
-                name,
-            ]);
+        let told = String::from_utf8_lossy(&told);
+        // `installed 1:1.3 zlib1g-dev libz-dev (= 1:1.3), other-name`
+        let installed: Vec<_> = told
+            .lines()
+            .filter_map(|line| line.strip_prefix("installed ")?.split_once(' '))
+            .map(|(version, rest)| (version, rest.split_once(' ').unwrap_or((rest, ""))))
+            .collect();
+        if let Some((version, _)) = installed.iter().find(|(_, (package, _))| *package == name) {
+            return Seen::here(version);
         }
-        let Ok(Output { exit, stdout }) = execute(cmd, LOOK, TAIL, false, stopped) else {
-            return Seen::Unknown;
+        let gives = |names: &str| {
+            let mut names = names.split(',').map(|n| n.split_whitespace().next());
+            names.any(|n| n == Some(name))
         };
-        let text = String::from_utf8_lossy(&stdout);
-        // `ffmpeg 7.1` and `installed 7:5.1.6-0`: the version is after the first word.
-        let mut rows = text.lines().filter_map(|line| line.split_once(' '));
-        let found = rows.find(|(first, _)| exit == 0 && (brew || *first == "installed"));
-        found.map_or(Seen::Gone, |(_, version)| {
-            Seen::Here(py_prefix(clean_text(version).trim(), 100).to_owned())
-        })
+        installed
+            .iter()
+            .find(|(_, (_, names))| provided && gives(names))
+            .map_or(Seen::Gone, |(version, (package, _))| {
+                Seen::here(&format!("{version} of {package}"))
+            })
     }
 }
 
@@ -202,38 +243,61 @@ impl Job {
 
     fn make(&self) -> Result<Seen, Failure> {
         let plan = self.machine.plan(&self.asked);
+        let remove = self.asked.change == PackageChange::Remove;
         let seen = match plan.by_hand {
             None => self.install(&plan.argv)?,
-            Some(_) => self.look(),
+            Some(_) => self.look(!remove),
         };
-        let remove = self.asked.change == PackageChange::Remove;
-        match seen {
-            Seen::Here(_) if remove => Err(Failure::new(MessageKey::PackageFailedStillThere, b"")),
-            Seen::Gone if !remove => Err(Failure::new(MessageKey::PackageFailedNotFound, b"")),
+        let why = match seen {
+            Ok(Seen::Here(_)) | Err(_) if remove => MessageKey::PackageFailedStillThere,
+            Ok(Seen::Gone) if !remove => MessageKey::PackageFailedNotFound,
+            Ok(seen) => return Ok(seen),
+            Err(why) => why,
+        };
+        Err(Failure::new(why, b""))
+    }
+
+    /// What the machine has, or why that is not enough. `provided`: see [`Machine::dpkg`].
+    fn look(&self, provided: bool) -> Result<Seen, MessageKey> {
+        let (name, stopped) = (&self.asked.name, || self.stopped());
+        if self.machine.os != "macos" {
+            return Ok(self.machine.dpkg(name, provided, &stopped));
+        }
+        match self.machine.brew(name, &stopped)? {
+            Seen::Here(_) if self.cut().exists() => Err(MessageKey::PackageFailedPartly),
             seen => Ok(seen),
         }
     }
 
-    fn look(&self) -> Seen {
-        self.machine.look(&self.asked.name, &|| self.stopped())
+    /// Stands from the start of an installation until the tool ends by itself. Homebrew does not
+    /// tell a package whose last steps were cut off from a whole one.
+    fn cut(&self) -> PathBuf {
+        let name = format!("system-package-{}.cut", self.asked.name);
+        self.paths.root.join(name)
     }
 
-    fn install(&self, argv: &[String]) -> Result<Seen, Failure> {
+    fn install(&self, argv: &[String]) -> Result<Result<Seen, MessageKey>, Failure> {
         let not_started = |_| Failure::new(MessageKey::PackageFailedNotStarted, b"");
         let lock = self.paths.root.join("system-packages.lock");
         let lock = File::create(lock).map_err(not_started)?;
         let end = Instant::now() + self.timeout;
+        let mut waited = false;
         let output = loop {
             // The installation of a manager that is gone may go on. Two at once would be wrong,
             // and it may leave nothing to do.
             if !locked(&lock) {
+                if waited {
+                    let _ = fs::remove_file(self.cut());
+                }
                 if self.asked.change == PackageChange::Add
-                    && let seen @ Seen::Here(_) = self.look()
+                    && let seen @ (Ok(Seen::Here(_)) | Err(_)) = self.look(false)
                 {
                     return Ok(seen);
                 }
+                File::create(self.cut()).map_err(not_started)?;
                 break self.execute(argv, &lock);
             }
+            waited = true;
             if self.stopped() {
                 break Err(Problem::Infra);
             }
@@ -242,8 +306,11 @@ impl Job {
             }
             std::thread::sleep(Duration::from_millis(200));
         };
+        if output.is_ok() {
+            let _ = fs::remove_file(self.cut());
+        }
         match output {
-            Ok(Output { exit: 0, .. }) => Ok(self.look()),
+            Ok(Output { exit: 0, .. }) => Ok(self.look(true)),
             Ok(Output { stdout, .. }) => Err(Failure::new(MessageKey::PackageFailedError, &stdout)),
             Err(Problem::TimedOut) => Err(Failure::new(MessageKey::PackageFailedTimedOut, b"")),
             Err(Problem::Killed(_)) => Err(Failure::new(MessageKey::PackageFailedError, b"")),
@@ -305,15 +372,28 @@ pub(super) mod tests {
         pub machine: Machine,
     }
 
-    /// Homebrew with one package at most: `has` is its version. An installation waits for `go`
-    /// where there is `slow`, and fails where there is `broken`.
+    /// Homebrew with one package at most: `has` is its version, which is not linked where there is
+    /// `unlinked`. An installation waits for `go` where there is `slow`, with the package in its
+    /// folder where there is `poured` too. It fails where there is `broken`, and at the link where
+    /// there is `conflict`.
     const BREW: &str = r#"#!/bin/sh
 cd "$HERE" && echo "$*" >> brew.log
 read -r answer && exit 9
-case "$1" in list) [ -e has ] && echo "$4 $(cat has)" && exit 0; exit 1;; esac
+if [ "$1" = info ]; then
+  installed= linked=null keg_only=false
+  [ -e has ] && installed="{\"version\":\"$(cat has)\"}" && linked="\"$(cat has)\""
+  [ -e unlinked ] && linked=null
+  [ -e keg_only ] && linked=null keg_only=true
+  echo "{\"formulae\":[{\"installed\":[$installed],\"linked_keg\":$linked,\"keg_only\":$keg_only}]}"
+  exit 0
+fi
+[ "$1" = install ] && [ -e has ] && { echo "Warning: it is already installed"; exit 0; }
+[ -e poured ] && echo 7.1 > has
 while [ -e slow ] && [ ! -e go ]; do sleep 0.02; done
 [ -e broken ] && { echo "Error: no route, ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" >&2; exit 1; }
 [ -e lying ] || echo 7.1 > has
+[ -e conflict ] && { touch unlinked; echo "Error: The brew link step did not complete"; exit 1; }
+exit 0
 "#;
 
     impl Fake {
@@ -437,14 +517,15 @@ while [ -e slow ] && [ ! -e go ]; do sleep 0.02; done
                 &root,
                 Add,
                 None,
-                "apt-get install --yes -o APT::Cmd::Pattern-Only=true ffmpeg",
+                "apt-get install --yes --no-remove -o APT::Cmd::Pattern-Only=true ffmpeg",
                 None,
             ),
             (
                 &root,
                 Upgrade,
                 None,
-                "apt-get install --only-upgrade --yes -o APT::Cmd::Pattern-Only=true ffmpeg",
+                "apt-get install --only-upgrade --yes --no-remove -o APT::Cmd::Pattern-Only=true \
+                 ffmpeg",
                 None,
             ),
             (&root, Remove, None, "apt-get remove ffmpeg", Some(ByRemove)),
@@ -511,8 +592,9 @@ while [ -e slow ] && [ ! -e go ]; do sleep 0.02; done
             ),
             (
                 "dpkg-query",
-                "#!/bin/sh\n[ -e $HERE/apt.log ] && echo 'installed 7:5.1.6-0' && exit\n\
-                 echo 'config-files 7:5.1.5-0'\n",
+                "#!/bin/sh\necho 'installed 1.0 other ffmpeg-doc, ffmpeg-dev (= 2)'\n\
+                 [ -e $HERE/apt.log ] && echo 'installed 7:5.1.6-0 ffmpeg ' && exit\n\
+                 echo 'config-files 7:5.1.5-0 ffmpeg '\n",
             ),
         ];
         let fake = Fake::new("linux", true, &programs);
@@ -521,8 +603,17 @@ while [ -e slow ] && [ ! -e go ]; do sleep 0.02; done
         let ran = fs::read_to_string(fake.root.path().join("apt.log")).unwrap();
         assert_eq!(
             ran,
-            "noninteractive install --yes -o APT::Cmd::Pattern-Only=true ffmpeg\n"
+            "noninteractive install --yes --no-remove -o APT::Cmd::Pattern-Only=true ffmpeg\n"
         );
+        // apt took the package that provides a name of no package, or the person had it before.
+        for (root, runs) in [(true, true), (false, false)] {
+            let fake = Fake::new("linux", root, &programs);
+            let seen = fake.job(asked("ffmpeg-dev", PackageChange::Add)).run();
+            assert_eq!(seen, Some(Ok(Seen::Here("1.0 of other".to_owned()))));
+            assert_eq!(fake.has("apt.log"), runs);
+        }
+        let gone = fake.job(asked("ffmpeg-dev", PackageChange::Remove)).run();
+        assert_eq!(gone, Some(Ok(Seen::Gone)), "it was never a package here");
         // Nothing here knows what this machine has.
         let other = Fake::new("linux", false, &[]);
         let seen = other.job(asked("ffmpeg", PackageChange::Add)).run();
@@ -536,17 +627,62 @@ while [ -e slow ] && [ ! -e go ]; do sleep 0.02; done
         let first = fake.job(asked("ffmpeg", PackageChange::Add));
         let second = fake.job(asked("ffmpeg", PackageChange::Add));
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| first.run());
+            // Nobody is left to note that it ended.
+            let first = scope.spawn(|| {
+                let lock = File::create(first.paths.root.join("system-packages.lock")).unwrap();
+                File::create(first.cut()).unwrap();
+                let argv = first.machine.plan(&first.asked).argv;
+                first.execute(&argv, &lock).map(|output| output.exit)
+            });
             until(|| fake.runs("install") == 1);
             let second = scope.spawn(|| second.run());
             std::thread::sleep(Duration::from_millis(400));
             assert!(!second.is_finished());
             fake.put("go", "");
             let here = Some(Ok(Seen::Here("7.1".to_owned())));
-            assert_eq!(first.join().unwrap(), here);
+            assert_eq!(first.join().unwrap(), Ok(0));
             assert_eq!(second.join().unwrap(), here);
         });
         assert_eq!(fake.runs("install"), 1);
+    }
+
+    #[test]
+    fn what_an_installation_left_half_done_is_not_said_to_be_there() {
+        let add = |fake: &Fake| fake.job(asked("ffmpeg", PackageChange::Add)).run().unwrap();
+        let why = |fake: &Fake| add(fake).unwrap_err().why;
+        let here = || Ok(Seen::Here("7.1".to_owned()));
+        // The link failed. Another yes changes nothing until the person did something about it.
+        let fake = Fake::mac();
+        fake.put("conflict", "");
+        assert_eq!(why(&fake), MessageKey::PackageFailedError);
+        assert_eq!(why(&fake), MessageKey::PackageFailedPartly);
+        fs::remove_file(fake.root.path().join("unlinked")).unwrap();
+        assert_eq!(add(&fake), here());
+
+        // It was stopped after the package came to its folder: linked, but maybe not set up.
+        let fake = Fake::mac();
+        fake.put("slow", "");
+        fake.put("poured", "");
+        let job = fake.job(asked("ffmpeg", PackageChange::Add));
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| job.run());
+            until(|| fake.has("has"));
+            job.cancel.store(true, Ordering::Relaxed);
+            assert_eq!(running.join().unwrap(), None);
+        });
+        fake.put("go", "");
+        assert_eq!(why(&fake), MessageKey::PackageFailedPartly);
+        assert_eq!(why(&fake), MessageKey::PackageFailedPartly);
+        assert_eq!(fake.runs("install"), 1);
+        fs::remove_file(fake.root.path().join("has")).unwrap();
+        assert_eq!(add(&fake), here());
+        assert_eq!(add(&fake), here());
+        assert_eq!(fake.runs("install"), 2);
+
+        // A keg-only formula is never linked.
+        let fake = Fake::mac();
+        fake.put("keg_only", "");
+        assert_eq!(add(&fake), here());
     }
 
     #[test]

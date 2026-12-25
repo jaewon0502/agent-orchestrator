@@ -75,6 +75,42 @@ fn failed_key(row: &PackageRequestRow, asked: &MissingDependency) -> String {
     format!("package_failed:{}:{}", row.goal_id, described(asked))
 }
 
+/// The command that the last yes to a package of the machine let orch run in a goal, null when
+/// the yes said that the person did it.
+fn agreed_key(row: &PackageRequestRow, asked: &MissingDependency) -> String {
+    format!("package_agreed:{}:{}", row.goal_id, described(asked))
+}
+
+/// Remember what a yes to `row` means on `machine`.
+pub(super) fn agree(
+    tx: &Transaction<'_>,
+    row: &PackageRequestRow,
+    machine: &Machine,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let Some(asked) = wanted(row).filter(|w| w.ecosystem == Ecosystem::System) else {
+        return Ok(());
+    };
+    let plan = machine.plan(&asked);
+    let command = plan.by_hand.is_none().then_some(plan.argv);
+    kv_set(tx, &agreed_key(row, &asked), &json!(command), now)
+}
+
+/// Whether a yes in the goal of `row` covers what orch would do for it now. One from before orch
+/// installed packages of the machine, or that said "I did it", lets it run nothing.
+fn agreed(
+    conn: &Connection,
+    row: &PackageRequestRow,
+    machine: &Machine,
+) -> std::result::Result<bool, StoreError> {
+    let Some(asked) = wanted(row).filter(|w| w.ecosystem == Ecosystem::System) else {
+        return Ok(true);
+    };
+    let plan = machine.plan(&asked);
+    let command = read::kv_get(conn, &agreed_key(row, &asked))?;
+    Ok(plan.by_hand.is_some() || command == Some(json!(plan.argv)))
+}
+
 fn failed(
     conn: &Connection,
     row: &PackageRequestRow,
@@ -163,6 +199,17 @@ pub(crate) fn decide(
     approve: bool,
     now: f64,
 ) -> std::result::Result<Decided, StoreError> {
+    decide_on(conn, &Machine::default(), id, approve, now)
+}
+
+/// [`decide`], where `machine` says what a yes to a package of the machine does.
+fn decide_on(
+    conn: &mut Connection,
+    machine: &Machine,
+    id: &str,
+    approve: bool,
+    now: f64,
+) -> std::result::Result<Decided, StoreError> {
     if orch_store::user_version(conn)? < 4 {
         return Ok(Decided::NotFound);
     }
@@ -176,6 +223,9 @@ pub(crate) fn decide(
         }
         let to = if approve { APPROVED } else { REJECTED };
         v4::decide_package_request(tx, id, to, HUMAN, now)?;
+        if approve {
+            agree(tx, &row, machine, now)?;
+        }
         if !approve && let Some(card) = waiting(tx, &row)? {
             let what = wanted(&row).map_or_else(String::new, |w| described(&w));
             let text = format!("Do the work without this package change: {what}.");
@@ -498,7 +548,8 @@ impl Packages {
                 continue;
             }
             let since = failed(conn, row)?.map_or(f64::MIN, |f| f.at);
-            let by = if approved_before(&rows, row, since) {
+            let before = approved_before(&rows, row, since);
+            let by = if before && agreed(conn, row, &self.machine)? {
                 HUMAN
             } else if self.asked.contains(&row.id) {
                 continue;
@@ -520,6 +571,11 @@ impl Packages {
             let Some(asked) = wanted(&row) else {
                 continue;
             };
+            if !agreed(conn, &row, &self.machine)? {
+                orch_store::write(conn, |tx| v4::reopen_package_request(tx, &row.id, now))?;
+                changed = true;
+                continue;
+            }
             let cancel = Arc::new(AtomicBool::new(false));
             let stop = Arc::clone(&cancel);
             let thread = std::thread::Builder::new().name("orch-packages".to_owned());
@@ -1419,7 +1475,11 @@ mod tests {
     impl Room {
         /// The person says yes to `id` at `at`, and the work on it ends.
         fn yes(&mut self, id: &str, at: f64) -> Test {
-            assert_eq!(decide(&mut self.db, id, true, at)?, Decided::Done);
+            let machine = &self.packages.machine;
+            assert_eq!(
+                decide_on(&mut self.db, machine, id, true, at)?,
+                Decided::Done
+            );
             self.clock.0.set(at + 1.0);
             self.finish()
         }
@@ -1562,6 +1622,49 @@ mod tests {
     }
 
     #[test]
+    fn a_yes_that_was_not_to_the_command_of_orch_lets_it_run_nothing() -> Test {
+        // The one of a version whose orch left the installation to the person, done or not.
+        for done in [false, true] {
+            let fake = Fake::mac();
+            let mut room = on(&fake)?;
+            orch_store::write(&mut room.db, |tx| {
+                v4::decide_package_request(tx, "D1", APPROVED, HUMAN, 10.0)?;
+                if done {
+                    kv_set(tx, &done_key("D1"), &json!({"commit": null}), 10.0)?;
+                    tx.execute("UPDATE cards SET state = 'ready' WHERE id = 'C00002'", [])?;
+                }
+                Ok(())
+            })?;
+            card(&mut room.db, "C00003", "running", 3.0)?;
+            assert!(room.ask_for("C00003", &asked("ffmpeg", PackageChange::Add))?);
+            for _ in 0..3 {
+                room.tick()?;
+            }
+            assert_eq!(fake.runs(""), 0);
+            assert_eq!(room.rows()?[1].state, PENDING);
+            assert_eq!(room.rows()?[0].state == APPROVED, done);
+            room.yes("D2", 20.0)?;
+            assert_eq!(fake.runs("install"), 1);
+        }
+
+        // "I did it", while there was no Homebrew.
+        let bare = Fake::new("macos", false, &[]);
+        let mut room = on(&bare)?;
+        room.yes("D1", 11.0)?;
+        assert_eq!(room.state()?, "ready");
+        let fake = Fake::mac();
+        room.packages.machine = fake.machine.clone();
+        card(&mut room.db, "C00003", "running", 3.0)?;
+        assert!(room.ask_for("C00003", &asked("ffmpeg", PackageChange::Add))?);
+        assert!(!room.tick()?);
+        assert_eq!(
+            (room.rows()?[1].state.as_str(), fake.runs("")),
+            (PENDING, 0)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_stopped_goal_stops_the_installation_and_a_restart_makes_it_again() -> Test {
         let fake = Fake::mac();
         fake.put("slow", "");
@@ -1575,7 +1678,7 @@ mod tests {
             }
             Ok(())
         };
-        decide(&mut room.db, "D1", true, 11.0)?;
+        decide_on(&mut room.db, &fake.machine, "D1", true, 11.0)?;
         busy(&mut room, 1)?;
         // The manager ends in the middle, and the next one goes on with the same answer.
         room.packages = Packages::default();

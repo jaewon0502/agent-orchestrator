@@ -99,6 +99,11 @@ fn a_yes_installs_beside_the_managers_work_and_outlives_a_stop() -> Test {
         .answer(&mut resident.conn, &humans.facts, &req, 0, 100.0)
         .map_err(|e| format!("{e:?}"))?;
     assert_eq!(answer.status, ActionStatus::Accepted);
+    // The answer was to the row of the computer that runs this test, which may have no brew.
+    orch_store::write(&mut resident.conn, |tx| {
+        let rows = orch_store::v4::list_package_requests(tx, None, None)?;
+        packages::agree(tx, &rows[0], &fake.machine, 100.0)
+    })?;
     // The manager goes on with its steps while brew works.
     step_until(&mut resident, |_, _| Ok(fake.runs("install") == 1))?;
     assert!(row(&resident)?.is_none());
