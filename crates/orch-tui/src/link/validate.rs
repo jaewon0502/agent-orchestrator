@@ -739,7 +739,7 @@ pub(super) fn check(
                 pickers.all(|p| offers(p, target.as_str()))
             };
             available
-                && (branch.is_none() || *target == LandingTarget::Branch)
+                && (branch.is_none() || *target != LandingTarget::Main)
                 && (offered || (row.is_none() && context.is_some()))
                 && (matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly)
                     || (goal.phase == GoalPhase::Done && offered))

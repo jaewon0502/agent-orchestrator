@@ -2094,6 +2094,14 @@ impl Operate {
             P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
                 Some(mapping::plain(offering_id))
             }
+            P::Se4Decide { decision, .. } => self.snapshot().map(|s| {
+                let what = if decision == "approve" {
+                    T::EveryoneReads
+                } else {
+                    T::KeepPrivateWhat
+                };
+                what.text(s.modes.locale).to_owned()
+            }),
             // Only the release of a hold is asked about, and another row may be selected by then.
             P::OneWayApprove { .. } => self.snapshot().and_then(|s| {
                 let mut rows = s.todo.decide_now.iter();
