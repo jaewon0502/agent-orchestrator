@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use orch_contract::{
-    ArtifactForm, Blueprint, Check, CommandSpec, Ecosystem, GuardrailCheck, GuardrailKind,
-    GuardrailSpec, Milestone, PackageSpec, SkeletonEntry, SkeletonKind,
+    ArtifactForm, Blueprint, Check, CommandSpec, Ecosystem, EnvVar, GuardrailCheck, GuardrailKind,
+    GuardrailSpec, GuardrailTool, Milestone, PackageSpec, SkeletonEntry, SkeletonKind,
 };
 use serde_json::{Map, Value};
 
@@ -274,10 +274,52 @@ pub fn seeded(stack: Stack, strength: Guardrails, layered: bool) -> Vec<Guardrai
             enabled: strength != Guardrails::Off,
             origin: SEED.to_owned(),
             config_paths: vec![t.file.to_owned()],
-            warn_until: (strength == Guardrails::Light && t.kind == GuardrailKind::Typecheck)
-                .then_some(Milestone::M2),
+            warn_until: warns(strength, t.kind),
         })
         .collect()
+}
+
+/// How the rules of a new project hold with `strength`, whichever of them are on.
+pub fn refit(bp: &mut Blueprint, strength: Guardrails) {
+    let mut rules = bp.guardrails.clone();
+    for g in rules.iter_mut().filter(|g| g.origin == SEED) {
+        g.warn_until = warns(strength, g.kind);
+    }
+    set(bp, rules);
+}
+
+fn warns(strength: Guardrails, kind: GuardrailKind) -> Option<Milestone> {
+    (strength == Guardrails::Light && kind == GuardrailKind::Typecheck).then_some(Milestone::M2)
+}
+
+/// Give a design these rules, with the checks and the packages that go with them in the place of
+/// those of the rules it had.
+pub fn set(bp: &mut Blueprint, rules: Vec<GuardrailSpec>) {
+    let before = packages(&bp.guardrails);
+    let named = &mut bp.contracts.environment.packages;
+    named.retain(|p| !before.contains(p));
+    for package in packages(&rules) {
+        if !named.iter().any(|p| p.name == package.name) {
+            named.push(package);
+        }
+    }
+    let all = &mut bp.contracts.verification.checks;
+    all.retain(|c| !matches!(c, Check::GuardrailCheck(_)));
+    all.extend(checks(&rules));
+    bp.guardrails = rules;
+}
+
+/// Turn one rule of a new project on or off. `false` when it has no such rule: what an existing
+/// repository has set up is not the screen's to change (§25.2).
+pub fn switch(bp: &mut Blueprint, rule: &str, on: bool) -> bool {
+    let mut rules = bp.guardrails.clone();
+    let mut mine = rules.iter_mut();
+    let Some(g) = mine.find(|g| g.origin == SEED && g.rule_id == rule) else {
+        return false;
+    };
+    g.enabled = on;
+    set(bp, rules);
+    true
 }
 
 /// The layers a design names, from the outside in, as far as its first folders are in one. Fewer
@@ -421,6 +463,57 @@ pub fn packages(rules: &[GuardrailSpec]) -> Vec<PackageSpec> {
         .collect()
 }
 
+/// The tools of the rules that are on, as the profile of a repository names them (§27.10).
+#[must_use]
+pub fn tools(rules: &[GuardrailSpec]) -> Vec<Value> {
+    let mut found: Vec<GuardrailTool> = Vec::new();
+    for g in rules.iter().filter(|g| g.enabled) {
+        if !found.iter().any(|t| (t.kind, &t.tool) == (g.kind, &g.tool)) {
+            found.push(GuardrailTool {
+                kind: g.kind,
+                tool: g.tool.clone(),
+                config: g.config_paths.first().cloned().unwrap_or_default(),
+                strict: (g.kind == GuardrailKind::Typecheck && g.origin == SEED).then_some(true),
+            });
+        }
+    }
+    found.iter().map(|t| serde_json::json!(t)).collect()
+}
+
+/// The kinds of guardrail that an existing repository has not set up.
+#[must_use]
+pub fn gaps(rules: &[GuardrailSpec]) -> Vec<Value> {
+    if rules.iter().any(|g| g.origin == SEED) {
+        return Vec::new();
+    }
+    let kinds = [
+        GuardrailKind::Lint,
+        GuardrailKind::Typecheck,
+        GuardrailKind::ImportBoundary,
+    ];
+    kinds
+        .iter()
+        .filter(|k| !rules.iter().any(|g| g.kind == **k))
+        .map(|k| k.as_str().into())
+        .collect()
+}
+
+/// Whether these are the rules of a repository that was there before orch: they hold back what
+/// gets worse, since it may not be clean.
+#[must_use]
+pub fn ratcheted(rules: &[GuardrailSpec]) -> bool {
+    rules.iter().any(|g| g.origin == DETECTED)
+}
+
+/// The name of a tool a template uses.
+#[must_use]
+pub fn tool_name(tool: &str) -> &'static str {
+    KNOWN
+        .iter()
+        .find(|k| k.tool == tool)
+        .map_or("package", |k| k.tool)
+}
+
 /// What a person types to run `tool`, without what only makes its answer easier to read.
 fn command(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
@@ -456,7 +549,15 @@ pub fn checks(rules: &[GuardrailSpec]) -> Vec<Check> {
             command: CommandSpec {
                 argv: argv.iter().map(|a| (*a).to_owned()).collect(),
                 cwd: ".".to_owned(),
-                env: Vec::new(),
+                // It finds the packages as the tests do.
+                env: if g.kind == GuardrailKind::ImportBoundary {
+                    vec![EnvVar {
+                        name: "PYTHONPATH".to_owned(),
+                        value: "src:.".to_owned(),
+                    }]
+                } else {
+                    Vec::new()
+                },
                 timeout_s: TOOL_TIMEOUT_S,
                 display: argv.join(" "),
             },
@@ -514,6 +615,14 @@ fn tables(path: &str, data: Option<&[u8]>) -> Option<BTreeMap<&'static str, Valu
             .filter_map(|(_, table)| Some((table, at(&doc, table)?.clone())))
             .collect(),
     )
+}
+
+/// Whether `path` is a manifest that several programs read, a guardrail's among them.
+#[must_use]
+pub fn shared(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut tables = KNOWN.iter().filter_map(|k| k.table);
+    tables.any(|(file, _)| file == name)
 }
 
 /// Whether a change of a shared manifest touches the settings of a guardrail that was there

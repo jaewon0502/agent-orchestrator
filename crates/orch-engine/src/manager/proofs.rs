@@ -668,6 +668,7 @@ mod tests {
                 required_test_ids: &[],
                 on_base: BasePolarity::MustFail,
                 proofs: proofs.as_ref(),
+                guards: None,
             };
             let report = execution::run(
                 &local,

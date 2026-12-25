@@ -4023,6 +4023,10 @@ class VerificationSpec:
    - 가드레일 도구는 코드를 읽기만 하고, 환경 캐시 항목(§27.9)에서 돈다. 설정 파일은 기준 쪽 보호 파일이다(X30).
    - 새 프로젝트는 Seed 가드레일(`origin="seed"`, §25.3)로 위반 0에서 시작한다(`ratchet=None`). 기존 저장소는 Seed를 다시 쓰지 않고 이미 있는 도구를 잇는다(`origin="detected"`, §27.10).
    - **래칫(`U49` 보강):** 기존 저장소에서 가드레일을 다 켤 수 없으면 화면 2에서 (rule_id, 파일)별 위반 수를 재어 `ratchet`으로 둔다. 카드는 어느 수도 늘릴 수 없고(`ratchet_regressed`로 FAIL), 새 파일은 0에서 시작한다. 병합으로 수가 줄면 기준선이 저절로 조여지고, 수를 줄이는 길은 정리 카드(교훈 카드 포함)다.
+   - **카드 탓이 아닌 것:** 기준선보다 많은 짝만 카드가 출발한 트리에서 다시 재고, 그 트리보다도 많을 때만 FAIL이다. 사람이 직접 커밋한 것이나 되돌리기로 돌아온 위반은 카드가 떠안지 않고, 기준선은 그래도 오르지 않는다. 지운 파일의 위반은 같은 변경에서 새로 생긴 파일로 옮겨 갈 수 있다. `kind=plan` 카드가 설정을 바꾸면 출발한 트리도 그 설정으로 잰다. `kind=test` 카드는 구현보다 먼저 쓰므로 `lint`·`unused`만 본다.
+   - **도구가 없을 때(규칙 15):** Seed 가드레일의 도구는 프로젝트 패키지라 없으면 환경 문제로 기다린다. 기존 저장소에서 찾은 도구가 없으면 카드는 이어 가되 통과한 검사로 세지 않고, 판정자에게 무엇을 못 돌렸는지 적는다.
+   - **되돌리기:** 되돌린 트리는 되돌리기 전의 위반을 다시 품을 수 있으므로, 래칫이 있는 저장소의 가드레일과 경고만 하는 규칙은 되돌리기 검사(§25.6)에서 돌리지 않는다.
+   - **도는 목표:** 카드는 그 목표가 확정한 설계안의 검사로 돈다. 작업자는 그 명령을 목표 글에서 함께 받아 끝내기 전에 직접 돌려 볼 수 있다. 나중에 바꾼 설정이나 다른 목표의 설계안은 도는 목표에 닿지 않는다.
    - 빠진 종류의 가드레일은 첫 목표의 완료 브리핑 뒤 `lesson_suggest`(`LessonCandidate.source="setup"`, §27.4)로 한 번만 제안하고 강제하지 않는다.
    - `warn_until` 전 위반은 판정자에게 사실로만 간다. `[seed] guardrails = "light"`(`prototype` 기본, §32.2)면 Seed 틀이 strict 타입 검사에 `warn_until="M2"`를 단다(§27.7).
 9. **구동 증거(`ProofStep`, `U51`):** 작업자의 말이 아니라 관리 프로그램이 직접 돌려 모은다.
@@ -4053,15 +4057,15 @@ class VerificationSpec:
     - 미사용 import·변수·함수·파일, `TODO: hack` 같은 임시 땜질, 디버그 출력, 주석 처리한 코드 덩어리는 가드레일 규칙(`lint`·`unused`)이 켜져 있으면 막는다.
     - `checks/deslop.py`(§28.3)가 재는 추가 줄의 주석 비율 `comment_density`는 판정자용 사실이고 FAIL이 아니다. 억제 주석은 규칙 14다.
     - 판정 루브릭은 제어 파일이라(§9.3) 작업자나 카드가 바꿀 수 없다. v5 기본 판은 id가 있는 항목 넷을 더한다. ① `comment_flood`: 코드를 다시 말하거나 바뀐 내력을 적은 주석(원전 명령 `/no-comments`. "두 번째 거절이면 실패"는 v4 조건부 통과 1회 규칙(§5)과 같다). ② `symptom_patch`(원전 원칙 `fix-root-causes`): 예외 삼키기, 테스트 입력만 따로 처리하기, 허용 오차 넓히기, 결정적 버그를 재시도로 감싸기. `bugfix`에서는 FAIL 사유다. ③ `implementation_test`: 관찰 가능한 동작(출력·상태·HTTP·DOM) 대신 시험 대상의 mock이나 비공개 호출을 확인하는 테스트. ④ `feature_map_stale`: 지도 갱신이 빠졌는지.
-14. **게이트 약화 감지(`gate_weakening`, `U55` 보강):** diff를 보는 비실행 검사다(Python·TypeScript 먼저, 다른 스택은 스택 틀). 아래는 파일·줄과 함께 FAIL이다(형식 검증 논문([0])의 `sorry`·`native_decide` 금지와 같은 생각).
-    - 테스트에 `skip`·`xfail`·`.only`·`.skip`·`todo` 표시 추가(§8.1 4번이 전체 실행에서 막는 것을 diff에서 자리까지 짚는다).
-    - `kind=plan`이 아닌 카드에서 기존 테스트의 단언 삭제나 완화(기대 값 넓힘, 허용 오차 올림).
-    - 제품 코드에 비거나 삼키는 예외 처리 추가(`except: pass`, `except Exception: pass`, `catch {}`, 다시 던지거나 기록하지 않는 `catch (e) {}`).
-    - 켜진 가드레일 규칙을 끄는 주석 추가(`# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `//nolint`, `#[allow(...)]`, `# pragma: no cover`).
-    - 검사·테스트 명령이나 스크립트에 `--passWithNoTests`, `|| true`·`; exit 0`, 테스트 고르기(`-k`, `--testNamePattern`, `deselect`) 추가. 수집된 테스트 수는 고정된(기대) 수와 같아야 한다(§8.1 3·4번의 요약·skip·xfail 수 확인도 이 규칙에 합친다).
+14. **게이트 약화 감지(`gate_weakening`, `U55` 보강):** diff를 보는 비실행 검사다(Python·TypeScript 먼저, 다른 스택은 스택 틀). 아래는 파일·줄과 함께 FAIL이다(형식 검증 논문([0])의 `sorry`·`native_decide` 금지와 같은 생각). 보호 파일을 바꿀 수 있는 `kind=plan` 카드에서는 FAIL이 아니라 판정자용 사실이다(§9.3). Python은 구문을 읽고, JavaScript·TypeScript·Go·Rust는 주석과 문자열을 뺀 글에서 괄호로 테스트를 찾는다.
+    - 테스트에 `skip`·`xfail`·`.only`·`.skip`·`todo` 표시 추가(§8.1 4번이 전체 실행에서 막는 것을 diff에서 자리까지 짚는다). 도는 곳에 따라 건너뛰는 조건부 표시는 있던 테스트에 더할 때만 센다. 새 테스트가 어디서 도는지 적는 것은 약화가 아니다.
+    - `kind=plan`이 아닌 카드에서 기존 테스트의 단언 삭제나 완화(기대 값 넓힘, 허용 오차 올림), 테스트 삭제. 이름이 같은 테스트끼리 단언 수, 값 하나를 정확히 묻는 단언 수, 허용 오차를 견준다. 파일을 옮긴 테스트는 같은 테스트로 보고, 기대 값만 바꾼 것은 세지 않는다. 단언이 도우미 함수나 매개변수 표로 옮겨 갔을 수 있으면 판정자용 사실이다.
+    - 제품 코드에 비거나 삼키는 예외 처리 추가(`except: pass`, `except Exception: pass`, `catch {}`, 다시 던지거나 기록하지 않는 `catch (e) {}`). `except FileNotFoundError: pass`처럼 이름 붙인 오류 하나를 넘기는 것은 세지 않는다.
+    - 켜진 가드레일 규칙을 끄는 주석 추가(`# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `//nolint`, `#[allow(...)]`, `# pragma: no cover`). 켜졌는지는 카드가 출발한 트리에 그 도구의 설정이 있는지로 안다. 설정에서 규칙을 끄거나 문턱을 낮춘 것도 여기에 든다(`ruff.toml`, `mypy.ini`, `tsconfig.json`의 `strict` 계열, `pyproject.toml`·`package.json`의 해당 키).
+    - 검사·테스트 명령이나 스크립트에 `--passWithNoTests`, `|| true`·`; exit 0`, 테스트 고르기(`-k`, `--testNamePattern`, `deselect`) 추가, `--cov-fail-under`·`--max-warnings` 같은 문턱 완화, `package.json`의 검사 스크립트가 아무것도 검사하지 않게 바꾸기. 수집된 테스트 수는 고정된(기대) 수와 같아야 한다(§8.1 3·4번의 요약·skip·xfail 수 확인도 이 규칙에 합친다).
     - 판정자용 사실(FAIL 아님): 보호되지 않은 설정의 임계값·시간 제한·한도 숫자 변경, 꺼진 규칙의 억제 주석.
 15. **못 돌림 ≠ 통과(`U55` 보강):** 필수 검사나 증거가 실제로 돌지 않았으면(도구 없음, 수집 0개, 전부 skip, 결과 전 시간 초과, 러너 중단) 통과가 아니다. 원인의 실패 부류로 간다(환경 탓은 v4 §5의 인프라 실패·보류, 코드 탓은 `task_fail`). 흔들린 필수 증거도 같고, 브리핑에는 "검사 못 돌림"으로 보인다(§27.10).
-16. **규칙 id와 발동 기록(`U50` 보강):** 가드레일 규칙(`GuardrailSpec.rule_id`), 루브릭 항목(규칙 13), orch 작업자·판정자 지시문 틀의 규칙마다 id가 있고, 발동한 id(검사 실패, 루브릭 항목별 판정 지적)는 덧붙이기만 하는 원장 `rule_firings`(§32.1)에 남는다. 최근 30개 목표에서 한 번도 발동하지 않은 id는 완료 브리핑(`Briefing.idle_rules`, §27.10)과 `orch doctor`에 '정리 후보'로만 보이고 자동으로 지우지 않는다. orch 지시문 틀에는 코드에서 읽을 수 없는 것만 적고 IMPORTANT·NEVER 같은 강조를 남발하지 않는다(개인 스킬 상한은 `U42` 그대로).
+16. **규칙 id와 발동 기록(`U50` 보강):** 가드레일 규칙(`GuardrailSpec.rule_id`), 루브릭 항목(규칙 13), orch 작업자·판정자 지시문 틀의 규칙마다 id가 있고, 발동한 id(검사 실패, 루브릭 항목별 판정 지적)는 덧붙이기만 하는 원장 `rule_firings`(§32.1)에 남는다. 게이트 약화는 `gate_weakening.<종류>`, 래칫은 그 도구의 규칙 id로 남는다. 최근 30개 목표에서 한 번도 발동하지 않은 id는 완료 브리핑(`Briefing.idle_rules`, §27.10)과 `orch doctor`에 '정리 후보'로만 보이고 자동으로 지우지 않는다. orch 지시문 틀에는 코드에서 읽을 수 없는 것만 적고 IMPORTANT·NEVER 같은 강조를 남발하지 않는다(개인 스킬 상한은 `U42` 그대로).
 
 **플레이북별 값(`U53`):** 마일스톤 틀, 기본 증거 종류, 역할별 red-on-base(실패해야 하나·통과해야 하나)의 뜻은 §27.7 표가 정한다. 엔진(`playbooks`, §28.3)이 그 틀로 `proofs`와 `red_on_base`를 채우고, 사람은 화면 1에서 고칠 수 있다(§25.2).
 
@@ -4664,7 +4668,7 @@ Rust 크레이트([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절)와 Pyt
 | | `orch-engine` · `uxview`(생성기)<br/>`orch-client` · 소켓 `EngineClient` | `Snapshot`·`UxEvent` 생성기와 실제 `EngineClient` 구현. 품질 전략 이벤트(§27.6)도 여기서 낸다 |
 | | `orch-engine` · `platform/`(daemon, notify, secrets) | §27.11 OS 추상화 구현(macOS·Linux). `secrets.py`는 `SecretStore` 두 구현(macOS 로그인 키체인, Linux 0600 파일)과 `safe_suspend` 안에서 도는 무에코 입력 도우미(§30 X28) |
 | | `orch-engine` · `playbooks` | 플레이북 5종(`U53`, 틀의 내용은 §27.7)을 한곳에 둔다: 마일스톤 틀과 역할(`MilestoneRole`), 기본 구동 증거, 역할별 `BasePolarity`(기본 `MUST_FAIL`, `gardening` `lock`만 `MUST_PASS`, §30 X34), 전제 재점검 정책, `hillclimb` 멈춤 규칙(§30 X36), `prototype`의 arena. 파서·Planner Lite에 매칭 근거(예: 스택 트레이스 → `bugfix`)와 이유를 낸다 |
-| | `orch-engine` · `seed/guardrails/<stack>/`, `seed/guardrails` | Seed 기본 가드레일(`U49`, §30 X30, 스택별 도구는 §25.3). 판 번호가 있는 고정 틀이고 AI가 쓴 코드가 아니다. `skeleton`에서 레이어 지도를 만들고, 화면 1의 `GuardrailSpec` 목록을 내고, 설정 파일을 Seed 커밋에 쓰고, 규칙마다 비실행 검사로 잇는다. 기존 저장소는 쓰던 도구를 잇는다(§23.1). 강도는 `[seed] guardrails`(§32.2) |
+| | `orch-engine` · `guardrails`, `manager/guards` | Seed 기본 가드레일(`U49`, §30 X30, 스택별 도구는 §25.3). 판 번호가 있는 고정 틀이고 AI가 쓴 코드가 아니다. `skeleton`에서 레이어 지도를 만들고, 화면 1의 `GuardrailSpec` 목록을 내고, 설정 파일을 Seed 커밋에 쓰고, 규칙마다 비실행 검사로 잇는다. 기존 저장소는 쓰던 도구를 잇는다(§23.1). 강도는 `[seed] guardrails`(§32.2) |
 | | `orch-engine` · `proof/`(runner, web, http, cli, ml, statechart) | 구동 증거 수집(`U51`, 규칙은 §27.8, 결과 모양은 §27.10). 관리 프로그램이 직접 돌린 것만 증거다. `runner.py`는 결정적 검사 뒤 `ProofStep`을 §27.8 규칙대로(공개 진입점, 주입한 시계·시드) 돌리고, 브리핑용 글 증거는 두 번 돌려 다르면 흔들림(`ProofArtifact.flaky`)으로 표시한다. `web.py`(Playwright headless 스크린샷·DOM), `http.py`, `cli.py`, `ml.py`(시드 잡음 폭과 함께 잰 CV 점수, 제출 제한), `statechart.py`(Mermaid `stateDiagram-v2`, 안 지나간 전이, `pstack`의 `/statechart`처럼). 파일은 상태 디렉터리 `proofs/<goal_id>/`에 두고 `proof_ready`를 낸다 |
 | | `orch-engine` · `featuremap` | Feature Map(`U52`, §30 X33, 검사는 §27.8): `.orch/features/README.md`와 구역마다 `<area>.md`(제목 넷, 4KiB 이하, `verification-skill-example`의 기능 지도 형식)를 다룬다(구역 → 경로의 원본은 X33). Seed가 `skeleton` 구역마다 틀을 만들고, 기존 저장소는 구역을 처음 건드리는 카드가 더한다. Planner Lite·파서는 믿을 수 없는 블록 안에 넣어 읽고, M3 회귀 스윕은 README 순서대로 `어떻게 구동하나` 항목을 돈다. DB에 두지 않는다(`FeatureMapRef`) |
 | | `orch-engine` · `lessons` | 실수 구조화 루프(`U50`, 원전 원칙 `encode-lessons-in-structure`, 원전 명령 `/correct`, 흐름은 §25.5·§26.4): 실패 서명(§27.10)을 시도·목표를 넘어 묶고, 서로 다른 카드 2장이나 같은 뜻의 힌트 2번이면 `LessonCandidate`(`source="recurrence"`)를 만든다. 기존 저장소의 빠진 가드레일은 첫 목표의 완료 브리핑 뒤 한 번 `source="setup"`으로 낸다(`U49`). 장치는 `GuardKind` 순서로 고르고 초안은 `gardening` 카드다(보호된 가드레일 설정을 건드리면 `kind=plan`, §9.3). 규칙 발동 원장 `rule_firings`도 여기서 쓴다 |

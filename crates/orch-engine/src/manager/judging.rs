@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::attempt::goal_inputs;
 use super::codec::enum_text;
 use super::engine::{Engine, Error, LOCK, Result, event, key, state};
+use super::guards;
 use super::holds::{hold, reset_answered, strike};
 use super::line_checks;
 use super::ports::{Review, WorkerFailure};
@@ -361,6 +362,22 @@ impl Engine<'_> {
         Ok(line)
     }
 
+    /// What the checks of the text of this exact change say besides that it passed (§27.8 rules
+    /// 14 and 15): which guardrails held it, which could not run, and what they only tell.
+    fn noted_lines(&self, c: &Card, a: &AttemptRow, t: &Target) -> Result<String> {
+        let report: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT MAX(report) FROM check_results WHERE repo_id=? AND card_id=?
+                 AND attempt_id=? AND from_tree=? AND tree=? AND purpose='attempt'
+                 AND outcome IN ('pass', 'flaky')",
+                (&c.repo_id, &c.id, &a.id, &t.from, &t.tree),
+                |row| row.get(0),
+            )
+            .map_err(|_| Error::Invalid("cannot read local check evidence"))?;
+        Ok(report.map_or_else(String::new, |r| guards::told(&r)))
+    }
+
     fn review(
         &mut self,
         c: &Card,
@@ -488,8 +505,9 @@ impl Engine<'_> {
             _ => super::proofs::facts(self.conn, self.git, c, &t.tree)?,
         };
         let summary = format!(
-            "{summary}{}{}{shown}",
+            "{summary}{}{}{}{shown}",
             self.proved_line(c, a, t)?,
+            self.noted_lines(c, a, t)?,
             comment_density(&t.diff)
         );
         let summary = summary.as_str();

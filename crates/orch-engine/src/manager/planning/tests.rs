@@ -24,10 +24,12 @@ use crate::manager::resident::tests::{Nothing, StepClock, Test, apply_policy, re
 use crate::manager::resident::{Resident, Step as Tick};
 use crate::peercheck::{PeerLevel, PeerVerdict};
 use crate::phase0::session::StartSessionRequest;
+use crate::policy::schema::Guardrails;
 use crate::test_program::install;
 use crate::uxview::card_spec;
 
 mod feedback;
+mod guards;
 
 const QUESTIONS: &str = r#"{"questions":[{"topic":"scope","prompt":"Where do notes live?","options":["A file","A database","Memory"]}]}"#;
 const NO_QUESTIONS: &str = r#"{"questions":[]}"#;
@@ -2374,6 +2376,8 @@ fn drafted(stacks: Vec<Stack>, datasets: Datasets) -> draft::Base<'static> {
         left_out: Vec::new(),
         stacks,
         datasets,
+        strength: Guardrails::Off,
+        configured: Some(Vec::new()),
         now: 1.0,
     }
 }

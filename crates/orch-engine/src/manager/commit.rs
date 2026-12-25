@@ -247,7 +247,12 @@ impl Merge<'_> {
     ) -> Result<()> {
         let row = self.row;
         let now = self.now;
+        // A person can have dropped the old candidate of a merge that is recovered.
+        let tree = self.git.tree_of(commit).ok();
         write(self.conn, |tx| {
+            if let Some(tree) = &tree {
+                super::guards::merged(tx, &row.repo_id, tree, now)?;
+            }
             let change = MergeMove {
                 status: "merged",
                 no_commit: already_in_main,
@@ -529,6 +534,25 @@ mod tests {
     fn interrupted_after_swap_recovers_even_if_main_advanced() -> Test {
         let tmp = tempfile::tempdir()?;
         let (mut db, git, c) = fixture(tmp.path(), false)?;
+        // The check of the merged tree counted less than the baseline has.
+        let count = |n| [(("ruff F401".to_owned(), "a.py".to_owned()), n)].into();
+        let report = json!({"noted": {"sunk": [["ruff F401", "a.py", 1]]}});
+        write(&mut db, |tx| {
+            orch_store::gates::start_ratchet(tx, "R1", &count(3), 1.0)?;
+            let check = work::CheckRecord {
+                repo_id: "R1",
+                purpose: "recheck",
+                from_tree: "t",
+                tree: c.tree.as_deref().unwrap_or_default(),
+                config_key: "k",
+                outcome: "pass",
+                report: &report,
+                card_id: None,
+                attempt_id: None,
+                checked_at: 1.0,
+            };
+            work::put_check_result(tx, &check)
+        })?;
         // Abort the final transaction at its last write, after the ref swap.
         db.execute_batch(
             "CREATE TEMP TRIGGER crash BEFORE INSERT ON events
@@ -547,6 +571,7 @@ mod tests {
         assert_eq!(row.expected_old_sha.as_ref(), Some(&c.main_old));
         assert_eq!(read::get_card(&db, "C00001")?.unwrap().state, "merging");
         assert!(read::list_events(&db, None, None, 2)?.is_empty());
+        assert_eq!(orch_store::gates::ratchet(&db, "R1")?, count(3));
         let newer = git.commit_for_tree(c.tree.as_ref().unwrap(), Some(&head))?;
         git.set_ref(MAIN_REF, &newer)?;
         assert_eq!(
@@ -556,6 +581,7 @@ mod tests {
         assert_eq!(git.rev_parse(MAIN_REF)?, newer);
         assert!(work::get_committing(&db, None)?.is_empty());
         assert_eq!(read::get_card(&db, "C00001")?.unwrap().state, "merged");
+        assert_eq!(orch_store::gates::ratchet(&db, "R1")?, count(1));
         let events = read::list_events(&db, None, None, 2)?;
         assert_eq!(events.len(), 1);
         assert_eq!(

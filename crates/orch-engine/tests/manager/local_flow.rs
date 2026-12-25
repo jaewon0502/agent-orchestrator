@@ -16,7 +16,7 @@ use super::*;
 
 const CRITIC: &str = "claude.claude_plan.critic.none";
 
-fn attempt(f: &Registered, card: &str) -> String {
+pub(super) fn attempt(f: &Registered, card: &str) -> String {
     read::list_attempts_for_card(&f.conn, card)
         .unwrap()
         .pop()
@@ -24,7 +24,7 @@ fn attempt(f: &Registered, card: &str) -> String {
         .id
 }
 
-fn finish(
+pub(super) fn finish(
     f: &Registered,
     python: &Path,
     id: &str,
@@ -44,7 +44,12 @@ fn finish(
     )
 }
 
-fn local_worker(f: &Registered, python: &Path, id: &str, action: Action) -> Result<Turn, Error> {
+pub(super) fn local_worker(
+    f: &Registered,
+    python: &Path,
+    id: &str,
+    action: Action,
+) -> Result<Turn, Error> {
     worker_with_environment(
         &f.paths,
         "R1",
@@ -1347,7 +1352,7 @@ fn pinned(python: &Path, more: &[(&str, &str)], full: bool) -> Registered {
     f
 }
 
-fn add_to_main(f: &Registered, files: &[(&str, &str)]) {
+pub(super) fn add_to_main(f: &Registered, files: &[(&str, &str)]) {
     for (name, body) in files {
         let main = f.git.rev_parse(MAIN).unwrap();
         let over = one_file(&f.git, name, body.as_bytes());

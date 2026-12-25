@@ -2164,6 +2164,7 @@ mod tests {
             test_ids: &ids,
             required_test_ids: &ids,
             proofs: None,
+            guards: None,
         };
         let report = run(local, &job, None, &[], &Default::default(), &turn());
         match report.result {
@@ -2215,6 +2216,7 @@ mod tests {
                 test_ids: &[],
                 required_test_ids: &[],
                 proofs: None,
+                guards: None,
             };
             let baselines = super::super::baseline::Baselines::default();
             let report = run(&local, &job, Some(&criterion(1)), &[], &baselines, &turn());
@@ -2463,6 +2465,7 @@ mod tests {
                 test_ids: &[],
                 required_test_ids: &[],
                 proofs: None,
+                guards: None,
             };
             let result = run(local, &job, None, &[], &Default::default(), &turn()).result;
             (result, std::fs::read(&runs).map_or(0, |r| r.len()))
@@ -2571,6 +2574,7 @@ mod tests {
                 test_ids: &ids,
                 required_test_ids: &ids,
                 proofs: None,
+                guards: None,
             };
             run(
                 &local,

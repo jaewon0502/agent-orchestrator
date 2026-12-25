@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use super::added::{self, MAX_SCAN_CHARS};
 use super::engine::{Error, Result};
 use super::gate_weakening::{self, Broken, Weakening};
+use super::guards::{self, Guarded, Guards, Noted};
 use super::ports::{Check, CheckResult};
 use super::pytest_collect::{self, PytestCollect};
 use super::python::PythonFile;
@@ -365,7 +366,7 @@ pub(super) struct Checks<'a> {
 
 /// Whether a check that fails at `stage` ran no test of the change: it read its text only.
 pub(super) fn before_tests(stage: &str) -> bool {
-    stage == "nonexec" || stage == gate_weakening::STAGE
+    stage == "nonexec" || stage == gate_weakening::STAGE || guards::is_stage(stage)
 }
 
 /// What a failed check says about tests, in ids the manager already holds: required ids and
@@ -382,6 +383,8 @@ pub(super) struct Tests {
     pub false_tests: BTreeSet<i64>,
     /// Where the change breaks a rule about its text.
     pub broken: Vec<Broken>,
+    /// What the checks of its text say besides.
+    pub noted: Noted,
 }
 
 /// A number for a test that passes without the work it is for. The event log counts such tests
@@ -450,6 +453,18 @@ impl Inspection {
 }
 
 impl Checks<'_> {
+    /// The guardrails of the goal of `card`, for checks that run here.
+    pub fn guards(
+        &self,
+        conn: &orch_store::Connection,
+        card: &crate::model::Card,
+    ) -> Result<Option<Guards>> {
+        match &self.local {
+            Some(local) => Guards::of(conn, card, local.tools()),
+            None => Ok(None),
+        }
+    }
+
     fn baseline_key(&self) -> Option<String> {
         Some(super::readiness::full_test_key(
             self.place.as_ref()?,
@@ -612,14 +627,44 @@ impl Checks<'_> {
         }
         turn.passed();
         if let Some(local) = &self.local {
-            return Ok(Some(super::execution::run(
+            let mut noted = match job.guards {
+                Some(guards) => match guards.run(local, job, &|| turn.passed())? {
+                    Guarded::Passed(noted) => noted,
+                    Guarded::Broken(stage, why, failures, broken) => {
+                        return Ok(Some(Report {
+                            result: CheckResult::Fail(why),
+                            stage,
+                            flaky: 0,
+                            failures,
+                            tests: Box::new(Tests {
+                                broken,
+                                ..Tests::default()
+                            }),
+                        }));
+                    }
+                    Guarded::Undecided => {
+                        return Ok(Some(Report {
+                            result: CheckResult::Infra("the guardrail checks could not run".into()),
+                            stage: "manager",
+                            flaky: 0,
+                            failures: 0,
+                            tests: Box::default(),
+                        }));
+                    }
+                },
+                None => Noted::default(),
+            };
+            let mut report = super::execution::run(
                 local,
                 job,
                 self.full_test.as_ref(),
                 builds,
                 &self.baselines,
                 turn,
-            )));
+            );
+            noted.facts.splice(0..0, inspection.facts);
+            report.tests.noted = noted;
+            return Ok(Some(report));
         }
         // Only the reference's no-criteria, no-full-test case is complete
         // here. Never infer the result of an unexecuted runner or red check.
@@ -667,6 +712,9 @@ pub(super) struct Evidence {
 fn all_checks(job: &Check<'_>, full_test: Option<&DoneCriterion>) -> Vec<&'static str> {
     let spec = &job.card.spec;
     let mut ran = vec!["nonexec"];
+    if let Some(guards) = job.guards {
+        ran.extend(guards.stages());
+    }
     if spec.kind == CardKind::Test && !job.recheck {
         ran.push("red_check");
         return ran;
@@ -694,7 +742,13 @@ impl Evidence {
             executed: place.is_local(),
             outcome,
             ran: match report.result {
-                CheckResult::Pass => all_checks(job, full_test),
+                CheckResult::Pass => {
+                    let mut ran = all_checks(job, full_test);
+                    // What did not run did not pass (§27.8 rule 15).
+                    let not_run = &report.tests.noted.not_run;
+                    ran.retain(|stage| !not_run.iter().any(|(check, _)| check == stage));
+                    ran
+                }
                 _ => Vec::new(),
             },
             stage: report.stage,
@@ -765,6 +819,9 @@ impl Evidence {
             names.truncate(AttemptBrief::FAILED_TESTS_MAX);
             report["failed_tests"] = names.into();
             report["failed_tests_left_out"] = left_out.into();
+        }
+        if self.tests.noted != Noted::default() {
+            report["noted"] = serde_json::json!(self.tests.noted);
         }
         if !self.tests.broken.is_empty() {
             let told = &self.tests.broken[..self.tests.broken.len().min(BROKEN_KEPT)];

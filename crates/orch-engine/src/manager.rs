@@ -23,6 +23,7 @@ pub mod envcache;
 mod execution;
 pub(crate) mod finish;
 pub mod gate_weakening;
+pub mod guards;
 pub(crate) mod handoff;
 mod holds;
 pub mod install;

@@ -2275,6 +2275,22 @@ fn s1_cli_confirms_and_moves_to_preparation() {
     mock.play_to_end().unwrap();
     let bp = blueprint_of(&mock);
     assert_eq!(bp.form, ArtifactForm::Cli);
+    // Every rule that is on belongs to one check, and its tool is a package of the project.
+    let checks = &bp.contracts.verification.checks;
+    let guards: Vec<_> = checks
+        .iter()
+        .filter_map(|c| match c {
+            Check::GuardrailCheck(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bp.guardrails.len(), 6);
+    for rule in bp.guardrails.iter().filter(|g| g.enabled) {
+        let mine = guards.iter().filter(|c| c.rules.contains(&rule.rule_id));
+        assert_eq!(mine.count(), 1, "{}", rule.rule_id);
+        let packages = &bp.contracts.environment.packages;
+        assert!(packages.iter().any(|p| p.name == rule.tool));
+    }
     let r = mock.act(&confirm_request("c", &bp)).unwrap();
     assert_eq!(r.status, ActionStatus::Accepted);
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);

@@ -146,6 +146,9 @@ impl Place {
         if let Some(proofs) = job.proofs {
             inputs["proofs"] = proofs.inputs();
         }
+        if let Some(guards) = job.guards {
+            inputs["guards"] = guards.inputs();
+        }
         // A chore's result is also read before its merge, which knows no undone tree.
         let test = job.card.spec.kind == CardKind::Test;
         if let Some(undone) = job

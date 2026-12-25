@@ -1,5 +1,5 @@
 {
-  "about": "Screen 1 for a CLI: feature playbook, one unit-test check; Enter confirms (DESIGN.md §25.2).",
+  "about": "Screen 1 for a CLI in a new Python project: feature playbook, one unit-test check and the guardrails of the template, whose list r opens and where Space turns one off; Enter confirms (DESIGN.md §25.2, §25.3).",
   "snapshot": {
     "contract_version": "2.0",
     "run_id": "run-1",
@@ -209,6 +209,74 @@
                       "failed": 0,
                       "skipped": 0
                     }
+                  },
+                  {
+                    "kind": "guardrail",
+                    "check_id": "lint-ruff",
+                    "guardrail_kind": "lint",
+                    "tool": "ruff",
+                    "command": {
+                      "argv": [
+                        "ruff",
+                        "check",
+                        "--no-cache",
+                        "."
+                      ],
+                      "cwd": ".",
+                      "env": [],
+                      "timeout_s": 600,
+                      "display": "ruff check --no-cache ."
+                    },
+                    "rules": [
+                      "py.ruff.pyflakes",
+                      "py.ruff.bugbear",
+                      "py.ruff.forbid_debug",
+                      "py.ruff.lint"
+                    ],
+                    "warn_until": null
+                  },
+                  {
+                    "kind": "guardrail",
+                    "check_id": "unused-ruff",
+                    "guardrail_kind": "unused",
+                    "tool": "ruff",
+                    "command": {
+                      "argv": [
+                        "ruff",
+                        "check",
+                        "--no-cache",
+                        "."
+                      ],
+                      "cwd": ".",
+                      "env": [],
+                      "timeout_s": 600,
+                      "display": "ruff check --no-cache ."
+                    },
+                    "rules": [
+                      "py.ruff.unused"
+                    ],
+                    "warn_until": null
+                  },
+                  {
+                    "kind": "guardrail",
+                    "check_id": "typecheck-mypy",
+                    "guardrail_kind": "typecheck",
+                    "tool": "mypy",
+                    "command": {
+                      "argv": [
+                        "mypy",
+                        "--cache-dir=/dev/null",
+                        "."
+                      ],
+                      "cwd": ".",
+                      "env": [],
+                      "timeout_s": 600,
+                      "display": "mypy --cache-dir=/dev/null ."
+                    },
+                    "rules": [
+                      "py.mypy.strict"
+                    ],
+                    "warn_until": null
                   }
                 ],
                 "m1_checks": [
@@ -240,7 +308,24 @@
                     "version": "3.12"
                   }
                 ],
-                "packages": [],
+                "packages": [
+                  {
+                    "ecosystem": "pypi",
+                    "name": "ruff",
+                    "version_spec": null,
+                    "source": "blueprint",
+                    "approved_by": "blueprint_confirm",
+                    "request_id": null
+                  },
+                  {
+                    "ecosystem": "pypi",
+                    "name": "mypy",
+                    "version_spec": null,
+                    "source": "blueprint",
+                    "approved_by": "blueprint_confirm",
+                    "request_id": null
+                  }
+                ],
                 "lockfiles": [],
                 "external_api_mocks": [],
                 "env_policy": {
@@ -329,7 +414,74 @@
             },
             "playbook_auto": true,
             "arena": null,
-            "guardrails": [],
+            "guardrails": [
+              {
+                "rule_id": "py.ruff.pyflakes",
+                "kind": "lint",
+                "tool": "ruff",
+                "enabled": true,
+                "origin": "seed",
+                "config_paths": [
+                  "ruff.toml"
+                ],
+                "warn_until": null
+              },
+              {
+                "rule_id": "py.ruff.unused",
+                "kind": "unused",
+                "tool": "ruff",
+                "enabled": true,
+                "origin": "seed",
+                "config_paths": [
+                  "ruff.toml"
+                ],
+                "warn_until": null
+              },
+              {
+                "rule_id": "py.ruff.bugbear",
+                "kind": "lint",
+                "tool": "ruff",
+                "enabled": true,
+                "origin": "seed",
+                "config_paths": [
+                  "ruff.toml"
+                ],
+                "warn_until": null
+              },
+              {
+                "rule_id": "py.ruff.forbid_debug",
+                "kind": "lint",
+                "tool": "ruff",
+                "enabled": true,
+                "origin": "seed",
+                "config_paths": [
+                  "ruff.toml"
+                ],
+                "warn_until": null
+              },
+              {
+                "rule_id": "py.ruff.lint",
+                "kind": "lint",
+                "tool": "ruff",
+                "enabled": true,
+                "origin": "seed",
+                "config_paths": [
+                  "ruff.toml"
+                ],
+                "warn_until": null
+              },
+              {
+                "rule_id": "py.mypy.strict",
+                "kind": "typecheck",
+                "tool": "mypy",
+                "enabled": true,
+                "origin": "seed",
+                "config_paths": [
+                  "mypy.ini"
+                ],
+                "warn_until": null
+              }
+            ],
             "layers": [],
             "states": [],
             "transitions": [],
@@ -342,7 +494,8 @@
               "form": "ai_decided",
               "playbook": "ai_auto",
               "contracts.verification.checks": "ai_auto",
-              "contracts.work.landing.target": "ai_auto"
+              "contracts.work.landing.target": "ai_auto",
+              "guardrails": "ai_auto"
             },
             "eta": {
               "stage": "blueprint",
@@ -462,6 +615,74 @@
                         "failed": 0,
                         "skipped": 0
                       }
+                    },
+                    {
+                      "kind": "guardrail",
+                      "check_id": "lint-ruff",
+                      "guardrail_kind": "lint",
+                      "tool": "ruff",
+                      "command": {
+                        "argv": [
+                          "ruff",
+                          "check",
+                          "--no-cache",
+                          "."
+                        ],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 600,
+                        "display": "ruff check --no-cache ."
+                      },
+                      "rules": [
+                        "py.ruff.pyflakes",
+                        "py.ruff.bugbear",
+                        "py.ruff.forbid_debug",
+                        "py.ruff.lint"
+                      ],
+                      "warn_until": null
+                    },
+                    {
+                      "kind": "guardrail",
+                      "check_id": "unused-ruff",
+                      "guardrail_kind": "unused",
+                      "tool": "ruff",
+                      "command": {
+                        "argv": [
+                          "ruff",
+                          "check",
+                          "--no-cache",
+                          "."
+                        ],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 600,
+                        "display": "ruff check --no-cache ."
+                      },
+                      "rules": [
+                        "py.ruff.unused"
+                      ],
+                      "warn_until": null
+                    },
+                    {
+                      "kind": "guardrail",
+                      "check_id": "typecheck-mypy",
+                      "guardrail_kind": "typecheck",
+                      "tool": "mypy",
+                      "command": {
+                        "argv": [
+                          "mypy",
+                          "--cache-dir=/dev/null",
+                          "."
+                        ],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 600,
+                        "display": "mypy --cache-dir=/dev/null ."
+                      },
+                      "rules": [
+                        "py.mypy.strict"
+                      ],
+                      "warn_until": null
                     }
                   ],
                   "m1_checks": [
@@ -493,7 +714,24 @@
                       "version": "3.12"
                     }
                   ],
-                  "packages": [],
+                  "packages": [
+                    {
+                      "ecosystem": "pypi",
+                      "name": "ruff",
+                      "version_spec": null,
+                      "source": "blueprint",
+                      "approved_by": "blueprint_confirm",
+                      "request_id": null
+                    },
+                    {
+                      "ecosystem": "pypi",
+                      "name": "mypy",
+                      "version_spec": null,
+                      "source": "blueprint",
+                      "approved_by": "blueprint_confirm",
+                      "request_id": null
+                    }
+                  ],
                   "lockfiles": [],
                   "external_api_mocks": [],
                   "env_policy": {
@@ -582,7 +820,74 @@
               },
               "playbook_auto": true,
               "arena": null,
-              "guardrails": [],
+              "guardrails": [
+                {
+                  "rule_id": "py.ruff.pyflakes",
+                  "kind": "lint",
+                  "tool": "ruff",
+                  "enabled": true,
+                  "origin": "seed",
+                  "config_paths": [
+                    "ruff.toml"
+                  ],
+                  "warn_until": null
+                },
+                {
+                  "rule_id": "py.ruff.unused",
+                  "kind": "unused",
+                  "tool": "ruff",
+                  "enabled": true,
+                  "origin": "seed",
+                  "config_paths": [
+                    "ruff.toml"
+                  ],
+                  "warn_until": null
+                },
+                {
+                  "rule_id": "py.ruff.bugbear",
+                  "kind": "lint",
+                  "tool": "ruff",
+                  "enabled": true,
+                  "origin": "seed",
+                  "config_paths": [
+                    "ruff.toml"
+                  ],
+                  "warn_until": null
+                },
+                {
+                  "rule_id": "py.ruff.forbid_debug",
+                  "kind": "lint",
+                  "tool": "ruff",
+                  "enabled": true,
+                  "origin": "seed",
+                  "config_paths": [
+                    "ruff.toml"
+                  ],
+                  "warn_until": null
+                },
+                {
+                  "rule_id": "py.ruff.lint",
+                  "kind": "lint",
+                  "tool": "ruff",
+                  "enabled": true,
+                  "origin": "seed",
+                  "config_paths": [
+                    "ruff.toml"
+                  ],
+                  "warn_until": null
+                },
+                {
+                  "rule_id": "py.mypy.strict",
+                  "kind": "typecheck",
+                  "tool": "mypy",
+                  "enabled": true,
+                  "origin": "seed",
+                  "config_paths": [
+                    "mypy.ini"
+                  ],
+                  "warn_until": null
+                }
+              ],
               "layers": [],
               "states": [],
               "transitions": [],
@@ -598,7 +903,8 @@
                 "form": "ai_decided",
                 "playbook": "ai_auto",
                 "contracts.verification.checks": "ai_auto",
-                "contracts.work.landing.target": "ai_auto"
+                "contracts.work.landing.target": "ai_auto",
+                "guardrails": "ai_auto"
               },
               "eta": {
                 "stage": "blueprint",

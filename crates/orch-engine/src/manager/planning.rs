@@ -14,7 +14,8 @@ mod prepare;
 mod prompt;
 mod replan;
 
-pub(super) use brief::{BRIEF_MAX, goal_brief, on_base};
+pub(super) use brief::{BRIEF_MAX, confirmed, goal_brief, on_base};
+pub(super) use draft::milestone_of;
 use prepare::Preparation;
 
 use std::collections::BTreeMap;
@@ -25,15 +26,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ApprovalMode, Blueprint, BlueprintRef, FieldOrigin, FolderInfo, GoalPhase, LandingTarget,
-    LimitPlan, LimitPreset, LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview,
-    PlaybookKind, ProofBundle, ProofStep, Scalar, TextOrigin, UxEventBody, Violation,
+    ApprovalMode, Blueprint, BlueprintRef, FieldOrigin, FolderInfo, FolderKind, GoalPhase,
+    LandingTarget, LimitPlan, LimitPreset, LimitSafety, MessageKey, MessageRef, Phase0Session,
+    PlanPreview, PlaybookKind, ProofBundle, ProofStep, Scalar, TextOrigin, UxEventBody, Violation,
 };
 use orch_store::routes::Unavailable;
 use orch_store::{Connection, read, v4, work};
 use serde_json::json;
 
-use super::applied;
 use super::blind::{Snapshot, refusal};
 use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::engine::{Error, Result, offering_available};
@@ -41,9 +41,11 @@ use super::envcache::{Project, Recipe};
 use super::finish;
 use super::logins::waits_for_login;
 use super::ports::{Clock, WorkerFailure};
+use super::{applied, apply};
 use crate::cards::IntakeError;
 use crate::estimate;
 use crate::gitops::Canonical;
+use crate::guardrails;
 use crate::intake::{IntakeResult, Note};
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
@@ -1160,8 +1162,26 @@ fn base<'a>(
         left_out: drive::left_out(conn, &goal.session.goal_id)?,
         stacks: design_stacks(conn, cx, &goal.session.folder)?,
         datasets: datasets(cx.paths, playbook),
+        strength: apply::guardrails(conn, playbook),
+        configured: configured(conn, &goal.session)?,
         now,
     })
+}
+
+/// The tools that the repository of a goal has set up, by the files in the person's folder.
+/// `None` for a new project, whose tools the seed sets up.
+fn configured(
+    conn: &Connection,
+    session: &Phase0Session,
+) -> Result<Option<Vec<guardrails::Configured>>> {
+    if session.folder.kind == FolderKind::Empty {
+        return Ok(None);
+    }
+    let goal = read::get_goal(conn, &session.goal_id)?.ok_or(Error::Invalid("no such goal"))?;
+    let repo = work::get_repo(conn, &goal.repo_id)?.ok_or(Error::Invalid("unknown repository"))?;
+    let folder = PathBuf::from(repo.source_path);
+    let read = |name: &str| std::fs::read(folder.join(name)).ok();
+    Ok(Some(guardrails::configured(&read)))
 }
 
 /// What a metric of the design can be scored with (§8.7).
@@ -1301,7 +1321,18 @@ fn keep_choices(next: &mut Blueprint, last: &Blueprint) {
     let theirs = last.field_origins.iter().filter(|(field, _)| kept(field));
     next.field_origins
         .extend(theirs.map(|(field, origin)| (field.clone(), *origin)));
-    next.guardrails.clone_from(&last.guardrails);
+    let mut rules = next.guardrails.clone();
+    for rule in &mut rules {
+        let mut before = last.guardrails.iter();
+        if let Some(was) = before.find(|g| (&g.rule_id, &g.origin) == (&rule.rule_id, &rule.origin))
+        {
+            rule.enabled = was.enabled;
+        }
+    }
+    guardrails::set(next, rules);
+    if let Some(origin) = last.field_origins.get("guardrails") {
+        next.field_origins.insert("guardrails".to_owned(), *origin);
+    }
     next.arena.clone_from(&last.arena);
 }
 
@@ -1870,6 +1901,8 @@ pub(crate) fn replace_design(
         left_out: drive::left_out(conn, goal_id)?,
         stacks: vec![Stack::designed(&last)],
         datasets: datasets(paths, last.playbook),
+        strength: apply::guardrails(conn, last.playbook),
+        configured: configured(conn, &goal.session)?,
         now,
     };
     let mut next = match draft::edited(toml, markdown, &base) {

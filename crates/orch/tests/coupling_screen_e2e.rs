@@ -102,6 +102,15 @@ printf '{"type":"result","subtype":"success","is_error":false,"structured_output
 /// Python with pytest: a test passes once the file its `needs` line names is there.
 const PYTHON: &str = r##"#!/bin/sh
 if [ "$1" = "-I" ]; then printf 'os sys\n'; exit 0; fi
+# An environment is a copy of this program, and an installation gives it tools that find nothing.
+if [ "$1 $2" = "-m venv" ]; then mkdir -p "$3/bin"; cp "$0" "$3/bin/python"; exit 0; fi
+if [ "$1 $2" = "-m pip" ]; then
+  for tool in ruff mypy; do
+    printf '#!/bin/sh\n[ %s = mypy ] || echo "[]"\n' "$tool" > "$(dirname "$0")/$tool"
+    chmod 755 "$(dirname "$0")/$tool"
+  done
+  exit 0
+fi
 if [ "$1" = "-m" ] && [ "$2" = "notes" ]; then
   if [ "$3" = "--bad" ]; then echo 'unknown option --bad'; exit 2; fi
   [ -f src/notes/add.py ] || exit 1
@@ -1466,6 +1475,22 @@ fn a_goal_starts_in_an_empty_folder() {
     assert_eq!(home.git(&["rev-list", "--count", "main"]), "1\n");
     assert_eq!(home.git(&["status", "--porcelain"]), "");
     assert!(!home.0.join("work/src").exists());
+    // The rules of a new project are in that commit, and held each change before its tests.
+    let rules = home.git(&["show", "main:ruff.toml"]);
+    assert!(rules.contains("select = [\"F\""), "{rules}");
+    let db = orch_store::open_read_only(home.0.join("state/orch.db")).unwrap();
+    let ran: String = db
+        .query_row(
+            "SELECT r.report ->> '$.ran' FROM check_results r JOIN cards c ON c.id = r.card_id \
+             WHERE c.kind = 'build' AND r.outcome = 'pass' ORDER BY r.id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        ran.starts_with(r#"["nonexec","lint","unused","typecheck","acceptance""#),
+        "{ran}"
+    );
 }
 
 /// The third choice on the way out stops the worker that runs.

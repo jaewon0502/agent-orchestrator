@@ -34,7 +34,9 @@ use crate::state::StatePaths;
 use crate::{cards, protected};
 
 mod stacks;
+mod tools;
 pub(super) use stacks::run_in_worktree;
+pub(super) use tools::Hit;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);

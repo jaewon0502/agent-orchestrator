@@ -284,6 +284,8 @@ pub struct Check<'a> {
     pub required_test_ids: &'a [String],
     /// The driving proofs the card names, to be shown on `tree` once its tests pass.
     pub proofs: Option<&'a super::proofs::CardProofs>,
+    /// The guardrails of its goal, which come before its tests.
+    pub guards: Option<&'a super::guards::Guards>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

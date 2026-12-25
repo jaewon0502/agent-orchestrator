@@ -321,6 +321,10 @@ pub fn load_configured_undo_checks(
                     }
                     Check::GuardrailCheck(g) => {
                         seen_ids.insert(g.check_id.clone());
+                        // An undo may bring back what a rule only counts or warns of.
+                        if spec.ratchet.is_some() || g.warn_until.is_some() {
+                            continue;
+                        }
                         let is_full_only = full_ids.contains(g.check_id.as_str());
                         let kind = if g.command.argv.is_empty() {
                             UndoCheckKind::Unsupported
@@ -4966,6 +4970,54 @@ pub(super) mod tests {
                 .run(wt.path(), RevertCheckScope::TreeChanged)
                 .unwrap()
         );
+    }
+
+    /// Undoing a cleanup brings back what it cleaned, which is what the person asks for.
+    #[test]
+    fn an_undo_is_not_held_by_rules_that_only_count_or_warn() {
+        let mut f = RepoFixture::new();
+        let wt = tempfile::tempdir().unwrap();
+        for (ratchet, warn_until, holds) in [
+            (serde_json::json!(null), serde_json::json!(null), true),
+            (
+                serde_json::json!({"counts": [], "updated_at": 1.0}),
+                serde_json::json!(null),
+                false,
+            ),
+            (serde_json::json!(null), serde_json::json!("M2"), false),
+        ] {
+            let command = |script: &str| {
+                serde_json::json!({
+                    "argv": ["/bin/sh", "-c", script], "cwd": ".", "env": [], "timeout_s": 5,
+                    "display": "sh"
+                })
+            };
+            write_repo_profile_verification(
+                &mut f.conn,
+                serde_json::json!({
+                    "spec_version": 1,
+                    "checks": [
+                        {
+                            "kind": "smoke_cli", "check_id": "smoke", "command": command("true"),
+                            "stdin": null, "expect_exit": 0, "stdout_contains": [],
+                            "stdout_json_keys": []
+                        },
+                        {
+                            "kind": "guardrail", "check_id": "lint-ruff", "guardrail_kind": "lint",
+                            "tool": "ruff", "command": command("exit 1"),
+                            "rules": ["py.ruff.lint"], "warn_until": warn_until
+                        }
+                    ],
+                    "seed_check": "smoke", "full_test": [], "m1_checks": [], "network": "none",
+                    "gpu": "none", "metric_scoring": "local", "proofs": [], "red_on_base": {},
+                    "feature_map_checks": { "areas": [] }, "ratchet": ratchet,
+                    "hash": "sha256:test"
+                }),
+            );
+            let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+            let passed = checks.run(wt.path(), RevertCheckScope::TreeChanged);
+            assert_eq!(passed.unwrap(), !holds);
+        }
     }
 
     #[cfg(unix)]

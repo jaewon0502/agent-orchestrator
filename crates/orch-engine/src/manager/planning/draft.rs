@@ -25,6 +25,7 @@ use crate::cards::{Code, IntakeError, Why, norm_glob, parse_cards};
 use crate::clean::clean_text;
 use crate::criteria::{DoneCriterion, Expect};
 use crate::diff::valid_relative_path;
+use crate::guardrails::{self, Configured};
 use crate::hold_actions::MAX_HINT_CHARS;
 use crate::intake::{IntakeResult, Note};
 use crate::loopback::{valid_mock, valid_route};
@@ -34,6 +35,7 @@ use crate::model::CardSpec;
 use crate::phase0::blueprint::lands_alone;
 use crate::phase0::proof::PROBES_MAX;
 use crate::phase0::proof::metric::{self, Datasets};
+use crate::policy::schema::Guardrails;
 use crate::stacks::{FULL_CHECK, Stack};
 use crate::{pasted, playbooks, protected};
 
@@ -207,6 +209,9 @@ struct BlueprintDraft {
     outside: Vec<OutsideDraft>,
     #[serde(default)]
     packages: Vec<PackageDraft>,
+    /// From the outside in: no inner one imports an outer one.
+    #[serde(default)]
+    layers: Vec<String>,
 }
 
 /// A package of the public registry of the design's language.
@@ -247,6 +252,9 @@ struct SkeletonDraft {
     path: String,
     kind: SkeletonKind,
     purpose: String,
+    /// Which of `layers` the code in it belongs to.
+    #[serde(default)]
+    layer: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -303,8 +311,9 @@ pub(super) fn blueprint_schema(stacks: &[Stack], datasets: &Datasets) -> String 
         "sections": list(object(json!({"title": text(), "body": text()}))),
         "zones": list(object(json!({"id": text(), "name": text(), "paths": list(text())}))),
         "skeleton": list(object(json!({
-            "path": text(), "kind": names(&kinds), "purpose": text(),
+            "path": text(), "kind": names(&kinds), "purpose": text(), "layer": optional(text()),
         }))),
+        "layers": list(text()),
         "milestones": list(object(json!({
             "milestone": names(&stages),
             "goal": text(),
@@ -367,6 +376,10 @@ pub(super) struct Base<'a> {
     pub stacks: Vec<Stack>,
     /// What a metric can be scored with. Empty for a playbook without one.
     pub datasets: Datasets,
+    /// How strong the guardrails of a new project are.
+    pub strength: Guardrails,
+    /// The tools an existing repository has set up; `None` for a new project.
+    pub configured: Option<Vec<Configured>>,
     pub now: f64,
 }
 
@@ -428,7 +441,7 @@ fn assemble(
                 path: path.to_owned(),
                 kind: s.kind,
                 purpose: shown(&s.purpose)?,
-                layer: None,
+                layer: s.layer.clone(),
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -544,7 +557,21 @@ fn assemble(
             .collect::<Result<_, _>>()?,
     };
     own_sections(&mut summary, &base.left_out, stack);
-    Ok(Blueprint {
+    let (layers, rules) = match &base.configured {
+        Some(found) => (Vec::new(), guardrails::detected(found, stack)),
+        None => {
+            let layers = match stack {
+                Stack::Pytest => guardrails::layers(&draft.layers, &skeleton),
+                _ => Vec::new(),
+            };
+            let rules = guardrails::seeded(stack, base.strength, !layers.is_empty());
+            (layers, rules)
+        }
+    };
+    if !rules.is_empty() {
+        field_origins.insert("guardrails".to_owned(), FieldOrigin::AiAuto);
+    }
+    let mut design = Blueprint {
         goal_id: base.goal_id.to_owned(),
         version: base.version,
         hash: String::new(),
@@ -575,7 +602,7 @@ fn assemble(
         playbook_auto: base.playbook_auto,
         arena: None,
         guardrails: Vec::new(),
-        layers: Vec::new(),
+        layers,
         states: Vec::new(),
         transitions: Vec::new(),
         origin,
@@ -590,7 +617,9 @@ fn assemble(
         requirements: None,
         follows_goal: None,
         one_way: None,
-    })
+    };
+    guardrails::set(&mut design, rules);
+    Ok(design)
 }
 
 /// The command of the whole suite as a person types it.
@@ -672,6 +701,8 @@ pub(super) fn plain_blueprint(goal: &str, base: &Base<'_>) -> Result<Blueprint, 
 struct DesignFile {
     form: ArtifactForm,
     #[serde(default)]
+    layers: Vec<String>,
+    #[serde(default)]
     skeleton: Vec<SkeletonDraft>,
     zones: Vec<ZoneDraft>,
     milestones: Vec<MilestoneDraft>,
@@ -731,6 +762,7 @@ pub(super) fn export(bp: &Blueprint) -> Result<(String, String), Malformed> {
                 path: s.path.clone(),
                 kind: s.kind,
                 purpose: s.purpose.text.clone(),
+                layer: s.layer.clone(),
             })
             .collect(),
         zones: (bp.contracts.work.zones.iter())
@@ -761,6 +793,7 @@ pub(super) fn export(bp: &Blueprint) -> Result<(String, String), Malformed> {
                 versions: p.version_spec.clone(),
             })
             .collect(),
+        layers: bp.layers.clone(),
     };
     let toml = toml::to_string_pretty(&file).map_err(|_| Malformed("the design has no TOML"))?;
     let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -896,6 +929,7 @@ pub(super) fn edited(
         milestones: file.milestones,
         outside: file.outside,
         packages: file.packages,
+        layers: file.layers,
     };
     assemble(&draft, base, TextOrigin::Human).map_err(|why| refused("toml".to_owned(), &slug(why)))
 }
@@ -1604,7 +1638,7 @@ fn notes(tried: &IntakeResult, slug: &str) -> Option<Vec<MessageRef>> {
     (!notes.is_empty()).then_some(notes)
 }
 
-pub(super) fn milestone_of(spec: &CardSpec) -> Option<Milestone> {
+pub(in crate::manager) fn milestone_of(spec: &CardSpec) -> Option<Milestone> {
     Milestone::ALL
         .into_iter()
         .find(|m| spec.milestone.as_deref() == Some(m.as_str()))
