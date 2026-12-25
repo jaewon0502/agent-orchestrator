@@ -14,7 +14,7 @@ use orch_store::{Connection, StoreError, work};
 
 use super::codec::{card_from_row, enum_text};
 use super::judging::single::{self, Judged};
-use super::{applied, backpressure, claim, engine, rules};
+use super::{applied, backpressure, claim, engine, premise, rules};
 use crate::mergeq;
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::router;
@@ -434,6 +434,9 @@ impl World<'_> {
                 // Ready before the card it needs was undone.
                 if let Some(id) = rules::unmet_dependency(card, cards) {
                     Some(Stall::Dependency(id.to_owned()))
+                } else if let Some(id) = premise::replanned(self.conn, &card.lineage_id)? {
+                    // The card itself moves once its new plan is there.
+                    (id != card.id).then_some(Stall::LineageHeld)
                 } else if lineage_held()? {
                     Some(Stall::LineageHeld)
                 } else if let Some(other) = in_the_way(card, cards) {
@@ -544,6 +547,7 @@ impl World<'_> {
                 return Ok(Some(Stall::MacOff));
             }
             let build = card.spec.kind == CardKind::Build;
+            premise::add_reviewers(self.conn, card, &mut config)?;
             match claim::pinned(self.conn, card)? {
                 Some(id) => config.workers.retain(|o| o.id == id),
                 None => {

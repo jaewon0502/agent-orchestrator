@@ -1,8 +1,10 @@
 //! The signals of DESIGN.md §27.6: a card was merged, the proofs of a milestone are done, the
-//! first demo can be tried, a briefing can be read. Each is told once, by the refresh that
+//! first demo can be tried, a briefing can be read, a premise review began. Each is told once, by the refresh that
 //! first sees it, so what happened before the feed started is not told again.
 
-use orch_contract::{CardState, PreviewInfo, Snapshot, TodoItem, TodoKind, UxEventBody};
+use orch_contract::{
+    AttemptMode, CardState, PreviewInfo, Snapshot, TodoItem, TodoKind, UxEventBody,
+};
 use orch_store::{Connection, StoreError};
 
 use super::snapshot::text_enum;
@@ -107,6 +109,27 @@ pub(super) fn between(
         }
     }
     Ok(out)
+}
+
+/// The premise reviews that began from `prev` to `next`. Each comes after the row of its card,
+/// which names the attempt.
+pub(super) fn reviews(prev: &Snapshot, next: &Snapshot) -> Vec<UxEventBody> {
+    let mut out = Vec::new();
+    for card in &next.cards {
+        let Some(attempt) = (card.attempt_id.as_ref())
+            .filter(|_| card.attempt_mode == Some(AttemptMode::PremiseReview))
+        else {
+            continue;
+        };
+        let before = prev.cards.iter().find(|c| c.card_id == card.card_id);
+        if before.is_none_or(|c| c.attempt_id.as_ref() != Some(attempt)) {
+            out.push(UxEventBody::PremiseReviewStarted {
+                card_id: card.card_id.clone(),
+                attempt_id: attempt.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// The last merge of a card. A test card that is done with its builds has none of its own.

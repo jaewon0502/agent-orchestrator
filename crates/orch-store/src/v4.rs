@@ -442,6 +442,33 @@ pub fn set_attempt_v4_fields(
     Ok(n > 0)
 }
 
+/// What the attempt is there for: `normal`, `premise_review` or `arena`.
+pub fn set_attempt_mode(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    mode: &str,
+) -> Result<bool, StoreError> {
+    non_empty(mode, "attempt mode must not be empty")?;
+    let n = tx.execute(
+        "UPDATE attempts SET mode = ? WHERE id = ?",
+        params![mode, attempt_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// Record the report of a premise review (DESIGN.md §27.4 `PremiseReport`).
+pub fn set_attempt_premise(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    premise: &Value,
+) -> Result<bool, StoreError> {
+    let n = tx.execute(
+        "UPDATE attempts SET premise_json = ? WHERE id = ?",
+        params![to_json_text(premise)?, attempt_id],
+    )?;
+    Ok(n > 0)
+}
+
 /// Record `attempts.reported_model` when the CLI reports its model id at start (proposal 14).
 pub fn set_attempt_reported_model(
     tx: &Transaction<'_>,

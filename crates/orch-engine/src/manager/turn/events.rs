@@ -17,10 +17,11 @@ use super::deadline::NOT_STARTED;
 use super::watch::call_cap;
 use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerFailure};
 use crate::gitops::glob_text;
+use crate::manager::blind::FINDING_KINDS;
 use crate::manager::cli::Usage;
 use crate::manager::live;
 use crate::manager::ports::ModelWindow;
-use crate::manager::worker_status::{BLOCKED_REASONS, parse_worker_status};
+use crate::manager::worker_status::{BLOCKED_REASONS, PREMISE_BROKEN, parse_worker_status};
 use crate::problem_codes::MCP_NOT_CONNECTED;
 use crate::router::same_model;
 
@@ -31,7 +32,7 @@ pub(super) fn schema(role: Role) -> String {
         json!({
             "type":"object","additionalProperties":false,"required":["status","claims"],
             "properties":{
-                "status":{"type":"string","enum":["done","blocked"]},
+                "status":{"type":"string","enum":["done","blocked",PREMISE_BROKEN]},
                 "blocked_reason":{"type":"string","enum":BLOCKED_REASONS},
                 "missing_dependency":{"type":"object","additionalProperties":false,
                     "required":["ecosystem","name","change","reason"],
@@ -40,6 +41,15 @@ pub(super) fn schema(role: Role) -> String {
                         "name":string,"version_spec":string,
                         "change":{"type":"string","enum":PackageChange::ALL},
                         "reason":string}},
+                PREMISE_BROKEN:{"type":"object","additionalProperties":false,
+                    "required":["premise","evidence","proposal","weakens_acceptance"],
+                    "properties":{
+                        "premise":string,"evidence":string,"proposal":string,
+                        "counterexample":{"type":"object","additionalProperties":false,
+                            "required":["argv","observed","required"],
+                            "properties":{"argv":{"type":"array","items":string},
+                                "observed":string,"required":string}},
+                        "weakens_acceptance":{"type":"boolean"}}},
                 "claims":{"type":"object","additionalProperties":false,
                     "required":["done","remaining","caution","ruled_out"],
                     "properties":{"done":string,"remaining":string,"caution":string,
@@ -55,6 +65,7 @@ pub(super) fn schema(role: Role) -> String {
                 "findings":{"type":"array","maxItems":100,"items":{
                     "type":"object","additionalProperties":false,"required":["text","severity"],
                     "properties":{"text":text(4000),"path":text(1000),
+                        "kind":{"type":"string","enum":FINDING_KINDS},
                         "severity":{"type":"string","enum":["high","medium","low"]}}}},
                 "repro_tests":{"type":"array","maxItems":20,"items":text(20000)}
             }

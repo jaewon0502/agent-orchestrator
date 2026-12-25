@@ -11,6 +11,7 @@ mod cause;
 mod draft;
 mod prepare;
 mod prompt;
+mod replan;
 
 pub(super) use brief::{BRIEF_MAX, goal_brief, on_base};
 use prepare::Preparation;
@@ -189,6 +190,8 @@ pub(super) struct Planning {
     /// What a person asked about a held card. It takes the planner as `task` does, so one
     /// call runs at a time.
     cause: Option<cause::Task>,
+    /// The new plan for a card with a broken premise, on the same terms.
+    replan: Option<replan::Task>,
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
@@ -237,6 +240,9 @@ impl Drop for Planning {
         if let Some(task) = self.cause.take() {
             task.end();
         }
+        if let Some(task) = self.replan.take() {
+            task.end();
+        }
     }
 }
 
@@ -260,7 +266,10 @@ impl Planning {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.task.is_some() || self.preparation.is_some() || self.cause.is_some()
+        self.task.is_some()
+            || self.preparation.is_some()
+            || self.cause.is_some()
+            || self.replan.is_some()
     }
 
     /// Whether a goal in screens 0 to 3 goes on without a person, now or once a delay or a
@@ -281,7 +290,7 @@ impl Planning {
                 |r| r.get(0),
             )
             .map_err(orch_store::StoreError::Sqlite)?;
-        Ok(waits || !self.retry_at.is_empty())
+        Ok(waits || !self.retry_at.is_empty() || !super::premise::wanted(conn)?.is_empty())
     }
 
     /// End the running call and the preparation; [`Self::collect`] and
@@ -292,6 +301,9 @@ impl Planning {
             task.cancel.store(true, Ordering::Relaxed);
         }
         if let Some(task) = &self.cause {
+            task.cancel();
+        }
+        if let Some(task) = &self.replan {
             task.cancel();
         }
     }
@@ -306,7 +318,8 @@ impl Planning {
     /// Take the finished call's answer, if one finished, and what the preparation did.
     pub(super) fn collect(&mut self, conn: &mut Connection, cx: &Context<'_>) -> Result<bool> {
         let prepared = prepare::collect(&mut self.preparation, conn, cx, cx.clock.now())?;
-        Ok(self.collect_call(conn, cx)? || prepared)
+        let planned = self.collect_replan(conn, cx)?;
+        Ok(self.collect_call(conn, cx)? || planned || prepared)
     }
 
     fn collect_call(&mut self, conn: &mut Connection, cx: &Context<'_>) -> Result<bool> {
@@ -465,12 +478,15 @@ impl Planning {
 
     /// Take every goal in screens 0 to 3 one step further where nothing waits for a person.
     pub(super) fn advance(&mut self, conn: &mut Connection, cx: &Context<'_>) -> Result<bool> {
-        if !self.connected || orch_store::user_version(conn)? < 4 {
+        if orch_store::user_version(conn)? < 4 {
             return Ok(false);
         }
         let now = cx.clock.now();
         self.retry_at.retain(|_, at| *at > now);
         self.resting.retain(|_, (at, _)| *at > now);
+        if !self.connected {
+            return self.replan(conn, cx);
+        }
         let mut ids = Vec::new();
         for s in session::list_active_sessions(conn, |_| None).map_err(refused)? {
             if read::get_goal(conn, &s.goal_id)?.is_some_and(|g| g.repo_id == cx.repo) {
@@ -493,7 +509,7 @@ impl Planning {
             };
             changed |= self.call(conn, cx, &goal, Step::Fix, now)?;
         }
-        Ok(changed)
+        Ok(self.replan(conn, cx)? || changed)
     }
 
     fn step(
@@ -1390,7 +1406,7 @@ fn try_plan(
 ) -> Result<(IntakeResult, Option<Violation>)> {
     let paths = main_paths(git);
     let mut tried =
-        session::try_intake(conn, goal_id, specs, paths.as_deref(), now).map_err(refused)?;
+        session::try_intake(conn, goal_id, specs, &[], paths.as_deref(), now).map_err(refused)?;
     // A person knows a line of work by its first card. One that this plan starts has none yet.
     let first_card = |lineage: &str| -> Option<String> {
         conn.query_row(

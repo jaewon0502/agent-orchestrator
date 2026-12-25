@@ -757,7 +757,10 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         MessageKey::TodoUnholdBlockedTitle
     } else {
         args.push(("strikes", Scalar::Int(hold.strikes)));
-        MessageKey::TodoUnholdTitle
+        match &hold.premise_report {
+            Some(_) => MessageKey::TodoUnholdPremiseTitle,
+            None => MessageKey::TodoUnholdTitle,
+        }
     };
     let lineage = shown(&card.slug, TextOrigin::Model);
     let mut actions = vec![diagnosis("enter")];
@@ -766,17 +769,21 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         .as_ref()
         .is_some_and(|p| p.replan.is_some())
     {
-        actions.push(ActionSpec {
-            action: Some(ActionKind::HoldAcceptReplan),
-            query: None,
-            copy: None,
-            key: "r".to_owned(),
-            label: plain(MessageKey::ActionHoldAcceptReplanLabel),
-            human_only: true,
-            needs_confirm: true,
-            destructive: false,
-            params: Vec::new(),
-        });
+        actions = vec![diagnosis("d")];
+        actions.insert(
+            0,
+            ActionSpec {
+                action: Some(ActionKind::HoldAcceptReplan),
+                query: None,
+                copy: None,
+                key: "enter".to_owned(),
+                label: plain(MessageKey::ActionHoldAcceptReplanLabel),
+                human_only: true,
+                needs_confirm: true,
+                destructive: false,
+                params: Vec::new(),
+            },
+        );
     }
     let mut item = row(
         item_id(TodoKind::Unhold, &card.id),

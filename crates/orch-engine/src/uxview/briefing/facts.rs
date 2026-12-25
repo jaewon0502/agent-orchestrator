@@ -419,7 +419,7 @@ pub(super) fn amendments(
                 .and_then(|id| TargetRef::new(Kind::Attempt, id).ok())
                 .into_iter()
                 .collect(),
-            decided_by: "human".to_owned(),
+            decided_by: change["by"].as_str().unwrap_or("human").to_owned(),
         });
     }
     out.sort_by_key(|a| a.kind != "weaken");

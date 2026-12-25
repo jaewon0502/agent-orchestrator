@@ -41,6 +41,7 @@ pub mod pinned;
 pub mod places;
 pub mod planning;
 pub mod ports;
+pub(crate) mod premise;
 pub(crate) mod previews;
 mod prompt;
 mod proofs;

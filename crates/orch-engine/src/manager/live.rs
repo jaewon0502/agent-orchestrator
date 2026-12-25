@@ -6,7 +6,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use orch_contract::{ActivityVerb, DisplayText, LimitObservation, QuotaSource, UxEventBody};
+use orch_contract::{
+    ActivityVerb, DisplayText, LimitObservation, MessageRef, QuotaSource, UxEventBody,
+};
 use orch_harness::event::{ErrorKind, Event, EventBody, RateLimit, RateStatus};
 
 use super::ports::{ModelWindow, WorkerFailure};
@@ -242,12 +244,16 @@ pub(super) struct Live {
     /// When each running card's worker called a tool, in the last [`RECENT_S`].
     calls: HashMap<String, VecDeque<f64>>,
     told: HashMap<String, Told>,
+    /// What every line of a premise review says beside what its worker does.
+    stages: HashMap<String, MessageRef>,
     limits: HashMap<(String, String), LimitObservation>,
 }
 
 impl Live {
-    pub(super) fn start(&mut self, card: &str, attempt: &str, now: f64) {
+    pub(super) fn start(&mut self, card: &str, attempt: &str, stage: Option<MessageRef>, now: f64) {
         self.activity.start_attempt(card, attempt, now);
+        self.stages.remove(card);
+        self.stages.extend(stage.map(|s| (card.to_owned(), s)));
         self.calls.remove(card);
         self.told.remove(card);
     }
@@ -327,9 +333,10 @@ impl Live {
     ) -> Vec<UxEventBody> {
         let mut out = Vec::new();
         for (card, attempt) in running {
-            let Some(line) = self.activity.snapshot_line(card, now) else {
+            let Some(mut line) = self.activity.snapshot_line(card, now) else {
                 continue;
             };
+            line.stage = self.stages.get(card).cloned();
             let told = (line.verb, line.object.clone(), line.tool_calls);
             if self.told.get(card) != Some(&told) {
                 self.told.insert(card.to_owned(), told);
@@ -530,7 +537,7 @@ mod tests {
     fn an_activity_is_told_once_until_it_changes_or_goes_idle() {
         let mut live = Live::default();
         let pair = || [("C00001", "A1")].into_iter();
-        live.start("C00001", "A1", 10.0);
+        live.start("C00001", "A1", None, 10.0);
         assert_eq!(live.changes(pair(), 10.0).len(), 1);
         assert!(live.changes(pair(), 11.0).is_empty());
         let read = EventBody::ToolUse(ToolUse {

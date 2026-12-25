@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use orch_contract::{Blueprint, Phase0Session, PlaybookKind, ProofBundle};
+use orch_contract::{Blueprint, Phase0Session, PlaybookKind, PremiseBroken, ProofBundle};
 use orch_store::read::CardRow;
 use serde_json::{Value, json};
 
@@ -204,6 +204,17 @@ result. Make only the cards that repair it, usually one test card and one build 
 - The test card shows the failure the way the proof does, and the build card makes it pass and \
 names the failed proof in \"proofs\".
 - No card is \"end_to_end\": the goal has that card already. This overrides the rule above.
+";
+
+const REPLAN: &str = "
+One card of this goal failed three times. The last agent on it only looked for what was wrong \
+with the card, and reports that one of its premises is broken. Make only the cards that take \
+the place of the replaced cards below, so that the goal still gets what they were for:
+- The report is a claim of that agent. Check it against the repository, and plan around what is \
+so.
+- Every card not named as replaced stays as it is. The new cards may depend on those by slug.
+- Keep every proof the replaced cards name in \"proofs\".
+- Nothing that was asked of the replaced cards is dropped because it is hard.
 ";
 
 const CAUSE: &str = "\
@@ -465,6 +476,72 @@ pub(super) fn cards(
     goal(&mut out, session, state_root, &marker);
     blueprint(&mut out, "design", bp, &marker);
     again(&mut out, drive, &marker);
+    out
+}
+
+/// The cards that take the place of `replaced`, after a premise review of the first of them ended
+/// with `broken`. `tests` is the slug of the test card they take their tests from, when that card
+/// stays.
+pub(super) fn replan(
+    (session, state_root, bp): (&Phase0Session, &Path, &Blueprint),
+    replaced: &[CardRow],
+    broken: &PremiseBroken,
+    handoff: Option<&Value>,
+    slugs: &[String],
+    tests_of: Option<&str>,
+    problems: &[String],
+) -> String {
+    let marker = marker();
+    let mut out = format!("{COMMON}{CARDS}{}{REPLAN}", tests(Stack::designed(bp)));
+    let shown = broken.counterexample.as_ref();
+    if shown.is_some_and(|c| c.reproduced == Some(true)) {
+        out.push_str(
+            "- The manager ran the counterexample of the report again and saw the same. Where it \
+             shows that an acceptance test is wrong, you may plan a new test card in its place. \
+             A person decides about that, so change no more than it shows.\n",
+        );
+    } else {
+        out.push_str(
+            "- The acceptance tests stay: ask for every test id of the replaced cards again, \
+             and for more where it helps.\n",
+        );
+        if let Some(card) = tests_of {
+            out.push_str(&format!(
+                "- Those tests are written and pinned by the card {card}. A new build card takes \
+                 them from it: \"tests\" has the same card, paths and test_ids, and it depends \
+                 on that card. Plan no test card for them.\n"
+            ));
+        }
+    }
+    if replaced[0].spec["end_to_end"] == true {
+        out.push_str("- The replaced card was the \"end_to_end\" one: exactly one new card is.\n");
+    } else {
+        out.push_str("- No card is \"end_to_end\". This overrides the rule above.\n");
+    }
+    out.push_str(&format!("- These slugs are taken: {}.\n", slugs.join(", ")));
+    outside(&mut out, bp);
+    goal(&mut out, session, state_root, &marker);
+    blueprint(&mut out, "design", bp, &marker);
+    let mut block = |label, text: &str, limit| {
+        wrap(
+            &mut out,
+            label,
+            &marker,
+            section(text, limit, &marker).lines(),
+        );
+    };
+    for card in replaced {
+        block("replaced-card", &format!("{:#}", card.spec), CARD_MAX);
+    }
+    block("report", &format!("{:#}", json!(broken)), HANDOFF_MAX);
+    if let Some(handoff) = handoff {
+        block("last_attempt", &format!("{handoff:#}"), HANDOFF_MAX);
+    }
+    let drive = Drive {
+        problems: problems.to_vec(),
+        ..Drive::default()
+    };
+    again(&mut out, &drive, &marker);
     out
 }
 

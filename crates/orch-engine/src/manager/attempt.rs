@@ -4,7 +4,7 @@
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 
-use orch_contract::Outcome;
+use orch_contract::{AttemptMode, Outcome};
 use orch_store::read::{self, AttemptRow};
 use orch_store::work::{self, NewAttempt};
 use orch_store::write;
@@ -21,6 +21,7 @@ use super::engine::{
 use super::holds::{hold, strike};
 use super::judging::single::{self, Judged};
 use super::ports::{Check, CheckResult, Facts, Work, WorkResult, WorkerFailure};
+use super::premise::{self, Review};
 use super::proofs::CardProofs;
 use super::snapshot::restart_seed;
 use super::stopped::KILLED;
@@ -31,7 +32,7 @@ use crate::mergeq::MAIN_REF;
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::pystr::py_prefix;
 use crate::redact::redact;
-use crate::router::{self, Offering};
+use crate::router::{self, Diversity, Offering};
 use crate::sizing::SizeAssessment;
 use crate::{acceptance, intake, sizing};
 
@@ -41,6 +42,14 @@ struct Completion<'a> {
     result: Result<CheckResult>,
     evidence: Option<Evidence>,
     paths: Option<&'a crate::state::StatePaths>,
+}
+
+/// What the scheduler gives a card that may start.
+struct Route {
+    offering: Offering,
+    effort: Option<String>,
+    /// The attempt is a premise review, by a model at least this far from both failures.
+    review: Option<(Review, Diversity)>,
 }
 
 enum Scheduled {
@@ -118,10 +127,10 @@ impl Engine<'_> {
         let Some((cards, index)) = self.claimable(git, card)? else {
             return Ok(None);
         };
-        let Some((route, _)) = self.route(&cards, &cards[index])? else {
+        let Some(route) = self.route(&cards, &cards[index])? else {
             return Ok(None);
         };
-        self.admits(&cards[index], &route).map(Some)
+        self.admits(&cards[index], &route.offering).map(Some)
     }
 
     /// Whether admission lets in a worker on `card` with `route` now.
@@ -181,18 +190,19 @@ impl Engine<'_> {
             .collect();
         ready.sort_by(|(_, a), (_, b)| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
         for (index, card) in ready {
-            let Some((o, effort)) = self.route(&cards, card)? else {
+            let Some(route) = self.route(&cards, card)? else {
                 continue;
             };
+            let o = &route.offering;
             // The requested id is an assertion about the normal scheduler's
             // choice, never an override of policy, blocked routes or effort.
             if expected.is_some_and(|id| id != o.id) {
                 return Ok(Scheduled::Idle);
             }
-            if !self.admits(card, &o)? {
+            if !self.admits(card, o)? {
                 break;
             }
-            match self.attempt(index, &cards, &o, effort.as_deref(), &mut bind)? {
+            match self.attempt(index, &cards, route, &mut bind)? {
                 Scheduled::Idle => continue,
                 issued => return Ok(issued),
             }
@@ -204,7 +214,7 @@ impl Engine<'_> {
     /// waits: on a retry delay or a stop of it, behind a busy card of its lineage or of
     /// overlapping paths, on a held lineage, or for want of an available route. It writes
     /// nothing, so [`Self::may_claim`] can ask it too.
-    fn route(&self, cards: &[Card], card: &Card) -> Result<Option<(Offering, Option<String>)>> {
+    fn route(&self, cards: &[Card], card: &Card) -> Result<Option<Route>> {
         if !self.due(&card.id)
             || cards.iter().any(|c| {
                 // The state first: most cards are merged, and the glob test is not cheap.
@@ -230,7 +240,7 @@ impl Engine<'_> {
         let Some(lin) = read::get_lineage(self.conn, &card.lineage_id)? else {
             return Ok(None);
         };
-        if lin.held {
+        if lin.held || premise::replanned(self.conn, &card.lineage_id)?.is_some() {
             return Ok(None);
         }
         let retry = work::get_card_retry(self.conn, &card.id)?.unwrap_or_default();
@@ -250,19 +260,41 @@ impl Engine<'_> {
                 routes.push(o.clone());
             }
         }
-        if card.spec.kind == CardKind::Build
-            && let Some(a) = &card.spec.acceptance
-            && let Some(author) = last_success(self.conn, &a.card)?
-            && routes.iter().any(|o| o.id != author.offering_id)
-        {
-            routes.retain(|o| o.id != author.offering_id);
+        let author = match &card.spec.acceptance {
+            Some(a) if card.spec.kind == CardKind::Build => last_success(self.conn, &a.card)?,
+            _ => None,
+        };
+        let wrote_tests = |o: &Offering| {
+            let author = author.as_ref();
+            author.is_some_and(|author| o.id == author.offering_id)
+        };
+        // For a review another vendor counts before those two preferences (§30 X31).
+        if let Some(review) = premise::due(self.conn, card)? {
+            let mut routes: Vec<_> = routes.iter().collect();
+            routes.sort_by_key(|o| (wrote_tests(o), retry.avoid.contains(&o.id)));
+            let found = router::select_verify(routes, &review.makers());
+            if let Some((o, rank)) = found.filter(|(_, rank)| *rank != Diversity::SameModelFresh) {
+                return Ok(Some(Route {
+                    offering: o.clone(),
+                    effort: o.effort.clone(),
+                    review: Some((review, rank)),
+                }));
+            }
+        }
+        if routes.iter().any(|o| !wrote_tests(o)) {
+            routes.retain(|o| !wrote_tests(o));
         }
         // When both preferences cannot hold, avoid the test author first.
         if routes.iter().any(|o| !retry.avoid.contains(&o.id)) {
             routes.retain(|o| !retry.avoid.contains(&o.id));
         }
         let ladder = router::effort_ladder(&routes, card.spec.size_planned);
-        Ok(router::ladder_step(&ladder, lin.strikes as usize).cloned())
+        let step = router::ladder_step(&ladder, lin.strikes as usize).cloned();
+        Ok(step.map(|(offering, effort)| Route {
+            offering,
+            effort,
+            review: None,
+        }))
     }
 
     /// Who could judge what this route builds for the goal (§8.4).
@@ -283,18 +315,19 @@ impl Engine<'_> {
         cards: &[Card],
         card: &Card,
     ) -> Result<Option<(Offering, Option<String>)>> {
-        self.route(cards, card)
+        let route = self.route(cards, card)?;
+        Ok(route.map(|r| (r.offering, r.effort)))
     }
 
     fn attempt(
         &mut self,
         index: usize,
         cards: &Arc<[Card]>,
-        o: &Offering,
-        effort: Option<&str>,
+        route: Route,
         bind: &mut impl FnMut(&Offering) -> bool,
     ) -> Result<Scheduled> {
         let c = &cards[index];
+        let (o, effort) = (&route.offering, route.effort.as_deref());
         let pins = if c.spec.kind == CardKind::Build {
             match self.pins(c, cards) {
                 Ok(Some((_, own))) => vec![own],
@@ -383,12 +416,15 @@ impl Engine<'_> {
                     pgid: None,
                 },
             )?;
-            kv_set(
-                tx,
-                &format!("attempt:{id}:builder"),
-                &json!({"model_vendor":o.model_vendor, "model":o.model}),
-                now,
-            )?;
+            let mut builder = json!({"model_vendor":o.model_vendor, "model":o.model});
+            let mut started = json!({"effort":effort});
+            if let Some((_, rank)) = &route.review {
+                let mode = AttemptMode::PremiseReview.as_str();
+                orch_store::v4::set_attempt_mode(tx, &id, mode)?;
+                builder["review"] = json!(rank.as_str());
+                started["mode"] = json!(mode);
+            }
+            kv_set(tx, &format!("attempt:{id}:builder"), &builder, now)?;
             if let Some(hint_text) = &hint {
                 crate::hold_actions::record_hint_carrier(tx, &c.id, hint_text, &id, now)?;
             }
@@ -398,7 +434,7 @@ impl Engine<'_> {
                 "attempt_started",
                 Level::Info,
                 &[("card", &c.id), ("attempt", &id)],
-                json!({"effort":effort}),
+                started,
                 now,
             )?;
             Ok(id)
@@ -413,6 +449,10 @@ impl Engine<'_> {
             full_test,
             mocks: crate::loopback::mocks(self.conn, self.repo)?,
             handoff,
+            review: match &route.review {
+                Some((review, _)) => review.failed.clone(),
+                None => Vec::new(),
+            },
             test_after_build,
             on_base,
             attempt_id: id,
@@ -541,6 +581,7 @@ impl Engine<'_> {
         let mut claims = Value::Null;
         let mut blocked = None;
         let mut package = None;
+        let mut premise = None;
         let mut failed = None;
         let anchored = matches!(result, WorkResult::Collected(_));
         let tree = match result {
@@ -577,12 +618,20 @@ impl Engine<'_> {
             WorkResult::Collected(turn) => {
                 spent = Some(turn.usage);
                 if let Some(report) = turn.status {
+                    let report = match job.review {
+                        [] => report.of_no_review(),
+                        _ => report,
+                    };
                     status = Some(report.status);
                     claims = report.claims;
                     blocked = report.blocked_reason;
                     package = report.missing_dependency;
+                    premise = report.premise_broken;
+                    if let Some(said) = &premise {
+                        failed = Some(format!("premise broken: {}", said.premise.text()));
+                    }
                 }
-                if turn.tree.is_none() && blocked.is_none() {
+                if turn.tree.is_none() && blocked.is_none() && premise.is_none() {
                     if turn.refused {
                         failed = Some("worker tree refused".into());
                     } else if status.is_none() {
@@ -619,7 +668,7 @@ impl Engine<'_> {
         };
         let changed = tree.as_deref().is_some_and(|t| t != start);
         let mut reason = blocked.as_deref().map(|s| format!("worker blocked: {s}"));
-        if blocked.is_none() && tree.is_some() {
+        if blocked.is_none() && premise.is_none() && tree.is_some() {
             // DN-17(a): a clean turn without a valid report can only advance
             // on a visible change. Keep status absent in the durable mark.
             if status.is_none() {
@@ -653,6 +702,7 @@ impl Engine<'_> {
             changed,
             claims,
             package,
+            premise,
             at: now,
         };
         // DN-15: the mark must survive a rollback of the second transaction.

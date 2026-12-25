@@ -20,6 +20,9 @@ pub struct Work<'a> {
     /// The services with a stand-in, for the tests a worker runs itself (§24.2).
     pub mocks: &'a [orch_contract::MockBoundary],
     pub handoff: Option<&'a serde_json::Value>,
+    /// A premise review (§25.5 U54): what the two attempts that failed at one gate left.
+    /// Empty for every other attempt.
+    pub review: &'a [serde_json::Value],
     /// A test card that starts after a build of its goal merged.
     pub test_after_build: bool,
     /// How the tests the card writes go on the base tree (§27.8 rule 11).
@@ -157,7 +160,7 @@ pub enum WorkerFailure {
     VerifierError,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WorkResult {
     /// A CLI turn, with validated status (if any) and independent usage evidence.
     Collected(Box<super::cli::Collected>),

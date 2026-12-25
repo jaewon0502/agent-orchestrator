@@ -1,6 +1,8 @@
 //! The R1 worker's structured report (handoff.py, §10). Claims are unverified.
 
-use orch_contract::{Ecosystem, PackageChange};
+use orch_contract::{
+    Counterexample, DisplayText, Ecosystem, PackageChange, PremiseBroken, TextOrigin,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -10,6 +12,9 @@ use crate::redact::redact;
 
 /// The worker needs a package added, upgraded or removed (§25.5).
 pub const MISSING_DEPENDENCY: &str = "missing_dependency";
+
+/// A premise review found that the card rests on something that is not so (§25.5 U54).
+pub const PREMISE_BROKEN: &str = "premise_broken";
 
 pub const BLOCKED_REASONS: [&str; 5] = [
     "spec_conflict",
@@ -22,8 +27,16 @@ pub const BLOCKED_REASONS: [&str; 5] = [
 const CLAIM_MAX_CHARS: usize = 2000;
 const RULED_OUT_MAX_ITEMS: usize = 20;
 const RULED_OUT_MAX_CHARS: usize = 500;
+const PREMISE_MAX_CHARS: usize = 500;
+const FIELDS: [&str; 5] = [
+    "status",
+    "blocked_reason",
+    "claims",
+    MISSING_DEPENDENCY,
+    PREMISE_BROKEN,
+];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WorkerStatus {
     pub status: String,
     pub blocked_reason: Option<String>,
@@ -31,6 +44,46 @@ pub struct WorkerStatus {
     /// With [`MISSING_DEPENDENCY`], unless the manager cannot take what it names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_dependency: Option<MissingDependency>,
+    /// With the status [`PREMISE_BROKEN`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub premise_broken: Option<PremiseBroken>,
+}
+
+impl WorkerStatus {
+    /// Only a review is asked whether a premise holds. From another worker it says that the
+    /// card cannot be done as it is.
+    pub(super) fn of_no_review(mut self) -> Self {
+        if self.premise_broken.take().is_some() {
+            "blocked".clone_into(&mut self.status);
+            self.blocked_reason = Some("spec_conflict".to_owned());
+        }
+        self
+    }
+}
+
+/// What the review says is not so. None without a premise, what shows it and another way.
+fn premise_broken(value: &Value) -> Option<PremiseBroken> {
+    let words = |value: &Value, limit| {
+        let text = claim(&redact(value.as_str()?), limit);
+        (!text.is_empty()).then(|| DisplayText::new(text, TextOrigin::Worker))
+    };
+    let shown = &value["counterexample"];
+    let argv = shown["argv"].as_array().into_iter().flatten();
+    let argv: Option<Vec<String>> = argv.map(|a| a.as_str().map(str::to_owned)).collect();
+    Some(PremiseBroken {
+        premise: words(&value["premise"], PREMISE_MAX_CHARS)?,
+        evidence: words(&value["evidence"], CLAIM_MAX_CHARS)?,
+        proposal: words(&value["proposal"], CLAIM_MAX_CHARS)?,
+        counterexample: argv.filter(|argv| !argv.is_empty()).and_then(|argv| {
+            Some(Counterexample {
+                argv,
+                observed: words(&shown["observed"], CLAIM_MAX_CHARS)?,
+                required: words(&shown["required"], CLAIM_MAX_CHARS)?,
+                reproduced: None,
+            })
+        }),
+        weakens_acceptance: value["weakens_acceptance"].as_bool()?,
+    })
 }
 
 /// The package change a worker asks for (DESIGN.md §25.5).
@@ -148,10 +201,7 @@ pub fn parse_worker_status(obj: &Value) -> Option<WorkerStatus> {
         obj
     };
     let report = obj.as_object()?;
-    if report
-        .keys()
-        .any(|k| !["status", "blocked_reason", "claims", MISSING_DEPENDENCY].contains(&k.as_str()))
-    {
+    if report.keys().any(|k| !FIELDS.contains(&k.as_str())) {
         return None;
     }
     let reason = match report.get("blocked_reason") {
@@ -160,8 +210,13 @@ pub fn parse_worker_status(obj: &Value) -> Option<WorkerStatus> {
         _ => return None,
     };
     let status = report.get("status")?.as_str()?;
+    let mut premise = None;
     let blocked_reason = match status {
         "done" => None,
+        PREMISE_BROKEN => {
+            premise = Some(premise_broken(report.get(PREMISE_BROKEN)?)?);
+            None
+        }
         "blocked" => Some(reason?.clone()),
         _ => return None,
     };
@@ -185,6 +240,7 @@ pub fn parse_worker_status(obj: &Value) -> Option<WorkerStatus> {
             .get(MISSING_DEPENDENCY)
             .filter(|_| blocked_reason.as_deref() == Some(MISSING_DEPENDENCY))
             .and_then(MissingDependency::read),
+        premise_broken: premise,
         blocked_reason,
         claims: json!({
             "done": claim(done, CLAIM_MAX_CHARS),
@@ -268,5 +324,48 @@ mod tests {
         ] {
             assert_eq!(asked(ecosystem, name, spec), None, "{name} {spec}");
         }
+    }
+    #[test]
+    fn a_broken_premise_is_a_workers_text_and_needs_what_shows_it() {
+        let report = |broken: Value| {
+            parse_worker_status(&json!({
+                "status": PREMISE_BROKEN, PREMISE_BROKEN: broken,
+                "claims": {"done": "", "remaining": "", "caution": "", "ruled_out": []},
+            }))
+        };
+        let mut broken = json!({
+            "premise": "It is \u{1b}[31ma cookie sk-ant-api03-AAAAAAAAAAAAAAAAAAAA",
+            "evidence": "pytest says 401", "proposal": "x".repeat(3000),
+            "weakens_acceptance": true,
+        });
+        let said = report(broken.clone()).unwrap();
+        assert_eq!(said.status, PREMISE_BROKEN);
+        let said = said.premise_broken.unwrap();
+        assert_eq!(said.premise.origin(), TextOrigin::Worker);
+        let premise = said.premise.text();
+        assert!(
+            premise.contains("a cookie")
+                && !premise.contains("sk-ant")
+                && !premise.contains('\u{1b}')
+        );
+        assert!(said.proposal.text().chars().count() < 2100);
+        assert!(said.weakens_acceptance && said.counterexample.is_none());
+
+        broken["counterexample"] =
+            json!({"argv": ["pytest", "tests"], "observed": "401", "required": "200"});
+        let shown = report(broken.clone()).unwrap().premise_broken.unwrap();
+        let ordinary = report(broken.clone()).unwrap().of_no_review();
+        assert_eq!(ordinary.status, "blocked");
+        assert_eq!(ordinary.blocked_reason.as_deref(), Some("spec_conflict"));
+        assert!(ordinary.premise_broken.is_none());
+        let shown = shown.counterexample.unwrap();
+        assert_eq!((shown.argv.len(), shown.reproduced), (2, None));
+
+        for missing in ["premise", "evidence", "proposal"] {
+            let mut less = broken.clone();
+            less[missing] = json!(" ");
+            assert!(report(less).is_none(), "{missing}");
+        }
+        assert!(report(Value::Null).is_none());
     }
 }

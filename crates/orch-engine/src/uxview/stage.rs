@@ -11,8 +11,11 @@ use serde_json::Value;
 use super::settings::message;
 use super::snapshot::text_enum;
 use super::underway::{Count, Review, Underway};
+use crate::hold_actions::premise_report;
 use crate::manager::codec::card_from_row;
+use crate::manager::premise::replanned;
 use crate::manager::rules::test_card_ids;
+use crate::router::Diversity;
 
 /// The verb and the stage of a card that is checked, judged or merged, or that waits for its
 /// environment. None in every other state.
@@ -54,6 +57,50 @@ pub(super) fn step(
         _ => return Ok(None),
     };
     Ok(Some((verb, message(key, &[]))))
+}
+
+/// What a premise review looks at, for its line: whether another vendor's model does (§26.2).
+/// None for every other attempt.
+pub(crate) fn reviewing(
+    conn: &Connection,
+    attempt_id: &str,
+) -> Result<Option<MessageRef>, StoreError> {
+    let builder = read::kv_get(conn, &format!("attempt:{attempt_id}:builder"))?;
+    let far = builder.as_ref().and_then(|b| b["review"].as_str());
+    let key = match far {
+        None => return Ok(None),
+        Some(far) if far == Diversity::CrossVendor.as_str() => {
+            MessageKey::PremiseReviewingOtherVendor
+        }
+        Some(_) => MessageKey::PremiseReviewingSameVendor,
+    };
+    Ok(Some(message(key, &[])))
+}
+
+/// The line of a card that a premise review is on, or that waits for what comes of one: the new
+/// plan, or the person's word on a plan that asks for less than before.
+pub(super) fn premise(
+    conn: &Connection,
+    card: &CardRow,
+) -> Result<Option<(ActivityVerb, MessageRef)>, StoreError> {
+    if let Some(attempt) = &card.attempt_id {
+        let stage = reviewing(conn, attempt)?;
+        return Ok(stage.map(|stage| (ActivityVerb::PremiseReview, stage)));
+    }
+    if !matches!(card.state, CardState::Held | CardState::Ready) {
+        return Ok(None);
+    }
+    if replanned(conn, &card.lineage_id)?.as_ref() == Some(&card.card_id) {
+        let stage = message(MessageKey::PremiseBrokenReplanning, &[]);
+        return Ok(Some((ActivityVerb::PremiseReview, stage)));
+    }
+    let weakens = card.state == CardState::Held
+        && orch_store::user_version(conn)? >= 4
+        && premise_report(conn, &card.card_id)?.is_some_and(|r| r.weakens_acceptance);
+    Ok(weakens.then(|| {
+        let stage = message(MessageKey::PremiseBrokenWeakens, &[]);
+        (ActivityVerb::Idle, stage)
+    }))
 }
 
 fn int(n: usize) -> Scalar {

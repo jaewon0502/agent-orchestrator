@@ -276,7 +276,10 @@ impl Feed {
             diff(&told, &next)
         });
         match rest {
-            Ok(bodies) => events.extend(bodies.into_iter().map(&mut stamp)),
+            Ok(mut bodies) => {
+                bodies.extend(signals::reviews(&self.current, &next));
+                events.extend(bodies.into_iter().map(&mut stamp));
+            }
             Err(Unsent(reason)) => events.push(stamp(resync(reason))),
         }
         self.seen = seen;
