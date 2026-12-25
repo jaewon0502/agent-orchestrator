@@ -877,9 +877,11 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
         orch.shows(&ko("open_cancelled"));
         assert_eq!(orch.ends().0, 1);
     }
-    let (code, text) = home.types(&["release L7"]).ends();
-    assert_eq!(code, 1);
-    assert!(text.contains(&about("act_no_hold", "L7")), "{text}");
+    for args in [&["release L7"][..], &["unhold", "L7"]] {
+        let (code, text) = home.types(args).ends();
+        assert_eq!(code, 1);
+        assert!(text.contains(&about("act_no_hold", "L7")), "{text}");
+    }
     let mut orch = home.types(&["make a page"]);
     orch.shows(&ko("act_ask_goal"));
     orch.types("\r");
