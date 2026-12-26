@@ -730,6 +730,38 @@ fn a_used_up_pin_is_let_go_with_its_company_when_no_other_route_works() {
     }
 }
 
+/// A pinned route can be off by itself or used up while its company stays on. The company that
+/// the person turns off is another one, so the pin holds.
+#[test]
+fn a_pin_stays_when_only_another_company_is_turned_off() {
+    for reason in ["route.skip.turned_off", "route.skip.limit_exhausted"] {
+        let mut r = plan();
+        judged_by(&r, |judges| {
+            judges["active"] = json!([]);
+            judges["models"] = json!([]);
+            let own = json!({"key": reason, "args": {}});
+            let off = json!({"key": "route.skip.turned_off", "args": {}});
+            judges["skipped"] = json!([
+                {"offering_id": "agy-verify", "reason": off, "vendor": "google"},
+                {"offering_id": "claude-verify", "reason": own, "vendor": "anthropic"}]);
+        });
+        r.key('w');
+        r.until_shown(ko(T::RoleBuild));
+        r.settle();
+        go(&mut r, "[x] Google");
+        r.key(' ');
+        r.settle();
+        assert!(picked(&mut r).contains("[ ] Google"), "{}", r.draw());
+        let shown = r.draw();
+        assert!(
+            !shown.contains(ko(T::SettingsPinLetGo)),
+            "{reason}\n{shown}"
+        );
+        let one = ko_with(T::SettingsPinsKept, &[("n", "1")]);
+        assert_eq!(kept(&mut r), Some(one), "{reason}\n{shown}");
+    }
+}
+
 #[test]
 fn the_reasons_of_a_company_are_whole_in_both_languages_and_at_every_width() {
     let bare = |text: &str| text.replace([' ', '\n', '│', '┃'], "");

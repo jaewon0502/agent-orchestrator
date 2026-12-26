@@ -305,10 +305,11 @@ fn pinned(draft: &Draft, role: &RoleRouteView, id: &str) -> Pinned {
     };
     // An engine that names the company of the route leaves nothing to conclude from the others.
     let known = |v: &&String| VENDORS.contains(&v.as_str());
-    if let (Some(models), Some(company)) = (models, skip.vendor.as_ref().filter(known))
-        && !models.enabled_vendors.contains(company)
-    {
-        return Pinned::LetGo;
+    if let (Some(models), Some(company)) = (models, skip.vendor.as_ref().filter(known)) {
+        return match models.enabled_vendors.contains(company) {
+            true => Pinned::Kept,
+            false => Pinned::LetGo,
+        };
     }
     let other = !role.active.is_empty();
     let named = role.active.len() + role.skipped.len();
