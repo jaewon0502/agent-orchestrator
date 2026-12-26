@@ -16,7 +16,7 @@ use super::handoff::{Failed, Handoff, RECHECK};
 use super::holds::{hold, reset_answered, strike};
 use super::ports::{Check, CheckResult};
 use super::proofs::CardProofs;
-use super::{commit, integrity, oneway, rules};
+use super::{commit, integrity, oneway, rules, undo};
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, Run};
 use crate::mergeq::{
@@ -130,6 +130,12 @@ impl Engine<'_> {
         let now = self.now();
         let mut actions = Vec::new();
         for row in work::get_committing(self.conn, Some(self.repo))? {
+            // Git did not say yet whether main has this undo. As a merge of its card it would
+            // count as one, and only `undo::recover_pending_reverts` may settle it.
+            if undo::is_revert(self.conn, &row.id)? {
+                actions.push((row.id, RecoveryKind::Skipped));
+                continue;
+            }
             let outcome = commit::settle(self.conn, self.git, &row, MAIN_REF, now)?;
             if outcome == RecoveryKind::Merged {
                 self.after_merge(&row.card_id)?;

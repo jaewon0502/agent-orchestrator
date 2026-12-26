@@ -6,7 +6,7 @@
 //!
 //! The source is the person's folder, which may come from someone else, so no git landing runs
 //! in it may start a program its repository names or write into an orch root. Before anything
-//! else landing checks the source again as Screen 0 did ([`folder::repository_still_allowed`]),
+//! else landing checks the source again as Screen 0 did ([`folder::check_repository`]),
 //! and every git goes through [`Git::run`] as the manager's own do: the safety options of
 //! [`crate::gitops::SAFE_CONFIG`] (no hooks, no fsmonitor, no submodule recursion), the hooks
 //! the source's config names turned off by name, neither system nor global config, an
@@ -27,7 +27,8 @@ use orch_contract::LandingTarget;
 use orch_contract::ids::{Kind, format_id, parse_id};
 
 use crate::gitops::{Git, GitOptions, Run, SLOW_TIMEOUT};
-use crate::phase0::folder::{self, FolderGuard};
+use crate::phase0::folder::{self, FolderGuard, Unfit};
+use crate::phase0::git::Unended;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
@@ -89,17 +90,33 @@ pub enum LandingError {
     InvalidRepository(&'static str),
     UnsupportedTarget,
     GitFailed(&'static str),
+    /// `step` got no answer from git or the disk (`why`). The source may well be in order, and the
+    /// same landing can be tried again, also when it was the move of the ref that did not end.
+    NoAnswer {
+        step: &'static str,
+        why: &'static str,
+    },
+}
+
+impl From<Unfit> for LandingError {
+    fn from(unfit: Unfit) -> Self {
+        match unfit {
+            Unfit::Gone(why) | Unfit::NotAllowed(why) => Self::InvalidRepository(why),
+            Unfit::NoAnswer { step, why } => Self::NoAnswer { step, why },
+        }
+    }
 }
 
 impl LandingError {
     /// A stable word for the event log, and what exactly was wrong.
-    pub(super) fn reason(&self) -> (&'static str, Option<&'static str>) {
+    pub(super) fn reason(&self) -> (&'static str, Option<String>) {
         match self {
             Self::InvalidGoalId => ("invalid_goal_id", None),
             Self::InvalidDefaultBranch => ("invalid_default_branch", None),
-            Self::InvalidRepository(why) => ("invalid_repository", Some(why)),
+            Self::InvalidRepository(why) => ("invalid_repository", Some((*why).to_owned())),
             Self::UnsupportedTarget => ("unsupported_target", None),
-            Self::GitFailed(why) => ("git_failed", Some(why)),
+            Self::GitFailed(why) => ("git_failed", Some((*why).to_owned())),
+            Self::NoAnswer { step, why } => ("no_answer", Some(format!("{step}: {why}"))),
         }
     }
 }
@@ -143,7 +160,8 @@ pub fn free_branch(
     last_landed_sha: Option<&str>,
 ) -> Option<String> {
     let source = validate_owned_dir(source).ok()?;
-    if !folder::repository_still_allowed(&source, guard) || !is_work_tree(&source) {
+    folder::check_repository(&source, guard).ok()?;
+    if !is_work_tree(&source).ok()? {
         return None;
     }
     let full_ref = format!("refs/heads/{branch}");
@@ -199,7 +217,8 @@ pub fn preview_commit_count(req: &LandingRequest<'_>) -> Option<u64> {
     if source == canonical {
         return None;
     }
-    if !folder::repository_still_allowed(&source, req.guard) || !is_work_tree(&source) {
+    folder::check_repository(&source, req.guard).ok()?;
+    if !is_work_tree(&source).ok()? {
         return None;
     }
     validate_branch_name(&source, req.default_branch).ok()?;
@@ -366,7 +385,8 @@ fn diverged_commit_count(
 /// # Errors
 /// Returns [`LandingError`] if inputs are invalid, either repository is missing/unowned, the
 /// source no longer passes the Screen 0 repository checks, `target` is not locally supported
-/// (`LandingTarget::Pr`), or git cannot fetch/update refs.
+/// (`LandingTarget::Pr`), or git cannot fetch/update refs. [`LandingError::NoAnswer`] when git
+/// was asked about the source and gave no answer.
 pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
     let (_, num) =
         parse_id(req.goal_id, Some(Kind::Goal)).map_err(|_| LandingError::InvalidGoalId)?;
@@ -386,12 +406,8 @@ pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
     // orch root through a symlink, where the fetch, update-ref and merge below would write, or it
     // may have turned into a partial clone, which fetches the objects it lacks through a program
     // its config names.
-    if !folder::repository_still_allowed(&source, req.guard) {
-        return Err(LandingError::InvalidRepository(
-            "source no longer passes the Screen 0 repository checks",
-        ));
-    }
-    if !is_work_tree(&source) {
+    folder::check_repository(&source, req.guard)?;
+    if !is_work_tree(&source)? {
         return Err(LandingError::InvalidRepository(
             "source is not a git work tree",
         ));
@@ -402,13 +418,10 @@ pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
     let canonical_arg = canonical.to_str().ok_or(LandingError::InvalidRepository(
         "canonical path is not UTF-8",
     ))?;
-    run_git(
-        &source,
-        false,
-        &["fetch", "--no-tags", "--", canonical_arg, "refs/heads/main"],
-    )
-    .ok_or(LandingError::GitFailed("fetch from canonical failed"))?;
-    let sha = rev_parse_commit(&source, "FETCH_HEAD")
+    let failed = "fetch from canonical failed";
+    let fetch = ["fetch", "--no-tags", "--", canonical_arg, "refs/heads/main"];
+    ask_git(&source, false, &fetch, None, failed)?.ok_or(LandingError::GitFailed(failed))?;
+    let sha = ref_commit(&source, "FETCH_HEAD")?
         .ok_or(LandingError::GitFailed("missing fetched commit"))?;
 
     let branch = req.branch(&goal_id);
@@ -444,12 +457,12 @@ fn land_branch(
 ) -> Result<LandingOutcome, LandingError> {
     let ref_name = branch.to_owned();
     let full_ref = format!("refs/heads/{ref_name}");
-    if is_symbolic_ref(source, &full_ref) {
+    if is_symbolic_ref(source, &full_ref)? {
         return Err(LandingError::InvalidRepository(
             "target ref is a symbolic ref",
         ));
     }
-    let existing = resolve_ref_commit(source, &full_ref);
+    let existing = ref_commit(source, &full_ref)?;
 
     // Already at `sha`: an earlier landing moved it, but was not recorded.
     let last = if existing.as_deref() == Some(sha) {
@@ -467,13 +480,10 @@ fn land_branch(
     let commits = count_commits(source, existing.as_deref(), sha);
     let old_oid = existing.unwrap_or_else(|| ZERO_OID.to_owned());
 
-    run_git(
-        source,
-        false,
-        &["update-ref", "--no-deref", "--", &full_ref, sha, &old_oid],
-    )
-    .ok_or(LandingError::GitFailed("branch update-ref failed"))?;
-    if resolve_ref_commit(source, &full_ref).as_deref() != Some(sha) {
+    let failed = "branch update-ref failed";
+    let update = ["update-ref", "--no-deref", "--", &full_ref, sha, &old_oid];
+    ask_git(source, false, &update, None, failed)?.ok_or(LandingError::GitFailed(failed))?;
+    if is_elsewhere(source, &full_ref, sha) {
         return Err(LandingError::GitFailed(
             "branch ref did not advance to expected commit",
         ));
@@ -505,7 +515,7 @@ fn land_main(
     guard: &FolderGuard,
 ) -> Result<LandingOutcome, LandingError> {
     let full_ref = format!("refs/heads/{default_branch}");
-    if is_symbolic_ref(source, &full_ref) {
+    if is_symbolic_ref(source, &full_ref)? {
         return Err(LandingError::InvalidRepository(
             "target ref is a symbolic ref",
         ));
@@ -523,9 +533,9 @@ fn land_main(
             Some((FallbackReason::Held, default_branch)),
         );
     }
-    let head_ref = symbolic_head(source);
+    let head_ref = symbolic_head(source)?;
     let checked_out = head_ref.as_deref() == Some(full_ref.as_str());
-    let existing = resolve_ref_commit(source, &full_ref);
+    let existing = ref_commit(source, &full_ref)?;
 
     if checked_out {
         if worktree_is_dirty(source, guard)? {
@@ -539,7 +549,7 @@ fn land_main(
             );
         }
         if let Some(current) = &existing
-            && !is_ancestor(source, current, sha)
+            && !holds(source, current, sha)?
         {
             return land_branch(
                 source,
@@ -555,7 +565,7 @@ fn land_main(
         // person's own, but the folder may come from someone else, so a source whose config
         // defines any filter driver, or whose drivers cannot be listed, keeps its work tree as
         // it is and gets a branch, as a dirty one does.
-        if folder::defines_filter_driver(source) != Some(false) {
+        if folder::defines_filter_driver(source) != Ok(false) {
             return land_branch(
                 source,
                 goal_id,
@@ -604,7 +614,7 @@ fn land_main(
                 Some((reason, default_branch)),
             );
         }
-        if resolve_ref_commit(source, &full_ref).as_deref() != Some(sha) {
+        if is_elsewhere(source, &full_ref, sha) {
             return Err(LandingError::GitFailed(
                 "default branch did not advance to expected commit",
             ));
@@ -619,7 +629,7 @@ fn land_main(
     let (old_oid, commits) = match existing {
         None => (ZERO_OID.to_owned(), count_commits(source, None, sha)),
         Some(current) => {
-            if !is_ancestor(source, &current, sha) {
+            if !holds(source, &current, sha)? {
                 return land_branch(
                     source,
                     goal_id,
@@ -634,13 +644,9 @@ fn land_main(
         }
     };
 
-    if run_git(
-        source,
-        false,
-        &["update-ref", "--no-deref", "--", &full_ref, sha, &old_oid],
-    )
-    .is_none()
-    {
+    let update = ["update-ref", "--no-deref", "--", &full_ref, sha, &old_oid];
+    let failed = "default branch update-ref failed";
+    if ask_git(source, false, &update, None, failed)?.is_none() {
         return land_branch(
             source,
             goal_id,
@@ -650,7 +656,7 @@ fn land_main(
             Some((FallbackReason::NotFastForward, default_branch)),
         );
     }
-    if resolve_ref_commit(source, &full_ref).as_deref() != Some(sha) {
+    if is_elsewhere(source, &full_ref, sha) {
         return Err(LandingError::GitFailed(
             "default branch did not advance to expected commit",
         ));
@@ -661,6 +667,12 @@ fn land_main(
         sha: sha.to_owned(),
         commits,
     })
+}
+
+/// Whether `full_ref` is not at `sha` although git just said that it moved it there. A look that
+/// gets no answer does not take git's word back: the landing is done, and is written down.
+fn is_elsewhere(source: &Path, full_ref: &str, sha: &str) -> bool {
+    ref_commit(source, full_ref).is_ok_and(|at| at.as_deref() != Some(sha))
 }
 
 pub(super) fn validate_owned_dir(path: &Path) -> Result<PathBuf, LandingError> {
@@ -688,9 +700,16 @@ pub(super) fn validate_branch_name(source: &Path, branch: &str) -> Result<(), La
     if branch.is_empty() || branch == "HEAD" || branch.starts_with('-') || branch.contains('\0') {
         return Err(LandingError::InvalidDefaultBranch);
     }
-    run_git(source, true, &["check-ref-format", "--branch", branch])
-        .map(|_| ())
-        .ok_or(LandingError::InvalidDefaultBranch)
+    let step = "the name of the branch cannot be checked";
+    ask_git(
+        source,
+        true,
+        &["check-ref-format", "--branch", branch],
+        None,
+        step,
+    )?
+    .map(|_| ())
+    .ok_or(LandingError::InvalidDefaultBranch)
 }
 
 /// Return canonicalized paths of all worktrees (main or linked) that currently have `full_ref`
@@ -699,8 +718,15 @@ pub(super) fn checked_out_worktrees_for(
     dir: &Path,
     full_ref: &str,
 ) -> Result<Vec<PathBuf>, LandingError> {
-    let out = run_git(dir, true, &["worktree", "list", "--porcelain"])
-        .ok_or(LandingError::GitFailed("worktree list failed"))?;
+    let failed = "worktree list failed";
+    let out = ask_git(
+        dir,
+        true,
+        &["worktree", "list", "--porcelain"],
+        None,
+        failed,
+    )?
+    .ok_or(LandingError::GitFailed(failed))?;
     let text = String::from_utf8_lossy(&out);
     let mut matched = Vec::new();
     let mut current_wt: Option<PathBuf> = None;
@@ -726,9 +752,10 @@ pub(super) fn checked_out_worktrees_for(
 /// see it, and `git rebase --abort` puts the branch back to its old commit whatever it holds by
 /// then. Fails closed: a state file that cannot be read counts.
 pub(super) fn held_by_rebase(dir: &Path, full_ref: &str) -> Result<bool, LandingError> {
-    let failed = LandingError::GitFailed("git directory lookup failed");
+    let step = "git directory lookup failed";
+    let failed = LandingError::GitFailed(step);
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let mut common = run_git(dir, true, &args).ok_or_else(|| failed.clone())?;
+    let mut common = ask_git(dir, true, &args, None, step)?.ok_or_else(|| failed.clone())?;
     if common.pop() != Some(b'\n') {
         return Err(failed);
     }
@@ -786,8 +813,14 @@ fn may_name_ref(file: &Path, full_ref: &str) -> bool {
     }
 }
 
-pub(super) fn is_symbolic_ref(dir: &Path, full_ref: &str) -> bool {
-    run_git(dir, true, &["symbolic-ref", "--quiet", "--", full_ref]).is_some()
+/// Whether `full_ref` is a symbolic ref.
+///
+/// # Errors
+/// Nobody knows: git did not answer.
+pub(super) fn is_symbolic_ref(dir: &Path, full_ref: &str) -> Result<bool, LandingError> {
+    let args = ["symbolic-ref", "--quiet", "--", full_ref];
+    let target = ask_git(dir, true, &args, None, "a ref cannot be looked up")?;
+    Ok(target.is_some())
 }
 
 /// `-c` options of every landing git, after [`crate::gitops::SAFE_CONFIG`]. A fetch into a
@@ -818,6 +851,27 @@ fn run_git_input(
     args: &[&str],
     input: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
+    ask_git(dir, read_only, args, input, "git failed").ok()?
+}
+
+/// [`run_git_input`] for a command whose non-zero exit is an answer, `Ok(None)`.
+///
+/// # Errors
+/// [`LandingError::NoAnswer`] about `step` when git did not run to its own end, and why the
+/// hooks of the repository cannot be turned off.
+fn ask_git(
+    dir: &Path,
+    read_only: bool,
+    args: &[&str],
+    input: Option<&[u8]>,
+    step: &'static str,
+) -> Result<Option<Vec<u8>>, LandingError> {
+    let no_answer = |unended: Unended| LandingError::NoAnswer {
+        step,
+        why: unended.why(),
+    };
+    #[cfg(test)]
+    crate::phase0::git::testing::answers(args).map_err(no_answer)?;
     let (git, argv, config) = landing_git(dir, read_only, args)?;
     let config: Vec<&str> = config.iter().map(String::as_str).collect();
     let run = Run {
@@ -825,7 +879,10 @@ fn run_git_input(
         input,
         ..Run::default()
     };
-    git.run(&argv, &run).ok().map(|res| res.stdout)
+    match git.run(&argv, &run) {
+        Ok(res) => Ok(Some(res.stdout)),
+        Err(e) => Unended::of(&e).map_or(Ok(None), |unended| Err(no_answer(unended))),
+    }
 }
 
 /// The runner, the arguments after the safety options and the `-c` options of [`run_git`].
@@ -833,8 +890,12 @@ fn landing_git(
     dir: &Path,
     read_only: bool,
     args: &[&str],
-) -> Option<(Git, Vec<OsString>, Vec<String>)> {
-    let dir = std::path::absolute(dir).ok()?;
+) -> Result<(Git, Vec<OsString>, Vec<String>), LandingError> {
+    let no_git = LandingError::NoAnswer {
+        step: "git cannot be run",
+        why: Unended::NotStarted.why(),
+    };
+    let dir = std::path::absolute(dir).map_err(|_| no_git.clone())?;
     let config: Vec<String> = SOURCE_CONFIG
         .iter()
         .map(|kv| (*kv).to_owned())
@@ -844,13 +905,13 @@ fn landing_git(
         timeout: SLOW_TIMEOUT,
         ..GitOptions::default()
     };
-    let git = Git::new(Path::new("/dev/null"), opts).ok()?;
+    let git = Git::new(Path::new("/dev/null"), opts).map_err(|_| no_git)?;
     let mut argv = vec![OsString::from("-C"), dir.into_os_string()];
     if read_only {
         argv.push("--no-optional-locks".into());
     }
     argv.extend(args.iter().map(OsString::from));
-    Some((git, argv, config))
+    Ok((git, argv, config))
 }
 
 /// The git [`run_git`] runs, as a [`std::process::Command`] with the same arguments and
@@ -868,26 +929,46 @@ fn run_git_command(dir: &Path, read_only: bool, args: &[&str]) -> std::process::
     cmd
 }
 
-pub(super) fn is_work_tree(dir: &Path) -> bool {
-    run_git(dir, true, &["rev-parse", "--is-inside-work-tree"])
-        .is_some_and(|out| String::from_utf8_lossy(&out).trim() == "true")
+/// Whether `dir` is in a work tree.
+///
+/// # Errors
+/// Nobody knows: git did not answer.
+pub(super) fn is_work_tree(dir: &Path) -> Result<bool, LandingError> {
+    let step = "the work tree cannot be looked up";
+    let args = ["rev-parse", "--is-inside-work-tree"];
+    let out = ask_git(dir, true, &args, None, step)?;
+    Ok(out.is_some_and(|out| String::from_utf8_lossy(&out).trim() == "true"))
 }
 
 fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
+    ref_commit(dir, rev).ok()?
+}
+
+/// The commit that `rev` names, `None` when it names none.
+///
+/// # Errors
+/// Nobody knows: git did not answer.
+pub(super) fn ref_commit(dir: &Path, rev: &str) -> Result<Option<String>, LandingError> {
     let target = format!("{rev}^{{commit}}");
-    let out = run_git(dir, true, &["rev-parse", "--verify", "--quiet", &target])?;
-    let sha = String::from_utf8(out).ok()?.trim().to_owned();
-    (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+    let args = ["rev-parse", "--verify", "--quiet", &target];
+    let out = ask_git(dir, true, &args, None, "a ref cannot be looked up")?;
+    let sha = out.and_then(|out| Some(String::from_utf8(out).ok()?.trim().to_owned()));
+    Ok(sha.filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())))
 }
 
 pub(super) fn resolve_ref_commit(dir: &Path, full_ref: &str) -> Option<String> {
     rev_parse_commit(dir, full_ref)
 }
 
-pub(super) fn symbolic_head(dir: &Path) -> Option<String> {
-    let out = run_git(dir, true, &["symbolic-ref", "--quiet", "HEAD"])?;
-    let s = String::from_utf8(out).ok()?.trim().to_owned();
-    (!s.is_empty()).then_some(s)
+/// The branch `HEAD` is on, `None` when it is detached.
+///
+/// # Errors
+/// Nobody knows: git did not answer.
+pub(super) fn symbolic_head(dir: &Path) -> Result<Option<String>, LandingError> {
+    let args = ["symbolic-ref", "--quiet", "HEAD"];
+    let out = ask_git(dir, true, &args, None, "HEAD cannot be looked up")?;
+    let head = out.and_then(|out| Some(String::from_utf8(out).ok()?.trim().to_owned()));
+    Ok(head.filter(|head| !head.is_empty()))
 }
 
 /// Whether the work tree at `dir` has changes a merge into it could overwrite, by the Screen 0
@@ -899,12 +980,17 @@ pub(super) fn worktree_is_dirty(dir: &Path, guard: &FolderGuard) -> Result<bool,
 }
 
 pub(super) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
-    run_git(
-        dir,
-        true,
-        &["merge-base", "--is-ancestor", ancestor, descendant],
-    )
-    .is_some()
+    holds(dir, ancestor, descendant).unwrap_or(false)
+}
+
+/// Whether `descendant` holds the commit `ancestor`.
+///
+/// # Errors
+/// Nobody knows: git did not answer.
+pub(super) fn holds(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, LandingError> {
+    let args = ["merge-base", "--is-ancestor", ancestor, descendant];
+    let held = ask_git(dir, true, &args, None, "the history cannot be read")?;
+    Ok(held.is_some())
 }
 
 fn count_commits(dir: &Path, old_sha: Option<&str>, new_sha: &str) -> u64 {
@@ -1309,7 +1395,7 @@ pub(super) mod tests {
         );
         // Feature branch and dirty worktree are untouched.
         assert_eq!(
-            symbolic_head(&repos.source).as_deref(),
+            symbolic_head(&repos.source).unwrap().as_deref(),
             Some("refs/heads/feature/wip")
         );
         assert_eq!(
@@ -1433,7 +1519,7 @@ pub(super) mod tests {
             dir,
             &["-c", "sequence.editor=echo break >", "rebase", "-i", "HEAD"],
         );
-        assert_eq!(symbolic_head(dir), None, "HEAD is detached meanwhile");
+        assert_eq!(symbolic_head(dir), Ok(None), "HEAD is detached meanwhile");
     }
 
     /// `git rebase --abort` puts the branch back to its old commit, whatever it holds by then.
@@ -1658,7 +1744,10 @@ pub(super) mod tests {
             resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
             Some(base.as_str())
         );
-        assert!(is_symbolic_ref(&repos.source, "refs/heads/orch/G10"));
+        assert_eq!(
+            is_symbolic_ref(&repos.source, "refs/heads/orch/G10"),
+            Ok(true)
+        );
         assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
 
         // Symbolic ref passed as default_branch for Main landing must also be refused.
@@ -1685,8 +1774,110 @@ pub(super) mod tests {
             resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
             Some(base.as_str())
         );
-        assert!(is_symbolic_ref(&repos.source, "refs/heads/main-alias"));
+        assert_eq!(
+            is_symbolic_ref(&repos.source, "refs/heads/main-alias"),
+            Ok(true)
+        );
         assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
+    }
+
+    #[test]
+    fn a_landing_that_git_did_not_answer_says_so_and_moves_nothing() {
+        use crate::phase0::git::testing::{leave_one_unanswered, leave_unanswered};
+        let repos = Repos::new("main");
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+        let refs = git(&repos.source, &["for-each-ref"]);
+        let to = |target| {
+            land(&LandingRequest {
+                goal_id: "G3",
+                canonical_repo: &repos.canonical,
+                source_repo: &repos.source,
+                default_branch: "main",
+                target,
+                branch: None,
+                last_landed_branch_sha: None,
+                guard: &repos.guard,
+            })
+        };
+        for (words, step) in [
+            (
+                "--is-shallow",
+                "git cannot say whether it is a shallow clone",
+            ),
+            (
+                "check-ref-format",
+                "the name of the branch cannot be checked",
+            ),
+            ("fetch", "fetch from canonical failed"),
+            ("FETCH_HEAD^{commit}", "a ref cannot be looked up"),
+            ("symbolic-ref --quiet HEAD", "HEAD cannot be looked up"),
+            ("refs/heads/main^{commit}", "a ref cannot be looked up"),
+            ("worktree list", "worktree list failed"),
+            ("merge-base --is-ancestor", "the history cannot be read"),
+        ] {
+            leave_unanswered(Some(words));
+            let error = to(LandingTarget::Main).unwrap_err();
+            leave_unanswered(None);
+            let why = "git ran past its time";
+            assert_eq!(error, LandingError::NoAnswer { step, why }, "{words}");
+            let said = ("no_answer", Some(format!("{step}: {why}")));
+            assert_eq!(error.reason(), said);
+            assert_eq!(git(&repos.source, &["for-each-ref"]), refs, "{words}");
+        }
+        leave_unanswered(Some("update-ref"));
+        let error = to(LandingTarget::Branch).unwrap_err();
+        leave_unanswered(None);
+        assert_eq!(error.reason().0, "no_answer");
+
+        // Git has moved each of them, and only the look at it after that got no answer.
+        for (target, look) in [
+            (LandingTarget::Branch, "refs/heads/orch/G3^{commit}"),
+            (LandingTarget::Main, "refs/heads/main^{commit}"),
+        ] {
+            leave_one_unanswered(look, 1);
+            let landed = to(target);
+            leave_unanswered(None);
+            assert!(
+                matches!(&landed, Ok(LandingOutcome::Landed { sha: at, .. }) if *at == sha),
+                "{landed:?}"
+            );
+        }
+        assert_eq!(git(&repos.source, &["rev-parse", "main"]), sha);
+        assert_eq!(git(&repos.source, &["rev-parse", "orch/G3"]), sha);
+    }
+
+    #[test]
+    fn a_landing_on_a_main_not_checked_out_needs_no_answer_after_git_moved_it() {
+        use crate::phase0::git::testing::{leave_one_unanswered, leave_unanswered};
+        let repos = Repos::new("main");
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+        git(&repos.source, &["switch", "-q", "-c", "theirs"]);
+        let request = LandingRequest {
+            goal_id: "G3",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "main",
+            target: LandingTarget::Main,
+            branch: None,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        // Without an answer it is no other branch that gets the landing.
+        for words in ["merge-base --is-ancestor", "update-ref"] {
+            leave_unanswered(Some(words));
+            let error = land(&request).unwrap_err();
+            leave_unanswered(None);
+            assert_eq!(error.reason().0, "no_answer", "{words}");
+            assert_eq!(resolve_ref_commit(&repos.source, "orch/G3"), None);
+        }
+        leave_one_unanswered("refs/heads/main^{commit}", 1);
+        let landed = land(&request);
+        leave_unanswered(None);
+        assert!(
+            matches!(&landed, Ok(LandingOutcome::Landed { ref_name, .. }) if ref_name == "main"),
+            "{landed:?}"
+        );
+        assert_eq!(git(&repos.source, &["rev-parse", "main"]), sha);
     }
 
     #[test]
@@ -1721,7 +1912,7 @@ pub(super) mod tests {
     enum Ends {
         Landed(String),
         FellBack(String),
-        Refused,
+        Refused(&'static str),
         FetchFailed,
         Other(String),
     }
@@ -1744,9 +1935,7 @@ pub(super) mod tests {
                 ref_name,
                 ..
             }) => Ends::FellBack(ref_name),
-            Err(LandingError::InvalidRepository(
-                "source no longer passes the Screen 0 repository checks",
-            )) => Ends::Refused,
+            Err(LandingError::InvalidRepository(why)) => Ends::Refused(why),
             Err(LandingError::GitFailed("fetch from canonical failed")) => Ends::FetchFailed,
             other => Ends::Other(format!("{other:?}")),
         }
@@ -1756,6 +1945,7 @@ pub(super) mod tests {
     /// main landing end.
     fn expected(lure: Lure) -> (bool, Ends, Ends) {
         let branch = || Ends::Landed("orch/G1".to_owned());
+        let refused = || Ends::Refused(lure.refused_for().unwrap());
         match lure {
             Lure::Fsmonitor | Lure::Submodule | Lure::AlternateRefs | Lure::SignedTip => {
                 (false, branch(), Ends::Landed("main".to_owned()))
@@ -1771,10 +1961,10 @@ pub(super) mod tests {
             | Lure::HookInclude => (false, branch(), Ends::Landed("main".to_owned())),
             // Its hooks cannot be turned off, so no git runs in it: the count is unknown.
             Lure::LfsSymlink | Lure::PartialClone | Lure::HookBadName | Lure::HookFlood => {
-                (true, Ends::Refused, Ends::Refused)
+                (true, refused(), refused())
             }
             Lure::FetchHeadSymlink | Lure::FetchHeadHardlink | Lure::ReflogHardlink => {
-                (false, Ends::Refused, Ends::Refused)
+                (false, refused(), refused())
             }
             Lure::ExtTransport => (false, Ends::FetchFailed, Ends::FetchFailed),
         }
@@ -2386,6 +2576,22 @@ pub(crate) mod lures {
     ];
 
     impl Lure {
+        /// Why the check of the person's repository refuses the source, if it does.
+        pub(crate) fn refused_for(self) -> Option<&'static str> {
+            match self {
+                Self::LfsSymlink | Self::FetchHeadSymlink => {
+                    Some("a symlink in the git directory leads into a folder of orch")
+                }
+                Self::PartialClone => Some("it is a partial clone"),
+                Self::HookBadName => Some("its config names hooks that cannot be turned off"),
+                Self::HookFlood => Some("the output of git was too long or could not be read"),
+                Self::FetchHeadHardlink | Self::ReflogHardlink => {
+                    Some("a file git writes in place is hardlinked elsewhere")
+                }
+                _ => None,
+            }
+        }
+
         fn filters_txt(self) -> bool {
             matches!(
                 self,

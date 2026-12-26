@@ -13,7 +13,8 @@
 //! [`run`] gives `None` when a command cannot start, exits non-zero, runs past its deadline or
 //! prints past its cap. A command whose non-zero exit means something (`merge-base
 //! --is-ancestor`, `diff --quiet`, a `--quiet` ref lookup) goes through [`outcome`] or
-//! [`exit_code`] instead, which keep git's own exit code apart from a git that failed to run.
+//! [`exit_code`] instead, which keep git's own exit code apart from a git that failed to run
+//! ([`Unended`]).
 //! One limit stays: a git the kernel cannot kill (stuck in uninterruptible I/O) holds the call
 //! until it does exit.
 
@@ -23,7 +24,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::gitops::{
-    DEFAULT_TIMEOUT, Git, GitError, GitOptions, LIST_TIMEOUT, MAX_LIST_BYTES, SLOW_TIMEOUT, Stream,
+    DEFAULT_TIMEOUT, Git, GitError, GitNote, GitOptions, LIST_TIMEOUT, MAX_LIST_BYTES,
+    SLOW_TIMEOUT, Stream,
 };
 
 /// Deadline and stdout cap of one Phase 0 git command.
@@ -86,39 +88,83 @@ pub(super) struct Opts<'a> {
     pub env: &'a [(&'a str, &'a str)],
 }
 
+/// Why a git did not run to its own end. It says nothing about the repository, and the same
+/// command may well answer a moment later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unended {
+    /// No git that gitops accepts was found, or it did not start.
+    NotStarted,
+    /// It was killed at its deadline.
+    TimedOut,
+    /// Somebody else's signal ended it.
+    Signalled,
+    /// It printed past its cap, or its output could not be read.
+    Output,
+}
+
+impl Unended {
+    /// `None` for a non-zero exit of git's own. Git::run and Git::stream note every failure of
+    /// theirs (deadline, spawn, a read, and here the stdout cap), and death by a signal gives a
+    /// negative code.
+    pub(crate) fn of(err: &GitError) -> Option<Self> {
+        match &err.note {
+            Some(GitNote::TimedOut(_)) => Some(Self::TimedOut),
+            Some(GitNote::SpawnFailed) => Some(Self::NotStarted),
+            Some(GitNote::Other(_)) => Some(Self::Output),
+            None if err.returncode > 0 => None,
+            None => Some(Self::Signalled),
+        }
+    }
+
+    /// The same for the event log.
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            Self::NotStarted => "git could not be started",
+            Self::TimedOut => "git ran past its time",
+            Self::Signalled => "a signal ended git",
+            Self::Output => "the output of git was too long or could not be read",
+        }
+    }
+}
+
 /// `git -C <dir> <args>` under `opts`: its stdout when it exits 0, `None` when git cannot be
 /// found or started, is older than gitops accepts, exits non-zero, runs past its deadline or
 /// prints past its cap.
 pub(super) fn run(dir: &Path, args: &[&str], opts: Opts<'_>) -> Option<Vec<u8>> {
-    outcome(dir, args, opts)?.ok()
+    outcome(dir, args, opts).ok()?.ok()
 }
 
 /// `git -C <dir> <args>` under `opts`, when git ran to its own end: `Ok(stdout)` after exit 0,
-/// `Err(code)` after a non-zero exit. `None` when git did not: it could not be found or started,
-/// was killed at its deadline or its stdout cap, or died of a signal.
-pub(super) fn outcome(dir: &Path, args: &[&str], opts: Opts<'_>) -> Option<Result<Vec<u8>, i32>> {
+/// `Err(code)` after a non-zero exit.
+///
+/// # Errors
+/// Why git did not run to its own end.
+pub(super) fn outcome(
+    dir: &Path,
+    args: &[&str],
+    opts: Opts<'_>,
+) -> Result<Result<Vec<u8>, i32>, Unended> {
+    #[cfg(test)]
+    testing::answers(args)?;
     // Git::stream runs git from `/`, so a relative `dir` is taken from the manager's working
     // directory here, as the inherited working directory used to give it.
-    let dir = std::path::absolute(dir).ok()?;
-    let git = Git::new(Path::new("/dev/null"), GitOptions::default()).ok()?;
+    let dir = std::path::absolute(dir).map_err(|_| Unended::NotStarted)?;
+    let git =
+        Git::new(Path::new("/dev/null"), GitOptions::default()).map_err(|_| Unended::NotStarted)?;
     own_end(stdout_of(&git, &dir, args, opts))
 }
 
-/// [`stdout_of`]'s result when git ran to its own end. Git::stream notes every failure of its
-/// own (deadline, stdout cap, spawn, read); a non-zero exit of git's carries no note, and death
-/// by a signal gives a negative code.
-fn own_end(res: Result<Vec<u8>, GitError>) -> Option<Result<Vec<u8>, i32>> {
-    match res {
-        Ok(out) => Some(Ok(out)),
-        Err(e) if e.note.is_none() && e.returncode > 0 => Some(Err(e.returncode)),
-        Err(_) => None,
-    }
+/// [`stdout_of`]'s result when git ran to its own end.
+fn own_end(res: Result<Vec<u8>, GitError>) -> Result<Result<Vec<u8>, i32>, Unended> {
+    res.map(Ok)
+        .or_else(|e| Unended::of(&e).map_or(Ok(Err(e.returncode)), Err))
 }
 
-/// The exit code of `git -C <dir> <args>` when git ran to its own end (0 included); `None` as
-/// for [`outcome`].
+/// The exit code of `git -C <dir> <args>` when git ran to its own end (0 included), else
+/// `None`.
 pub(super) fn exit_code(dir: &Path, args: &[&str], opts: Opts<'_>) -> Option<i32> {
-    outcome(dir, args, opts).map(|res| res.err().unwrap_or(0))
+    let ended = outcome(dir, args, opts).ok()?;
+    Some(ended.err().unwrap_or(0))
 }
 
 #[cfg(not(test))]
@@ -168,7 +214,7 @@ fn stdout_of(git: &Git, dir: &Path, args: &[&str], opts: Opts<'_>) -> Result<Vec
 /// What the Phase 0 tests use to make git hang or fail, to shorten its deadlines and to look
 /// for processes left behind.
 #[cfg(test)]
-pub(super) mod testing {
+pub(crate) mod testing {
     use std::cell::Cell;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStrExt as _;
@@ -183,6 +229,39 @@ pub(super) mod testing {
 
     thread_local! {
         pub(super) static DEADLINE_CAP: Cell<Option<Duration>> = const { Cell::new(None) };
+        static SILENT: Cell<Option<(&'static str, Option<usize>)>> = const { Cell::new(None) };
+    }
+
+    /// From now on no git answers this thread in time when its arguments contain `words`, on a
+    /// person's folder and in a landing alike; with `None` each answers again.
+    pub(crate) fn leave_unanswered(words: Option<&'static str>) {
+        SILENT.set(words.map(|words| (words, None)));
+    }
+
+    /// The same for one git alone, the one after `before` others with `words`.
+    pub(crate) fn leave_one_unanswered(words: &'static str, before: usize) {
+        SILENT.set(Some((words, Some(before))));
+    }
+
+    /// `Err` for a git that [`leave_unanswered`] or [`leave_one_unanswered`] names.
+    pub(crate) fn answers(args: &[&str]) -> Result<(), super::Unended> {
+        let Some((words, before)) = SILENT.get() else {
+            return Ok(());
+        };
+        if !args.join(" ").contains(words) {
+            return Ok(());
+        }
+        match before {
+            None => Err(super::Unended::TimedOut),
+            Some(0) => {
+                SILENT.set(None);
+                Err(super::Unended::TimedOut)
+            }
+            Some(n) => {
+                SILENT.set(Some((words, Some(n - 1))));
+                Ok(())
+            }
+        }
     }
 
     /// Until dropped, no git command this thread runs gets a deadline past `cap`.
@@ -471,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn exit_codes_are_git_own_and_a_killed_capped_or_unstarted_git_has_none() {
+    fn exit_codes_are_git_own_and_a_git_that_did_not_end_by_itself_says_why() {
         let tmp = tempfile::tempdir().unwrap();
         let fake = |name: &str, body: &str| {
             let dir = tmp.path().join(name);
@@ -488,27 +567,27 @@ mod tests {
         let code = tmp.path().join("code");
         let exits = fake("exits", &format!("exit $(/bin/cat '{}')", code.display()));
         for (c, want) in [
-            ("0", Some(Ok(Vec::new()))),
-            ("1", Some(Err(1))),
-            ("128", Some(Err(128))),
+            ("0", Ok(Ok(Vec::new()))),
+            ("1", Ok(Err(1))),
+            ("128", Ok(Err(128))),
         ] {
             fs::write(&code, c).unwrap();
             assert_eq!(end(&exits, limits), want, "exit {c}");
         }
 
         let capped = fake("capped", "echo 12345; exit 1");
-        assert_eq!(end(&capped, limits), None, "a git killed at its cap");
+        assert_eq!(end(&capped, limits), Err(Unended::Output));
         let signalled = fake("signalled", "kill -9 $$");
-        assert_eq!(end(&signalled, limits), None, "a git dead of a signal");
+        assert_eq!(end(&signalled, limits), Err(Unended::Signalled));
         let hung = fake("hung", "exec /bin/sleep 30");
         let short = Limits {
             timeout: Duration::from_millis(300),
             ..limits
         };
-        assert_eq!(end(&hung, short), None, "a git killed at its deadline");
+        assert_eq!(end(&hung, short), Err(Unended::TimedOut));
         let unstarted = fake("unstarted", "exit 0");
         fs::remove_file(tmp.path().join("unstarted/git")).unwrap();
-        assert_eq!(end(&unstarted, limits), None, "a git that cannot start");
+        assert_eq!(end(&unstarted, limits), Err(Unended::NotStarted));
 
         // The real git: `diff --cached --quiet` exits 1 for staged changes, and a `--quiet`
         // lookup of a missing ref exits 1.
@@ -527,7 +606,7 @@ mod tests {
         assert!(run(&repo, &["add", "a.txt"], write).is_some());
         assert_eq!(exit_code(&repo, &quiet, opts(PLUMBING)), Some(1));
         let head = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
-        assert_eq!(outcome(&repo, &head, opts(PLUMBING)), Some(Err(1)));
+        assert_eq!(outcome(&repo, &head, opts(PLUMBING)), Ok(Err(1)));
         assert_eq!(run(&repo, &head, opts(PLUMBING)), None);
 
         // A thread's deadline cap shortens its deadlines until it is dropped.

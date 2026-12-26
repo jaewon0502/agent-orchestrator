@@ -23,13 +23,58 @@ use std::time::{Duration, Instant};
 
 use orch_contract::{FolderInfo, FolderKind};
 
-use super::git::{self, Limits, Opts};
+use super::git::{self, Limits, Opts, Unended};
 use crate::gitops::CommitIdentity;
 
 /// Maximum entries read per directory when scanning for manifests and languages.
 const MAX_SCAN_ENTRIES: usize = 256;
 /// Maximum symlink hops followed while resolving a forbidden root path.
 const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Why [`check_repository`] keeps the manager out of the person's repository. The words are
+/// fixed, so the event log and a failed test can carry them, and never name a path of theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unfit {
+    /// The folder, or the repository in it, is not there.
+    Gone(&'static str),
+    /// What is there is not allowed, or cannot be told to be.
+    NotAllowed(&'static str),
+    /// `step` got no answer, which says nothing about the repository: git did not run to its
+    /// own end, or the disk or the time ran out. A later look may pass.
+    NoAnswer {
+        step: &'static str,
+        why: &'static str,
+    },
+}
+
+impl Unfit {
+    /// `step` ended with `err` from the disk.
+    fn disk(step: &'static str, err: &std::io::Error) -> Self {
+        let why = match err.raw_os_error() {
+            Some(libc::EMFILE | libc::ENFILE) => "too many files are open",
+            Some(
+                libc::EIO
+                | libc::EINTR
+                | libc::EAGAIN
+                | libc::ENOMEM
+                | libc::ESTALE
+                | libc::ETIMEDOUT,
+            ) => "the disk did not answer",
+            _ => return Self::NotAllowed(step),
+        };
+        Self::NoAnswer { step, why }
+    }
+
+    /// The git of `step` did not run to its own end.
+    fn git(step: &'static str, unended: Unended) -> Self {
+        let why = unended.why();
+        match unended {
+            // It is the config or a name of the repository that makes the answer so long.
+            Unended::Output => Self::NotAllowed(why),
+            _ => Self::NoAnswer { step, why },
+        }
+    }
+}
 
 /// Roots the engine uses to refuse self-overlapping directories and format `path_display`.
 #[derive(Clone, Debug, Default)]
@@ -266,8 +311,8 @@ pub(crate) fn inspect_within(
     };
     let has_any = entries.next().is_some();
 
-    if let Some(toplevel) = git_toplevel(&canon) {
-        if !repository_allowed(&canon, &toplevel, guard) {
+    if let Ok(toplevel) = git_toplevel(&canon) {
+        if repository_allowed(&canon, &toplevel, guard).is_err() {
             return refused(display);
         }
         let default_branch = git_default_branch(&canon);
@@ -291,10 +336,7 @@ pub(crate) fn inspect_within(
 
     // Refuse broken git metadata at or above `canon` (e.g. a `.git` file pointing to a missing
     // worktree) so Screen 0 never offers `git init` or `here` inside a broken checkout.
-    if canon
-        .ancestors()
-        .any(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())
-    {
+    if matches!(has_git_metadata(&canon), Ok(true)) {
         return refused(display);
     }
 
@@ -320,25 +362,68 @@ pub(crate) fn inspect_within(
     }
 }
 
-/// The check Seed makes right before it fetches from the folder at `path`, and landing right
-/// before it runs any git in it, that the folder still passes what [`inspect`] checked of it as
-/// a git repository: the person may have changed it since Screen 0. `false` when `path` is no
-/// longer a directory of this user's outside the orch roots inside a work tree, or the
-/// repository fails [`repository_allowed`].
-pub(crate) fn repository_still_allowed(path: &Path, guard: &FolderGuard) -> bool {
-    let Ok(canon) = path.canonicalize() else {
-        return false;
-    };
-    let Ok(meta) = fs::metadata(&canon) else {
-        return false;
-    };
-    if !meta.is_dir() || !owned_by_current_user(&meta) || guard.is_forbidden(&canon) {
-        return false;
+/// Whether there is a `.git` at or above `canon`, a broken one too.
+///
+/// # Errors
+/// None was found, but not every place could be looked at: why the first could not.
+fn has_git_metadata(canon: &Path) -> std::io::Result<bool> {
+    let mut unseen = Ok(false);
+    for ancestor in canon.ancestors() {
+        match ancestor.join(".git").symlink_metadata() {
+            Ok(_) => return Ok(true),
+            Err(e) if is_missing(&e) => {}
+            Err(e) => unseen = unseen.and(Err(e)),
+        }
     }
-    git_toplevel(&canon).is_some_and(|top| repository_allowed(&canon, &top, guard))
+    unseen
 }
 
-/// Whether the repository git finds from `dir`, whose work tree is `toplevel`, keeps clear of
+/// Whether `err` says that nothing is at a path.
+fn is_missing(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(err.kind(), NotFound | NotADirectory)
+}
+
+/// The check Seed makes right before it fetches from the folder at `path`, and landing right
+/// before it runs any git in it, that the folder still passes what [`inspect`] checked of it as
+/// a git repository: the person may have changed it since Screen 0.
+///
+/// # Errors
+/// `path` is no longer a directory of this user's outside the orch roots inside a work tree, or
+/// the repository fails [`repository_allowed`].
+pub(crate) fn check_repository(path: &Path, guard: &FolderGuard) -> Result<(), Unfit> {
+    let lost = |err: std::io::Error| {
+        if is_missing(&err) {
+            Unfit::Gone("the folder is not there")
+        } else {
+            Unfit::disk("the folder cannot be reached", &err)
+        }
+    };
+    let canon = path.canonicalize().map_err(lost)?;
+    let meta = fs::metadata(&canon).map_err(lost)?;
+    if !meta.is_dir() {
+        return Err(Unfit::Gone("a file is in place of the folder"));
+    }
+    if !owned_by_current_user(&meta) {
+        return Err(Unfit::NotAllowed("the folder belongs to another user"));
+    }
+    if guard.is_forbidden(&canon) {
+        return Err(Unfit::NotAllowed("the folder overlaps a folder of orch"));
+    }
+    let top = git_toplevel(&canon).map_err(|unfit| match unfit {
+        // Git says the same of a folder it cannot look into, so its word is no sign that the
+        // repository is gone.
+        Unfit::NotAllowed(_) => match has_git_metadata(&canon) {
+            Ok(true) => unfit,
+            Ok(false) => Unfit::Gone("the folder is no repository any more"),
+            Err(e) => Unfit::disk("the folder cannot be looked into", &e),
+        },
+        _ => unfit,
+    })?;
+    repository_allowed(&canon, &top, guard)
+}
+
+/// That the repository git finds from `dir`, whose work tree is `toplevel`, keeps clear of
 /// the orch roots: the work tree (which must be this user's too), the git directory and common
 /// directory, and all [`reaches_no_orch_root`] walks from them. A `.git` file or a linked
 /// worktree's `commondir` can put the repository anywhere, a symlink inside it can send any of
@@ -347,89 +432,122 @@ pub(crate) fn repository_still_allowed(path: &Path, guard: &FolderGuard) -> bool
 /// refs. git already refuses a repository owned by another user; the guard is ours to apply.
 /// Every Screen 0 git here turns off the hooks the folder's config names, and fails when it
 /// cannot ([`hook_overrides`]), so such a repository is refused too.
-fn repository_allowed(dir: &Path, toplevel: &Path, guard: &FolderGuard) -> bool {
-    let Ok(canon_top) = toplevel.canonicalize() else {
-        return false;
-    };
-    let Ok(top_meta) = fs::metadata(&canon_top) else {
-        return false;
-    };
-    if !owned_by_current_user(&top_meta) || guard.is_forbidden(&canon_top) {
-        return false;
+fn repository_allowed(dir: &Path, toplevel: &Path, guard: &FolderGuard) -> Result<(), Unfit> {
+    let step = "the work tree cannot be reached";
+    let canon_top = toplevel.canonicalize().map_err(|e| Unfit::disk(step, &e))?;
+    let top_meta = fs::metadata(&canon_top).map_err(|e| Unfit::disk(step, &e))?;
+    if !owned_by_current_user(&top_meta) {
+        return Err(Unfit::NotAllowed("the work tree belongs to another user"));
     }
-    let Some([git_dir, common_dir]) = git_dirs(dir) else {
-        return false;
+    if guard.is_forbidden(&canon_top) {
+        return Err(Unfit::NotAllowed("the work tree overlaps a folder of orch"));
+    }
+    let [git_dir, common_dir] = git_dirs(dir)?;
+    let real = |dir: PathBuf| {
+        dir.canonicalize()
+            .map_err(|e| Unfit::disk("the git directory cannot be reached", &e))
     };
-    let (Ok(git_dir), Ok(common_dir)) = (git_dir.canonicalize(), common_dir.canonicalize()) else {
-        return false;
-    };
+    let (git_dir, common_dir) = (real(git_dir)?, real(common_dir)?);
+    if guard.is_forbidden(&git_dir) || guard.is_forbidden(&common_dir) {
+        return Err(Unfit::NotAllowed(
+            "the git directory overlaps a folder of orch",
+        ));
+    }
     let deadline = Instant::now() + git::REF.timeout;
-    !guard.is_forbidden(&git_dir)
-        && !guard.is_forbidden(&common_dir)
-        && reaches_no_orch_root(&git_dir, &common_dir, guard, MAX_GIT_DIR_ENTRIES, deadline)
-        && writes_in_place_stay_in_place(&git_dir, &common_dir, MAX_GIT_DIR_ENTRIES, deadline)
-        && is_partial_clone(dir) == Some(false)
-        && is_shallow(dir) == Some(false)
+    reaches_no_orch_root(&git_dir, &common_dir, guard, MAX_GIT_DIR_ENTRIES, deadline)?;
+    writes_in_place_stay_in_place(&git_dir, &common_dir, MAX_GIT_DIR_ENTRIES, deadline)?;
+    if is_partial_clone(dir)? {
+        return Err(Unfit::NotAllowed("it is a partial clone"));
+    }
+    if is_shallow(dir)? {
+        return Err(Unfit::NotAllowed("it is a shallow clone"));
+    }
+    Ok(())
 }
 
-/// Whether the files git writes in place, not through a lock file it renames over them, are
+/// The bounds of a walk: an error once it has read more than `max` entries or runs past
+/// `deadline`.
+fn within(entries: usize, max: usize, deadline: Instant) -> Result<(), Unfit> {
+    if entries > max {
+        return Err(Unfit::NotAllowed("the git directory holds too many files"));
+    }
+    if Instant::now() >= deadline {
+        return Err(Unfit::NoAnswer {
+            step: "the git directory cannot be read whole",
+            why: "it took too long",
+        });
+    }
+    Ok(())
+}
+
+/// That the files git writes in place, not through a lock file it renames over them, are
 /// the repository's alone: `FETCH_HEAD`, which a fetch rewrites, and the reflogs under `logs/`,
 /// which every ref update appends to, in the canonical `git_dir` and `common_dir`. One with
 /// more than one link, symlinks followed, is a hardlink of a file elsewhere, maybe in an orch
-/// root, which would take those writes. `false` too when a `logs` directory cannot be read, or
-/// the walk reads more than `max_entries` entries or runs past `deadline`. A dangling symlink
-/// is left to [`reaches_no_orch_root`], which guards where it points. Hardlinks elsewhere are
-/// fine: `git clone --local` links the object files, which git never writes again.
+/// root, which would take those writes. An error too when a `logs` directory cannot be read, but
+/// for one that git dropped meanwhile ([`went_away`]), or the walk reads more than `max_entries`
+/// entries or runs past `deadline`. A dangling symlink is left to [`reaches_no_orch_root`],
+/// which guards where it points. Hardlinks elsewhere are fine: `git clone --local` links the
+/// object files, which git never writes again.
 fn writes_in_place_stay_in_place(
     git_dir: &Path,
     common_dir: &Path,
     max_entries: usize,
     deadline: Instant,
-) -> bool {
+) -> Result<(), Unfit> {
+    const SHARED: Unfit = Unfit::NotAllowed("a file git writes in place is hardlinked elsewhere");
+    let unread = |e| Unfit::disk("the reflogs cannot be read", &e);
     let mut pending = Vec::new();
     for dir in [git_dir, common_dir] {
         match fs::metadata(dir.join("FETCH_HEAD")) {
-            Ok(meta) if meta.is_file() && meta.nlink() > 1 => return false,
+            Ok(meta) if meta.is_file() && meta.nlink() > 1 => return Err(SHARED),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return false,
+            Err(e) => return Err(Unfit::disk("FETCH_HEAD cannot be read", &e)),
         }
         match dir.join("logs").canonicalize() {
-            Ok(logs) => pending.push(logs),
+            Ok(logs) => pending.push((logs, false)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return false,
+            Err(e) => return Err(unread(e)),
         }
     }
     let mut walked = BTreeSet::new();
     let mut entries = 0usize;
-    while let Some(dir) = pending.pop() {
-        if !walked.insert(dir.clone()) {
+    while let Some((dir, listed)) = pending.pop() {
+        if walked.contains(&dir) {
             continue;
         }
-        let Ok(list) = fs::read_dir(&dir) else {
-            return false;
+        let list = match open_dir(&dir) {
+            Ok(list) => list,
+            Err(e) if listed && went_away(&dir, &e) => continue,
+            Err(e) => return Err(unread(e)),
         };
+        walked.insert(dir.clone());
         for entry in list {
             entries += 1;
-            if entries > max_entries || Instant::now() >= deadline {
-                return false;
-            }
-            let Ok(entry) = entry else {
-                return false;
+            within(entries, max_entries, deadline)?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if listed && went_away(&dir, &e) => break,
+                Err(e) => return Err(unread(e)),
             };
             match fs::metadata(entry.path()) {
                 Ok(meta) if meta.is_dir() => match entry.path().canonicalize() {
-                    Ok(real) => pending.push(real),
-                    Err(_) => return false,
+                    Ok(real) => {
+                        let listed = real == entry.path();
+                        pending.push((real, listed));
+                    }
+                    Err(e) if went_away(&entry.path(), &e) => {}
+                    Err(e) => return Err(unread(e)),
                 },
-                Ok(meta) if meta.is_file() && meta.nlink() > 1 => return false,
+                Ok(meta) if meta.is_file() && meta.nlink() > 1 => return Err(SHARED),
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return false,
+                Err(e) => return Err(unread(e)),
             }
         }
     }
-    true
+    Ok(())
 }
 
 /// Most directory entries [`reaches_no_orch_root`] reads: far more than a git directory holds
@@ -454,7 +572,7 @@ const UNCOUNTED_STORES: [&str; 2] = ["annex", "lfs"];
 /// it (the safety options turn the fsmonitor off), and git reads it as no file.
 const FSMONITOR_SOCKET: &str = "fsmonitor--daemon.ipc";
 
-/// Whether nothing git reaches from the canonical `git_dir` and `common_dir`, both already
+/// That nothing git reaches from the canonical `git_dir` and `common_dir`, both already
 /// guarded, lies in an orch root or is a file git cannot read safely.
 ///
 /// git follows a symlink anywhere under them, to read and to write: landing's `update-ref`
@@ -464,30 +582,35 @@ const FSMONITOR_SOCKET: &str = "fsmonitor--daemon.ipc";
 /// directory it names is walked in turn. The object store also reads the stores
 /// [`object_stores`] lists, which are guarded and walked alike. A device, FIFO or socket, or a
 /// symlink to one, is refused: git reading one as a ref waits forever or, for `/dev/zero`,
-/// takes bytes until memory runs out. `false` too when a directory cannot be read, or the walk
-/// reads more than `max_entries` entries or runs past `deadline` (a slow or huge tree a symlink
-/// leads into). [`UNCOUNTED_STORES`] count only when a path git reads leads into them.
+/// takes bytes until memory runs out. An error too when a directory cannot be read, but for one
+/// the walk found itself and git dropped since ([`went_away`]), or the walk reads more than
+/// `max_entries` entries or runs past `deadline` (a slow or huge tree a symlink leads into).
+/// [`UNCOUNTED_STORES`] count only when a path git reads leads into them.
 fn reaches_no_orch_root(
     git_dir: &Path,
     common_dir: &Path,
     guard: &FolderGuard,
     max_entries: usize,
     deadline: Instant,
-) -> bool {
-    let Ok(objects) = common_dir.join("objects").canonicalize() else {
-        return false;
-    };
-    let Some(stores) = object_stores(objects, guard) else {
-        return false;
-    };
+) -> Result<(), Unfit> {
+    const SPECIAL: Unfit =
+        Unfit::NotAllowed("the git directory holds a device, a pipe or a socket");
+    let unread = |e| Unfit::disk("the git directory cannot be read", &e);
+    let objects = common_dir
+        .join("objects")
+        .canonicalize()
+        .map_err(|e| Unfit::disk("the object store cannot be reached", &e))?;
+    let stores = object_stores(objects, guard)?;
     let roots = [git_dir.to_owned(), common_dir.to_owned()];
-    let mut pending = roots.to_vec();
-    pending.extend(stores);
+    // Each with whether the walk found it as a directory by itself, which may go away again.
+    let named = |dir| (dir, false);
+    let mut pending: Vec<(PathBuf, bool)> = roots.iter().cloned().map(named).collect();
+    pending.extend(stores.into_iter().map(named));
     let mut walked = BTreeSet::new();
     let (mut uncounted, mut in_stores, mut reentered) = (Vec::new(), false, false);
     let mut entries = 0usize;
     loop {
-        let Some(dir) = pending.pop() else {
+        let Some((dir, listed)) = pending.pop() else {
             if uncounted.is_empty() {
                 break;
             }
@@ -496,56 +619,94 @@ fn reaches_no_orch_root(
             pending.append(&mut uncounted);
             continue;
         };
-        if !walked.insert(dir.clone()) {
+        if walked.contains(&dir) {
             continue;
         }
-        let Ok(list) = fs::read_dir(&dir) else {
-            return false;
+        let list = match open_dir(&dir) {
+            Ok(list) => list,
+            Err(e) if listed && went_away(&dir, &e) => continue,
+            Err(e) => return Err(unread(e)),
         };
+        walked.insert(dir.clone());
         let at_root = roots.contains(&dir);
         let counted = !in_stores || reentered;
         for entry in list {
             if counted {
                 entries += 1;
             }
-            if entries > max_entries || Instant::now() >= deadline {
-                return false;
-            }
-            let Ok(entry) = entry else {
-                return false;
+            within(entries, max_entries, deadline)?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if listed && went_away(&dir, &e) => break,
+                Err(e) => return Err(unread(e)),
             };
-            let Ok(kind) = entry.file_type() else {
-                return false;
+            // Some file systems leave the type out of a listing, and the entry is asked for it.
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) if went_away(&entry.path(), &e) => continue,
+                Err(e) => return Err(unread(e)),
             };
             let name = entry.file_name();
             if kind.is_dir() {
                 if at_root && UNCOUNTED_STORES.iter().any(|n| name == *n) {
-                    uncounted.push(entry.path());
+                    uncounted.push((entry.path(), true));
                 } else {
-                    pending.push(entry.path());
+                    pending.push((entry.path(), true));
                 }
             } else if kind.is_symlink() {
-                let Ok(real) = resolve_following_symlinks(&entry.path()) else {
-                    return false;
-                };
+                let real = resolve_following_symlinks(&entry.path()).map_err(|e| {
+                    Unfit::disk("a symlink in the git directory cannot be followed", &e)
+                })?;
                 if guard.is_forbidden(&real) {
-                    return false;
+                    return Err(Unfit::NotAllowed(
+                        "a symlink in the git directory leads into a folder of orch",
+                    ));
                 }
                 match fs::metadata(&real) {
-                    Ok(meta) if is_special(meta.file_type()) => return false,
+                    Ok(meta) if is_special(meta.file_type()) => return Err(SPECIAL),
                     Ok(meta) if meta.is_dir() => {
                         reentered |= roots.iter().any(|r| r.starts_with(&real));
-                        pending.push(real);
+                        pending.push((real, false));
                     }
                     _ => {}
                 }
             } else if is_special(kind) && !(at_root && kind.is_socket() && name == FSMONITOR_SOCKET)
             {
-                return false;
+                return Err(SPECIAL);
             }
         }
     }
-    true
+    Ok(())
+}
+
+/// `fs::read_dir`. A test may change the disk right before it (`tests::about_to_read`).
+fn open_dir(dir: &Path) -> std::io::Result<fs::ReadDir> {
+    #[cfg(test)]
+    tests::about_to_read(dir);
+    fs::read_dir(dir)
+}
+
+/// Whether `err`, from a look at `path`, only says that git dropped it since a walk listed it:
+/// `git gc` packs the loose objects of `objects/ab` and removes it, and the directories of a
+/// deleted branch go with it. A walk that came a moment later would not have seen it, so leaving
+/// it out makes no check weaker. A symlink that took its place, or the place of a directory
+/// above it, is not that: a dangling one gives the same error, and git would write where it
+/// points. So nothing may be at `path`, and what is left of the way there must be directories
+/// and no symlink.
+fn went_away(path: &Path, err: &std::io::Error) -> bool {
+    if err.kind() != std::io::ErrorKind::NotFound {
+        return false;
+    }
+    for left in path.ancestors() {
+        match fs::symlink_metadata(left) {
+            Ok(_) => {
+                return left != path && left.canonicalize().is_ok_and(|real| real == left);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// A block or character device, a FIFO or a socket.
@@ -559,15 +720,17 @@ fn is_special(kind: fs::FileType) -> bool {
 /// after a symlink leaves the symlink's target), and with `.` and `..` taken away by name
 /// first, in case a git version does that; an entry that does not exist yet is guarded too, as
 /// git reads it once it does. git's `GIT_ALTERNATE_OBJECT_DIRECTORIES` never reaches a Screen 0
-/// or Seed git, as gitops clears the environment. `None` when an entry lies in an orch root,
+/// or Seed git, as gitops clears the environment. An error when an entry lies in an orch root,
 /// an alternates file is not a regular file or is longer than [`MAX_ALTERNATES_BYTES`], an
 /// entry is quoted (git unquotes it; no store of ours needs that) or climbs past `/` by name,
 /// or there are more than [`MAX_OBJECT_STORES`] stores.
-fn object_stores(objects: PathBuf, guard: &FolderGuard) -> Option<Vec<PathBuf>> {
+fn object_stores(objects: PathBuf, guard: &FolderGuard) -> Result<Vec<PathBuf>, Unfit> {
     use std::io::Read as _;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
+    let unread = |e| Unfit::disk("a list of borrowed object stores cannot be read", &e);
+    let odd = Unfit::NotAllowed("a list of borrowed object stores is not one git would write");
     let mut stores = vec![objects];
     let mut next = 0;
     while let Some(store) = stores.get(next).cloned() {
@@ -580,41 +743,44 @@ fn object_stores(objects: PathBuf, guard: &FolderGuard) -> Option<Vec<PathBuf>> 
         let file = match file {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+            Err(e) => return Err(unread(e)),
         };
-        if !file.metadata().ok()?.is_file() {
-            return None;
+        if !file.metadata().map_err(unread)?.is_file() {
+            return Err(odd);
         }
         let mut list = Vec::new();
         file.take(MAX_ALTERNATES_BYTES + 1)
             .read_to_end(&mut list)
-            .ok()?;
+            .map_err(unread)?;
         if list.len() as u64 > MAX_ALTERNATES_BYTES {
-            return None;
+            return Err(odd);
         }
         for line in list.split(|&b| b == b'\n') {
             match line.first() {
                 None | Some(b'#') => continue,
-                Some(b'"') => return None,
+                Some(b'"') => return Err(odd),
                 Some(_) => {}
             }
             let entry = store.join(std::ffi::OsStr::from_bytes(line));
-            let by_name = lexically_normal(&entry)?;
+            let by_name = lexically_normal(&entry).ok_or(odd)?;
             for path in [entry, by_name] {
-                let real = resolve_following_symlinks(&path).ok()?;
+                let real = resolve_following_symlinks(&path)
+                    .map_err(|e| Unfit::disk("a borrowed object store cannot be reached", &e))?;
                 if guard.is_forbidden(&real) {
-                    return None;
+                    return Err(Unfit::NotAllowed(
+                        "a borrowed object store overlaps a folder of orch",
+                    ));
                 }
                 if real.is_dir() && !stores.contains(&real) {
                     if stores.len() == MAX_OBJECT_STORES {
-                        return None;
+                        return Err(Unfit::NotAllowed("it borrows from too many object stores"));
                     }
                     stores.push(real);
                 }
             }
         }
     }
-    Some(stores)
+    Ok(stores)
 }
 
 /// The absolute `path` with `.` and `..` taken away by name; `None` when a `..` climbs past
@@ -642,25 +808,26 @@ fn owned_by_current_user(meta: &fs::Metadata) -> bool {
     meta.uid() == euid
 }
 
-/// Every Screen 0 git command only reads the person's folder: `--no-optional-locks` keeps
-/// `git status` from rewriting its index. `None` when git fails, runs past `limits.timeout` or
-/// prints past `limits.max_stdout` (see [`git::run`]), or the hooks cannot be turned off.
-fn git_cmd(dir: &Path, args: &[&str], limits: Limits) -> Option<Vec<u8>> {
-    screen0_outcome(dir, args, limits, &[])?.ok()
+/// The stdout of a Screen 0 git command under [`git::REF`] that has to exit 0; `step` says what
+/// is not known otherwise. `--no-optional-locks` keeps every such command from writing in the
+/// person's folder.
+fn git_answer(dir: &Path, args: &[&str], step: &'static str) -> Result<Vec<u8>, Unfit> {
+    screen0_outcome(dir, args, git::REF, &[], step)?.map_err(|_| Unfit::NotAllowed(step))
 }
 
 /// A Screen 0 git command in the folder at `dir` ([`git::outcome`]), with every hook its
-/// config names turned off ([`hook_overrides`]) and `config` after that. `None` as for
-/// [`git::outcome`], and when the hooks cannot be listed or turned off.
+/// config names turned off ([`hook_overrides`]) and `config` after that. An error as for
+/// [`git::outcome`], about `step`, and when the hooks cannot be listed or turned off.
 fn screen0_outcome(
     dir: &Path,
     args: &[&str],
     limits: Limits,
     config: &[String],
-) -> Option<Result<Vec<u8>, i32>> {
+    step: &'static str,
+) -> Result<Result<Vec<u8>, i32>, Unfit> {
     let hooks = hook_overrides(dir)?;
     let config: Vec<&str> = hooks.iter().chain(config).map(String::as_str).collect();
-    git::outcome(dir, args, screen0_opts(limits, &config))
+    git::outcome(dir, args, screen0_opts(limits, &config)).map_err(|e| Unfit::git(step, e))
 }
 
 /// Screen 0 fetches nothing, so its git may use no transport and fetch no missing object. A
@@ -684,42 +851,37 @@ fn screen0_opts<'a>(limits: Limits, config: &'a [&'a str]) -> Opts<'a> {
 }
 
 /// The repository's git directory and common directory, absolute; they differ in a linked
-/// worktree. `None` when git fails or a path is not one line of UTF-8.
-fn git_dirs(dir: &Path) -> Option<[PathBuf; 2]> {
-    let out = git_cmd(
-        dir,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-dir",
-            "--git-common-dir",
-        ],
-        git::REF,
-    )?;
-    let text = String::from_utf8(out).ok()?;
-    let mut lines = text.strip_suffix('\n')?.split('\n');
+/// worktree. An error when git fails or a path is not one line of UTF-8.
+fn git_dirs(dir: &Path) -> Result<[PathBuf; 2], Unfit> {
+    let step = "git does not name the git directory";
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+    ];
+    let odd = Unfit::NotAllowed(step);
+    let text = String::from_utf8(git_answer(dir, &args, step)?).map_err(|_| odd)?;
+    let mut lines = text.strip_suffix('\n').ok_or(odd)?.split('\n');
     match (lines.next(), lines.next(), lines.next()) {
         (Some(git_dir), Some(common), None) if !git_dir.is_empty() && !common.is_empty() => {
-            Some([PathBuf::from(git_dir), PathBuf::from(common)])
+            Ok([PathBuf::from(git_dir), PathBuf::from(common)])
         }
-        _ => None,
+        _ => Err(odd),
     }
 }
 
-fn git_toplevel(dir: &Path) -> Option<PathBuf> {
-    let inside = git_cmd(dir, &["rev-parse", "--is-inside-work-tree"], git::REF)?;
+fn git_toplevel(dir: &Path) -> Result<PathBuf, Unfit> {
+    let step = "git finds no work tree in the folder";
+    let inside = git_answer(dir, &["rev-parse", "--is-inside-work-tree"], step)?;
     if String::from_utf8_lossy(&inside).trim() != "true" {
-        return None;
+        return Err(Unfit::NotAllowed(step));
     }
-    let out = git_cmd(dir, &["rev-parse", "--show-toplevel"], git::REF)?;
-    let trimmed = String::from_utf8(out)
-        .ok()?
-        .trim_end_matches(['\r', '\n'])
-        .to_owned();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(trimmed))
+    let out = git_answer(dir, &["rev-parse", "--show-toplevel"], step)?;
+    let top = String::from_utf8(out).map_err(|_| Unfit::NotAllowed(step))?;
+    match top.trim_end_matches(['\r', '\n']) {
+        "" => Err(Unfit::NotAllowed(step)),
+        top => Ok(PathBuf::from(top)),
     }
 }
 
@@ -727,7 +889,7 @@ fn git_toplevel(dir: &Path) -> Option<PathBuf> {
 /// (no such ref), `None` when git fails in any other way, runs past its deadline or prints past
 /// its cap.
 fn git_lookup(dir: &Path, args: &[&str]) -> Option<Option<String>> {
-    match screen0_outcome(dir, args, git::REF, &[])? {
+    match screen0_outcome(dir, args, git::REF, &[], "a ref cannot be looked up").ok()? {
         Ok(out) => Some(Some(String::from_utf8_lossy(&out).trim().to_owned())),
         Err(1) => Some(None),
         Err(_) => None,
@@ -766,15 +928,17 @@ fn git_default_branch(dir: &Path) -> Option<String> {
 }
 
 /// `git config -z --includes <args>` in `dir` under [`git::REF`], for a `--get-regexp`: its
-/// stdout, empty when it exits 1 (no key matches), `None` when git fails in any other way, runs
-/// past its deadline or prints past its cap. Reading config runs nothing, no hook either.
-fn config_listing(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+/// stdout, empty when it exits 1 (no key matches). An error about `step` when git fails in any
+/// other way, runs past its deadline or prints past its cap. Reading config runs nothing, no
+/// hook either.
+fn config_listing(dir: &Path, args: &[&str], step: &'static str) -> Result<Vec<u8>, Unfit> {
     let mut argv = vec!["config", "-z", "--includes"];
     argv.extend_from_slice(args);
-    match git::outcome(dir, &argv, screen0_opts(git::REF, &[]))? {
-        Ok(out) => Some(out),
-        Err(1) => Some(Vec::new()),
-        Err(_) => None,
+    match git::outcome(dir, &argv, screen0_opts(git::REF, &[])) {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(1)) => Ok(Vec::new()),
+        Ok(Err(_)) => Err(Unfit::NotAllowed(step)),
+        Err(unended) => Err(Unfit::git(step, unended)),
     }
 }
 
@@ -784,34 +948,31 @@ fn config_listing(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
 /// The Screen 0 environment stops that, but `GIT_NO_LAZY_FETCH` needs git 2.44, and the
 /// upload-pack of git 2.38 to 2.45.0 fetches lazily within Seed's fetch from the folder, so
 /// such a folder is refused. git looks at nothing else: a `pack-*.promisor` file without that
-/// config fetches nothing. `None` when a listing fails.
-fn is_partial_clone(dir: &Path) -> Option<bool> {
-    let extension = config_listing(dir, &["--get-regexp", r"^extensions\.partialclone$"])?;
-    if !extension.is_empty() {
-        return Some(true);
+/// config fetches nothing. An error when a listing fails.
+fn is_partial_clone(dir: &Path) -> Result<bool, Unfit> {
+    let step = "git cannot say whether it is a partial clone";
+    let extension = ["--get-regexp", r"^extensions\.partialclone$"];
+    if !config_listing(dir, &extension, step)?.is_empty() {
+        return Ok(true);
     }
     // `--type=bool` gives each value as `true` or `false`, after `<key>\n`.
-    let promisors = config_listing(
-        dir,
-        &["--type=bool", "--get-regexp", r"^remote\..*\.promisor$"],
-    )?;
-    Some(
-        promisors
-            .split(|&b| b == 0)
-            .any(|entry| entry.ends_with(b"\ntrue")),
-    )
+    let promisors = ["--type=bool", "--get-regexp", r"^remote\..*\.promisor$"];
+    Ok(config_listing(dir, &promisors, step)?
+        .split(|&b| b == 0)
+        .any(|entry| entry.ends_with(b"\ntrue")))
 }
 
 /// Whether the repository at `dir` is a shallow clone. git refuses to take its branch into the
-/// canonical repository, so nothing could be prepared from it. `None` when git fails.
-fn is_shallow(dir: &Path) -> Option<bool> {
-    let answer = git_lookup(dir, &["rev-parse", "--is-shallow-repository"])??;
-    Some(answer != "false")
+/// canonical repository, so nothing could be prepared from it. An error when git fails.
+fn is_shallow(dir: &Path) -> Result<bool, Unfit> {
+    let step = "git cannot say whether it is a shallow clone";
+    let answer = git_answer(dir, &["rev-parse", "--is-shallow-repository"], step)?;
+    Ok(String::from_utf8_lossy(&answer).trim() != "false")
 }
 
 /// The top of the work tree `dir` is in, for a folder [`inspect`] called a Git repository.
 pub(crate) fn toplevel(dir: &Path) -> Option<PathBuf> {
-    git_toplevel(dir)?.canonicalize().ok()
+    git_toplevel(dir).ok()?.canonicalize().ok()
 }
 
 /// Whether the repository at `dir` has a commit on its branch `branch`.
@@ -861,7 +1022,7 @@ fn global_excludes(dir: &Path, home: &Path, xdg: Option<OsString>) -> Option<OsS
             config: &[],
             env: &home_env,
         };
-        match git::outcome(dir, &args, opts)? {
+        match git::outcome(dir, &args, opts).ok()? {
             Ok(out) => {
                 let value = out.strip_suffix(b"\0").unwrap_or(&out);
                 return Some(OsString::from_vec(value.to_vec()));
@@ -1073,9 +1234,9 @@ pub(crate) fn dirty_files(dir: &Path, guard: &FolderGuard) -> Option<i64> {
 }
 
 /// Whether the config of the repository at `dir`, includes followed, defines any filter driver,
-/// whose smudge or process program a checkout would run; `None` when the drivers cannot be
+/// whose smudge or process program a checkout would run; an error when the drivers cannot be
 /// listed or named (see [`filter_overrides`]).
-pub(crate) fn defines_filter_driver(dir: &Path) -> Option<bool> {
+pub(crate) fn defines_filter_driver(dir: &Path) -> Result<bool, Unfit> {
     filter_overrides(dir).map(|overrides| !overrides.is_empty())
 }
 
@@ -1094,7 +1255,7 @@ pub(crate) fn defines_filter_driver(dir: &Path) -> Option<bool> {
 /// What the ignore file of the person at `home` lists is no change to them (a `.DS_Store`), as
 /// in their own `git status`. It counts when that file cannot be found out.
 fn git_dirty_files(dir: &Path, limits: Limits, home: Option<&Path>) -> Option<i64> {
-    let mut overrides = filter_overrides(dir)?;
+    let mut overrides = filter_overrides(dir).ok()?;
     let excludes = home
         .and_then(|home| global_excludes(dir, home, std::env::var_os("XDG_CONFIG_HOME")))
         .and_then(|file| file.into_string().ok());
@@ -1110,7 +1271,9 @@ fn git_dirty_files(dir: &Path, limits: Limits, home: Option<&Path>) -> Option<i6
         ],
         limits,
         &overrides,
-    )?
+        "git status failed",
+    )
+    .ok()?
     .ok()?;
     let mut count: i64 = 0;
     let mut iter = out.split(|&b| b == 0);
@@ -1135,18 +1298,18 @@ fn git_dirty_files(dir: &Path, limits: Limits, home: Option<&Path>) -> Option<i6
 /// `filter.<d>.clean=` would too if that changed, and `filter.<d>.required=true` makes git fail
 /// rather than take a file's bytes unfiltered. Reading config runs nothing.
 ///
-/// `None` when the listing fails, runs past [`git::REF`] or prints past its cap, or names a
+/// An error when the listing fails, runs past [`git::REF`] or prints past its cap, or names a
 /// driver that `-c` cannot carry (see [`subsections`]).
-fn filter_overrides(dir: &Path) -> Option<Vec<String>> {
-    let out = config_listing(dir, &["--name-only", "--get-regexp", r"^filter\."])?;
-    Some(
-        subsections(&out, "filter")?
-            .into_iter()
-            .flat_map(|d| {
-                ["clean=", "process=", "required=true"].map(|v| format!("filter.{d}.{v}"))
-            })
-            .collect(),
-    )
+fn filter_overrides(dir: &Path) -> Result<Vec<String>, Unfit> {
+    let step = "the filter drivers its config names cannot be listed";
+    let out = config_listing(dir, &["--name-only", "--get-regexp", r"^filter\."], step)?;
+    Ok(subsections(&out, "filter")
+        .ok_or(Unfit::NotAllowed(
+            "its config names filter drivers that cannot be turned off",
+        ))?
+        .into_iter()
+        .flat_map(|d| ["clean=", "process=", "required=true"].map(|v| format!("filter.{d}.{v}")))
+        .collect())
 }
 
 /// `-c` options that turn off every hook the folder's config names, includes followed: for
@@ -1158,17 +1321,20 @@ fn filter_overrides(dir: &Path) -> Option<Vec<String>> {
 /// `hook.<event>.enabled` (2.54 does not). A git without config hooks reads no `hook.*` key,
 /// so the options change nothing there. Reading config runs nothing.
 ///
-/// `None` when the listing fails, runs past [`git::REF`] or prints past its cap, or names a
+/// An error when the listing fails, runs past [`git::REF`] or prints past its cap, or names a
 /// hook that `-c` cannot carry (see [`subsections`]): every git that runs in the folder then
 /// fails, a check refuses it and a count is unknown.
-pub(crate) fn hook_overrides(dir: &Path) -> Option<Vec<String>> {
-    let out = config_listing(dir, &["--name-only", "--get-regexp", r"^hook\."])?;
-    Some(
-        subsections(&out, "hook")?
-            .into_iter()
-            .map(|name| format!("hook.{name}.enabled=false"))
-            .collect(),
-    )
+pub(crate) fn hook_overrides(dir: &Path) -> Result<Vec<String>, Unfit> {
+    // The first git of every look, so a repository that git cannot read ends here.
+    let step = "git cannot read the repository and its config";
+    let out = config_listing(dir, &["--name-only", "--get-regexp", r"^hook\."], step)?;
+    Ok(subsections(&out, "hook")
+        .ok_or(Unfit::NotAllowed(
+            "its config names hooks that cannot be turned off",
+        ))?
+        .into_iter()
+        .map(|name| format!("hook.{name}.enabled=false"))
+        .collect())
 }
 
 /// The subsections of `section` that a `--name-only -z` listing of `<section>.*` keys names:
@@ -2526,17 +2692,208 @@ mod tests {
         let all = entries_under(&git_dir) - stores;
         let later = Instant::now() + Duration::from_secs(600);
         let walk = |max, deadline| reaches_no_orch_root(&git_dir, &git_dir, &guard, max, deadline);
-        assert!(walk(all, later));
-        assert!(!walk(all - 1, later));
-        assert!(walk(MAX_GIT_DIR_ENTRIES, later));
+        let too_many = Err(Unfit::NotAllowed("the git directory holds too many files"));
+        assert_eq!(walk(all, later), Ok(()));
+        assert_eq!(walk(all - 1, later), too_many);
+        assert_eq!(walk(MAX_GIT_DIR_ENTRIES, later), Ok(()));
         let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
-        assert!(!walk(MAX_GIT_DIR_ENTRIES, past));
+        let too_slow = walk(MAX_GIT_DIR_ENTRIES, past).unwrap_err();
+        assert!(
+            matches!(too_slow, Unfit::NoAnswer { .. }),
+            "a later look may be quicker: {too_slow:?}"
+        );
         // Once a path git reads leads around the git directory, the stores count too: here
         // the work tree, holding `a.txt` and the git directory, is walked as well.
         symlink("../..", git_dir.join("refs/back")).unwrap();
         let reached = entries_under(&repo);
-        assert!(walk(reached, later));
-        assert!(!walk(reached - 1, later));
+        assert_eq!(walk(reached, later), Ok(()));
+        assert_eq!(walk(reached - 1, later), too_many);
+    }
+
+    type Meanwhile = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static MEANWHILE: std::cell::RefCell<Option<Meanwhile>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// What somebody else does to the disk, right before a walk of this thread reads a directory.
+    pub(super) fn about_to_read(dir: &Path) {
+        MEANWHILE.with_borrow_mut(|meanwhile| {
+            if let Some(meanwhile) = meanwhile {
+                meanwhile(dir);
+            }
+        });
+    }
+
+    /// What the check says of a repository with a few directories that git makes and drops,
+    /// when `change` happens right before it reads the directory `at` of `.git` for the `nth`
+    /// time. `change` gets `.git`, and a root of orch's own where nothing is yet.
+    fn checked_while(at: &str, nth: usize, change: fn(&Path, &Path)) -> Result<(), Unfit> {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("repo");
+        committed_repo(&repo, &[("a.txt", "a\n")]);
+        let git_dir = repo.join(".git").canonicalize().unwrap();
+        for dir in ["objects/zz", "refs/heads/a/b", "logs/refs/heads/a/b"] {
+            fs::create_dir_all(git_dir.join(dir)).unwrap();
+        }
+        fs::create_dir(tmp.path().join("near")).unwrap();
+        symlink("../../../../near", git_dir.join("refs/heads/near")).unwrap();
+        assert_eq!(check_repository(&repo, &guard), Ok(()), "{at}: before");
+
+        let orch = guard.forbidden_roots[0].clone();
+        let at = git_dir.join(at).canonicalize().unwrap();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = seen.clone();
+        MEANWHILE.set(Some(Box::new(move |dir| {
+            if dir == at {
+                count.set(count.get() + 1);
+                if count.get() == nth {
+                    change(&git_dir, &orch);
+                }
+            }
+        })));
+        let said = check_repository(&repo, &guard);
+        MEANWHILE.set(None);
+        assert!(seen.get() >= nth, "the walk never came there");
+        said
+    }
+
+    /// `git gc` in the person's own terminal packs loose objects and drops their directories, and
+    /// a deleted branch takes the directories of its name along.
+    #[test]
+    fn a_directory_git_drops_during_the_check_is_no_reason_to_refuse() {
+        let said = checked_while("objects/zz", 1, |git, _| {
+            fs::remove_dir(git.join("objects/zz")).unwrap();
+        });
+        assert_eq!(said, Ok(()));
+        let said = checked_while("refs/heads/a/b", 1, |git, _| {
+            fs::remove_dir_all(git.join("refs/heads/a")).unwrap();
+        });
+        assert_eq!(said, Ok(()));
+        // The second look is the one for hardlinked reflogs.
+        let said = checked_while("logs/refs/heads/a/b", 2, |git, _| {
+            fs::remove_dir_all(git.join("logs/refs/heads/a")).unwrap();
+        });
+        assert_eq!(said, Ok(()));
+    }
+
+    #[test]
+    fn a_directory_that_is_not_merely_gone_during_the_check_still_refuses() {
+        let refused = Err(Unfit::NotAllowed("the git directory cannot be read"));
+        // A symlink in its place, or in place of a directory above it, leads into an orch root.
+        let said = checked_while("objects/zz", 1, |git, orch| {
+            fs::remove_dir(git.join("objects/zz")).unwrap();
+            symlink(orch, git.join("objects/zz")).unwrap();
+        });
+        assert_eq!(said, refused);
+        for (at, nth) in [("refs/heads/a/b", 1), ("logs/refs/heads/a/b", 2)] {
+            let said = checked_while(at, nth, |git, orch| {
+                for above in ["refs/heads/a", "logs/refs/heads/a"] {
+                    fs::remove_dir_all(git.join(above)).unwrap();
+                    symlink(orch, git.join(above)).unwrap();
+                }
+            });
+            assert_eq!(
+                said,
+                if at.starts_with("logs") {
+                    Err(Unfit::NotAllowed("the reflogs cannot be read"))
+                } else {
+                    refused
+                }
+            );
+        }
+        // It cannot be read.
+        let said = checked_while("objects/zz", 1, |git, _| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let none = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(git.join("objects/zz"), none).unwrap();
+        });
+        assert_eq!(said, refused);
+        // The object store itself, and a directory that a symlink names.
+        let said = checked_while("objects", 1, |git, _| {
+            fs::rename(git.join("objects"), git.join("was")).unwrap();
+        });
+        assert_eq!(said, refused);
+        let said = checked_while("refs/heads/near", 1, |git, _| {
+            fs::remove_dir(git.join("../../near")).unwrap();
+        });
+        assert_eq!(said, refused);
+    }
+
+    #[test]
+    fn a_refusal_says_what_is_wrong_or_that_there_was_no_answer() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("repo");
+        let said = || check_repository(&repo, &guard);
+        assert_eq!(said(), Err(Unfit::Gone("the folder is not there")));
+        fs::write(&repo, "").unwrap();
+        assert_eq!(said(), Err(Unfit::Gone("a file is in place of the folder")));
+        fs::remove_file(&repo).unwrap();
+        fs::create_dir(&repo).unwrap();
+        let no_repository = Err(Unfit::Gone("the folder is no repository any more"));
+        assert_eq!(said(), no_repository);
+        fs::write(repo.join(".git"), "gitdir: nowhere\n").unwrap();
+        let broken = Unfit::NotAllowed("git cannot read the repository and its config");
+        assert_eq!(said(), Err(broken));
+        fs::remove_file(repo.join(".git")).unwrap();
+        committed_repo(&repo, &[("a.txt", "a\n")]);
+        assert_eq!(said(), Ok(()));
+
+        // It is there, and nobody can look into it.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            for mode in [0o000, 0o600] {
+                fs::set_permissions(&repo, fs::Permissions::from_mode(mode)).unwrap();
+                let locked = said();
+                fs::set_permissions(&repo, fs::Permissions::from_mode(0o755)).unwrap();
+                let closed = Unfit::NotAllowed("the folder cannot be looked into");
+                assert_eq!(locked, Err(closed), "{mode:o}");
+            }
+        }
+
+        // Whichever git is slow, that is no word against the repository.
+        for (words, step) in [
+            ("^hook", "git cannot read the repository and its config"),
+            (
+                "--is-inside-work-tree",
+                "git finds no work tree in the folder",
+            ),
+            ("--show-toplevel", "git finds no work tree in the folder"),
+            ("--git-common-dir", "git does not name the git directory"),
+            (
+                "partialclone",
+                "git cannot say whether it is a partial clone",
+            ),
+            ("promisor", "git cannot say whether it is a partial clone"),
+            (
+                "--is-shallow",
+                "git cannot say whether it is a shallow clone",
+            ),
+        ] {
+            git::testing::leave_unanswered(Some(words));
+            let why = "git ran past its time";
+            assert_eq!(said(), Err(Unfit::NoAnswer { step, why }), "{words}");
+            git::testing::leave_unanswered(None);
+        }
+        let disk = |code| {
+            Unfit::disk(
+                "it cannot be read",
+                &std::io::Error::from_raw_os_error(code),
+            )
+        };
+        assert_eq!(disk(libc::EACCES), Unfit::NotAllowed("it cannot be read"));
+        assert!(matches!(disk(libc::EMFILE), Unfit::NoAnswer { .. }));
+
+        run_git(&repo, &["config", "remote.origin.promisor", "true"]);
+        assert_eq!(said(), Err(Unfit::NotAllowed("it is a partial clone")));
+        fs::create_dir_all(&guard.forbidden_roots[0]).unwrap();
+        symlink(&guard.forbidden_roots[0], repo.join(".git/refs/out")).unwrap();
+        let leads_in = "a symlink in the git directory leads into a folder of orch";
+        assert_eq!(said(), Err(Unfit::NotAllowed(leads_in)));
     }
 
     /// git itself stalls on a FIFO in place of an alternates file, until its deadline, so
@@ -2555,7 +2912,8 @@ mod tests {
         let stores = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("open waited");
-        assert_eq!(stores, None);
+        let odd = "a list of borrowed object stores is not one git would write";
+        assert_eq!(stores, Err(Unfit::NotAllowed(odd)));
     }
 
     #[test]
@@ -2726,7 +3084,7 @@ mod tests {
             .any(|object| object.unwrap().metadata().unwrap().nlink() > 1);
         assert!(linked, "git clone --local made no hardlinked object");
         let allowed = |repo: &Path| {
-            repository_still_allowed(repo, &guard)
+            check_repository(repo, &guard).is_ok()
                 && inspect(repo.to_str().unwrap(), &guard).kind == FolderKind::Git
         };
         assert!(allowed(&clone));
