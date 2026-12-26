@@ -12,8 +12,8 @@ use crate::maedeup::{
 };
 use orch_contract::{
     ApprovalMode, ArtifactForm, Blueprint, Check, CheckScope, FieldOrigin, GoalPhase as Phase,
-    JUnitCheck, LandingTarget, LimitPreset, Locale, Phase0Session, Scalar, Snapshot, TOP_FOLDER,
-    VerificationSpec,
+    JUnitCheck, LandingTarget, LimitPreset, Locale, Phase0Session, Scalar, Snapshot, SuiteLeftOut,
+    TOP_FOLDER, VerificationSpec,
 };
 use ratatui::{style::Color, text::Line};
 use std::{collections::HashMap, time::Instant};
@@ -253,6 +253,50 @@ fn off(l: Locale, spec: &VerificationSpec) -> Option<String> {
     (!names.is_empty()).then(|| format!("{state} {} · {}", names.len(), list(names, "")))
 }
 
+/// The checks that run, in the words of the page. `out` are the ids of those that do not.
+fn running(l: Locale, spec: &VerificationSpec, out: &[&str]) -> Vec<String> {
+    let runs = |id: &str| !out.contains(&id);
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name| {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    let ids = spec.m1_checks.iter().chain(&spec.full_test);
+    for id in ids.filter(|id| runs(id)) {
+        let part = tests(spec).find(|c| c.check_id == *id && c.cwd != TOP_FOLDER);
+        add(part.map_or_else(|| check(l, id), |c| in_folder(&c.runner, &c.cwd)));
+    }
+    // Every folder is named, also that of a check which neither list has.
+    let off_ids: Vec<_> = taken_out(spec).map(|c| &c.check_id).collect();
+    for c in tests(spec).filter(|c| c.cwd != TOP_FOLDER && !off_ids.contains(&&c.check_id)) {
+        if runs(&c.check_id) {
+            add(in_folder(&c.runner, &c.cwd));
+        }
+    }
+    names
+}
+
+/// What a plan runs once it starts, if a check of it runs in a folder: Auto may have confirmed
+/// the design, so nobody has read it yet (§25.4). `left` are the suites that cannot run.
+pub(super) fn runs_in_folders(
+    l: Locale,
+    bp: &Blueprint,
+    left: &[SuiteLeftOut],
+) -> Option<Line<'static>> {
+    let spec = &bp.contracts.verification;
+    let mut out: Vec<_> = taken_out(spec).map(|c| c.check_id.as_str()).collect();
+    out.extend(left.iter().map(|s| s.check_id.as_str()));
+    let runs = |c: &&JUnitCheck| !out.contains(&c.check_id.as_str());
+    tests(spec).filter(runs).find(|c| c.cwd != TOP_FOLDER)?;
+    let count = spec.checks.len() - tests(spec).filter(|c| !runs(c)).count();
+    let names = list(running(l, spec, &out), "");
+    Some(Line::from(vec![
+        span(format!("{}  ", T::Checks.text(l)), MUTED),
+        span(format!("{count} · {names}"), WHITE),
+    ]))
+}
+
 fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec<Fact> {
     let none = T::None.text(l);
     let mut f = Facts {
@@ -311,24 +355,8 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
         reserve(l, bp),
     );
     let spec = &bp.contracts.verification;
-    let mut checks: Vec<String> = Vec::new();
-    for id in spec.m1_checks.iter().chain(&spec.full_test) {
-        let part = tests(spec).find(|c| c.check_id == *id && c.cwd != TOP_FOLDER);
-        let name = part.map_or_else(|| check(l, id), |c| in_folder(&c.runner, &c.cwd));
-        if !checks.contains(&name) {
-            checks.push(name);
-        }
-    }
-    // Every folder is named, also that of a check which neither list has.
-    let off_ids: Vec<_> = taken_out(spec).map(|c| &c.check_id).collect();
-    for c in tests(spec).filter(|c| c.cwd != TOP_FOLDER && !off_ids.contains(&&c.check_id)) {
-        let name = in_folder(&c.runner, &c.cwd);
-        if !checks.contains(&name) {
-            checks.push(name);
-        }
-    }
     let count = spec.checks.len() - taken_out(spec).count();
-    let mut run = format!("{count} · {}", list(checks, none));
+    let mut run = format!("{count} · {}", list(running(l, spec, &[]), none));
     if let Some(off) = off(l, spec) {
         run = format!("{run} · {off}");
     }
