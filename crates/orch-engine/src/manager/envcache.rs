@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::local::{Problem, TAIL, execute};
 use super::worker_status::MissingDependency;
+use crate::dependencies::python_name;
 use crate::loopback::Stubs;
 use crate::stacks::{Stack, Tools, toolchain_env};
 use crate::state::StatePaths;
@@ -795,13 +796,9 @@ fn steps(installer: Installer, folder: &Path, asked: &MissingDependency) -> Vec<
 /// `requirements.txt` after a change: the lines that name the package go, and what it is now
 /// comes last. Nothing changes when the one line for it says so already.
 fn requirements(text: &str, asked: &MissingDependency) -> String {
-    let plain = |line: &str| -> String {
-        let end = |c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c));
-        let name = line.trim().split(end).next().unwrap_or_default();
-        name.to_ascii_lowercase().replace(['_', '.'], "-")
-    };
-    let name = plain(&asked.name);
-    let (named, others): (Vec<&str>, Vec<&str>) = text.lines().partition(|l| plain(l) == name);
+    let name = python_name(&asked.name);
+    let (named, others): (Vec<&str>, Vec<&str>) =
+        text.lines().partition(|l| python_name(l) == name);
     let spec = asked.spec();
     let mut lines = others;
     if asked.change != PackageChange::Remove {

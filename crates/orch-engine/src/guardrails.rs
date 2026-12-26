@@ -10,6 +10,7 @@ use orch_contract::{
 };
 use serde_json::{Map, Value};
 
+use crate::dependencies::python_name;
 use crate::hex::sha256;
 use crate::policy::schema::Guardrails;
 use crate::stacks::Stack;
@@ -409,7 +410,11 @@ pub fn set(bp: &mut Blueprint, rules: Vec<GuardrailSpec>) {
     let named = &mut bp.contracts.environment.packages;
     named.retain(|p| !before.contains(p));
     for package in packages(&rules) {
-        if !named.iter().any(|p| p.name == package.name) {
+        let same = |p: &PackageSpec| {
+            (p.ecosystem, &p.cwd) == (package.ecosystem, &package.cwd)
+                && python_name(&p.name) == python_name(&package.name)
+        };
+        if !named.iter().any(same) {
             named.push(package);
         }
     }
@@ -1289,15 +1294,57 @@ mod tests {
         assert!(projects(&files(&[("tsconfig.json", own)])).is_empty());
     }
 
-    #[test]
-    fn a_package_without_types_may_be_extended_and_decorate() {
+    fn designed() -> Blueprint {
         let text = include_str!("../../orch-mock/scenarios/s1_web.json");
         let doc: Value = serde_json::from_str(text).unwrap();
         let steps = doc["script"].as_array().unwrap();
         let stored = steps
             .iter()
             .find_map(|s| s["event"]["session"].get("blueprint"));
-        let mut bp: Blueprint = serde_json::from_value(stored.unwrap().clone()).unwrap();
+        serde_json::from_value(stored.unwrap().clone()).unwrap()
+    }
+
+    fn named(bp: &Blueprint) -> Vec<(&str, Option<&str>)> {
+        let packages = bp.contracts.environment.packages.iter();
+        packages
+            .map(|p| (p.name.as_str(), p.version_spec.as_deref()))
+            .collect()
+    }
+
+    fn asked(name: &str, versions: Option<&str>) -> PackageSpec {
+        PackageSpec {
+            ecosystem: Ecosystem::Pypi,
+            name: name.to_owned(),
+            version_spec: versions.map(str::to_owned),
+            source: "blueprint".to_owned(),
+            approved_by: "blueprint_confirm".to_owned(),
+            request_id: None,
+            cwd: TOP_FOLDER.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_tool_the_design_names_in_any_spelling_is_not_added_again() {
+        let mut bp = designed();
+        bp.contracts.environment.packages = vec![
+            asked("import_linter", Some(">=2,<3")),
+            asked("Ruff", Some("==0.6.9")),
+            asked("mypy[faster-cache]", None),
+        ];
+        set(&mut bp, seeded(Stack::Pytest, Guardrails::Strict, true));
+        assert_eq!(
+            named(&bp),
+            [
+                ("import_linter", Some(">=2,<3")),
+                ("Ruff", Some("==0.6.9")),
+                ("mypy[faster-cache]", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_package_without_types_may_be_extended_and_decorate() {
+        let mut bp = designed();
         set(&mut bp, seeded(Stack::Pytest, Guardrails::Strict, false));
         let all = super::files(&bp);
         let (_, mypy) = all.iter().find(|(name, _)| name == "mypy.ini").unwrap();

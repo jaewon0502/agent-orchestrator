@@ -24,6 +24,24 @@ const LOCK_FILES: [&str; 11] = [
 /// Files below these folders are data of tests. No package manager reads them.
 const DATA_DIRS: [&str; 3] = ["fixtures", "__fixtures__", "testdata"];
 
+/// The name of the package that `text` asks for, a name or a line of `requirements.txt`, in the
+/// one spelling all others of it stand for: PyPI does not tell `Import_Linter` from
+/// `import-linter`.
+#[must_use]
+pub(crate) fn python_name(text: &str) -> String {
+    let end = |c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let name = text.trim().split(end).next().unwrap_or_default();
+    let mut plain = String::new();
+    for c in name.chars() {
+        match c {
+            '-' | '_' | '.' if plain.ends_with('-') => {}
+            '-' | '_' | '.' => plain.push('-'),
+            c => plain.push(c.to_ascii_lowercase()),
+        }
+    }
+    plain
+}
+
 const PACKAGE_JSON: [&str; 9] = [
     "dependencies",
     "devDependencies",
