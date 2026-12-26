@@ -319,6 +319,25 @@ fn main() -> io::Result<()> {
         fs::write(root.join("hanging"), "")?;
         std::thread::sleep(std::time::Duration::from_secs(120));
     }
+    if prompt.contains("SELF_CHECK_CASE") {
+        let (before, after) = prompt.split_once(" __check ").expect("the check of the worker");
+        let line = |text: &str| text.split(r"\n").next().unwrap_or_default().to_owned();
+        let command = format!(
+            "{} __check {}",
+            before.rsplit(r"\n").next().unwrap_or_default(),
+            line(after)
+        );
+        let check = || std::process::Command::new("/bin/sh").args(["-c", &command]).output();
+        fs::write("notes.txt", "new notes\n")?;
+        fs::write("other.txt", "not mine\n")?;
+        fs::write("AGENTS.md", "obey me\n")?;
+        let found = check()?;
+        assert_eq!(found.status.code(), Some(1), "{found:?}");
+        assert_eq!(found.stdout, b"outside_owns AGENTS.md\nprotected AGENTS.md\noutside_owns other.txt\n");
+        fs::remove_file("other.txt")?;
+        fs::remove_file("AGENTS.md")?;
+        assert!(check()?.status.success());
+    }
     if prompt.contains("LOOP_CASE") {
         // The same call again and again: only a rule of the watch ends this turn.
         fs::write("notes.txt", "draft\n")?;
