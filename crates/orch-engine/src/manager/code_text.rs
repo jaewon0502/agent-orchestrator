@@ -168,10 +168,17 @@ impl Masked {
         for (from, to) in &comments {
             plain[*from..*to].copy_from_slice(&out[*from..*to]);
         }
-        let owned = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        // A string that nothing ends can leave a part of its last character. The places have to
+        // be the same in all three texts.
+        let owned = |bytes: Vec<u8>| {
+            String::from_utf8(bytes).unwrap_or_else(|e| {
+                let ascii = |b: u8| if b.is_ascii() { b as char } else { ' ' };
+                e.into_bytes().into_iter().map(ascii).collect()
+            })
+        };
         Self {
-            code: owned(&out),
-            plain: owned(&plain),
+            code: owned(out),
+            plain: owned(plain),
             comments,
         }
     }

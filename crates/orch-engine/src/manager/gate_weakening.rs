@@ -883,7 +883,12 @@ mod tests {
             assert_eq!(breaks(at, &five, &near(wide)), one("assert_weakened", 2));
         }
         // A text that ends in the middle of a call is read as far as it goes.
-        for cut in ["toBeCloseTo(", "toBeCloseTo(\u{e9}"] {
+        for cut in [
+            "toBeCloseTo(",
+            "toBeCloseTo(\u{e9}",
+            "toBe(\"\u{e9}",
+            "toBe(`\u{ac00}",
+        ] {
             breaks(at, "", &format!("it('a', () => {{ expect(1).{cut}"));
         }
 
