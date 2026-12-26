@@ -9,6 +9,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::added::{MAX_SCAN_CHARS, Touched};
+use super::asserts::{self, Less};
 use super::code_text::{Mark, Quiet, Source, Test, line, squeezed};
 use super::worker_status::clean_text;
 use crate::gitops::{Canonical, CanonicalError, Change, EXEC_MODE, FILE_MODE, glob_text};
@@ -302,9 +303,9 @@ fn weaker(old: &Test, new: &Test) -> Option<(&'static str, bool)> {
     if new.asserts < old.asserts {
         return Some(("asserts less", true));
     }
-    let less = new.says_less(old);
-    let fewer = |new: usize, was: usize| new < was.saturating_sub(old.none);
-    if fewer(new.exact, old.exact) || fewer(new.partial, old.partial) || less == Some(true) {
+    let (less, good) = asserts::less(&new.checks, &old.checks);
+    let fewer = |new: usize, was: usize| new < was.saturating_sub(old.none + good);
+    if fewer(new.exact, old.exact) || fewer(new.partial, old.partial) || less == Less::Surely {
         return Some(("asserts less exactly", true));
     }
     // Each comparison of the old one needs one in the new that is at least as close. Those that
@@ -318,7 +319,7 @@ fn weaker(old: &Test, new: &Test) -> Option<(&'static str, bool)> {
     let gone = old.len().saturating_sub(new.len());
     let wider = old[gone..].iter().zip(&new).find(|(old, new)| new > old);
     let wider = wider.map(|(_, new)| ("lets a larger difference pass", new.is_finite()));
-    wider.or_else(|| less.map(|sure| ("may assert less exactly", sure)))
+    wider.or_else(|| (less != Less::No).then_some(("may assert less exactly", false)))
 }
 
 /// A source file of the change, its language, and what it held before and holds now.
@@ -876,6 +877,8 @@ fn commands(file: &File<'_>, found: &mut Weakening) {
 
 #[cfg(test)]
 mod tests {
+    mod asserts;
+
     use std::fs;
     use std::path::Path;
 
@@ -904,15 +907,23 @@ mod tests {
 
     fn look(kind: CardKind, old: &[(&str, &str)], new: &[(&str, &str)]) -> Weakening {
         let tmp = tempfile::tempdir().unwrap();
-        let git = repo(tmp.path());
-        let (old, new) = (tree(&git, old), tree(&git, new));
+        look_in(&repo(tmp.path()), kind, old, new)
+    }
+
+    fn look_in(
+        git: &Canonical,
+        kind: CardKind,
+        old: &[(&str, &str)],
+        new: &[(&str, &str)],
+    ) -> Weakening {
+        let (old, new) = (tree(git, old), tree(git, new));
         let changes = git.changes::<&str>(&old, &new, &[]).unwrap();
         let diff = git.diff_text::<&str>(&old, &new, &[]).unwrap();
         let added = added::parse(&diff)
             .into_iter()
             .filter_map(|(path, lines)| Some((path, lines.touched()?)))
             .collect();
-        of_change(&git, kind, (&old, &new), &changes, &added, &[]).unwrap()
+        of_change(git, kind, (&old, &new), &changes, &added, &[]).unwrap()
     }
 
     /// The rule and the place of all that a chore's change of one file breaks.
@@ -1335,14 +1346,17 @@ mod tests {
     /// the line of each.
     type Places = Vec<(String, String, usize)>;
     fn found_in(old: &[(&str, &str)], new: &[(&str, &str)]) -> (Places, Places) {
-        let found = look(CardKind::Chore, old, new);
+        places(look(CardKind::Chore, old, new))
+    }
+
+    fn places(found: Weakening) -> (Places, Places) {
         let place = |b: Broken| (b.rule.replace("gate_weakening.", ""), b.path, b.line);
         let places = |all: Vec<Broken>| all.into_iter().map(place).collect();
         (places(found.broken), places(found.facts))
     }
 
     /// The change of one file breaks `rule` at the line, tells it at the line, or says nothing.
-    #[derive(Debug)]
+    #[derive(Clone, Copy, Debug)]
     enum Says {
         Breaks(usize),
         Tells(usize),
@@ -1363,6 +1377,29 @@ mod tests {
             Nothing => (vec![], vec![]),
         };
         assert_eq!(found_in(&before, &[(path, new)]), want, "{path}:\n{new}");
+    }
+
+    /// The same for many changes of one file, with all that are not as they should be.
+    fn all_say(rule: &str, path: &str, cases: &[(String, String, Says)]) {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = repo(tmp.path());
+        let mut wrong = String::new();
+        for (old, new, says) in cases {
+            assert_ne!(old, new);
+            let before = [(path, old.as_str())];
+            let old: &[_] = if old.is_empty() { &[] } else { &before };
+            let found = places(look_in(&git, CardKind::Chore, old, &[(path, new)]));
+            let at = |line: &usize| vec![(rule.to_owned(), path.to_owned(), *line)];
+            let want = match says {
+                Breaks(line) => (at(line), vec![]),
+                Tells(line) => (vec![], at(line)),
+                Nothing => (vec![], vec![]),
+            };
+            if found != want {
+                wrong += &format!("{old:?}\n-> {new}\n{found:?}, not {says:?}\n\n");
+            }
+        }
+        assert!(wrong.is_empty(), "{path}:\n{wrong}");
     }
 
     #[test]

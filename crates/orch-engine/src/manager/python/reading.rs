@@ -14,8 +14,9 @@ use ruff_text_size::{Ranged, TextSize};
 
 use super::functions::collect;
 use super::{encoding, on_big_stack, source};
+use crate::manager::asserts::{self, COMPARED, Check, ITSELF, NO_CALLS, ROUNDING, VALUE, WHOLE};
 use crate::manager::code_text::{
-    ANYTHING, Check, Handler, Mark, Quiet, Source, Test, half_of_digit, line, squeezed,
+    Handler, Mark, Quiet, Source, Test, half_of_digit, line, squeezed,
 };
 
 pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
@@ -42,7 +43,10 @@ pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
             .iter()
             .filter(|(name, _)| !is_test(name))
             .filter(|(_, code)| {
-                let mut look = Look::default();
+                let mut look = Look {
+                    text: &text,
+                    ..Look::default()
+                };
                 look.visit_stmt(code);
                 look.test.asserts > 0
             })
@@ -186,9 +190,6 @@ fn float(e: &Expr) -> Option<f64> {
     }
 }
 
-/// Up to here a difference is one of rounding, as `pytest.approx` allows by itself.
-const ROUNDING: f64 = 1e-5;
-
 /// The difference that a call of `name` lets pass, when it compares two numbers that need not be
 /// the same. Infinite when the text does not say it.
 fn tolerance(name: &str, call: &ExprCall) -> Option<f64> {
@@ -233,6 +234,34 @@ fn is_loose(name: &str) -> bool {
         .any(|l| name.contains(l))
 }
 
+/// Whether an assert of unittest, of a mock or of numpy asks for one value.
+fn is_exact(name: &str) -> bool {
+    let exact = [
+        "Equal",
+        "equal",
+        "Is",
+        "IsNone",
+        "called_once",
+        "called_once_with",
+        "called_with",
+        "not_called",
+        "awaited_once",
+        "awaited_once_with",
+        "awaited_with",
+        "not_awaited",
+    ];
+    !is_loose(name) && exact.iter().any(|e| name.ends_with(e))
+}
+
+/// `what` is somewhere in `on`.
+fn part(on: String, what: &str) -> Check {
+    if asserts::any_text(what) {
+        Check::loose(on, "part", Vec::new())
+    } else {
+        Check::new(on, "part", vec![what.to_owned()], 2)
+    }
+}
+
 /// Counts what one test asserts.
 #[derive(Default)]
 struct Look<'a> {
@@ -245,8 +274,10 @@ impl Look<'_> {
     /// `assert a and b` says as much as two asserts, and so does one of two pairs.
     fn assert(&mut self, e: &Expr) {
         match e {
-            Expr::BoolOp(b) if b.op == BoolOp::And => b.values.iter().for_each(|v| self.assert(v)),
-            _ if constant(e) == Some(true) => {}
+            Expr::BoolOp(b) if b.op == BoolOp::And => {
+                return b.values.iter().for_each(|v| self.assert(v));
+            }
+            _ if constant(e) == Some(true) => return,
             Expr::Compare(c) => {
                 let n = c
                     .operands
@@ -258,16 +289,22 @@ impl Look<'_> {
                     .max()
                     .unwrap_or(1)
                     .max(c.ops.len());
+                let checks = self.says(e, true);
+                // `assert x == x` says nothing.
+                if asserts::are_idle(&checks) {
+                    return self.test.checks.extend(checks);
+                }
                 self.test.asserts += n;
-                if c.ops.iter().all(|op| matches!(op, CmpOp::Eq | CmpOp::Is)) {
+                let same = c.ops.iter().all(|op| matches!(op, CmpOp::Eq | CmpOp::Is));
+                if same && !checks.iter().any(|c| c.how == ITSELF) {
                     self.exact(n, &c.operands);
-                    if let [on, to] = &*c.operands {
-                        self.same(on, to);
-                    }
+                    self.test.none += checks.iter().filter(|c| c.nothing()).count();
                 }
             }
             _ => self.test.asserts += 1,
         }
+        let checks = self.says(e, true);
+        self.test.checks.extend(checks);
     }
 
     /// `n` pairs of values in `sides` have to be the same, but for what a call in them allows.
@@ -291,114 +328,236 @@ impl Look<'_> {
         )
     }
 
-    fn check(&mut self, on: String, how: &str, to: Vec<String>, rank: u8, doubt: bool) {
-        self.test.checks.push(Check {
-            on,
-            how: how.to_owned(),
-            to,
-            rank,
-            doubt,
-        });
+    /// What the condition says when it is `holds`, without what says nothing.
+    fn says(&self, e: &Expr, holds: bool) -> Vec<Check> {
+        let checks = match e {
+            Expr::UnaryOp(u) if u.op == UnaryOp::Not => return self.says(&u.operand, !holds),
+            Expr::BoolOp(b) => {
+                let all: Vec<_> = b.values.iter().flat_map(|v| self.says(v, holds)).collect();
+                if (b.op == BoolOp::And) == holds {
+                    all
+                } else {
+                    asserts::either(all, false)
+                }
+            }
+            Expr::Compare(c) => match (&*c.ops, &*c.operands) {
+                ([op], [a, b]) => self.compares(*op, a, b, holds),
+                _ => {
+                    let all = c.operands.iter().filter(|e| !e.is_literal_expr());
+                    all.map(|e| Check::loose(self.part(e).0, COMPARED, Vec::new()))
+                        .collect()
+                }
+            },
+            Expr::Call(c) => {
+                let name = dotted(&c.func);
+                let last = name.rsplit('.').next().unwrap_or_default();
+                let args: Vec<String> = c.arguments.args.iter().map(|a| self.said(a)).collect();
+                let check = match (last, &args[..]) {
+                    ("isinstance" | "issubclass" | "hasattr", [on, ..]) => {
+                        Check::loose(on, "kind", args[1..].to_vec())
+                    }
+                    ("isclose" | "allclose", [on, to, ..]) => Check {
+                        exact: false,
+                        within: tolerance(last, c).unwrap_or_default(),
+                        ..Check::value(on, to, WHOLE)
+                    },
+                    ("startswith" | "endswith", [what]) if let Expr::Attribute(of) = &*c.func => {
+                        part(self.said(&*of.value), what)
+                    }
+                    _ => Check::loose(self.said(e), "true", Vec::new()),
+                };
+                vec![check.turned(!holds)]
+            }
+            _ => vec![Check::loose(self.said(e), "true", Vec::new()).turned(!holds)],
+        };
+        checks.into_iter().filter_map(Check::settled).collect()
+    }
+
+    fn compares(&self, op: CmpOp, a: &Expr, b: &Expr, holds: bool) -> Vec<Check> {
+        match op {
+            CmpOp::Eq | CmpOp::Is | CmpOp::NotEq | CmpOp::IsNot => {
+                let not = matches!(op, CmpOp::NotEq | CmpOp::IsNot) == holds;
+                if let (Expr::Tuple(a), Expr::Tuple(b)) = (a, b)
+                    && a.elts.len() == b.elts.len()
+                    && !not
+                {
+                    let pairs = a.elts.iter().zip(&b.elts);
+                    return pairs.map(|(a, b)| self.same(a, b)).collect();
+                }
+                vec![self.same(a, b).turned(not)]
+            }
+            CmpOp::In | CmpOp::NotIn => {
+                let of = matches!(b, Expr::Tuple(_) | Expr::List(_) | Expr::Set(_));
+                let check = if of && !a.is_literal_expr() {
+                    Check::loose(self.said(a), "one of several", Vec::new())
+                } else {
+                    part(self.said(b), &self.said(a))
+                };
+                vec![check.turned((op == CmpOp::NotIn) == holds)]
+            }
+            _ => {
+                let (on, to) = if a.is_literal_expr() { (b, a) } else { (a, b) };
+                vec![Check::loose(self.part(on).0, COMPARED, vec![self.said(to)])]
+            }
+        }
+    }
+
+    /// The thing that an expression looks at, and how if that is only a part of it.
+    fn part(&self, e: &Expr) -> (String, Option<&'static str>) {
+        const PARTS: [&str; 6] = ["set", "frozenset", "sorted", "len", "Counter", "type"];
+        if let Expr::Call(c) = e
+            && let Some(of) = c.arguments.args.first()
+        {
+            let name = dotted(&c.func);
+            let how = PARTS.iter().find(|p| name.rsplit('.').next() == Some(p));
+            if let Some(how) = how {
+                return (self.said(of), Some(how));
+            }
+        }
+        (self.said(e), None)
     }
 
     /// `on == to`, and `len(on) == n` or `set(on) == set(to)`, which look at a part of it. The
     /// second may be all there is to say of a set.
-    fn same(&mut self, on: &Expr, to: &Expr) {
-        const PARTS: [&str; 6] = ["set", "frozenset", "sorted", "len", "Counter", "type"];
+    fn same(&self, on: &Expr, to: &Expr) -> Check {
         let (on, to) = if on.is_literal_expr() {
             (to, on)
         } else {
             (on, to)
         };
-        let part = |e: &Expr| -> Option<(String, String)> {
-            let Expr::Call(c) = e else { return None };
-            let name = dotted(&c.func);
-            let name = PARTS.iter().find(|p| name.rsplit('.').next() == Some(p))?;
-            Some(((*name).to_owned(), self.said(c.arguments.args.first()?)))
-        };
-        match part(on) {
-            Some((how, on)) => {
-                let to = part(to).map_or_else(|| self.said(to), |(_, inner)| inner);
-                self.check(on, &how, vec![to], 2, true);
-            }
-            None => self.check(self.said(on), "==", vec![self.said(to)], 3, false),
+        match self.part(on) {
+            (on, Some(how)) => Check {
+                doubt: true,
+                ..Check::new(on, how, vec![self.part(to).0], 2)
+            },
+            (on, None) => match to {
+                Expr::Call(c) if dotted(&c.func).ends_with("approx") => {
+                    let to = c.arguments.args.first();
+                    Check {
+                        within: tolerance("approx", c).unwrap_or_default(),
+                        ..Check::value(on, to.map_or(String::new(), |e| self.said(e)), WHOLE)
+                    }
+                }
+                _ => Check::value(on, self.said(to), WHOLE),
+            },
         }
     }
 
-    /// What the methods of `unittest` and of its mocks ask for, and `raises`.
-    fn method(&mut self, name: &str, call: &ExprCall) {
+    /// What `raises`, the asserts of `unittest` and of numpy, and those of mocks ask for.
+    fn method(&self, name: &str, call: &ExprCall) -> Vec<Check> {
         let args = &call.arguments;
-        let mut said: Vec<String> = args.args.iter().map(|a| self.said(a)).collect();
-        let two = said.len() >= 2;
+        let said: Vec<String> = args.args.iter().map(|a| self.said(a)).collect();
         if matches!(name, "raises" | "assertRaises" | "assertRaisesRegex") {
             let Some(class) = args.args.first() else {
-                return;
+                return Vec::new();
             };
             let what = match name {
                 "assertRaisesRegex" => argument(call, "expected_regex", 1),
                 "raises" => argument(call, "match", usize::MAX),
                 _ => None,
             };
-            let to: Vec<_> = what.map(|m| self.said(m)).into_iter().collect();
+            let what = what.map(|m| self.said(m));
+            let to: Vec<_> = what.into_iter().filter(|m| !asserts::any_text(m)).collect();
             let any = any_error(Some(class));
-            let rank = 1 + 2 * u8::from(!any) + u8::from(!to.is_empty());
-            let how = if rank == 1 { ANYTHING } else { &said[0] };
-            self.check("raises".to_owned(), how, to, rank, false);
-        } else if let Some(mock) = name.strip_prefix("assert_") {
-            let Expr::Attribute(of) = &*call.func else {
-                return;
+            return vec![if any && to.is_empty() {
+                Check::loose("raises", "raises", to)
+            } else {
+                let how = if any { "raises" } else { &said[0] };
+                let rank = 1 + 2 * u8::from(!any) + u8::from(!to.is_empty());
+                Check::new("raises", how, to, rank)
+            }];
+        }
+        if let Expr::Attribute(of) = &*call.func
+            && let Some(mock) = name.strip_prefix("assert_")
+        {
+            let on = self.said(&*of.value);
+            let keywords = args.keywords.iter().map(|k| self.said(k));
+            let mut said: Vec<String> = said.iter().cloned().chain(keywords).collect();
+            let check = match mock {
+                "not_called" | "not_awaited" => Some(Check::new(&on, NO_CALLS, Vec::new(), 5)),
+                "called" | "awaited" => Some(Check::loose(&on, "called", Vec::new())),
+                "called_once" | "awaited_once" => {
+                    Some(Check::new(&on, "called", vec!["once".to_owned()], 2))
+                }
+                "called_once_with" | "awaited_once_with" => {
+                    said.push("once".to_owned());
+                    Some(Check::new(&on, "called with", said, 5))
+                }
+                "called_with" | "awaited_with" => Some(Check::new(&on, "called with", said, 4)),
+                "any_call" | "any_await" => Some(Check::new(&on, "called with", said, WHOLE)),
+                _ => None,
             };
-            said.extend(args.keywords.iter().map(|k| self.said(k)));
-            let (how, once, rank) = match mock {
-                "called_once_with" => ("called with", true, 3),
-                "awaited_once_with" => ("awaited with", true, 3),
-                "called_with" => ("called with", false, 2),
-                "awaited_with" => ("awaited with", false, 2),
-                "called_once" => ("called", true, 2),
-                "awaited_once" => ("awaited", true, 2),
-                "called" => ("called", false, 1),
-                "awaited" => ("awaited", false, 1),
-                _ => return,
-            };
-            said.extend(once.then(|| "once".to_owned()));
-            self.check(self.said(&*of.value), how, said, rank, false);
-        } else if two && name.starts_with("assert") && name.ends_with("Equal") {
-            said.truncate(2);
-            let to = said.split_off(1);
-            if name == "assertCountEqual" {
-                self.test.partial += 1;
-                self.check(said.remove(0), "in any order", to, 2, false);
-            } else if !is_loose(name) {
-                self.check(said.remove(0), "==", to, 3, false);
+            if check.is_some() {
+                return check.into_iter().collect();
             }
         }
+        let value = |rank: u8| match &said[..] {
+            [on, to, ..] if asserts::is_plain(on) => Check::value(to, on, rank),
+            [on, to, ..] => Check::value(on, to, rank),
+            _ => Check::default(),
+        };
+        let Some(first) = said.first() else {
+            return Vec::new();
+        };
+        let none = |not: bool| Check::value(first, "None", WHOLE).turned(not);
+        let check = match name {
+            "assertFalse" => return self.says(&args.args[0], false),
+            "assertIsNone" => none(false),
+            "assertIsNotNone" => none(true),
+            _ if said.len() < 2 => return Vec::new(),
+            "assertCountEqual" => Check::new(first, VALUE, vec![said[1].clone()], 2),
+            "assertNotEqual" | "assertIsNot" => value(WHOLE).turned(true),
+            "assertIn" | "assertNotIn" => {
+                let [a, b] = [&args.args[0], &args.args[1]];
+                return self.compares(CmpOp::In, a, b, name == "assertIn");
+            }
+            "assertRegex" => part(first.clone(), &said[1]),
+            "assertNotRegex" => part(first.clone(), &said[1]).turned(true),
+            "assertGreater" | "assertGreaterEqual" | "assertLess" | "assertLessEqual" => {
+                Check::loose(first, COMPARED, vec![name.to_owned(), said[1].clone()])
+            }
+            "assertIsInstance" => Check::loose(first, "kind", vec![said[1].clone()]),
+            _ if tolerance(name, call).is_some() => {
+                let within = tolerance(name, call).unwrap_or_default();
+                Check {
+                    exact: false,
+                    // One that is as close as this may still be another.
+                    rank: 2,
+                    doubt: true,
+                    within,
+                    ..value(2)
+                }
+            }
+            "assertIs" => value(WHOLE),
+            _ if is_exact(name) => value(WHOLE),
+            _ => return Vec::new(),
+        };
+        vec![check]
     }
 
     fn call(&mut self, call: &ExprCall) {
         let name = dotted(&call.func);
         let last = name.rsplit('.').next().unwrap_or_default();
-        if last.starts_with("assert") {
+        let read = self.method(last, call);
+        let some = !read.is_empty();
+        let read: Vec<_> = read.into_iter().filter_map(Check::settled).collect();
+        if let ("assertTrue", Some(e)) = (last, call.arguments.args.first()) {
+            self.assert(e);
+        } else if some && asserts::are_idle(&read) {
+            // It compares a value with itself.
+        } else if last.starts_with("assert") {
             self.test.asserts += 1;
-            let exact = [
-                "Equal",
-                "equal",
-                "Is",
-                "IsNone",
-                "called_once_with",
-                "called_with",
-                "awaited_once_with",
-                "awaited_with",
-            ];
-            if !is_loose(last) && exact.iter().any(|e| last.ends_with(e)) {
+            if is_exact(last) && !read.iter().any(|c| c.how == ITSELF) {
                 self.exact(1, &call.arguments.args);
-                self.test.none += usize::from(last == "assertIsNone");
+                self.test.none += read.iter().filter(|c| c.nothing()).count();
             }
+            self.test.partial += usize::from(last == "assertCountEqual");
         } else if matches!(last, "raises" | "warns" | "fail") {
             self.test.asserts += 1;
         } else if self.helpers.is_some_and(|h| h.contains(last)) || last == "parametrize" {
             self.test.indirect = true;
         }
-        self.method(last, call);
+        self.test.checks.extend(read);
         // One of `approx` that allows no more than rounding is as good as the value itself.
         let allows = tolerance(last, call).filter(|t| last != "approx" || *t > 0.0);
         self.test.within.extend(allows);

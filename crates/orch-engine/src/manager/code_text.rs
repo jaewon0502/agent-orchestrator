@@ -6,6 +6,10 @@ use std::sync::LazyLock;
 
 use regex::{Match, Regex};
 
+use super::asserts::{
+    Check, Conditions, Lang, any_text, are_idle, is_plain, js_assert, js_matcher, testify,
+};
+
 /// One test, by the name its runner gives it in its file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Test {
@@ -28,79 +32,6 @@ pub(super) struct Test {
     pub indirect: bool,
     /// Its text without comments and layout. Empty for Python, which compares syntax trees.
     pub code: String,
-}
-
-/// What one assert says of one thing.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Check {
-    /// The thing, as the text has it.
-    pub on: String,
-    /// Asserts of one kind differ only in what they expect.
-    pub how: String,
-    pub to: Vec<String>,
-    /// How much it asks for, against others about the same thing.
-    pub rank: u8,
-    /// The text does not say whether it asks for less than one of a higher rank.
-    pub doubt: bool,
-}
-
-/// From here on a rank asks for the whole value.
-const WHOLE: u8 = 3;
-/// How an assert is called that any error meets.
-pub(super) const ANYTHING: &str = "any error";
-
-impl Check {
-    /// Whether this one, in the place of `old`, says less of the same thing, and whether the
-    /// text shows it for sure.
-    fn less(&self, old: &Self) -> Option<bool> {
-        let same = !old.to.is_empty() && self.to == old.to;
-        if self.rank < old.rank {
-            if self.rank >= WHOLE && self.how == old.how && !self.to.is_empty() {
-                // Of another value it asks for all. Two ways to be the same differ only for
-                // values with parts.
-                let parts = |t: &String| t.starts_with(['{', '[']);
-                return same.then(|| !self.doubt && self.to.first().is_some_and(parts));
-            }
-            let fewer = self.how == old.how && self.to.len() < old.to.len();
-            return Some(!self.doubt && (same || fewer || self.how == ANYTHING));
-        }
-        let open = |c: &Self| {
-            c.to.iter()
-                .map(|t| t.matches("expect.").count())
-                .sum::<usize>()
-        };
-        (self.rank == old.rank && self.how == old.how && open(self) > open(old)).then_some(false)
-    }
-}
-
-impl Test {
-    /// Whether a check here says less than the one `old` had of the same thing, and whether that
-    /// is sure.
-    pub fn says_less(&self, old: &Self) -> Option<bool> {
-        let without = |all: &[Check], those: &[Check]| {
-            let mut left: Vec<Check> = all.to_vec();
-            for c in those {
-                let same =
-                    |l: &Check| (&l.on, &l.how, &l.to, l.rank) == (&c.on, &c.how, &c.to, c.rank);
-                if let Some(at) = left.iter().position(same) {
-                    left.remove(at);
-                }
-            }
-            left.sort_by_key(|c| std::cmp::Reverse(c.rank));
-            left
-        };
-        let (was, now) = (
-            without(&old.checks, &self.checks),
-            without(&self.checks, &old.checks),
-        );
-        let mut found = None;
-        for (i, check) in was.iter().enumerate() {
-            let nth = was[..i].iter().filter(|c| c.on == check.on).count();
-            let new = now.iter().filter(|c| c.on == check.on).nth(nth);
-            found = found.max(new.and_then(|new| new.less(check)));
-        }
-        found
-    }
 }
 
 /// A handler that says nothing of the error it takes.
@@ -181,10 +112,10 @@ impl Source {
 
 /// A text of the same length and lines, with spaces in the place of comments and of what is
 /// inside strings. The quotes stay.
-struct Masked {
-    code: String,
+pub(super) struct Masked {
+    pub code: String,
     /// The same with its strings, and without its comments.
-    plain: String,
+    pub plain: String,
     comments: Vec<(usize, usize)>,
 }
 
@@ -296,7 +227,7 @@ impl Masked {
     }
 
     /// The end of the bracket that opens at `at`, after its closing one.
-    fn close(&self, at: usize) -> usize {
+    pub fn close(&self, at: usize) -> usize {
         let mut depth = 0usize;
         for (i, b) in self.code.bytes().enumerate().skip(at) {
             match b {
@@ -321,14 +252,14 @@ impl Masked {
     }
 
     /// The same with its strings, in one line each.
-    fn texts(&self, at: usize) -> Vec<String> {
+    pub fn texts(&self, at: usize) -> Vec<String> {
         let places = self.places(at).into_iter();
         places
             .map(|(from, to)| squeezed(&self.plain[from..to]))
             .collect()
     }
 
-    fn places(&self, at: usize) -> Vec<(usize, usize)> {
+    pub fn places(&self, at: usize) -> Vec<(usize, usize)> {
         let inside = self.code.get(at + 1..self.close(at) - 1);
         let inside = inside.unwrap_or_default();
         let mut found = Vec::new();
@@ -479,110 +410,6 @@ fn js_constant(code: &str) -> Option<bool> {
         "false" | "null" | "undefined" => Some(false),
         _ if code.starts_with(['"', '\'']) => Some(code.len() > 2),
         _ => code.parse::<f64>().ok().map(|n| n != 0.0),
-    }
-}
-
-/// Whether a text is one plain value, which only itself is equal to.
-fn js_plain(code: &str) -> bool {
-    code.starts_with(['"', '\'', '`'])
-        || matches!(code, "true" | "false" | "null" | "undefined" | "NaN")
-        || code.replace('_', "").parse::<f64>().is_ok()
-}
-
-/// What an assert of JavaScript asks of `on`.
-#[derive(Default)]
-struct Asked {
-    check: Option<Check>,
-    exact: bool,
-    none: bool,
-    partial: bool,
-}
-
-/// `expect(on).name(to)`.
-fn js_matcher(on: String, name: &str, not: bool, to: Vec<String>) -> Asked {
-    let plain = to.first().is_some_and(|t| js_plain(t));
-    let value = |rank: u8| if plain { 5 } else { rank };
-    // The rank, whether it asks for one value, and what it is called.
-    let (rank, exact, how) = match name {
-        "toBe" => (value(5), true, "value"),
-        "toStrictEqual" => (value(4), true, "value"),
-        "toEqual" => (value(WHOLE), true, "value"),
-        "toBeNull" | "toBeUndefined" | "toBeNaN" => (5, true, "value"),
-        "toHaveBeenCalledWith"
-        | "toBeCalledWith"
-        | "toHaveBeenLastCalledWith"
-        | "lastCalledWith"
-        | "toHaveBeenNthCalledWith"
-        | "nthCalledWith"
-        | "toHaveBeenCalledExactlyOnceWith"
-        | "toHaveReturnedWith"
-        | "toHaveLastReturnedWith"
-        | "toHaveNthReturnedWith" => (WHOLE, true, "called with"),
-        "toHaveBeenCalledTimes" | "toBeCalledTimes" | "toHaveBeenCalledOnce" => (2, true, "called"),
-        "toHaveBeenCalled" | "toBeCalled" => (1, false, "called"),
-        "toHaveLength" => (2, true, "length"),
-        "toMatchObject" => (2, false, "part"),
-        "toHaveProperty" => (to.len().min(2) as u8, false, "property"),
-        "toThrow" | "toThrowError" => (1 + u8::from(!to.is_empty()), false, "throws"),
-        "toContain" | "toContainEqual" | "toMatch" => (2, false, "part"),
-        "toBeDefined" | "toBeTruthy" | "toBeFalsy" => (1, false, "is there"),
-        _ => return Asked::default(),
-    };
-    // `toEqual(expect.objectContaining({..}))` asks for a part, and `expect.anything()` for any.
-    let open = exact && !to.is_empty() && to.iter().all(|t| t.starts_with("expect."));
-    let any = |t: &String| t.starts_with("expect.any(") || t.starts_with("expect.anything(");
-    let rank = match open {
-        _ if not => 1,
-        true if to.iter().all(any) => 1,
-        true => 2,
-        false => rank,
-    };
-    let to = match name {
-        "toHaveBeenCalledOnce" => vec!["1".to_owned()],
-        "toBeNull" => vec!["null".to_owned()],
-        "toBeUndefined" => vec!["undefined".to_owned()],
-        "toBeNaN" => vec!["NaN".to_owned()],
-        _ => to,
-    };
-    Asked {
-        partial: exact || name == "toMatchObject",
-        exact: exact && !open && !not,
-        none: !not && matches!(name, "toBeNull" | "toBeUndefined" | "toBeNaN"),
-        check: Some(Check {
-            on,
-            how: if not {
-                format!("not {how}")
-            } else {
-                how.to_owned()
-            },
-            to,
-            rank,
-            doubt: false,
-        }),
-    }
-}
-
-/// `assert.name(..)` of Node and Chai.
-fn js_assert(name: &str, args: Vec<String>) -> Asked {
-    let (rank, exact) = match name {
-        "strictEqual" | "deepStrictEqual" => (4, true),
-        // These two are strict as well when they come from `node:assert/strict`.
-        "equal" | "deepEqual" => (WHOLE, true),
-        "partialDeepStrictEqual" => (2, false),
-        _ => return Asked::default(),
-    };
-    let mut args = args.into_iter();
-    Asked {
-        exact,
-        none: false,
-        partial: true,
-        check: args.next().zip(args.next()).map(|(on, to)| Check {
-            on,
-            how: "value".to_owned(),
-            to: vec![to],
-            rank,
-            doubt: rank == WHOLE,
-        }),
     }
 }
 
@@ -746,6 +573,10 @@ fn js(text: &str, masked: &Masked) -> Source {
                 found.marks.push(mark("return", line(code, from), false));
             }
 
+            let conditions = Conditions {
+                masked,
+                lang: Lang::Js,
+            };
             let mut asked = Vec::new();
             let mut asserts = 0;
             for expect in EXPECT.find_iter(body) {
@@ -755,16 +586,17 @@ fn js(text: &str, masked: &Masked) -> Source {
                 if let Some(said) = MATCHER.captures(&code[after..end]) {
                     let to = masked.texts(after + said[0].len() - 1);
                     let not = said["how"].contains("not");
-                    let on = masked.texts(on).join(", ");
-                    asked.push(js_matcher(on, &said["name"], not, to));
+                    let on = masked.places(on);
+                    asked.push(js_matcher(&conditions, &on, &said["name"], not, to));
                 }
             }
             for assert in ASSERT.captures_iter(body) {
                 asserts += 1;
                 let whole = assert.get(0).expect("always there");
-                let args = masked.texts(open + whole.end() - 1);
-                asked.push(js_assert(assert.get(1).map_or("", |n| n.as_str()), args));
+                let name = assert.get(1).map_or("", |n| n.as_str());
+                asked.push(js_assert(&conditions, name, open + whole.end() - 1));
             }
+            asserts -= asked.iter().filter(|a| a.idle).count();
             let exact = asked.iter().filter(|a| a.exact).count();
             let near = CLOSE_TO.find_iter(body).map(|m| {
                 let from = open + m.end() - 1;
@@ -781,7 +613,7 @@ fn js(text: &str, masked: &Masked) -> Source {
                 none: asked.iter().filter(|a| a.none).count(),
                 partial: asked.iter().filter(|a| a.partial).count(),
                 within: near.chain(std::iter::repeat_n(0.0, exact)).collect(),
-                checks: asked.into_iter().filter_map(|a| a.check).collect(),
+                checks: asked.into_iter().flat_map(|a| a.checks).collect(),
                 indirect: rows || HELPER.is_match(body),
                 code: squeezed(&masked.plain[open..end]),
             });
@@ -802,13 +634,18 @@ fn go(text: &str, masked: &Masked) -> Source {
         Regex::new(r"\b\w+\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|\b(?:assert|require)\.\w+\s*\(")
             .expect("Go asserts")
     });
-    // `cmp.Diff` is one by the `!=` beside it.
+    // Those that stand in no assert that is read. `cmp.Diff` is one by the `!=` beside it.
     static EXACT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:assert|require)\.(?:Equal|EqualValues|Exactly|JSONEq)\w*\s*\(|!=|==|\breflect\.DeepEqual\s*\(|\b(?:slices|maps|bytes|cmp)\.Equal\s*\(")
-            .expect("Go exact asserts")
+        Regex::new(r"!=|==|\breflect\.DeepEqual\s*\(|\b(?:slices|maps|bytes|cmp)\.Equal\s*\(")
+            .expect("Go comparisons")
     });
     static SAYS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b(?:assert|require)\.(\w+)\s*\(").expect("Go checks"));
+    static IF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bif\s[^{}]*\{").expect("Go conditions"));
+    static FAILS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b\w+\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(").expect("Go failures")
+    });
     static T: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(?:t|tb|b|f|\w+\.T\(\))$").expect("the test itself"));
     static SKIP: LazyLock<Regex> =
@@ -869,48 +706,58 @@ fn go(text: &str, masked: &Masked) -> Source {
                 .marks
                 .push(mark(&name, "return", line(code, from), false));
         }
-        let mut within = Vec::new();
+        let conditions = Conditions {
+            masked,
+            lang: Lang::Go,
+        };
+        let mut idle = 0;
         let mut checks = Vec::new();
+        let mut read: Vec<(usize, usize)> = Vec::new();
+        let mut take = |span: (usize, usize), said: Vec<Check>| {
+            let some = !said.is_empty();
+            let said: Vec<_> = said.into_iter().filter_map(Check::settled).collect();
+            idle += usize::from(some && are_idle(&said));
+            checks.extend(said);
+            read.push(span);
+        };
         for said in SAYS.captures_iter(body) {
-            let whole = said.get(0).expect("always there");
-            let mut args = masked.texts(open + whole.end() - 1);
-            if args.first().is_some_and(|t| T.is_match(t)) {
-                args.remove(0);
+            let args = open + said.get(0).expect("always there").end() - 1;
+            let mut of = masked.places(args);
+            if of.first().is_some_and(|(a, b)| T.is_match(&code[*a..*b])) {
+                of.remove(0);
             }
-            let name = said[1].strip_suffix('f').unwrap_or(&said[1]);
-            // The thing is the second of two values, and the first where it is an error.
-            let (thing, rank, how) = match name {
-                "Equal" | "Exactly" | "JSONEq" => (1, 4, "value"),
-                "EqualValues" => (1, WHOLE, "value"),
-                "ElementsMatch" | "InDelta" | "InEpsilon" => (1, 2, "value"),
-                "EqualError" => (0, WHOLE, "error"),
-                "ErrorIs" | "ErrorAs" | "ErrorContains" => (0, 2, "error"),
-                "Error" => (0, 1, "error"),
-                _ => continue,
-            };
-            if matches!(name, "InDelta" | "InEpsilon") {
-                let delta = args.get(2).and_then(|d| d.parse().ok());
-                within.push(delta.unwrap_or(f64::INFINITY));
-            }
-            args.truncate(if rank == 1 { 1 } else { 2 });
-            if args.len() <= thing {
+            take(
+                (args, masked.close(args)),
+                testify(&conditions, &said[1], &of),
+            );
+        }
+        // `if got != want { t.Fatal(..) }`
+        for found in IF.find_iter(body) {
+            let block = open + found.end() - 1;
+            let inside = &code[block..masked.close(block)];
+            let fails = |m: Match<'_>| masked.depth(block, block + m.start()) == 1;
+            if !FAILS.find_iter(inside).any(fails) {
                 continue;
             }
-            checks.push(Check {
-                on: args.remove(thing),
-                how: how.to_owned(),
-                to: args,
-                rank,
-                doubt: name == "EqualValues",
-            });
+            let from = open + found.start() + 2;
+            let from = code[from..block]
+                .rfind(';')
+                .map_or(from, |at| from + at + 1);
+            take((from, block), conditions.says((from, block), false));
         }
-        let exact = matches(&EXACT, body);
+        let within = checks.iter().filter(|c| c.within > 0.0);
+        let within: Vec<f64> = within.map(|c| c.within).collect();
+        let other = EXACT.find_iter(body).filter(|m| {
+            let at = open + m.start();
+            !read.iter().any(|(from, to)| (*from..*to).contains(&at))
+        });
+        let exact = checks.iter().filter(|c| c.exact).count() + other.count();
         found.tests.push(Test {
             name,
             line: line(code, open),
-            asserts: matches(&ASSERT, body),
+            asserts: matches(&ASSERT, body).saturating_sub(idle),
             exact,
-            none: 0,
+            none: checks.iter().filter(|c| c.exact && c.nothing()).count(),
             partial: exact,
             checks,
             within,
@@ -965,10 +812,13 @@ fn rust(masked: &Masked) -> Source {
     static ASSERT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:debug_)?assert\w*\s*!|\bpanic\s*!").expect("Rust asserts")
     });
-    static EXACT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bassert_eq\s*!").expect("Rust exact asserts"));
-    static RETURN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\breturn\s*;").expect("returns"));
+    static SAYS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:debug_)?assert(_eq|_ne|)\s*!\s*[(\[{]").expect("Rust checks")
+    });
+    static RETURN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\breturn(?:\s+Ok\s*(?:::\s*<[^;{}]*>\s*)?\(\s*\(\s*\)\s*\))?\s*(?:;|\})")
+            .expect("returns")
+    });
     static ERROR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\bif\s+let\s+Err\s*\(\s*(?:_|[a-z]\w*)\s*\)\s*=[^{};]*\{|\bErr\s*\(\s*(?:_|[a-z]\w*)\s*\)\s*=>\s*[{(]")
             .expect("Rust handlers")
@@ -1059,32 +909,59 @@ fn rust(masked: &Masked) -> Source {
                 told: false,
             });
         }
-        let panics = ATTRIBUTE
-            .captures_iter(attrs.as_str())
-            .filter(|a| &a["name"] == "should_panic")
-            .map(|a| attrs.start() + a.get(0).expect("always there").end())
-            .map(|at| match code.as_bytes()[at] {
+        let body = &code[open..end];
+        let mut asserts = matches(&ASSERT, body);
+        let mut checks = Vec::new();
+        for said in SAYS.captures_iter(body) {
+            let args = masked.places(open + said.get(0).expect("always there").end() - 1);
+            let says = match (&said[1], &args[..]) {
+                ("", [first, ..]) => Conditions {
+                    masked,
+                    lang: Lang::Rust,
+                }
+                .says(*first, true),
+                (how, [(a, b), (c, d), ..]) => {
+                    let text = |from: &usize, to: &usize| squeezed(&masked.plain[*from..*to]);
+                    let (mut on, mut to) = (text(a, b), text(c, d));
+                    if is_plain(&on) {
+                        (on, to) = (to, on);
+                    }
+                    vec![Check::value(on, to, 4).turned(how == "_ne")]
+                }
+                _ => continue,
+            };
+            let says: Vec<_> = says.into_iter().filter_map(Check::settled).collect();
+            asserts -= usize::from(are_idle(&says));
+            checks.extend(says);
+        }
+        // Only `assert_eq!` counts as one that asks for a value.
+        let exact = checks.iter().filter(|c| c.exact);
+        let none = exact.clone().filter(|c| c.nothing()).count();
+        let exact = exact.count();
+        for attribute in ATTRIBUTE.captures_iter(attrs.as_str()) {
+            if &attribute["name"] != "should_panic" {
+                continue;
+            }
+            let at = attrs.start() + attribute.get(0).expect("always there").end();
+            let to = match code.as_bytes()[at] {
                 b'(' => masked.texts(at),
                 _ => Vec::new(),
+            };
+            let how = ("should_panic", "panics");
+            checks.push(if to.iter().all(|t| any_text(t)) {
+                Check::loose(how.0, how.1, Vec::new())
+            } else {
+                Check::new(how.0, how.1, to, 2)
             });
-        let body = &code[open..end];
-        let exact = matches(&EXACT, body);
+        }
         found.tests.push(Test {
             name,
             line: line(code, open),
-            asserts: matches(&ASSERT, body),
+            asserts,
             exact,
-            none: 0,
+            none,
             partial: exact,
-            checks: panics
-                .map(|to| Check {
-                    on: "should_panic".to_owned(),
-                    how: "panics".to_owned(),
-                    rank: 1 + u8::from(!to.is_empty()),
-                    to,
-                    doubt: false,
-                })
-                .collect(),
+            checks,
             within: Vec::new(),
             indirect: HELPER.is_match(body),
             code: squeezed(&masked.plain[open..end]),
