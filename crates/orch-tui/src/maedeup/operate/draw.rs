@@ -16,8 +16,9 @@ use crate::{
     i18n::{self, Part, source_label},
     input::Focus,
     interaction::editor::Editor,
+    link::ForegroundFrame,
     maedeup::{
-        mapping::{files_left_out, marked, notice, plain, playbook, route, worded},
+        mapping::{files_left_out, marked, notice, plain, playbook, route, stopped, worded},
         theme::*,
     },
 };
@@ -25,7 +26,7 @@ use orch_contract::{
     ActionKind, AnswerChoice, ApprovalMode, Briefing, DisplayText, EngineState, FolderKind,
     GoalPhase as Phase, LeaseState, LimitRow, Locale, MessageKey, MessageRef, OneWayFlag,
     OneWayKind, Phase0Session, PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode,
-    Scalar, StepStatus, Violation,
+    Scalar, Snapshot, StepStatus, Violation, ids::Kind,
 };
 use ratatui::{
     buffer::Buffer,
@@ -196,6 +197,34 @@ fn route_wait(l: Locale, wait: &PlanningWait, out: &mut Vec<Line<'static>>) {
         );
         out.push(Line::from(span(row, TEXT)));
     }
+}
+
+/// The repository of the goal that is made ready.
+fn repo_of<'a>(all: &'a Snapshot, s: &Phase0Session) -> Option<&'a str> {
+    let goal = all.goals.iter().find(|g| g.goal_id == s.goal_id)?;
+    Some(&goal.repo_id)
+}
+
+/// Whether the preparation stands still until a person accepts its repository. The engine ends
+/// one that still runs, and starts none while the stop is there.
+fn repo_stands(all: &Snapshot, s: &Phase0Session) -> bool {
+    let mut stops = all.engine.stops.iter().filter(|stop| stop.scope == "repo");
+    s.phase == Phase::Preparing
+        && s.failure.is_none()
+        && s.running.is_none()
+        && repo_of(all, s)
+            .is_some_and(|repo| stops.any(|stop| stop.targets.iter().any(|t| t == repo)))
+}
+
+/// The steps without one at work: the engine leaves the last one as it was, and begins again.
+fn at_rest(s: &Phase0Session) -> Phase0Session {
+    let mut s = s.clone();
+    for (_, status) in s.prepare.iter_mut().flat_map(|p| &mut p.steps) {
+        if *status == StepStatus::Running {
+            *status = StepStatus::Pending;
+        }
+    }
+    s
 }
 
 /// What was made ready for the goal, step by step.
@@ -624,6 +653,7 @@ impl Operate {
             route_wait(l, wait, &mut lines);
         }
         let mut focus = None;
+        let stands = self.snapshot().is_some_and(|all| repo_stands(all, s));
         if matches!(s.phase, Phase::Intake | Phase::Questioning) {
             self.guess(l, s, &mut lines);
         }
@@ -674,6 +704,7 @@ impl Operate {
                 match s.phase {
                     _ if s.failure.is_some() => {}
                     Phase::Planning => lines.push(self.waiting(l, s, T::MakingPlan)),
+                    Phase::Preparing if stands => self.standing(l, s, &mut lines),
                     Phase::Preparing => lines.push(self.waiting(l, s, T::MakingReady)),
                     _ => {}
                 }
@@ -681,7 +712,11 @@ impl Operate {
                     lines.push(Line::from(span(T::CardsKept.text(l), GOLD)));
                 }
                 let limits = self.snapshot().map_or(&[][..], |s| &s.limits);
-                progress(l, s, limits, self.details, &mut lines);
+                if stands {
+                    progress(l, &at_rest(s), limits, self.details, &mut lines);
+                } else {
+                    progress(l, s, limits, self.details, &mut lines);
+                }
             }
         }
         Sheet {
@@ -696,6 +731,37 @@ impl Operate {
             keys: self.keys(s),
             lines,
             focus,
+        }
+    }
+
+    /// The preparation stands still because its repository changed outside orch (§25.3, §7.1):
+    /// what changed, and where a person lets it go on.
+    fn standing(&self, l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+        let Some((all, repo)) = self
+            .snapshot()
+            .and_then(|all| Some((all, repo_of(all, s)?)))
+        else {
+            return;
+        };
+        let head = format!("{} · {}", T::Prepare.text(l), T::HomeHalted.text(l));
+        out.push(Line::from(span(head, RED)));
+        let row = all.todo.decide_now.iter().find(|row| {
+            let target = row.target.as_ref();
+            row.repo_changes.is_some()
+                && target.is_some_and(|t| t.kind == Kind::Repo && t.id == repo)
+        });
+        let Some(row) = row else {
+            out.push(Line::from(span(stopped(all, "repo", repo), TEXT)));
+            return;
+        };
+        out.push(Line::from(span(notice(l, &row.title), TEXT)));
+        for change in running::changed(l, row) {
+            out.push(Line::from(span(format!("  {change}"), MUTED)));
+        }
+        // A pause holds more than this, and only who may act can lift anything.
+        let alone = all.engine.state == EngineState::Running;
+        if alone && self.frame.as_ref().is_some_and(ForegroundFrame::writable) {
+            out.push(Line::from(span(T::StoppedInPart.text(l), TEXT)));
         }
     }
 
