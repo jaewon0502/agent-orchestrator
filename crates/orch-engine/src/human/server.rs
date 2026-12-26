@@ -6,7 +6,8 @@
 //! set to `0600` and checked. Every connection then gets a peer check (`crate::peercheck`)
 //! that decides what it may do:
 //!
-//! - `deny`: one refusal with id `"-"`, then the connection is closed;
+//! - `deny`: one refusal with id `"-"`, then the connection is closed (its code is `busy` when
+//!   the check ran out of time);
 //! - `readonly`: `ux_hello` and the `snapshot` query;
 //! - `stop_only` (a terminal inside an agent host app): `ux_hello`, the `snapshot` query,
 //!   `ux_subscribe`/`ux_lease` and the `stop` action;
@@ -51,14 +52,19 @@ use orch_contract::{
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use super::late;
 use super::wire::{
     ErrorCode, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, Request, UNKNOWN_ID, UxOp, WireError,
     decode_request, error_line, ok_line, stream_line,
 };
 use crate::peercheck::{
-    HumanCheck, PeerIdentity, PeerLevel, PeerVerdict, check_human_peer, identity_unavailable,
-    peer_identity, primary_reason, process_table,
+    HumanCheck, PEER_PS_LIMIT, PeerIdentity, PeerLevel, PeerVerdict, ProcTable, ProcessTableError,
+    check_human_peer, identity_unavailable, peer_identity, primary_reason, process_table_within,
 };
+
+/// The reason of a peer nobody could look at in time. It may do nothing, and is told that the
+/// manager is busy rather than that it is refused ([`refuse`]).
+const NOT_LOOKED_AT: &str = "process_table_unavailable:timed_out";
 
 /// How long the next request line may take to arrive whole, waiting for it included.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -158,12 +164,28 @@ pub fn live_peer_check(
     ck: HumanCheck,
     spawned: impl Fn() -> BTreeSet<i64> + Send + Sync + 'static,
 ) -> PeerCheck {
+    let table = || process_table_within(PEER_PS_LIMIT);
+    timed_peer_check(ck, spawned, table, late::write)
+}
+
+/// [`live_peer_check`] with the process table from `table`. A slow check is told to `note`.
+fn timed_peer_check(
+    ck: HumanCheck,
+    spawned: impl Fn() -> BTreeSet<i64> + Send + Sync + 'static,
+    table: impl Fn() -> Result<ProcTable, ProcessTableError> + Send + Sync + 'static,
+    note: impl Fn(&str) + Send + Sync + 'static,
+) -> PeerCheck {
+    let noted = late::Seldom::default();
     Arc::new(move |conn: &UnixStream| {
+        let started = Instant::now();
         let ident = match peer_identity(conn.as_fd()) {
             Ok(i) => i,
             Err(e) => return PeerContext::new(None, identity_unavailable(&e)),
         };
-        match process_table() {
+        let asked = Instant::now();
+        let table = table();
+        let ps = asked.elapsed();
+        let peer = match table {
             Ok(table) => {
                 let ck = HumanCheck {
                     manager_spawned_pgids: spawned(),
@@ -171,11 +193,21 @@ pub fn live_peer_check(
                 };
                 PeerContext::new(Some(&ident), check_human_peer(&ident, &table, &ck))
             }
-            Err(_) => PeerContext::new(
+            Err(e) => PeerContext::new(
                 Some(&ident),
-                PeerVerdict::deny("process_table_unavailable:ProcessTableError"),
+                PeerVerdict::deny(if e.timed_out() {
+                    NOT_LOOKED_AT
+                } else {
+                    "process_table_unavailable:ProcessTableError"
+                }),
             ),
+        };
+        if let Some(line) = late::slow_check(started.elapsed(), ps)
+            && let Some(line) = noted.pass(Instant::now(), line)
+        {
+            note(&line);
         }
+        peer
     })
 }
 
@@ -1189,7 +1221,14 @@ const fn refusal_code(level: PeerLevel) -> ErrorCode {
 /// (DESIGN.md §27.12). The reason and the agent's name reach the peer in the `ux_hello` answer.
 fn refuse(shared: &Shared, id: &str, op: Option<UxOp>, peer: &PeerContext) -> Vec<u8> {
     note_refusal(shared, op, peer, Instant::now());
-    error_line(id, &WireError::new(refusal_code(peer.level)))
+    // Asked again, the manager may well get to look at this peer: a client told `denied` would
+    // end its session, and `orch stop` would leave no file.
+    let code = if peer.reasons.iter().any(|r| r == NOT_LOOKED_AT) {
+        ErrorCode::Busy
+    } else {
+        refusal_code(peer.level)
+    };
+    error_line(id, &WireError::new(code))
 }
 
 fn note_refusal(shared: &Shared, op: Option<UxOp>, peer: &PeerContext, now: Instant) {
@@ -1346,6 +1385,7 @@ mod tests {
     use orch_contract::{ActionStatus, UxEventBody};
 
     use super::*;
+    use crate::peercheck::run_ps_within;
 
     fn ctx(level: PeerLevel, reasons: &[&str], agent: Option<&str>) -> PeerContext {
         PeerContext::new(
@@ -2669,6 +2709,58 @@ mod tests {
         let peer = human_peer_check(ck)(&a);
         assert_eq!(peer.pid, Some(i64::from(std::process::id())));
         assert!(!peer.reasons.is_empty() || peer.level == PeerLevel::Operate);
+    }
+
+    #[test]
+    fn a_slow_peer_check_is_told_once_a_minute() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&lines);
+        let check = timed_peer_check(
+            HumanCheck::default(),
+            BTreeSet::new,
+            move || {
+                std::thread::sleep(Duration::from_millis(1_050));
+                Err(ProcessTableError("no table".into()))
+            },
+            move |line| told.lock().unwrap().push(line.to_owned()),
+        );
+        assert_eq!(check(&a).level, PeerLevel::Deny);
+        let first = lines.lock().unwrap().clone();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].starts_with("human socket: the look at who connected took "));
+        // Within the same minute.
+        check(&a);
+        assert_eq!(*lines.lock().unwrap(), first);
+    }
+
+    /// Nothing is known against this peer, and it may do nothing: `denied` would tell the
+    /// client not to come back.
+    #[test]
+    fn a_peer_nobody_looked_at_in_time_is_told_that_the_manager_is_busy() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let s = Running::start(PeerLevel::Operate, 4);
+        let (server, _dir) = s.stop();
+        let late = || run_ps_within(&["/bin/sleep", "30"], Duration::from_millis(50));
+        for (error, code) in [
+            (late().unwrap_err(), "busy"),
+            (ProcessTableError("ps exited 1".into()), "denied"),
+        ] {
+            let table = move || Err(error.clone());
+            let check = timed_peer_check(HumanCheck::default(), BTreeSet::new, table, |_| ());
+            let peer = check(&a);
+            assert_eq!(peer.level, PeerLevel::Deny);
+            assert_eq!(peer.reason(), "process_table_unavailable");
+            for line in [
+                r#"{"v":1,"id":"h","op":"ux_hello"}"#,
+                &act_line("a", "stop"),
+                "no request",
+            ] {
+                let answer: Value =
+                    serde_json::from_slice(&server.handle_line(line.as_bytes(), &peer)).unwrap();
+                assert_eq!(answer["error"]["code"], code, "{line}");
+            }
+        }
     }
 
     #[test]

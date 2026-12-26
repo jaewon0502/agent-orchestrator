@@ -56,6 +56,7 @@ mod accepted;
 
 use self::accepted::{Job, Refusal, Task, refuse_undo};
 use super::confirm::{Admit, Ask, ConfirmGate, Known, request_hash};
+use super::late::{self, Doing, Seldom};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, MAX_MESSAGE_BYTES, WireError};
 use crate::diff::{DiffError, diff_view, name_cards, valid_relative_path};
@@ -302,6 +303,8 @@ pub struct Board {
     /// Bounded in-memory attempt timeline and cleaned raw-log buffer served by
     /// `ux_query("peek")` and `ux_query("raw_log")`. Never hold `Board::feed` while locking this.
     peek_store: Arc<Mutex<PeekStore>>,
+    /// Which part of its step the manager thread is at, for the log.
+    doing: Arc<Doing>,
 }
 
 struct BriefingsCache {
@@ -743,6 +746,7 @@ impl Default for Board {
             state_root: None,
             repo: None,
             peek_store: Arc::new(Mutex::new(PeekStore::new())),
+            doing: Arc::default(),
         }
     }
 }
@@ -779,6 +783,11 @@ impl Board {
         };
         board.folder_guard.forbidden_roots.push(dir);
         board
+    }
+
+    /// Where the manager thread says which part of its step it is at.
+    pub(crate) fn doing(&self) -> &Arc<Doing> {
+        &self.doing
     }
 
     /// The [`FolderGuard`] of `ux_query("folder")` and of every landing, which undo recovery
@@ -3629,6 +3638,9 @@ pub struct EngineHandler {
     now: fn() -> f64,
     human_wait: Duration,
     stop_wait: Duration,
+    withdrawals: Seldom,
+    /// Writes a line to the manager's log.
+    note: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl EngineHandler {
@@ -3647,6 +3659,8 @@ impl EngineHandler {
             now,
             human_wait: HUMAN_WAIT,
             stop_wait: STOP_WAIT,
+            withdrawals: Seldom::default(),
+            note: Box::new(late::write),
         }
     }
 
@@ -3669,8 +3683,17 @@ impl EngineHandler {
         shows_folders: bool,
         wait: Duration,
     ) -> Option<Result<ActionResponse, WireError>> {
-        self.send(req, shows_folders)
-            .and_then(|sent| sent.wait(wait))
+        let kind = req.action;
+        let sent = self.send(req, shows_folders)?;
+        let state = Arc::clone(&sent.state);
+        let answer = sent.wait(wait);
+        if state.load(Ordering::SeqCst) == WITHDRAWN {
+            let line = late::withdrawn(kind, wait, self.board.doing.now());
+            if let Some(line) = self.withdrawals.pass(Instant::now(), line) {
+                (self.note)(&line);
+            }
+        }
+        answer
     }
 
     /// Hands `req` to the manager thread; `None` when no one takes actions any more.
@@ -8476,9 +8499,34 @@ mod tests {
     }
 
     #[test]
+    fn an_action_withdrawn_is_written_down_with_what_the_manager_was_at() {
+        let f = Fixture::new();
+        let (mut handler, desk) = f.pair();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&lines);
+        handler.note = Box::new(move |line| lock(&told).push(line.to_owned()));
+        desk.board().doing().enter("a review");
+        for id in ["r-1", "r-2"] {
+            let mut request = pause();
+            request.request_id = id.into();
+            assert_eq!(
+                handler.act(request, &peer()).unwrap_err().code,
+                ErrorCode::Busy
+            );
+        }
+        // One line for both, within a minute.
+        let lines = lock(&lines).clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let start = "human socket: pause was not started within 0.1 s: the manager was at \
+                     a review for ";
+        assert!(lines[0].starts_with(start), "{lines:?}");
+    }
+
+    #[test]
     fn an_action_the_manager_started_is_waited_for() {
         let f = Fixture::new();
-        let (handler, desk) = f.pair();
+        let (mut handler, desk) = f.pair();
+        handler.note = Box::new(|line| panic!("{line}"));
         let mut conn = f.conn();
         let response = std::thread::scope(|s| {
             s.spawn(move || {

@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -59,6 +60,14 @@ impl fmt::Display for ProcessTableError {
 }
 
 impl std::error::Error for ProcessTableError {}
+
+impl ProcessTableError {
+    /// `ps` ran out of time: asked again, it may well answer.
+    #[must_use]
+    pub fn timed_out(&self) -> bool {
+        self.0.starts_with(TIMED_OUT)
+    }
+}
 
 /// Connect-time identity of a socket peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,8 +198,15 @@ pub const PS_ARGV: [&str; 5] = [
 ];
 /// `ps` runs with this PATH, so a planted `ps` earlier in the person's PATH is not run.
 pub const PS_PATH: &str = "/bin:/usr/bin";
-/// How long `ps` may take.
+/// How long `ps` may take, but in the human socket's peer check ([`PEER_PS_LIMIT`]).
 pub const PS_TIMEOUT_S: u64 = 5;
+/// How long `ps` may take while a connection to the human socket waits to be greeted: less than
+/// the client of an action waits, so that it is always answered. Elsewhere a missing table ends
+/// a worker's turn or keeps the person out, and nobody waits on a clock: those keep
+/// [`PS_TIMEOUT_S`].
+pub const PEER_PS_LIMIT: Duration = Duration::from_secs(3);
+/// How the error of a `ps` that ran out of time starts.
+const TIMED_OUT: &str = "ps timed out";
 
 const NO_TTY: [&str; 4] = ["?", "??", "-", ""];
 
@@ -269,7 +285,12 @@ pub fn parse_ps(text: &str) -> Result<ProcTable, ProcessTableError> {
 
 /// Snapshots every process with one `ps` call.
 pub fn process_table() -> Result<ProcTable, ProcessTableError> {
-    let table = parse_ps(&run_ps(&PS_ARGV)?)?;
+    process_table_within(Duration::from_secs(PS_TIMEOUT_S))
+}
+
+/// [`process_table`], giving `ps` up after `limit`.
+pub fn process_table_within(limit: Duration) -> Result<ProcTable, ProcessTableError> {
+    let table = parse_ps(&run_ps_within(&PS_ARGV, limit)?)?;
     if table.is_empty() {
         return Err(ProcessTableError("ps printed no parsable rows".into()));
     }
@@ -278,8 +299,14 @@ pub fn process_table() -> Result<ProcTable, ProcessTableError> {
 
 /// The output of one bounded `ps` call: `argv` is its absolute path and its arguments.
 pub(crate) fn run_ps(argv: &[&str]) -> Result<String, ProcessTableError> {
+    run_ps_within(argv, Duration::from_secs(PS_TIMEOUT_S))
+}
+
+/// [`run_ps`], giving it up after `limit`.
+pub(crate) fn run_ps_within(argv: &[&str], limit: Duration) -> Result<String, ProcessTableError> {
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    // Starting it counts too: on a busy machine that alone can take long.
+    let deadline = Instant::now() + limit;
     let mut child = Command::new(argv[0])
         .args(&argv[1..])
         .env_clear()
@@ -301,7 +328,6 @@ pub(crate) fn run_ps(argv: &[&str]) -> Result<String, ProcessTableError> {
         )
         .map(|_| buf)
     });
-    let deadline = Instant::now() + Duration::from_secs(PS_TIMEOUT_S);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -312,9 +338,7 @@ pub(crate) fn run_ps(argv: &[&str]) -> Result<String, ProcessTableError> {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
-                return Err(ProcessTableError(format!(
-                    "ps timed out after {PS_TIMEOUT_S}s"
-                )));
+                return Err(ProcessTableError(format!("{TIMED_OUT} after {limit:?}")));
             }
             Err(e) => {
                 let _ = child.kill();
@@ -1035,6 +1059,15 @@ mod tests {
         // SAFETY: geteuid has no preconditions.
         assert_eq!(row.uid, i64::from(unsafe { libc::geteuid() }));
         assert_eq!(ancestry(me, &table)[0].pid, me);
+    }
+
+    #[test]
+    fn only_a_ps_out_of_time_says_so() {
+        let late = run_ps_within(&["/bin/sleep", "30"], Duration::from_millis(50)).unwrap_err();
+        assert!(late.timed_out(), "{late}");
+        assert_eq!(late.0, "ps timed out after 50ms");
+        let failed = run_ps_within(&["/bin/no-such-ps"], PEER_PS_LIMIT).unwrap_err();
+        assert!(!failed.timed_out(), "{failed}");
     }
 
     #[test]

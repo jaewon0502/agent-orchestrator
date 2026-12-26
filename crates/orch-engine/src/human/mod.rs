@@ -3,5 +3,6 @@
 
 pub mod confirm;
 pub mod handler;
+pub(crate) mod late;
 pub mod server;
 pub mod wire;

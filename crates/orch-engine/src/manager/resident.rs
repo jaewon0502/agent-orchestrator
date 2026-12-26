@@ -38,6 +38,7 @@ use crate::estimate;
 use crate::gitops::Canonical;
 use crate::hold_actions::LOGIN_REASON;
 use crate::human::handler::{Board, Desk, Ticket, unseen_design};
+use crate::human::late::Doing;
 use crate::human::server::{
     HumanServer, PeerCheck, Refusal, ServerOptions, Stopper, live_peer_check,
 };
@@ -322,6 +323,9 @@ pub struct Resident<'a, P> {
     live: Live,
     /// What goes on beside this thread, for the screens.
     underway: Shared,
+    /// Which part of a step this thread is at, for the log: the board's once
+    /// [`Resident::serve_humans`] bound the socket.
+    doing: Arc<Doing>,
     _lock: ManagerLock,
 }
 
@@ -693,6 +697,7 @@ fn reply(
     running: i64,
     now: f64,
 ) {
+    let _part = desk.board().doing().within("another action");
     let stopped = |conn: &Connection| crate::control::has_full_stop(conn).unwrap_or(false);
     let was_stopped = stopped(conn);
     // A stop pressed meanwhile leaves its file after this, or has its ticket waiting.
@@ -856,6 +861,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             packages: Packages::default(),
             live: Live::default(),
             underway,
+            doing: Arc::default(),
             _lock: lock,
         })
     }
@@ -1008,6 +1014,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         let server = HumanServer::bind(&self.paths.human_socket(), Arc::new(handler), opts)
             .map_err(|_| Error::Invalid("cannot bind the human socket"))?;
+        self.doing = Arc::clone(desk.board().doing());
         let stopper = server.stopper();
         let thread = std::thread::Builder::new()
             .name("orch-human".into())
@@ -1035,6 +1042,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             std::thread::sleep(wait);
             return;
         }
+        self.doing.enter("the wait between two steps");
         let deadline = Instant::now() + wait;
         let running = self.running.len() as i64;
         loop {
@@ -1636,6 +1644,7 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// error refuses further dispatch ([`Self::stopping`]); outstanding claims may still
     /// be drained.
     pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
+        self.doing.enter("the start of a step");
         self.answer_waiting();
         if self.unwatched {
             let _ = self.end_unwatched();
@@ -1646,6 +1655,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.ending = true;
         }
+        self.doing.enter("the end of a step");
         if matches!(result, Ok(Step::Progress)) {
             // Checks of finished cards go on while the queue is paused.
             self.unwatched_since = None;
@@ -1664,7 +1674,9 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.full_stop = false;
             result = Ok(Step::Idle);
         }
+        self.doing.enter("the screens");
         self.publish();
+        self.doing.enter("the notices");
         // A notice that cannot be made is no reason to stop the work.
         let _ = self.tell();
         result
@@ -1694,9 +1706,12 @@ impl<'a, P: Pool> Resident<'a, P> {
         {
             board.end_checks();
         }
+        self.doing.enter("the end of an accepted action");
         let settled = self.settle_action();
+        self.doing.enter("the workers");
         let (mut changed, collect_stopped) = self.look_after(now)?;
         changed |= settled;
+        self.doing.enter("the upkeep of the cards");
         // A drift disable lasts as long as the CLI version it was seen with (§5). Before the
         // stopping path, so that a drift just collected is noted with that version.
         changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
@@ -1709,9 +1724,11 @@ impl<'a, P: Pool> Resident<'a, P> {
         };
         self.note_block(stall::merge_block_key(&self.repo), stopped_queue)?;
         let stopped = stopped? || collect_stopped;
+        self.doing.enter("the background jobs");
         // Before the stopping path: a job that is kept alive would start this manager again.
         changed |= self.check_jobs(now)?;
         if self.stopping() {
+            self.doing.enter("a stop");
             self.planning.cancel();
             self.proofs.cancel();
             self.packages.cancel();
@@ -1735,6 +1752,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 Step::Draining
             });
         }
+        self.doing.enter("the look at the repository");
         let mut repository_changed = crate::control::repository_changed(&self.conn)?;
         if !repository_changed && self.look_at.take().is_some() {
             // A person resumed. What a resume cannot accept, such as a `main` that is gone, stops
@@ -1772,8 +1790,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         if let Ok(wrote) = self.sync_lease() {
             changed |= wrote;
         }
+        self.doing.enter("the logins");
         changed |= self.logins.step(&mut self.conn, now)?;
         if now >= self.kept_at {
+            self.doing.enter("the kept values and the CLIs");
             self.kept_at = now + LOOK_EVERY;
             changed |= super::tokens::sync(&mut self.conn, &self.paths, now)?;
             changed |= self.follow_clis()?;
@@ -1784,8 +1804,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             // It moves the repository's main at its end.
             self.planning.cancel_preparation();
         }
+        self.doing.enter("the planning");
         changed |= self.plan(!paused)?;
+        self.doing.enter("the proofs");
         changed |= self.prove(!paused)?;
+        self.doing.enter("the packages");
         // The failure of a package change or of one card is reported after the others have had
         // their turn.
         let mut failed = None;
@@ -1793,6 +1816,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             Err(error) if recoverable(&error) => failed = Some(error),
             done => changed |= done?,
         }
+        self.doing.enter("the look at the repository");
         if repository_changed {
             // Checks, repairs and merges all use the repository: none goes on before a
             // person resumes. Workers that still run are measured and shed as ever.
@@ -1825,6 +1849,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             &self.cards,
             self.clock,
         );
+        self.doing.enter("the merges under way");
         engine.refresh_routes()?;
         if !work::get_committing(engine.conn, Some(&self.repo))?.is_empty() {
             changed |= engine.recover_merges()?.0;
@@ -1832,6 +1857,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 return Ok(Step::Idle);
             }
         }
+        self.doing.enter("the goals");
         changed |= engine.settle_goals(!paused, None)?;
         if !paused
             && orch_store::user_version(engine.conn)? >= 4
@@ -1848,6 +1874,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 humans.desk.board().emit_events(events, now);
             }
         }
+        self.doing.enter("the setup");
         // core.py runs the setup phase every tick. The engine is new each
         // tick, so its setup state lives here between ticks.
         engine.setup = std::mem::take(&mut self.setup);
@@ -1857,13 +1884,16 @@ impl<'a, P: Pool> Resident<'a, P> {
         let setup = engine.setup_tick();
         self.setup = std::mem::take(&mut engine.setup);
         changed |= setup?;
+        self.doing.enter("a merge");
         changed |= engine.promote(None)?;
         let cards = in_turn(engine.cards()?);
         self.delays.later.retain(|_, deadline| *deadline > now);
         self.places.keep_waiting(&cards);
+        self.doing.enter("the memory measure");
         self.sample(now)?;
         // One review at a time goes on beside the workers, and more of them start meanwhile
         // ([`Beside`]).
+        self.doing.enter("a review");
         let reviewed = self.resume(&cards, judge, paused, &mut failed)?;
         if matches!(reviewed, Reviewed::Progress) {
             return failed.map_or(Ok(Step::Progress), Err);
@@ -1875,6 +1905,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             && !runtime::pending_stop(&self.paths)
             && self.places.gate.may_decide(now)
         {
+            self.doing.enter("the start of workers");
             changed |= self.dispatch(&cards, &mut failed)?;
             // A worker that reported its group at its start is known before the next step.
             self.record_groups()?;
@@ -1913,6 +1944,7 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// The part of a step that does not wait for a check, a judge or the baseline run
     /// ([`Beside`]): the workers are looked after and, when `admit`, the next one starts.
     fn go_on(&mut self, admit: bool, lease: orch_contract::LeaseState) -> Result<()> {
+        let _part = self.doing.within("the workers beside a check");
         if runtime::pending_stop(&self.paths) {
             // What runs beside the workers ends on this request too. The next step records it.
             self.mark_full_stop();
