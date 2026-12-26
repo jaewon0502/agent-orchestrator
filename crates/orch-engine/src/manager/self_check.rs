@@ -87,7 +87,10 @@ impl Attempt {
     /// The rules that the files in the worktree break now, each with the path. The files are
     /// read into a repository of its own, which only borrows from the manager's.
     fn broken(&self) -> Option<Vec<(&'static str, String)>> {
-        let dir = tempfile::tempdir().ok()?;
+        // The shell of a Codex worker has no TMPDIR, and its sandbox closes the folder that the
+        // system names instead. It leaves /tmp open.
+        let dir = tempfile::tempdir().or_else(|_| tempfile::tempdir_in("/tmp"));
+        let dir = dir.ok()?;
         let options = GitOptions {
             binary: Some(self.git_binary.clone()),
             ..GitOptions::default()
