@@ -696,7 +696,8 @@ mod tests {
     #[test]
     fn a_group_that_outlives_the_kill_keeps_the_turn_failure() {
         // A child leaves the group and never reaps its exited child, so the
-        // group cannot be confirmed gone.
+        // group cannot be confirmed gone. It outlasts every grace of the stop (45 s)
+        // and the turn: ended by itself, its id could be another process's by then.
         const STRAY: &str = "import os, time
 if os.fork() == 0:
     if os.fork() == 0:
@@ -704,7 +705,7 @@ if os.fork() == 0:
     os.setsid()
     print(os.getpid(), flush=True)
     os.closerange(0, 3)
-    time.sleep(30)
+    time.sleep(600)
     os._exit(0)
 time.sleep(60)";
         for failure in [LoginRequired, Timeout, SensitiveOutput] {

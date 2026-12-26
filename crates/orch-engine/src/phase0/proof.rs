@@ -29,6 +29,7 @@ use crate::clean::{clean_text, strip_controls};
 use crate::diff::valid_relative_path;
 use crate::loopback::Stubs;
 use crate::manager::envcache::{Cache, Project};
+use crate::manager::local::child_exited;
 use crate::redact::redact;
 use crate::state::StatePaths;
 
@@ -987,10 +988,16 @@ fn command(round: &Round, cmd: &CommandSpec) -> Result<Command, String> {
 }
 
 /// End a command and all it started: `go run` and `npm start` are not the product themselves.
+/// Watch the command with [`child_exited`], which does not reap it: once it is reaped its id can
+/// be the group of another process, which this would end, so then nothing is signalled.
 fn end(child: &mut Child) {
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: the child was started with process_group(0) and is not waited for yet, or was
-        // reaped while members of its group are left, so the id is not another group's.
+    let ours = child_exited(child.id());
+    debug_assert!(ours.is_ok(), "reaped before its group was ended: {ours:?}");
+    if ours.is_ok()
+        && let Ok(group) = libc::pid_t::try_from(child.id())
+    {
+        // SAFETY: the child was started with process_group(0) and is not reaped yet, so the id
+        // is not another group's.
         unsafe {
             libc::killpg(group, libc::SIGKILL);
         }
