@@ -1171,6 +1171,14 @@ pub(crate) fn hook_overrides(dir: &Path) -> Option<Vec<String>> {
     )
 }
 
+/// Whether the folder's config, includes followed, names a program that a push over https or ssh
+/// would run (an ssh command or a credential helper), or decides who gets the person's
+/// credentials (a proxy, or how TLS checks the server). `None` when it cannot be listed.
+pub(crate) fn steers_push(dir: &Path) -> Option<bool> {
+    let keys = r"^(core\.sshcommand|credential\.(.*\.)?helper|http\.(.*\.)?(proxy|ssl|curloptresolve)[^.]*|remote\..*\.proxy[^.]*)$";
+    config_listing(dir, &["--name-only", "--get-regexp", keys]).map(|out| !out.is_empty())
+}
+
 /// The subsections of `section` that a `--name-only -z` listing of `<section>.*` keys names:
 /// in `<section>.<name>.<variable>`, everything between the first and the last dot, its case
 /// kept, as only the section and variable names of a key are case-insensitive;
@@ -1943,6 +1951,30 @@ mod tests {
         config: &'static str,
         /// `.git/filters.inc`, for config that includes it.
         include: Option<&'static str>,
+    }
+
+    #[test]
+    fn a_folder_that_steers_a_push_is_told_from_one_that_only_tunes_it() {
+        for (key, steers) in [
+            ("core.sshCommand", true),
+            ("credential.helper", true),
+            ("credential.https://github.com.helper", true),
+            ("http.proxy", true),
+            ("http.https://github.com/.proxy", true),
+            ("http.proxySSLCAInfo", true),
+            ("http.sslVerify", true),
+            ("http.https://github.com/.sslCAInfo", true),
+            ("http.curloptResolve", true),
+            ("remote.origin.proxy", true),
+            ("http.postBuffer", false),
+            ("http.https://proxy.example/.version", false),
+            ("remote.origin.url", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            run_git(tmp.path(), &["init", "-q"]);
+            run_git(tmp.path(), &["config", key, "1"]);
+            assert_eq!(steers_push(tmp.path()), Some(steers), "{key}");
+        }
     }
 
     #[test]

@@ -23,6 +23,7 @@ use orch_store::{Connection, StoreError};
 use sha2::{Digest, Sha256};
 
 use super::{PendingApply, shown};
+use crate::manager::draft_pr::{self, Draft};
 use crate::manager::oneway::Waiting;
 use crate::manager::packages::Shown;
 use crate::manager::previews::{self, Preview};
@@ -111,6 +112,18 @@ pub(super) struct UnreadBriefing<'a> {
 pub(super) struct PendingLanding<'a> {
     pub goal_id: &'a str,
     pub created_at: f64,
+    /// Whether a draft PR can be opened, and the code of why not or of what went wrong.
+    pub draft_pr: (bool, Option<String>),
+}
+
+impl<'a> PendingLanding<'a> {
+    pub(super) fn of(conn: &Connection, goal: &'a GoalRow) -> Result<Self, StoreError> {
+        Ok(Self {
+            goal_id: &goal.goal_id,
+            created_at: goal.updated_at,
+            draft_pr: draft_pr::offer(conn, &goal.goal_id)?,
+        })
+    }
 }
 
 /// A canonical repository that changed outside orch (§27.3 scope `repo`).
@@ -137,6 +150,8 @@ pub(super) struct Inputs<'a> {
     pub no_route_since: Option<f64>,
     pub unread_briefings: Vec<UnreadBriefing<'a>>,
     pub pending_landings: Vec<PendingLanding<'a>>,
+    /// The goals whose draft PR everyone could read, and that waits for the person.
+    pub publishing: Vec<(String, Draft)>,
     pub pending_skills: Option<PendingSkillsSummary>,
     pub phase0: Vec<Phase0Row>,
     pub failed_proofs: Vec<ProofBundle>,
@@ -565,6 +580,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     }
     for waiting in &inputs.one_way {
         add(one_way_row(waiting));
+    }
+    for (goal_id, draft) in &inputs.publishing {
+        add(se4_approval_row(goal_id, draft));
     }
     let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.
@@ -1108,7 +1126,64 @@ fn single_judge_row(goal_id: &str, since: f64) -> TodoItem {
     )
 }
 
+/// A push that everyone could read is an external action, which the person approves (§6.1
+/// interpretation D). The detail says where it goes.
+fn se4_approval_row(goal_id: &str, draft: &Draft) -> TodoItem {
+    let answer = |key: &str, value: &str, label, need| ActionSpec {
+        key: key.to_owned(),
+        params: vec![ParamSpec {
+            name: "decision".to_owned(),
+            r#type: "choice".to_owned(),
+            required: true,
+            max_len: None,
+            choices: vec![ChoiceOption {
+                value: value.to_owned(),
+                label: plain(label),
+            }],
+        }],
+        ..action(
+            ActionKind::Se4Decide,
+            MessageKey::ActionSe4DecideLabel,
+            need,
+        )
+    };
+    let mut item = row(
+        item_id(TodoKind::Se4Approval, goal_id),
+        TodoKind::Se4Approval,
+        Level::Warn,
+        TargetRef::new(Kind::Goal, goal_id).ok(),
+        message(MessageKey::TodoSe4ApprovalTitle, &[], Vec::new()),
+        draft.at,
+        vec![
+            answer(
+                "enter",
+                "approve",
+                MessageKey::ValueLandingDraftPr,
+                ConfirmNeed::HumanOnly,
+            ),
+            answer("x", "reject", MessageKey::ValueOff, ConfirmNeed::Enter),
+        ],
+    );
+    item.detail = Some(shown(&draft.order.place(), TextOrigin::Engine));
+    item
+}
+
 fn landing_pending_row(landing: &PendingLanding<'_>) -> TodoItem {
+    let (offers_draft, note) = &landing.draft_pr;
+    let mut choices = vec![ChoiceOption {
+        value: "branch".to_owned(),
+        label: plain(MessageKey::ValueLandingBranch),
+    }];
+    if *offers_draft {
+        choices.push(ChoiceOption {
+            value: "draft_pr".to_owned(),
+            label: plain(MessageKey::ValueLandingDraftPr),
+        });
+    }
+    choices.push(ChoiceOption {
+        value: "main".to_owned(),
+        label: plain(MessageKey::ValueLandingMain),
+    });
     let apply = ActionSpec {
         action: Some(ActionKind::LandingApply),
         query: None,
@@ -1123,16 +1198,7 @@ fn landing_pending_row(landing: &PendingLanding<'_>) -> TodoItem {
             r#type: "choice".to_owned(),
             required: true,
             max_len: None,
-            choices: vec![
-                ChoiceOption {
-                    value: "branch".to_owned(),
-                    label: plain(MessageKey::ValueLandingBranch),
-                },
-                ChoiceOption {
-                    value: "main".to_owned(),
-                    label: plain(MessageKey::ValueLandingMain),
-                },
-            ],
+            choices,
         }],
     };
     let mut item = row(
@@ -1144,6 +1210,7 @@ fn landing_pending_row(landing: &PendingLanding<'_>) -> TodoItem {
         landing.created_at,
         vec![apply],
     );
+    item.detail = note.as_ref().map(|n| shown(n, TextOrigin::Engine));
     item.urgency = Urgency::Fyi;
     item
 }

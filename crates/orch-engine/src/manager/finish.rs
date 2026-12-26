@@ -56,11 +56,11 @@ impl Start {
         let mut on_branch = rows
             .into_iter()
             .rev()
-            .filter(|row| row.target == LandingTarget::Branch.as_str())
+            .filter(|row| row.target != LandingTarget::Main.as_str())
             .peekable();
         let refused = on_branch.peek().is_some_and(|row| row.state == "failed");
-        let last = on_branch
-            .find(|row| matches!(row.state.as_str(), "landed" | "reverted") && row.sha.is_some());
+        // A draft PR that failed had its branch here all the same.
+        let last = on_branch.find(|row| row.sha.is_some());
         let (mut branch, mut landed) = last.map_or_else(
             || (format!("orch/{goal_id}"), None),
             |row| (row.branch, row.sha),
@@ -85,6 +85,10 @@ impl Start {
             landed,
             filled_up,
         }))
+    }
+
+    pub(crate) fn goal_id(&self) -> &str {
+        &self.goal_id
     }
 
     /// The same landing on the branch the person named instead.
@@ -122,6 +126,10 @@ impl Start {
 pub(crate) enum End {
     /// On `main`, or on a branch.
     Landed,
+    /// A draft PR goes on beside the manager, or waits for the person's approval.
+    Accepted,
+    /// No draft PR can be opened now. The to-do row says why.
+    NotOffered,
     /// Nowhere: the branch is the person's now. The banner offers another name.
     BranchMoved,
     /// Nothing was tried, so nothing was written down.
@@ -183,13 +191,7 @@ pub(crate) fn land(
             suggested_ref,
             ..
         }) => {
-            let message = said(
-                MessageKey::BriefLandingBranchMoved,
-                [
-                    ("ref", Scalar::Str(ref_name.clone())),
-                    ("suggest", Scalar::Str(suggested_ref)),
-                ],
-            );
+            let message = moved(ref_name.clone(), suggested_ref);
             (End::BranchMoved, vec![(branch, ref_name, None)], message)
         }
         Err(why) => return Ok((End::Refused(why), Vec::new())),
@@ -205,10 +207,23 @@ pub(crate) fn land(
     Ok((end, events))
 }
 
-/// A target that was tried, the ref there, and the commit now on it unless it failed.
-type Tried = (LandingTarget, String, Option<String>);
+fn moved(branch: String, suggest: String) -> MessageRef {
+    let names = [
+        ("ref", Scalar::Str(branch)),
+        ("suggest", Scalar::Str(suggest)),
+    ];
+    said(MessageKey::BriefLandingBranchMoved, names)
+}
 
-fn record(
+/// The banner that offers `suggest` instead of a `branch` that is somebody else's.
+pub(super) fn branch_moved(goal_id: &str, branch: String, suggest: String) -> UxEventBody {
+    banner(goal_id, moved(branch, suggest), None)
+}
+
+/// A target that was tried, the ref there, and the commit now on it unless it failed.
+pub(super) type Tried = (LandingTarget, String, Option<String>);
+
+pub(super) fn record(
     tx: &Transaction<'_>,
     start: &Start,
     tried: &[Tried],
@@ -268,7 +283,12 @@ pub(crate) fn taken_back(conn: &Connection, goal_id: &str) -> Vec<UxEventBody> {
     } else {
         let branch = [("ref", Scalar::Str(last.branch))];
         let line = said(MessageKey::BriefLandingRevertedBranch, branch);
-        (LandingTarget::Branch, line)
+        let target = if last.target == LandingTarget::DraftPr.as_str() {
+            LandingTarget::DraftPr
+        } else {
+            LandingTarget::Branch
+        };
+        (target, line)
     };
     vec![
         UxEventBody::Landing {
@@ -394,7 +414,7 @@ fn waiting_in_auto(
 }
 
 /// The one banner about where the goal is in the person's repository.
-fn banner(goal_id: &str, message: MessageRef, expires_at: Option<f64>) -> UxEventBody {
+pub(super) fn banner(goal_id: &str, message: MessageRef, expires_at: Option<f64>) -> UxEventBody {
     UxEventBody::Banner {
         banner: Banner {
             banner_id: format!("landing:{goal_id}"),
@@ -416,7 +436,7 @@ fn on_main(branch: &str) -> MessageRef {
     }
 }
 
-fn said<const N: usize>(key: MessageKey, args: [(&str, Scalar); N]) -> MessageRef {
+pub(super) fn said<const N: usize>(key: MessageKey, args: [(&str, Scalar); N]) -> MessageRef {
     MessageRef {
         key,
         args: args.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),

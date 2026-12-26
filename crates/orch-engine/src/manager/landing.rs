@@ -220,18 +220,49 @@ pub fn preview_commit_count(req: &LandingRequest<'_>) -> Option<u64> {
     };
 
     let canonical_head = rev_parse_commit(&canonical, "refs/heads/main")?;
-    match base_sha {
+    commits_since(&source, &canonical, base_sha.as_deref(), &canonical_head)
+}
+
+/// How many commits canonical `head` has that `base`, a commit of `source`, does not; all of
+/// them without a `base`.
+fn commits_since(source: &Path, canonical: &Path, base: Option<&str>, head: &str) -> Option<u64> {
+    match base {
         Some(base) => {
-            if rev_parse_commit(&canonical, &base).is_some()
-                && is_ancestor(&canonical, &base, &canonical_head)
-            {
-                rev_count(&canonical, &[&canonical_head, "--not", &base])
+            if rev_parse_commit(canonical, base).is_some() && is_ancestor(canonical, base, head) {
+                rev_count(canonical, &[head, "--not", base])
             } else {
-                diverged_commit_count(&source, &canonical, &base, &canonical_head, &DIVERGED_WALKS)
+                diverged_commit_count(source, canonical, base, head, &DIVERGED_WALKS)
             }
         }
-        None => rev_count(&canonical, &[&canonical_head]),
+        None => rev_count(canonical, &[head]),
     }
+}
+
+/// The commit a push of `req` brings to the person's remote, and with how many that are not
+/// there: since `pushed`, which orch pushed before, else since `known`, the ref in the source of
+/// what the remote's base had when the person last heard of it. Commits of their own that they
+/// have not pushed count too. `None` as for [`preview_commit_count`].
+pub(super) fn to_push(
+    req: &LandingRequest<'_>,
+    pushed: Option<&str>,
+    known: &str,
+) -> Option<(String, u64)> {
+    let source = validate_owned_dir(req.source_repo).ok()?;
+    let canonical = validate_owned_dir(req.canonical_repo).ok()?;
+    if !folder::repository_still_allowed(&source, req.guard) || !is_work_tree(&source) {
+        return None;
+    }
+    let head = rev_parse_commit(&canonical, "refs/heads/main")?;
+    let base = pushed
+        .and_then(|sha| resolve_ref_commit(&source, sha))
+        .or_else(|| resolve_ref_commit(&source, known));
+    let commits = commits_since(&source, &canonical, base.as_deref(), &head)?;
+    Some((head, commits))
+}
+
+/// The next free name for a branch of the goal.
+pub(super) fn next_branch(source: &Path, goal_id: &str) -> String {
+    next_available_branch(source, &format!("orch/{goal_id}"))
 }
 
 /// How many commits the first landing brings to a folder that is no repository yet.

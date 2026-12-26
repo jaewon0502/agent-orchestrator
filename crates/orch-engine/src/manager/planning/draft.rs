@@ -10,12 +10,12 @@ use orch_contract::{
     ApprovalMode, ArtifactForm, Blueprint, CardKind, Check, CheckScope, CommandSpec,
     CommonContracts, DisplayText, EnvConfig, EnvPolicy, EnvVar, EstimateTier, EtaEstimate,
     FeatureArea, FeatureMapChecks, FieldOrigin, FoldPlan, FreeDesign, FreeSection, GpuNeed,
-    GpuPolicy, HttpProbe, Improvement, JUnitCheck, JunitExpect, LandingPlan, LandingTarget,
-    LimitPlan, LimitSafety, MessageKey, MessageRef, MetricCheck, MetricScoring, Milestone,
-    MilestonePlan, MockBoundary, NetworkNeed, NetworkPolicy, PackageChange, PackageSpec, PlanCard,
-    PlanPreview, PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question,
-    QuestionOption, QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin,
-    Toolchain, VerificationSpec, Violation, WorkPlan, WorkZone,
+    GpuPolicy, HttpProbe, Improvement, JUnitCheck, JunitExpect, LandingPlan, LimitPlan,
+    LimitSafety, MessageKey, MessageRef, MetricCheck, MetricScoring, Milestone, MilestonePlan,
+    MockBoundary, NetworkNeed, NetworkPolicy, PackageChange, PackageSpec, PlanCard, PlanPreview,
+    PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question, QuestionOption,
+    QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin, Toolchain,
+    VerificationSpec, Violation, WorkPlan, WorkZone,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ use crate::loopback::{valid_mock, valid_route};
 use crate::manager::codec::criterion_value;
 use crate::manager::worker_status::{MissingDependency, versions};
 use crate::model::CardSpec;
-use crate::phase0::blueprint::lands_alone;
+use crate::phase0::blueprint::{LandingChoice, lands_alone};
 use crate::phase0::proof::PROBES_MAX;
 use crate::phase0::proof::metric::{self, Datasets};
 use crate::policy::schema::Guardrails;
@@ -366,9 +366,7 @@ pub(super) struct Base<'a> {
     pub playbook_auto: bool,
     /// The interpreter the manager runs checks with.
     pub python: &'a Path,
-    /// Where the goal lands, and every place it may.
-    pub landing: LandingTarget,
-    pub available: Vec<LandingTarget>,
+    pub landing: LandingChoice,
     pub limits: LimitPlan,
     /// Files of the person's folder that hold secrets and are not in its first commit.
     pub left_out: Vec<String>,
@@ -585,12 +583,15 @@ fn assemble(
                 zones,
                 milestones,
                 landing: LandingPlan {
-                    target: base.landing,
+                    target: base.landing.target,
                     branch: format!("orch/{}", base.goal_id),
-                    remote: None,
-                    auto_apply: lands_alone(base.approval_mode == ApprovalMode::Auto, base.landing),
-                    available: base.available.clone(),
-                    remote_public: None,
+                    remote: base.landing.remote.clone(),
+                    auto_apply: lands_alone(
+                        base.approval_mode == ApprovalMode::Auto,
+                        base.landing.target,
+                    ),
+                    available: base.landing.available.clone(),
+                    remote_public: base.landing.remote_public,
                 },
                 limits: base.limits.clone(),
             },

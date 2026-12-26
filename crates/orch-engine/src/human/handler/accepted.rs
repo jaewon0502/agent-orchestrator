@@ -30,12 +30,12 @@ use crate::gitops::{Canonical, NumStat};
 use crate::hold_actions::{
     HoldActionOutcome, complete_workspace_fix_with_tree, refuse_workspace, workspace_kv_key,
 };
-use crate::manager::finish;
 use crate::manager::undo::{
     ConfiguredUndoChecks, FULL_TEST, LandingBlockReason, ReadyGoalUndo, ReadyLastUndo,
     RevertCheckScope, UndoError, UndoGoalOutcome, UndoLastOutcome, apply_undo_goal,
     apply_undo_last_merge, load_configured_undo_checks,
 };
+use crate::manager::{draft_pr, finish};
 use crate::uxview::EngineFacts;
 
 /// The banner kind of a refused undo, which stands where the goal's landing banner does.
@@ -256,21 +256,29 @@ impl Board {
                 | ActionParams::UndoGoal { .. }
                 | ActionParams::HoldWorkspaceDone { .. }
         );
+        // A push goes on with the branch that an undo would change.
+        let undoes = !matches!(req.params, ActionParams::HoldWorkspaceDone { .. }) && starts;
+        let pushing = match repo_id.filter(|_| undoes) {
+            Some(repo_id) => draft_pr::under_way(conn, repo_id).map_err(drop)?,
+            None => false,
+        };
         let busy = match lock(&self.checks).as_ref() {
             None => false,
             Some(_) if starts => true,
             Some(task) => match &task.job {
                 // Landing copies the main that the undo is about to change.
                 Job::UndoLast { .. } | Job::UndoGoal { .. } => {
-                    matches!(req.params, ActionParams::LandingApply { .. })
-                        && repo_id == Some(task.repo_id.as_str())
+                    matches!(
+                        req.params,
+                        ActionParams::LandingApply { .. } | ActionParams::Se4Decide { .. }
+                    ) && repo_id == Some(task.repo_id.as_str())
                 }
                 Job::Workspace { card_id, .. } => {
                     super::hold_card_id(&req.params) == Some(card_id.as_str())
                 }
             },
         };
-        if busy {
+        if busy || pushing {
             return Ok(Some(crate::control::rejected(
                 req.request_id.clone(),
                 ErrorCode::Busy.as_str(),
@@ -561,6 +569,11 @@ impl Board {
                 }
             }
         };
+        let taken_back =
+            |e: &UxEventBody| matches!(e, UxEventBody::Undo { state, .. } if state == "done");
+        if events.iter().any(taken_back) {
+            events.extend(draft_pr::left_there(conn, &undone).ok().flatten());
+        }
         if let Some(branch) = behind {
             events.push(banner(
                 undo_banner(&undone),

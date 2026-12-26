@@ -30,7 +30,7 @@ use crate::hold_actions::{premise_report, shared_cause, workspace_refusal};
 use crate::human::wire::MAX_MESSAGE_BYTES;
 use crate::manager::codec::enum_text;
 use crate::manager::stall::{self, Stall, Stalled};
-use crate::manager::{oneway, previews};
+use crate::manager::{draft_pr, oneway, previews};
 use crate::model::{GoalState, parse_kind};
 use crate::pystr::py_prefix;
 use crate::redact::redact;
@@ -324,6 +324,7 @@ fn with_stalls(
         })
         .collect();
     let mut pending_landings: Vec<todo::PendingLanding<'_>> = Vec::new();
+    let mut publishing = Vec::new();
     let landing_phase: Vec<&GoalRow> = goal_rows
         .iter()
         .filter(|g| matches!(g.phase, GoalPhase::Briefing | GoalPhase::SeedOnly))
@@ -340,11 +341,15 @@ fn with_stalls(
             });
             let currently_landed = last_effective
                 .is_some_and(|row| row.state == "landed" && row.undo_of_merge_id.is_none());
-            if !currently_landed {
-                pending_landings.push(todo::PendingLanding {
-                    goal_id: &goal.goal_id,
-                    created_at: goal.updated_at,
-                });
+            let under_way = landings
+                .get(&goal.goal_id)
+                .and_then(|rows| rows.last())
+                .is_some_and(|row| row.state == "landing");
+            if !currently_landed && !under_way {
+                pending_landings.push(todo::PendingLanding::of(conn, goal)?);
+            }
+            if let Some(asked) = draft_pr::asked(conn, &goal.goal_id)? {
+                publishing.push((goal.goal_id.clone(), asked));
             }
         }
     }
@@ -409,6 +414,7 @@ fn with_stalls(
         no_route_since: facts.no_route.then_some(facts.started_at.unwrap_or(0.0)),
         unread_briefings: unread_goal_briefings,
         pending_landings,
+        publishing,
         pending_skills,
         phase0: phase0_rows,
         failed_proofs: todo::failed_proofs(conn, &goal_rows)?,

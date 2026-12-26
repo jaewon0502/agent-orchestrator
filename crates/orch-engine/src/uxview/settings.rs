@@ -432,12 +432,12 @@ pub fn setting_rows(inputs: &SettingsInputs<'_>) -> Vec<SettingRow> {
             d.skills.auto_scan,
             false,
         ),
-        // A draft PR is no choice until a goal can land as one.
         named(
             K::LandingDefault,
             p.landing.default.as_str(),
             &[
                 ("branch", M::ValueLandingBranch, 0),
+                ("draft_pr", M::ValueLandingDraftPr, 0),
                 ("main", M::ValueLandingMain, 1),
             ],
             false,
@@ -770,7 +770,11 @@ mod tests {
         );
         assert_eq!(
             grades(of(&r, K::LandingDefault)),
-            [(s("branch"), STRENGTHEN), (s("main"), NEUTRAL)]
+            [
+                (s("branch"), STRENGTHEN),
+                (s("draft_pr"), STRENGTHEN),
+                (s("main"), NEUTRAL)
+            ]
         );
         assert_eq!(
             grades(of(&r, K::SeedGuardrails)),
@@ -1021,7 +1025,7 @@ mod tests {
             }
         }
         // Seventeen single-value rows; the cap and the reserve offer the value in force too.
-        assert_eq!(seen, 51);
+        assert_eq!(seen, 52);
         use SettingKey as K;
         let f = Scalar::Float;
         assert_eq!(
@@ -1307,7 +1311,7 @@ mod tests {
             );
             assert_eq!(
                 refusal(&inputs, judge, &set(K::LandingDefault, "draft_pr")),
-                Some(Refusal::BadRequest)
+                None
             );
         }
         // Back to the foreground is a settings change like any other.

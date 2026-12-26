@@ -299,21 +299,24 @@ fn reference_snapshot(
         })
         .collect();
     let mut pending_landings: Vec<todo::PendingLanding<'_>> = Vec::new();
+    let mut publishing = Vec::new();
     if has_v4 {
         for goal in &goal_rows {
             if matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly) {
-                let last_effective = v4::list_landings(conn, &goal.goal_id)?
+                let landings = v4::list_landings(conn, &goal.goal_id)?;
+                let under_way = landings.last().is_some_and(|row| row.state == "landing");
+                let last_effective = landings
                     .into_iter()
                     .rev()
                     .find(|row| matches!(row.state.as_str(), "landed" | "reverted"));
                 let currently_landed = last_effective
                     .as_ref()
                     .is_some_and(|row| row.state == "landed" && row.undo_of_merge_id.is_none());
-                if !currently_landed {
-                    pending_landings.push(todo::PendingLanding {
-                        goal_id: &goal.goal_id,
-                        created_at: goal.updated_at,
-                    });
+                if !currently_landed && !under_way {
+                    pending_landings.push(todo::PendingLanding::of(conn, goal)?);
+                }
+                if let Some(asked) = draft_pr::asked(conn, &goal.goal_id)? {
+                    publishing.push((goal.goal_id.clone(), asked));
                 }
             }
         }
@@ -355,6 +358,7 @@ fn reference_snapshot(
         no_route_since: None,
         unread_briefings: unread_goal_briefings,
         pending_landings,
+        publishing,
         pending_skills,
         phase0: phase0_rows,
         failed_proofs: todo::failed_proofs(conn, &goal_rows)?,

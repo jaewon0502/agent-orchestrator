@@ -2,7 +2,7 @@
 //! the commands the engine writes for it, and the programs they need.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -348,6 +348,11 @@ impl Tools {
     #[must_use]
     pub fn new(path: OsString) -> Self {
         Self(path)
+    }
+
+    #[must_use]
+    pub(crate) fn path(&self) -> &OsStr {
+        &self.0
     }
 
     #[must_use]

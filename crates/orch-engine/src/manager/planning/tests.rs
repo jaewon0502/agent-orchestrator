@@ -2370,8 +2370,12 @@ fn drafted(stacks: Vec<Stack>, datasets: Datasets) -> draft::Base<'static> {
         playbook_reason: plan_violation("x").message,
         playbook_auto: true,
         python: Path::new("/opt/python"),
-        landing: LandingTarget::Branch,
-        available: vec![LandingTarget::Branch],
+        landing: LandingChoice {
+            target: LandingTarget::Branch,
+            available: vec![LandingTarget::Branch],
+            remote: None,
+            remote_public: None,
+        },
         limits: super::limit_choice(&Connection::open_in_memory().unwrap()),
         left_out: Vec::new(),
         stacks,
@@ -3173,9 +3177,65 @@ fn a_new_goal_leaves_the_person_the_share_the_settings_say() -> Test {
     Ok(())
 }
 
+/// What orch last saw of the remote of the room's repository.
+fn remote(room: &mut Room, why_not: Option<&str>) -> Test {
+    let found = json!({
+        "remote": "origin", "slug": "me/app", "public": true, "default_branch": "main",
+        "why_not": why_not,
+    });
+    Ok(orch_store::write(&mut room.db, |tx| {
+        kv_set(tx, "repo:R1:remote", &found, 1.0)
+    })?)
+}
+
+/// The remote is looked at beside the planning, so its answer can come after the design, and it
+/// can be gone later (§25.2).
+#[test]
+fn a_design_that_waits_follows_what_the_remote_takes() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    apply_settings(&mut room.db, "[landing]\ndefault = 'draft_pr'\n")?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    let landing = |room: &Room| -> Test<(i64, String, bool)> {
+        let bp = room.goal().blueprint.ok_or("no design")?;
+        let landing = bp.contracts.work.landing;
+        let offered = landing.available.contains(&LandingTarget::DraftPr);
+        Ok((bp.version, landing.target.as_str().to_owned(), offered))
+    };
+    assert_eq!(landing(&room)?, (1, "branch".into(), false));
+
+    remote(&mut room, None)?;
+    assert!(offer_landing(&mut room.db, "R1", 5.0)?);
+    assert_eq!(landing(&room)?, (2, "draft_pr".into(), true));
+    // A design made now has it from the start.
+    let choice = super::landing_choice(&room.db, "R1")?;
+    let shown = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!(choice, LandingChoice::of(&shown.contracts.work.landing));
+    assert_eq!(choice.remote.as_deref(), Some("origin"));
+    assert_eq!(choice.remote_public, Some(true));
+    // Nothing new is no new version.
+    assert!(!offer_landing(&mut room.db, "R1", 6.0)?);
+
+    // The login ended: back to the branch.
+    remote(&mut room, Some("no_login"))?;
+    assert!(offer_landing(&mut room.db, "R1", 7.0)?);
+    assert_eq!(landing(&room)?, (3, "branch".into(), false));
+
+    // What the person chose stays while it can be reached.
+    let choose = ActionParams::BlueprintSet {
+        field: "landing.target".into(),
+        value: Scalar::Str("main".into()),
+    };
+    assert_eq!(room.send(None, choose).status, ActionStatus::Done);
+    remote(&mut room, None)?;
+    assert!(offer_landing(&mut room.db, "R1", 8.0)?);
+    assert_eq!(landing(&room)?, (5, "main".into(), true));
+    Ok(())
+}
+
 #[test]
 fn a_new_goal_lands_where_the_settings_say() -> Test {
-    // A draft PR cannot be made yet, so a policy file that asks for one gives a branch.
+    // Without a remote on GitHub that takes a draft PR, a goal lands on its branch.
     for (wanted, lands) in [
         ("main", "main"),
         ("draft_pr", "branch"),

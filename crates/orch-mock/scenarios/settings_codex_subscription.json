@@ -772,6 +772,16 @@
               "entry": null
             },
             {
+              "value": "draft_pr",
+              "label": {
+                "key": "value.landing.draft_pr",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
               "value": "main",
               "label": {
                 "key": "value.landing.main",
