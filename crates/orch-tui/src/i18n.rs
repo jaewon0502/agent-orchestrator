@@ -827,6 +827,7 @@ screen_text! {
     SameCompany = "models.same_company",
     PinLetGo = "models.pin_let_go",
     SettingsPinLetGo = "models.settings_pin_let_go",
+    SettingsPinsKept = "models.settings_pins_kept",
     PlanModels = "models.plan",
     PlanModelsAbout = "models.plan_about",
     PlanStarted = "models.plan_started",

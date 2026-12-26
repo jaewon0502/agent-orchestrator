@@ -46,8 +46,9 @@ pub(super) enum Page {
     PlanModels(String),
     /// The routes that this card can take.
     CardModel(String),
-    /// The models of this goal, and the choice that is not sent yet.
-    GoalModels(String, models::Draft),
+    /// The models of this goal, the choice that is not sent yet, and what the page knew when it
+    /// was made.
+    GoalModels(String, models::Draft, models::Seen),
 }
 
 /// An open page, and where the person was on the one below it.
@@ -133,8 +134,17 @@ impl Page {
             Self::Events(part) => Some(events::look(part)),
             Self::Ended(ended) => Some(events::log_look(ended)),
             Self::CardModel(card) => Some(models::card_look(card)),
-            Self::GoalModels(goal, draft) => Some(models::goal_look(goal, draft)),
+            Self::GoalModels(goal, draft, _) => Some(models::goal_look(goal, draft)),
             Self::Log | Self::Stop | Self::Makeup | Self::Control(_) | Self::PlanModels(_) => None,
+        }
+    }
+
+    /// What of the snapshot the answer to [`Self::look`] goes by. It is asked again when this
+    /// changes, and nothing is sent until then.
+    fn base(&self, s: &Snapshot) -> Option<Value> {
+        match self {
+            Self::GoalModels(..) => Some(models::routes(s)),
+            _ => None,
         }
     }
 
@@ -149,7 +159,7 @@ impl Page {
             Self::Events(_) => events::rows(v),
             Self::PlanModels(goal) => models::plan_rows(v, goal),
             Self::CardModel(_) => models::card_rows(v),
-            Self::GoalModels(..) => models::goal_rows(v),
+            Self::GoalModels(_, _, seen) => models::goal_rows(v, seen),
             _ => Vec::new(),
         }
     }
@@ -162,7 +172,9 @@ impl Page {
             Self::Skills(_) => skills::content(v),
             Self::PlanModels(goal) => models::plan_content(v, goal),
             Self::CardModel(card) => models::card_content(v, card),
-            _ => json!({ "found": v.json(), "failed": v.failed, "rows": self.rows(v) }),
+            _ => json!({
+                "found": v.json(), "failed": v.failed, "rows": self.rows(v), "base": self.base(v.s),
+            }),
         }
     }
 
@@ -183,7 +195,7 @@ impl Page {
             Self::Makeup => Some(makeup::sheet(v)),
             Self::PlanModels(goal) => Some(models::plan_sheet(v, goal)),
             Self::CardModel(card) => Some(models::card_sheet(v, card)),
-            Self::GoalModels(goal, draft) => Some(models::goal_sheet(v, goal, draft)),
+            Self::GoalModels(goal, draft, seen) => Some(models::goal_sheet(v, goal, draft, seen)),
         }
     }
 
@@ -203,7 +215,7 @@ impl Page {
             Self::Makeup => Move::Step(Step::Nothing),
             Self::PlanModels(goal) => models::plan_key(v, goal, code),
             Self::CardModel(card) => models::card_key(v, card, code),
-            Self::GoalModels(goal, draft) => models::goal_key(v, goal, draft, code),
+            Self::GoalModels(goal, draft, seen) => models::goal_key(v, goal, draft, seen, code),
         }
     }
 }
@@ -223,8 +235,9 @@ impl Operate {
         }
     }
 
-    pub(super) fn over_look(&self) -> Option<Look> {
-        self.over.last()?.page.look(self.snapshot()?)
+    pub(super) fn over_look(&self) -> Option<(Look, Option<Content>)> {
+        let (page, s) = (&self.over.last()?.page, self.snapshot()?);
+        Some((page.look(s)?, page.base(s).map(Content::Home)))
     }
 
     pub(super) fn over_rows(&self) -> Option<Vec<String>> {
