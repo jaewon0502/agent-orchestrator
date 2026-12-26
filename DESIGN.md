@@ -3928,6 +3928,7 @@ class Phase0Session:
   - **사람이 빼기:** `blueprint_set{requirements.<id>.excluded}`나 편집기로 뺀다. 다시 만든 판에도 엔진이 번호를 보고 이 표시를 옮긴다. 편집기에서 지운 요구사항은 목록에서 없어진다. 모델의 답에는 이 칸이 없고, `Auto`도 스스로 빼지 않는다.
   - **요구사항이 없는 목표:** 옛 설계안, 엔진의 빈 틀, `card_start`와 카드 파일로 시작한 목표, 엔진이 설계안을 쓰는 교훈 목표는 `None`이다. 계획 검사도 완료 브리핑의 답도 없다. 사람이 문장으로 시작한 `gardening` 목표는 보통 목표와 같다. 사람이 편집기에서 모두 지운 빈 목록도 검사하지 않는다.
   - **출발한 뒤:** 목록은 확정한 판 그대로다. 피드백과 완료 화면의 의견(`remarks_submit`, §27.5)은 번호를 더하거나 빼지 않는다. 카드를 바꿀 때의 검사는 §3.2 3번이다.
+  - **계획을 거절할 때 보내는 것:** 맡은 카드가 없는 요구사항마다 `PlanPreview.violations`에 하나씩 싣는다. `field_path`는 `requirements.R3`, `code`는 `requirement_uncovered`, `message`는 `violation.requirement_uncovered{requirement_id}`, `reason`은 그 요구사항의 글이다. `requirement_unknown`과 `requirement_evidence`(§3.1)는 있던 `violation.intake{code}`로 보낸다.
 
 **플레이북별 마일스톤 틀(`U53`, `playbooks`, §28.3):** 설계안과 Planner Lite는 이 틀로 `WorkPlan.milestones`를 채운다. 역할(`MilestoneRole`)과 증거 기본값은 틀이 정하고, 마일스톤 설명(`goal`)만 계획 모델이 쓴다.
 
