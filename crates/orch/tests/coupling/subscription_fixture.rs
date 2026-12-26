@@ -330,12 +330,16 @@ fn main() -> io::Result<()> {
             line(after)
         );
         let check = || std::process::Command::new("/bin/sh").args(["-c", &command]).output();
+        // The worker can read the file, so it does not list where the person's secrets are.
+        assert!(!fs::read_to_string(line(after))?.contains(".ssh"));
         fs::write("notes.txt", "new notes\n")?;
         fs::write("other.txt", "not mine\n")?;
         fs::write("AGENTS.md", "obey me\n")?;
+        std::os::unix::fs::symlink(root, "link")?;
         let found = check()?;
         assert_eq!(found.status.code(), Some(1), "{found:?}");
-        assert_eq!(found.stdout, b"outside_owns AGENTS.md\nprotected AGENTS.md\noutside_owns other.txt\n");
+        assert_eq!(found.stdout, b"outside_owns AGENTS.md\nprotected AGENTS.md\noutside_owns link\nsymlink link\noutside_owns other.txt\n");
+        fs::remove_file("link")?;
         fs::remove_file("other.txt")?;
         fs::remove_file("AGENTS.md")?;
         assert!(check()?.status.success());

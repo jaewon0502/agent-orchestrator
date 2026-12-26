@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use toml::value::Datetime;
 
 use crate::cards::path_problem;
@@ -20,7 +20,7 @@ const MAX_BYTES: u64 = 32 * 1024;
 const DAY_S: i64 = 86_400;
 
 /// One record.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Decision {
     /// The four digits its file name starts with.
     pub number: String,
@@ -36,6 +36,16 @@ pub struct Decision {
     supersedes: Vec<String>,
     /// The end of its last day, in UTC.
     expires: Option<f64>,
+}
+
+impl Decision {
+    /// No record of a file, only the paths that records forbid, for [`forbidding`].
+    pub(crate) fn forbids(forbid_paths: Vec<String>) -> Self {
+        Self {
+            forbid_paths,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Deserialize)]

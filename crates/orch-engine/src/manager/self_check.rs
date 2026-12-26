@@ -25,7 +25,8 @@ pub const COMMAND: &str = "__check";
 /// What it reads, beside the worktree.
 pub(super) const FILE: &str = "check.json";
 
-/// What the rules need to know of an attempt.
+/// What the rules need to know of an attempt. The worker can read it, so it does not list the
+/// folders that no link may point into: the rules name every link anyway.
 #[derive(Serialize, Deserialize)]
 struct Attempt {
     workdir: PathBuf,
@@ -35,12 +36,12 @@ struct Attempt {
     trees: (String, String),
     rule_names: Vec<String>,
     root_rule_names: Vec<String>,
-    refuse_links_into: Vec<PathBuf>,
     packages: bool,
     kind: CardKind,
     owns_paths: Vec<String>,
     acceptance: Vec<String>,
-    decisions: Vec<Decision>,
+    /// What the decision records in force forbid.
+    forbidden: Vec<String>,
     collect: PytestCollect,
 }
 
@@ -68,12 +69,13 @@ pub(super) fn command(
         trees: (job.start_tree.to_owned(), seed.to_owned()),
         rule_names: names(workspace.rule_names),
         root_rule_names: names(workspace.root_rule_names),
-        refuse_links_into: workspace.refuse_links_into.clone(),
         packages,
         kind: spec.kind,
         owns_paths: spec.owns_paths.clone(),
         acceptance: goal_inputs(job.card, job.cards).0,
-        decisions: job.decisions.to_vec(),
+        forbidden: (job.decisions.iter())
+            .flat_map(|d| d.forbid_paths.clone())
+            .collect(),
         collect: pytest_collect::from_entries(job.git, &start, criteria).ok()?,
     };
     let file = dir.join(FILE);
@@ -109,18 +111,17 @@ impl Attempt {
 
         let hidden = |path: &OsStr| is_rule_file(path, &self.rule_names, &self.root_rule_names);
         let trees = (self.trees.0.as_str(), self.trees.1.as_str());
-        let links = &self.refuse_links_into;
-        let tree = collect(&git, &self.workdir, trees, &hidden, links, self.packages).ok()?;
+        let tree = collect(&git, &self.workdir, trees, &hidden, &[], self.packages).ok()?;
         let changes = git.changes::<&str>(trees.0, &tree, &[]).ok()?;
         let mut spec = CardSpec::new("", self.kind, "", "");
         spec.owns_paths.clone_from(&self.owns_paths);
-        let (acceptance, decisions) = (&self.acceptance, &self.decisions);
+        let decisions = [Decision::forbids(self.forbidden.clone())];
         let mut broken = nonexec::check(
             &git,
             &changes,
             &spec,
-            acceptance,
-            decisions,
+            &self.acceptance,
+            &decisions,
             &self.collect,
             None,
         )
