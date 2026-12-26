@@ -740,6 +740,15 @@ fn a_subfolder_works_with_the_python_of_its_repository() {
     let all = "SELECT group_concat(source_path) FROM repos";
     let registered: String = db.query_row(all, [], |r| r.get(0)).unwrap();
     assert_eq!(registered, home.0.join("work").to_str().unwrap());
+
+    // A goal there works on the whole repository, so its question names that.
+    let mut orch = home.types_in("work/sub", &["make a page"]);
+    orch.shows(&ko("act_ask_goal"));
+    orch.types("q\r");
+    orch.shows(&ko("open_cancelled"));
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&format!("{registered}\r")), "{text}");
 }
 
 /// The yes registers the repository around the folder, so the question names that one: on the

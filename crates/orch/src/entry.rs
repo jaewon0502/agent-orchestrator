@@ -1087,7 +1087,11 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
     if inspect(&place.cwd.to_string_lossy(), &place.guard()).kind != FolderKind::Git {
         return refuse(Msg::SayNeedsGit, &[]);
     }
-    if let Err(reply) = agreed(&say(locale(), Msg::ActAskGoal, &[])) {
+    let folder = match place.meant().and_then(|f| place.named(&f).map(|()| f)) {
+        Ok(folder) => shown(&folder),
+        Err(reply) => return reply,
+    };
+    if let Err(reply) = agreed(&say(locale(), Msg::ActAskGoal, &[("folder", &folder)])) {
         return reply;
     }
     match orch_client::submit_goal(&place.paths.root, &repo, text) {
