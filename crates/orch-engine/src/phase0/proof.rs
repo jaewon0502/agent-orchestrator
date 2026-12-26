@@ -29,6 +29,7 @@ use crate::clean::{clean_text, strip_controls};
 use crate::diff::valid_relative_path;
 use crate::loopback::Stubs;
 use crate::manager::envcache::{Cache, Project};
+use crate::manager::local::child_exited;
 use crate::redact::redact;
 use crate::state::StatePaths;
 
@@ -704,17 +705,7 @@ pub(crate) fn execute_cli_proofs(
         });
     }
 
-    Ok(ProofBundle {
-        bundle_id: req.bundle_id.to_owned(),
-        goal_id: req.goal_id.to_owned(),
-        milestone: req.milestone,
-        card_id: req.card_id.map(str::to_owned),
-        sha: req.sha.to_owned(),
-        playbook: req.playbook,
-        artifacts,
-        unexercised_transitions: Vec::new(),
-        created_at: req.now,
-    })
+    Ok(bundle(req, artifacts))
 }
 
 fn title(run: &CliExecution, display: &str) -> MessageRef {
@@ -848,6 +839,27 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The bundle of a run that could not be started: every step is in it as not run.
+pub(crate) fn none_ran(req: &CliProofRunRequest<'_>) -> ProofBundle {
+    let steps = req.steps.iter().enumerate();
+    let artifacts = steps.map(|(idx, step)| not_run(req, step, idx)).collect();
+    bundle(req, artifacts)
+}
+
+fn bundle(req: &CliProofRunRequest<'_>, artifacts: Vec<ProofArtifact>) -> ProofBundle {
+    ProofBundle {
+        bundle_id: req.bundle_id.to_owned(),
+        goal_id: req.goal_id.to_owned(),
+        milestone: req.milestone,
+        card_id: req.card_id.map(str::to_owned),
+        sha: req.sha.to_owned(),
+        playbook: req.playbook,
+        artifacts,
+        unexercised_transitions: Vec::new(),
+        created_at: req.now,
+    }
+}
+
 fn not_run(req: &CliProofRunRequest<'_>, step: &ProofStep, idx: usize) -> ProofArtifact {
     let message = |key, args, text_args| MessageRef {
         key,
@@ -889,6 +901,11 @@ fn not_run(req: &CliProofRunRequest<'_>, step: &ProofStep, idx: usize) -> ProofA
 #[must_use]
 pub fn bundle_gate_passed(bundle: &ProofBundle) -> bool {
     !bundle.artifacts.is_empty() && !bundle.artifacts.iter().any(missed)
+}
+
+/// Whether any proof of `bundle` was run at all.
+pub(crate) fn any_ran(bundle: &ProofBundle) -> bool {
+    bundle.artifacts.iter().any(|a| a.status != "skipped")
 }
 
 /// Whether `artifact` keeps its bundle from passing.
@@ -987,10 +1004,16 @@ fn command(round: &Round, cmd: &CommandSpec) -> Result<Command, String> {
 }
 
 /// End a command and all it started: `go run` and `npm start` are not the product themselves.
+/// Watch the command with [`child_exited`], which does not reap it: once it is reaped its id can
+/// be the group of another process, which this would end, so then nothing is signalled.
 fn end(child: &mut Child) {
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: the child was started with process_group(0) and is not waited for yet, or was
-        // reaped while members of its group are left, so the id is not another group's.
+    let ours = child_exited(child.id());
+    debug_assert!(ours.is_ok(), "reaped before its group was ended: {ours:?}");
+    if ours.is_ok()
+        && let Ok(group) = libc::pid_t::try_from(child.id())
+    {
+        // SAFETY: the child was started with process_group(0) and is not reaped yet, so the id
+        // is not another group's.
         unsafe {
             libc::killpg(group, libc::SIGKILL);
         }

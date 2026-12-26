@@ -166,6 +166,7 @@ fn codex_worker_snapshots_only_completed_turns() {
             mocks: &[],
             handoff: None,
             skills: "",
+            decisions: &[],
             review: &[],
             test_after_build: false,
             on_base: orch_contract::BasePolarity::MustFail,
@@ -345,6 +346,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         diff: &diff,
         rubric: "Block a change that breaks the card.",
         acceptance_paths: &[],
+        decisions: &[],
         fix: None,
     };
     assert_eq!(

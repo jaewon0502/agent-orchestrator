@@ -89,6 +89,15 @@ fn go(r: &mut Rig, way: &str) {
     }
 }
 
+/// The engine takes the row away, and the screen has it from the link. The link reads the engine
+/// by itself, and an Enter that comes between its news and the next drawing is refused, as the
+/// rows are not the drawn ones.
+#[track_caller]
+fn row_goes(r: &mut Rig) {
+    r.advance(GOES);
+    r.take_news();
+}
+
 /// Draw until the home shows what the engine did. The person's clock stands still.
 #[track_caller]
 fn drawn_without_the_row(r: &mut Rig) {
@@ -227,7 +236,7 @@ fn the_first_enter_of_a_home_without_rows_opens_its_card() {
 #[test]
 fn a_row_that_changed_behind_the_cards_runs_nothing_at_once() {
     let data = data_with_resume();
-    let mut wrong = Vec::new();
+    let mut cases = Vec::new();
     for drawn in [true, false] {
         for moves in [
             &[][..],
@@ -238,41 +247,42 @@ fn a_row_that_changed_behind_the_cards_runs_nothing_at_once() {
             &["wheel"],
             &["wheel up"],
         ] {
-            for wait in [0, 749] {
-                let mut r = Rig::home(&data);
-                r.key('2');
-                r.settle();
-                let shown = r.draw();
-                assert!(shown.contains("2/2"), "{shown}");
-                go(&mut r, "tab");
-                r.advance(GOES);
-                if drawn {
-                    drawn_without_the_row(&mut r);
-                    assert!(r.draw().contains('▸'), "the cards have the keys");
-                } else {
-                    r.refresh();
-                }
-                for way in moves {
-                    go(&mut r, way);
-                }
-                go(&mut r, "tab");
-                r.now += millis(wait);
-                r.enter();
-                r.until_still("the answer", |r| !r.screen.busy());
-                if !r.none_sent() || r.screen.notice() != Some(T::Changed) {
-                    wrong.push(format!("drawn {drawn} {moves:?} {wait} {:?}", r.kinds()));
-                    continue;
-                }
-                assert!(r.screen.open_goal().is_none());
-                // Once the row could be read, Enter is meant for it.
-                r.now += millis(750);
-                r.enter();
-                r.idle();
-                let sent: Vec<_> = r.sent().into_iter().map(|q| q.item_id).collect();
-                assert_eq!(sent, [Some(RESUME.into())], "{drawn} {moves:?} {wait}");
-            }
+            cases.extend([0, 749].map(|wait| (drawn, moves, wait)));
         }
     }
+    let wrong = side_by_side(cases, |(drawn, moves, wait)| {
+        let mut r = Rig::home(&data);
+        r.key('2');
+        r.settle();
+        let shown = r.draw();
+        assert!(shown.contains("2/2"), "{shown}");
+        go(&mut r, "tab");
+        row_goes(&mut r);
+        if drawn {
+            drawn_without_the_row(&mut r);
+            assert!(r.draw().contains('▸'), "the cards have the keys");
+        } else {
+            r.refresh();
+        }
+        for way in moves {
+            go(&mut r, way);
+        }
+        go(&mut r, "tab");
+        r.now += millis(wait);
+        r.enter();
+        r.until_still("the answer", |r| !r.screen.busy());
+        if !r.none_sent() || r.screen.notice() != Some(T::Changed) {
+            return vec![format!("drawn {drawn} {moves:?} {wait} {:?}", r.kinds())];
+        }
+        assert!(r.screen.open_goal().is_none());
+        // Once the row could be read, Enter is meant for it.
+        r.now += millis(750);
+        r.enter();
+        r.idle();
+        let sent: Vec<_> = r.sent().into_iter().map(|q| q.item_id).collect();
+        assert_eq!(sent, [Some(RESUME.into())], "{drawn} {moves:?} {wait}");
+        Vec::new()
+    });
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -444,35 +454,34 @@ fn cover(r: &mut Rig, with: &str) {
 /// request takes its place. Nobody has read that one yet.
 #[test]
 fn a_row_that_changed_out_of_sight_runs_nothing_at_once() {
-    let mut wrong = Vec::new();
-    for with in COVERS {
-        for wait in [0, 749, 750] {
-            let mut r = Rig::home(&data_with_resume());
-            r.key('2');
-            r.settle();
-            assert!(r.draw().contains("2/2"), "{}", r.draw());
-            cover(&mut r, with);
-            r.advance(GOES);
-            r.refresh();
-            r.draw();
-            r.now += millis(5000);
-            r.draw();
-            r.press(KeyCode::Esc);
-            drawn_without_the_row(&mut r);
-            assert!(r.draw().contains("1/1"), "{with}\n{}", r.draw());
-            r.now += millis(wait);
-            r.enter();
-            r.until_still("the answer", |r| !r.screen.busy());
-            let sent = r.sent().len();
-            let told = r.screen.notice() == Some(T::Changed);
-            if (sent, told) != (usize::from(wait == 750), wait != 750) {
-                wrong.push(format!(
-                    "{with} +{wait}: sent {sent}, {:?}",
-                    r.screen.notice()
-                ));
-            }
+    let cases = COVERS
+        .iter()
+        .flat_map(|with| [0, 749, 750].map(|wait| (*with, wait)));
+    let wrong = side_by_side(cases.collect(), |(with, wait)| {
+        let mut r = Rig::home(&data_with_resume());
+        r.key('2');
+        r.settle();
+        assert!(r.draw().contains("2/2"), "{}", r.draw());
+        cover(&mut r, with);
+        row_goes(&mut r);
+        r.refresh();
+        r.draw();
+        r.now += millis(5000);
+        r.draw();
+        r.press(KeyCode::Esc);
+        drawn_without_the_row(&mut r);
+        assert!(r.draw().contains("1/1"), "{with}\n{}", r.draw());
+        r.now += millis(wait);
+        r.enter();
+        r.until_still("the answer", |r| !r.screen.busy());
+        let sent = r.sent().len();
+        let told = r.screen.notice() == Some(T::Changed);
+        if (sent, told) == (usize::from(wait == 750), wait != 750) {
+            return Vec::new();
         }
-    }
+        let notice = r.screen.notice();
+        vec![format!("{with} +{wait}: sent {sent}, {notice:?}")]
+    });
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

@@ -17,8 +17,9 @@ use super::holds::{hold, reset_answered, strike};
 use super::ports::{Check, CheckResult};
 use super::proofs::CardProofs;
 use super::{commit, integrity, oneway, rules, undo};
+use crate::decisions;
 use crate::events::Level;
-use crate::gitops::{Canonical, LockError, Run};
+use crate::gitops::{Canonical, LockError, Run, glob_text};
 use crate::mergeq::{
     self, BuildInput, Candidate, CandidateError, E2eInput, MAIN_REF, PassSeen, QueuedMerge,
     ReuseCode, Stamp, VerdictLookup,
@@ -28,6 +29,11 @@ use crate::phase0::folder::person_identity;
 use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::sizing::effective_size;
+
+/// How long a goal whose completion briefing failed waits for the next try, and the failure in a
+/// row from which on a plain briefing takes its place.
+const BRIEF_RETRY_S: f64 = 60.0;
+const BRIEF_TRIES: u32 = 3;
 
 /// The pure queue interface is infallible. Propagate read errors before
 /// acting on its answer so an unreadable FAIL can never authorize a merge.
@@ -86,6 +92,10 @@ enum Failure<'a> {
     Hold(HoldKind),
     Strike(Option<&'a str>),
     MissingWork,
+    /// `main` forbids by now what the change does. Its worker could not know that.
+    NewDecision,
+    /// The acceptance tests of the change are made again, and then the change.
+    NewTests,
 }
 
 /// `(card, start tree, result tree)` of a queued change.
@@ -251,7 +261,14 @@ impl Engine<'_> {
                 Failure::MissingWork,
             );
         };
-        let pins = match self.pins(c, cards) {
+        let pins = self.pins(c, cards);
+        if let Ok(pins) = &pins
+            && self.tests_remade(c, cards, &a, pins.as_ref().map(|(_, own)| own))?
+        {
+            let why = "the acceptance tests of this work are made again";
+            return self.merge_failed(c, row, cards, why, Failure::NewTests);
+        }
+        let pins = match pins {
             Ok(None) if c.spec.kind != CardKind::Build && !c.spec.end_to_end => None,
             Ok(Some(pins)) => Some(pins),
             _ => {
@@ -364,6 +381,40 @@ impl Engine<'_> {
             return Ok(true);
         };
         let from = self.git.tree_of(&cand.main_old)?;
+        let changed = |strip: &[String]| -> Result<Vec<String>> {
+            let changes = self.git.changes(&from, tree, strip)?;
+            let paths = changes.iter().map(|c| glob_text(&c.path).into_owned());
+            Ok(paths.collect())
+        };
+        let changes = changed(strip)?;
+        // The pinned tests that main does not have come to it with the build. Their own card
+        // wrote them, so its scope and its attempt say what holds for them.
+        if let Some(test) = (c.spec.acceptance.as_ref())
+            .filter(|_| c.spec.kind == CardKind::Build)
+            .and_then(|a| cards.iter().find(|t| t.id == a.card))
+        {
+            let mut tests = changed(&[])?;
+            tests.retain(|path| !changes.contains(path));
+            let written =
+                last_success(self.conn, &test.id)?.ok_or(Error::Invalid("missing test attempt"))?;
+            if let Some(number) = self.newly_forbidden(test, &written, &cand.main_old, &tests)? {
+                let why = format!(
+                    "decision {number} came to main after the acceptance tests were written and \
+                     forbids a path they change, so they are made again"
+                );
+                self.remake_tests(test, &written, &why)?;
+                let h = self.recheck_handoff(c, &cand, "card_or_test", None, &why)?;
+                return self.merge_failed_with(c, row, cards, &why, Failure::NewTests, h);
+            }
+        }
+        if let Some(number) = self.newly_forbidden(c, &a, &cand.main_old, &changes)? {
+            let why = format!(
+                "decision {number} came to main after this work began and forbids a path it changes"
+            );
+            let ran = Some(("nonexec", 1, super::checker::Tests::default()));
+            let h = self.recheck_handoff(c, &cand, "implementation", ran, &why)?;
+            return self.merge_failed_with(c, row, cards, &why, Failure::NewDecision, h);
+        }
         let size = if cand.empty() {
             c.spec.size_planned
         } else {
@@ -446,6 +497,41 @@ impl Engine<'_> {
             &candidate,
             &from,
         )
+    }
+
+    /// The decision that forbids one of `paths` to `c` when it starts now, but did not to its
+    /// attempt `a`.
+    fn newly_forbidden(
+        &self,
+        c: &Card,
+        a: &read::AttemptRow,
+        main: &str,
+        paths: &[String],
+    ) -> Result<Option<String>> {
+        let current = decisions::for_attempt(self.git, main, self.now(), &c.spec)?;
+        if current.iter().all(|d| d.forbid_paths.is_empty()) {
+            return Ok(None);
+        }
+        let told = decisions::for_attempt(self.git, &a.base_sha, a.started_at, &c.spec)?;
+        Ok(paths.iter().find_map(|path| {
+            decisions::forbidding(&current, path)
+                .filter(|_| decisions::forbidding(&told, path).is_none())
+                .map(|d| d.number.clone())
+        }))
+    }
+
+    /// Send the card `test` back to write its tests again. They are no longer pinned, and the
+    /// builds that started on them see that by [`Engine::tests_remade`].
+    fn remake_tests(&mut self, test: &Card, a: &read::AttemptRow, why: &str) -> Result<()> {
+        let ran = Some(("nonexec", 1, super::checker::Tests::default()));
+        let handoff = self.failed_handoff(test, a, "implementation", ran, why)?;
+        let now = self.now();
+        write(self.conn, |tx| {
+            crate::hold_actions::drop_pin(tx, &test.id)?;
+            handoff.save(tx, why, now)?;
+            state(tx, test, "ready", now)
+        })?;
+        Ok(())
     }
 }
 
@@ -560,13 +646,16 @@ impl Engine<'_> {
             }
             None => None,
         };
+        let id = cand
+            .attempt_id
+            .as_deref()
+            .ok_or(Error::Invalid("missing attempt id"))?;
+        let a = read::get_attempt(self.conn, id)?.ok_or(Error::Invalid("missing attempt"))?;
+        let decisions = decisions::for_attempt(self.git, &a.base_sha, a.started_at, &c.spec)?;
         let job = Check {
             git: self.git,
             card: c,
-            attempt_id: cand
-                .attempt_id
-                .as_deref()
-                .ok_or(Error::Invalid("missing attempt id"))?,
+            attempt_id: id,
             base_tree: base,
             red_base_tree: None,
             on_base: super::planning::on_base(self.conn, c)?,
@@ -575,6 +664,7 @@ impl Engine<'_> {
             tree,
             recheck: true,
             acceptance_paths: &paths,
+            decisions: &decisions,
             test_ids: &ids,
             required_test_ids: test_ids(c),
             proofs: proofs.as_ref(),
@@ -809,7 +899,18 @@ impl Engine<'_> {
         else {
             return Ok(None);
         };
-        let mut h = self.handoff(c, &a, "recheck_failed")?;
+        self.failed_handoff(c, &a, cause, ran, detail).map(Some)
+    }
+
+    fn failed_handoff(
+        &self,
+        c: &Card,
+        a: &read::AttemptRow,
+        cause: &str,
+        ran: Option<(&str, usize, super::checker::Tests)>,
+        detail: &str,
+    ) -> Result<Handoff> {
+        let mut h = self.handoff(c, a, "recheck_failed")?;
         let none = Default::default();
         let prev = read::kv_get(self.conn, &key(c, "handoff"))?;
         h.failed(
@@ -825,7 +926,7 @@ impl Engine<'_> {
             prev.as_ref(),
         );
         h.report(&redact(detail));
-        Ok(Some(h))
+        Ok(h)
     }
 
     fn merge_infra(
@@ -889,7 +990,9 @@ impl Engine<'_> {
         handoff: Option<Handoff>,
     ) -> Result<bool> {
         let action = match action {
-            Failure::Strike(_) if c.spec.end_to_end => Failure::Hold(HoldKind::CardProblem),
+            Failure::Strike(_) | Failure::NewDecision if c.spec.end_to_end => {
+                Failure::Hold(HoldKind::CardProblem)
+            }
             other => other,
         };
         let fp = matches!(action, Failure::Hold(HoldKind::CardProblem))
@@ -909,6 +1012,14 @@ impl Engine<'_> {
                     strike(tx, c, cards, why, None, id, now)
                 }
                 Failure::MissingWork => state(tx, c, "ready", now),
+                Failure::NewDecision => {
+                    kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
+                    state(tx, c, "ready", now)
+                }
+                Failure::NewTests => {
+                    kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
+                    state(tx, c, "waiting", now)
+                }
             }
         })?;
         Ok(true)
@@ -1027,15 +1138,17 @@ impl Engine<'_> {
     /// Make the completion briefing of every finished Screen 0 goal still in phase `running`: the
     /// goals finished just now, and any left by a crash between the `done` write and its
     /// briefing. The goal's `done` is already committed and no longer `active`, so a failed
-    /// briefing must not skip the source compare or the other goals, nor fail the tick. Like
-    /// the away briefing after a lost lease it is best effort: a failure leaves the goal in
-    /// phase `done` (still landable) and a warning event. A briefing that is not ready yet
-    /// (`Ok(None)`, e.g. a failed required proof) leaves the goal `running` for a later pass.
+    /// briefing must not skip the source compare or the other goals, nor fail the tick. It leaves
+    /// a warning event and is tried again [`BRIEF_RETRY_S`] later; from the [`BRIEF_TRIES`]th
+    /// failure on, a plain one takes its place. A briefing that is not ready yet (`Ok(None)`,
+    /// e.g. a failed required proof) leaves the goal `running` for a later pass.
     fn brief_finished_goals(&mut self, only_goal: Option<&str>, now: f64) -> Result<bool> {
+        use crate::phase0::gate;
+        use crate::uxview::briefing;
         if orch_store::user_version(self.conn)? < 4 {
             return Ok(false);
         }
-        let goals = crate::phase0::gate::unbriefed_goals(self.conn, Some(self.repo))?;
+        let goals = gate::unbriefed_goals(self.conn, Some(self.repo))?;
         if goals.is_empty() {
             return Ok(false);
         }
@@ -1045,46 +1158,42 @@ impl Engine<'_> {
             .iter()
             .filter(|id| only_goal.is_none_or(|only| only == id.as_str()))
         {
-            if crate::phase0::gate::holds_briefing(self.conn, goal_id)? {
+            let (failed, last) = gate::unwritten(self.conn, goal_id)?.unwrap_or_default();
+            if (failed > 0 && now < last + BRIEF_RETRY_S)
+                || gate::holds_briefing(self.conn, goal_id)?
+            {
                 continue;
             }
-            match crate::uxview::briefing::generate_goal_done_briefing(
-                self.conn,
-                Some(self.git),
-                goal_id,
-                share_target,
-                now,
-            ) {
-                Ok(Some(_)) => {
-                    crate::estimate::record_goal(self.conn, goal_id, now);
-                    write(self.conn, |tx| {
-                        event(
-                            tx,
-                            "goal_state",
-                            Level::Info,
-                            &[("goal", goal_id), ("repo", self.repo)],
-                            json!({"state":"done","briefing":true}),
-                            now,
-                        )
-                    })?;
-                    changed = true;
+            let git = Some(self.git);
+            let ids = [("goal", goal_id.as_str()), ("repo", self.repo)];
+            let mut made =
+                briefing::generate_goal_done_briefing(self.conn, git, goal_id, share_target, now);
+            if let Err(err) = &made {
+                let reason = py_prefix(&redact(&err.to_string()), 300).to_owned();
+                let _ = write(self.conn, |tx| {
+                    gate::note_unwritten(tx, goal_id, failed + 1, now)?;
+                    let log = json!({"state":"running","briefing":false,"reason":reason});
+                    event(tx, "goal_state", Level::Warn, &ids, log, now)
+                });
+                changed = true;
+                if failed + 1 >= BRIEF_TRIES {
+                    made = briefing::generate_plain_briefing(
+                        self.conn,
+                        git,
+                        goal_id,
+                        share_target,
+                        now,
+                    );
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    let reason = py_prefix(&redact(&err.to_string()), 300).to_owned();
-                    let _ = write(self.conn, |tx| {
-                        orch_store::v4::set_goal_phase(tx, goal_id, "done", now)?;
-                        event(
-                            tx,
-                            "goal_state",
-                            Level::Warn,
-                            &[("goal", goal_id), ("repo", self.repo)],
-                            json!({"state":"done","briefing":false,"reason":reason}),
-                            now,
-                        )
-                    });
-                    changed = true;
-                }
+            }
+            if let Ok(Some(_)) = made {
+                crate::estimate::record_goal(self.conn, goal_id, now);
+                write(self.conn, |tx| {
+                    gate::clear_unwritten(tx, goal_id)?;
+                    let log = json!({"state":"done","briefing":true});
+                    event(tx, "goal_state", Level::Info, &ids, log, now)
+                })?;
+                changed = true;
             }
         }
         Ok(changed)

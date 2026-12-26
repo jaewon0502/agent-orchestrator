@@ -2,6 +2,7 @@
 //! P1a cards cannot opt into symlinks. Deletions still have to satisfy the path rules.
 
 use super::pytest_collect::PytestCollect;
+use crate::decisions::{self, Decision};
 use crate::gitops::{
     Canonical, CanonicalError, Change, EXEC_MODE, FILE_MODE, GITLINK_MODE, SYMLINK_MODE, glob_text,
     tree_path_parts,
@@ -132,6 +133,7 @@ pub(super) fn check(
     changes: &[Change],
     spec: &CardSpec,
     acceptance_paths: &[String],
+    decisions: &[Decision],
     collect: &PytestCollect,
     shadow_names: Option<&[String]>,
 ) -> Result<Vec<(&'static str, String)>, CanonicalError> {
@@ -150,6 +152,8 @@ pub(super) fn check(
         }
         if !protected::matches_any(&path, &spec.owns_paths, false) {
             fail("outside_owns");
+        } else if decisions::forbidding(decisions, &path).is_some() {
+            fail("decision_path");
         }
         let reason = protected::is_protected::<&str>(&path, &[]);
         if reason == Some(protected::CONTROL) {
@@ -288,6 +292,7 @@ mod tests {
                 &delta,
                 &s,
                 &["tests/**".into()],
+                &[],
                 &PytestCollect::default(),
                 None,
             )
@@ -343,7 +348,16 @@ mod tests {
         let delta = git.changes::<&str>(&old, &new, &[]).unwrap();
         let collect = pytest_collect(&git, &old, &[]).unwrap();
         assert_eq!(
-            check(&git, &delta, &spec(CardKind::Build), &[], &collect, None).unwrap(),
+            check(
+                &git,
+                &delta,
+                &spec(CardKind::Build),
+                &[],
+                &[],
+                &collect,
+                None
+            )
+            .unwrap(),
             [
                 ("import_hijack", "custom/plugin.py".into()),
                 ("test_added", "specs/CASE_1.py".into()),
@@ -422,6 +436,7 @@ mod tests {
                 &delta,
                 &spec(kind),
                 &[],
+                &[],
                 &PytestCollect::default(),
                 None,
             )
@@ -470,6 +485,7 @@ mod tests {
                 &delta,
                 &spec(kind),
                 &[],
+                &[],
                 &PytestCollect::default(),
                 Some(&["src/custom".into()]),
             )
@@ -510,7 +526,7 @@ mod tests {
         s.owns_paths = vec!["dir/??".into()];
         let run = |a: &str, b: &str| {
             let delta = git.changes::<&str>(a, b, &[]).unwrap();
-            check(&git, &delta, &s, &[], &PytestCollect::default(), None).unwrap()
+            check(&git, &delta, &s, &[], &[], &PytestCollect::default(), None).unwrap()
         };
         assert_eq!(
             run(&file, &link),

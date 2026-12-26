@@ -104,12 +104,13 @@ pub(crate) enum Unended {
 
 impl Unended {
     /// `None` for a non-zero exit of git's own. Git::run and Git::stream note every failure of
-    /// theirs (deadline, spawn, a read, and here the stdout cap), and death by a signal gives a
-    /// negative code.
+    /// theirs (deadline, spawn, a signal, a read, and here the stdout cap). A negative code
+    /// without a note is a signal too.
     pub(crate) fn of(err: &GitError) -> Option<Self> {
         match &err.note {
             Some(GitNote::TimedOut(_)) => Some(Self::TimedOut),
             Some(GitNote::SpawnFailed) => Some(Self::NotStarted),
+            Some(GitNote::Signalled { .. }) => Some(Self::Signalled),
             Some(GitNote::Other(_)) => Some(Self::Output),
             None if err.returncode > 0 => None,
             None => Some(Self::Signalled),

@@ -170,6 +170,7 @@ impl WorkerFailure {
             ),
             Self::Killed => (Outcome::Transient, "worker was killed from outside"),
             Self::NotStarted => (Outcome::Transient, "the CLI could not be started"),
+            Self::SeatBusy => (Outcome::Transient, "every login home is in use"),
             Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REASON),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, MODEL_GONE_REASON),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),

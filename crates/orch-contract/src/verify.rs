@@ -106,7 +106,7 @@ pub struct EnvVar {
 #[serde(deny_unknown_fields)]
 pub struct CommandSpec {
     pub argv: Vec<String>,
-    #[serde(default = "crate::defaults::default_commandspec_cwd")]
+    #[serde(default = "crate::defaults::top_folder")]
     pub cwd: String,
     #[serde(default)]
     pub env: Vec<EnvVar>,
@@ -123,6 +123,16 @@ pub struct JUnitCheck {
     pub argv: Vec<String>,
     pub expect: JunitExpect,
     pub scope: CheckScope,
+    /// The folder the command runs in, from the top of the repository. The top writes no key: the
+    /// designs made before this field keep their bytes and their hash. Added after the contract
+    /// was fixed (§27.1).
+    #[serde(
+        default = "crate::defaults::top_folder",
+        skip_serializing_if = "crate::json::is_top_folder",
+        serialize_with = "crate::json::folder",
+        deserialize_with = "crate::json::folder_from"
+    )]
+    pub cwd: String,
 }
 
 /// DESIGN.md §27.8 `HttpProbe`.

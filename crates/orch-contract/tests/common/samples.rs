@@ -759,12 +759,24 @@ pub fn blueprint() -> Blueprint {
     }
 }
 
+pub fn suite_left_out() -> SuiteLeftOut {
+    SuiteLeftOut {
+        check_id: "s".to_owned(),
+        runner: "s".to_owned(),
+        cwd: "s".to_owned(),
+        reason: LeftOutReason::ALL[0],
+        detail: Some(message_ref()),
+        checked_at: 1.5,
+    }
+}
+
 pub fn prepare_progress() -> PrepareProgress {
     PrepareProgress {
         steps: vec![(PrepareStep::ALL[0], StepStatus::ALL[0])],
         failed_detail: Some(message_ref()),
         log_tail: vec![DisplayText::new("t", TextOrigin::Model)],
         skipped_detail: Some(message_ref()),
+        suites_left_out: Some(vec![suite_left_out()]),
     }
 }
 
@@ -872,6 +884,7 @@ pub fn j_unit_check() -> JUnitCheck {
         argv: vec!["s".to_owned()],
         expect: junit_expect(),
         scope: CheckScope::ALL[0],
+        cwd: TOP_FOLDER.to_owned(),
     }
 }
 
@@ -1106,6 +1119,7 @@ pub fn package_spec() -> PackageSpec {
         source: "s".to_owned(),
         approved_by: "s".to_owned(),
         request_id: Some("s".to_owned()),
+        cwd: TOP_FOLDER.to_owned(),
     }
 }
 
@@ -1674,6 +1688,7 @@ pub fn briefing() -> Briefing {
         requirements: Some(vec![requirement_result()]),
         judge_notes: Some(vec![judge_note()]),
         one_way_left_out: Some(1),
+        suites_left_out: Some(vec![suite_left_out()]),
     }
 }
 
@@ -1984,6 +1999,7 @@ pub fn ux_event_body_all() -> Vec<UxEventBody> {
             step: PrepareStep::ALL[0],
             status: StepStatus::ALL[0],
             detail: Some(message_ref()),
+            suites_left_out: Some(vec![suite_left_out()]),
         },
         UxEventBody::Receipt {
             receipt_id: "s".to_owned(),
@@ -2632,6 +2648,11 @@ pub fn check_every_number_field() {
         v.retry_at = Some(f64::INFINITY);
         v
     });
+    super::checks::refuses_to_encode("SuiteLeftOut.checked_at", &{
+        let mut v = suite_left_out();
+        v.checked_at = f64::NAN;
+        v
+    });
     super::checks::refuses_to_encode("StageRun.started_at", &{
         let mut v = stage_run();
         v.started_at = f64::NAN;
@@ -2794,7 +2815,12 @@ pub fn check_every_type() {
     );
     super::checks::check_enum::<PrepareStep>(&PrepareStep::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<StepStatus>(&StepStatus::ALL.map(|v| (v, v.as_str())));
-    super::checks::check_struct::<PrepareProgress>(&prepare_progress(), &["skipped_detail"]);
+    super::checks::check_struct::<PrepareProgress>(
+        &prepare_progress(),
+        &["skipped_detail", "suites_left_out"],
+    );
+    super::checks::check_enum::<LeftOutReason>(&LeftOutReason::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<SuiteLeftOut>(&suite_left_out(), &[]);
     super::checks::check_struct::<FailureMenu>(&failure_menu(), &[]);
     super::checks::check_struct::<PlanCard>(
         &plan_card(),
@@ -2941,7 +2967,12 @@ pub fn check_every_type() {
     super::checks::check_struct::<JudgeNote>(&judge_note(), &[]);
     super::checks::check_struct::<Briefing>(
         &briefing(),
-        &["requirements", "judge_notes", "one_way_left_out"],
+        &[
+            "requirements",
+            "judge_notes",
+            "one_way_left_out",
+            "suites_left_out",
+        ],
     );
     super::checks::check_struct::<AttemptBrief>(&attempt_brief(), &["failed_tests_left_out"]);
     super::checks::check_struct::<DiffFile>(&diff_file(), &["card_ids", "card_kinds"]);
@@ -2997,7 +3028,7 @@ pub fn check_every_type() {
             &[],
             &[],
             &[],
-            &[],
+            &["suites_left_out"],
             &[],
             &[],
             &[],

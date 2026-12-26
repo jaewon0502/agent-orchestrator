@@ -1,7 +1,7 @@
 //! Pages over the home that belong to no single goal (DESIGN.md §26). Each reads the newest
 //! frame and at most one lookup, and returns to what was below it.
 use super::{
-    Content, Operate, T, control, doctor,
+    Content, Operate, SETTLE, T, control, doctor,
     draw::Sheet,
     events, makeup,
     page::{Found, Look, Step},
@@ -279,6 +279,7 @@ impl Operate {
     }
 
     fn turn_page(&mut self, now: Instant) {
+        (self.gone_at, self.landed) = (None, None);
         self.picked = None;
         self.fetch = None;
         self.result = None;
@@ -315,6 +316,14 @@ impl Operate {
             }
             Move::LogPage(by) => self.turn_log(by),
             Move::Urgent => self.go_urgent(now),
+            // It never waits, but here the person did not go to it line by line.
+            Move::StopAll
+                if self
+                    .landed
+                    .is_some_and(|at| now.saturating_duration_since(at) < SETTLE) =>
+            {
+                self.tell(T::Changed);
+            }
             Move::StopAll => self.stop_all(),
         }
     }

@@ -22,6 +22,7 @@ use super::check::{
     CommitIdentity, GitVersion, MERGE_BASE_OPTION_VERSION, MIN_GIT_VERSION,
     PATCH_ID_VERBATIM_VERSION, parse_git_version,
 };
+use super::killed;
 use crate::pystr::py_strip;
 
 /// Timeout of one git command unless the caller names another.
@@ -82,6 +83,12 @@ pub enum GitNote {
     TimedOut(Duration),
     /// git could not be started.
     SpawnFailed,
+    /// A signal ended git, and this command's timeout had not passed.
+    Signalled {
+        signal: i32,
+        /// Who sent it, where the system says so ([`killed::by`]).
+        by: Option<String>,
+    },
     /// A caller's own reason, in English.
     Other(String),
 }
@@ -91,6 +98,10 @@ impl fmt::Display for GitNote {
         match self {
             Self::TimedOut(d) => write!(f, "timed out after {}s", fmt_g(d.as_secs_f64())),
             Self::SpawnFailed => f.write_str("spawn failed"),
+            Self::Signalled { signal, by } => {
+                write!(f, "ended by signal {signal} before its timeout")?;
+                by.as_ref().map_or(Ok(()), |by| write!(f, ", sent by {by}"))
+            }
             Self::Other(s) => f.write_str(s),
         }
     }
@@ -462,8 +473,8 @@ impl Git {
                 ));
             }
         };
-        let outcome = collect(child, opts.input, limit);
-        finish_run(argv, opts.ok, limit, outcome)
+        let (outcome, by) = collect(child, opts.input, limit);
+        finish_run(argv, opts.ok, limit, outcome, by)
     }
 
     /// `git patch-id --verbatim` of a diff (`--stable` before git 2.40, which ignores
@@ -513,6 +524,7 @@ fn finish_run(
     ok: &[i32],
     limit: Duration,
     outcome: Collected,
+    by: Option<String>,
 ) -> Result<GitResult, GitError> {
     match outcome {
         Collected::Done {
@@ -523,7 +535,7 @@ fn finish_run(
             let rc = returncode(status);
             if !ok.contains(&rc) {
                 let err_bytes = stderr.unwrap_or_default();
-                return Err(GitError::new(argv, rc, &err_bytes, None));
+                return Err(GitError::new(argv, rc, &err_bytes, signalled(status, by)));
             }
             let stderr = stderr.map_err(|e| {
                 GitError::new(
@@ -561,9 +573,11 @@ fn finish_run(
 /// passes; then kills the group and waits [`KILL_WAIT`] for what stderr held.
 ///
 /// Observes child exit via [`wait_exited`] (`WNOWAIT`) and reaps with `child.wait()` only
-/// after the loop ends, so `kill_group(pid)` can never signal a reused PID.
-fn collect(mut child: Child, input: Option<&[u8]>, limit: Duration) -> Collected {
+/// after the loop ends, so `kill_group(pid)` can never signal a reused PID. Gives also what
+/// [`killed::by`] says of the end, which is gone once the child is reaped.
+fn collect(mut child: Child, input: Option<&[u8]>, limit: Duration) -> (Collected, Option<String>) {
     let pid = child.id();
+    let mut by = None;
     if let (Some(mut stdin), Some(data)) = (child.stdin.take(), input) {
         let data = data.to_vec();
         // A git that exits without reading stdin closes the pipe; that is not an error.
@@ -579,13 +593,14 @@ fn collect(mut child: Child, input: Option<&[u8]>, limit: Duration) -> Collected
         .stderr
         .take()
         .map(|p| Box::new(p) as Box<dyn Read + Send>);
-    collect_pipes(
+    let outcome = collect_pipes(
         stdout_pipe,
         stderr_pipe,
         move || wait_exited(pid),
         || kill_group(pid),
         |exited| {
             if exited {
+                by = killed::by(pid);
                 child.wait()
             } else {
                 // Past KILL_WAIT without exit: kill_group will never run again, so reap
@@ -597,7 +612,8 @@ fn collect(mut child: Child, input: Option<&[u8]>, limit: Duration) -> Collected
             }
         },
         limit,
-    )
+    );
+    (outcome, by)
 }
 
 fn collect_pipes<W, K, R>(
@@ -701,6 +717,12 @@ pub(super) fn returncode(status: ExitStatus) -> i32 {
     status
         .code()
         .unwrap_or_else(|| status.signal().map_or(-1, |s| -s))
+}
+
+/// The note of a git that a signal ended, for a caller that sent none.
+pub(super) fn signalled(status: ExitStatus, by: Option<String>) -> Option<GitNote> {
+    let signal = status.signal()?;
+    Some(GitNote::Signalled { signal, by })
 }
 
 pub(super) fn kill_group(pid: u32) {
@@ -875,6 +897,7 @@ mod tests {
             &[0],
             Duration::from_secs(5),
             outcome,
+            None,
         )
         .expect_err("partial stdout read error must fail even when git exited 0");
         assert_eq!(err.returncode, -1);
@@ -899,6 +922,7 @@ mod tests {
             &[0],
             Duration::from_secs(5),
             outcome,
+            None,
         )
         .expect_err("stderr read error must fail even when git exited 0");
         assert_eq!(err.returncode, -1);
@@ -942,6 +966,44 @@ mod tests {
             ),
             "expected wait_exit and kill once each before reap, got {log:?}"
         );
+    }
+
+    /// The failure of a git that someone else ended has to name them: nothing else is left of it.
+    #[test]
+    fn a_git_ended_by_a_signal_of_another_process_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("git");
+        crate::test_program::install(
+            &fake,
+            "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\
+             if [ \"$last\" = version ]; then echo 'git version 2.45.0'; exit 0; fi\n\
+             /bin/kill -9 $$\nexec /bin/sleep 60\n",
+        );
+        let opts = GitOptions {
+            binary: Some(fake),
+            ..GitOptions::default()
+        };
+        let git = Git::new(&dir.path().join("gitconfig"), opts).unwrap();
+        let streamed = git.stream(&["status"], &crate::gitops::Stream::default(), None, |_| {
+            Ok::<_, GitError>(())
+        });
+        let ran = git.run(&["status"], &Run::default()).map(drop);
+        for err in [ran, streamed].map(Result::unwrap_err) {
+            assert_eq!(err.returncode, -9);
+            assert!(!err.timed_out());
+            let Some(GitNote::Signalled { signal: 9, by }) = &err.note else {
+                panic!("{:?}", err.note);
+            };
+            let said = err.to_string();
+            let start = "git failed (exit -9): status [ended by signal 9 before its timeout";
+            assert!(said.starts_with(start), "{said}");
+            if cfg!(target_os = "macos") {
+                assert!(by.as_ref().unwrap().starts_with("kill["), "{by:?}");
+                assert!(said.contains(", sent by kill["), "{said}");
+            } else {
+                assert_eq!(*by, None);
+            }
+        }
     }
 
     fn manager_git(dir: &Path) -> Git {

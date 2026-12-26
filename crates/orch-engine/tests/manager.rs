@@ -3,6 +3,8 @@
 
 #[path = "manager/cli.rs"]
 pub(crate) mod cli;
+#[path = "manager/decisions.rs"]
+mod decisions;
 #[path = "manager/merge_infra.rs"]
 mod merge_infra;
 #[path = "manager/oneway.rs"]
@@ -46,15 +48,18 @@ struct Workers {
     steps: Vec<(String, String)>,
     seeds: Vec<Option<String>>,
     handoffs: Vec<Option<serde_json::Value>>,
+    /// The numbers of the decisions each attempt was told of.
+    told: Vec<Vec<String>>,
 }
 
 impl Worker for Workers {
     fn run(&mut self, job: Work<'_>) -> WorkResult {
-        assert!(job.card.id == CARD || job.card.spec.kind == CardKind::Test);
+        assert!(job.card.id == CARD || job.card.spec.kind != CardKind::Chore);
         self.steps
             .push((job.offering.model.clone(), job.effort.unwrap().into()));
         self.seeds.push(job.seed_tree.map(str::to_owned));
         self.handoffs.push(job.handoff.cloned());
+        self.told.push(numbers(job.decisions));
         self.results.pop_front().expect("unexpected attempt")
     }
 }
@@ -63,10 +68,17 @@ impl Worker for Workers {
 struct Checks {
     results: VecDeque<CheckResult>,
     rechecks: Vec<String>,
+    /// The numbers of the decisions each check held the change against.
+    against: Vec<Vec<String>>,
+}
+
+fn numbers(decisions: &[orch_engine::decisions::Decision]) -> Vec<String> {
+    decisions.iter().map(|d| d.number.clone()).collect()
 }
 
 impl Checker for Checks {
     fn check(&mut self, job: Check<'_>) -> CheckResult {
+        self.against.push(numbers(job.decisions));
         if job.recheck {
             self.rechecks.push(job.tree.to_owned());
         } else {
@@ -82,12 +94,15 @@ struct Judges {
     concurrent_main: Option<String>,
     /// What each review was told of the goal.
     briefs: Vec<String>,
+    /// The numbers of the decisions each review had.
+    told: Vec<Vec<String>>,
 }
 
 impl Judge for Judges {
     fn judge(&mut self, job: Review<'_>) -> Verdict {
         assert!(!job.diff.is_empty());
         self.briefs.push(job.goal_prompt.to_owned());
+        self.told.push(numbers(job.decisions));
         if job.card.id == CARD
             && let Some(commit) = self.concurrent_main.take()
         {
@@ -2257,8 +2272,8 @@ fn a_failed_goal_done_briefing_still_settles_the_goal_and_requests_the_source_co
     let clock = Manual(std::cell::Cell::new(100.0));
     finish_the_only_card(&mut f, &clock);
     assert_eq!(briefings(&f), 0);
-    // Still landable, and not retried every tick.
-    assert_eq!(goal_phase(&f), "done");
+    // It is tried again, and not every tick.
+    assert_eq!(goal_phase(&f), "running");
     let events = read::list_events(&f.conn, None, None, 100).unwrap();
     let warned: Vec<_> = events
         .iter()
@@ -2272,7 +2287,34 @@ fn a_failed_goal_done_briefing_still_settles_the_goal_and_requests_the_source_co
             .unwrap()
             .contains("briefing write failed")
     );
-    clock.0.set(200.0);
+    clock.0.set(150.0);
+    assert!(!f.timed(&clock).tick().unwrap());
+    f.conn.execute_batch("DROP TRIGGER no_briefing").unwrap();
+    clock.0.set(161.0);
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("briefing", 1));
+}
+
+/// A stored value that only a detail of the briefing reads does not keep the goal from its end.
+#[test]
+fn a_briefing_that_fails_three_times_is_made_without_what_cannot_be_read() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(100.0));
+    f.conn
+        .execute(
+            "INSERT INTO events (n, id, ts, kind, level, subject_ids, payload)
+             VALUES (-1, 'E0', 1, 'unheld', 'info', json_object('card', ?1), '{')",
+            [CARD],
+        )
+        .unwrap();
+    finish_the_only_card(&mut f, &clock);
+    for (now, phase, made) in [(161.0, "running", 0), (222.0, "briefing", 1)] {
+        assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("running", 0));
+        clock.0.set(now);
+        assert!(f.timed(&clock).tick().unwrap());
+        assert_eq!((goal_phase(&f).as_str(), briefings(&f)), (phase, made));
+    }
+    clock.0.set(300.0);
     assert!(!f.timed(&clock).tick().unwrap());
 }
 

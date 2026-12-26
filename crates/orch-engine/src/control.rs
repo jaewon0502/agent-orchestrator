@@ -292,7 +292,8 @@ pub fn stop_for_repository(
 
 /// Accept the repository a [`stop_for_repository`] stopped for as it was last seen: the
 /// next check compares with that, so a change made since stops the queue again. A repository
-/// that could not be read has nothing to accept, and the next check looks at it again.
+/// that could not be read has nothing to accept, and the next check looks at it again. Nor is
+/// a `main` that is gone accepted: the next check stops for it again.
 fn accept_repository(tx: &Transaction<'_>, now: f64) -> Result<(), ControlError> {
     let Some(pause) = repository_stop(tx)? else {
         return Ok(());

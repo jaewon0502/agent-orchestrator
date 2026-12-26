@@ -18,6 +18,7 @@ use orch_contract::{
 };
 use orch_store::read::kv_get;
 use orch_store::v4::RepoProfileRow;
+use orch_store::work::RepoRow;
 use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, Transaction};
 use unicode_normalization::UnicodeNormalization as _;
@@ -66,7 +67,8 @@ pub enum SeedError {
     InvalidSkeletonPath(String),
     /// Files of the person's repository that the disk takes for one.
     SameNameOnDisk(Vec<String>),
-    /// Canonical `main` is on a commit the manager did not put there ([`is_known_main`]).
+    /// Canonical `main` is on a commit the manager did not put there, or gone although there was
+    /// one ([`is_known_main`]).
     MainMoved,
     /// The packages cannot be installed. `log` is the end of what the package manager said.
     EnvironmentFailed {
@@ -142,7 +144,8 @@ impl<R: FnMut(&[(PrepareStep, StepStatus)]) -> bool> Progress<R> {
 /// Which commits canonical `main` may be on (§7.1), kept by the manager: the preparation runs
 /// beside it, without the database.
 pub trait KnownMain {
-    /// Whether `main` is on a commit the manager put there ([`is_known_main`]).
+    /// Whether `main` is on a commit the manager put there ([`is_known_main`]). Without a `main`
+    /// it is asked about [`ZERO_OID`].
     ///
     /// # Errors
     /// [`SeedError::Stopped`] when nobody answers any more.
@@ -199,16 +202,20 @@ pub fn prepare_seed(
 
     // 1. Canonical bare repository setup.
     progress.set(PrepareStep::Canonical, StepStatus::Running)?;
-    if !req.canonical_repo.exists() {
-        fs::create_dir_all(req.canonical_repo)?;
-    }
-    if run_git(
+    let found = run_git(
         req.canonical_repo,
         false,
         PLUMBING,
         &["rev-parse", "--git-dir"],
     )
-    .is_none()
+    .is_some();
+    if !found && !mains.knows(ZERO_OID)? {
+        return Err(SeedError::MainMoved);
+    }
+    if !req.canonical_repo.exists() {
+        fs::create_dir_all(req.canonical_repo)?;
+    }
+    if !found
         && run_git(
             req.canonical_repo,
             false,
@@ -222,11 +229,12 @@ pub fn prepare_seed(
     if req.source_kind == FolderKind::Git {
         folder::check_repository(req.source_repo, req.guard)?;
     }
-    let main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
-    let known = match &main {
-        Some(main) => mains.knows(main)?,
-        None => true,
-    };
+    let main = canonical_main(req.canonical_repo)?;
+    let known = mains.knows(main.as_deref().unwrap_or(ZERO_OID))?;
+    if main.is_none() && !known {
+        // A new one would leave out what was merged and not landed yet.
+        return Err(SeedError::MainMoved);
+    }
     let initial_main = if req.source_kind == FolderKind::Git && has_default_branch(req)? {
         Some(import_source(req, main, known, mains)?)
     } else if known {
@@ -452,6 +460,7 @@ pub fn prepare_seed(
             failed_detail: None,
             log_tail: Vec::new(),
             skipped_detail: not_empty,
+            suites_left_out: None,
         },
     })
 }
@@ -767,19 +776,50 @@ pub(crate) fn remember_main(
 /// Whether canonical `main` is on a commit the manager put there, or a person accepted (§7.1):
 /// a recorded one, or that of a merge or an undo, as long as no later merge built on it. One
 /// that was interrupted after it moved `main` counts. A repository without a record passes.
+/// No `main` (`None`, or [`ZERO_OID`] as git writes it) is known only before the first one, and
+/// again once every goal it was made for is cancelled.
 pub(crate) fn is_known_main(
     conn: &Connection,
     repo_id: &str,
     main: Option<&str>,
 ) -> Result<bool, StoreError> {
-    let Some(record) = kv_get(conn, &known_main_key(repo_id))? else {
-        return Ok(true);
-    };
-    let recorded = record["commits"]
-        .as_array()
-        .is_some_and(|mains| mains.contains(&serde_json::json!(main)));
+    let main = main.filter(|sha| *sha != ZERO_OID);
+    let record = kv_get(conn, &known_main_key(repo_id))?;
+    let recorded = record.as_ref().is_some_and(|record| {
+        let mains = record["commits"].as_array();
+        mains.is_some_and(|mains| mains.contains(&serde_json::json!(main)))
+    });
     let Some(main) = main else {
-        return Ok(recorded);
+        // A database from before there were records has the merges.
+        let merged: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM merges \
+                            WHERE repo_id = ?1 AND status IN ('merged', 'committing'))",
+            [repo_id],
+            |r| r.get(0),
+        )?;
+        let Some(record) = record.filter(|_| !recorded && !merged) else {
+            return Ok(!merged);
+        };
+        // The cancel emptied the repository (§25.3), or would have if `main` was still there. It
+        // records nothing itself. Of a goal that is only prepared `main` has no more than a seed.
+        return conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM goals \
+                                WHERE repo_id = ?1 AND phase = 'cancelled' AND updated_at >= ?2) \
+                    AND NOT EXISTS (SELECT 1 FROM goals \
+                                    WHERE repo_id = ?1 AND phase NOT IN \
+                                          ('intake', 'questioning', 'blueprint', 'preparing', \
+                                           'prep_failed', 'cancelled')) \
+                    AND NOT EXISTS (SELECT 1 FROM attempts \
+                                    JOIN cards ON cards.id = attempts.card_id \
+                                    WHERE cards.repo_id = ?1)",
+                (repo_id, record["at"].as_f64()),
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from);
+    };
+    let Some(record) = record else {
+        return Ok(true);
     };
     // A person can accept a main that went back to an older commit: only what was merged after
     // the record leaves a recorded commit behind.
@@ -800,6 +840,15 @@ pub(crate) fn is_known_main(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok((recorded || merged) && !left)
+}
+
+/// Whether the canonical repository has a `main`, or had one that is gone now.
+///
+/// # Errors
+/// A database failure.
+pub(crate) fn ever_had_main(conn: &Connection, repo: &RepoRow) -> Result<bool, StoreError> {
+    Ok(folder::has_branch(Path::new(&repo.canonical_path), "main")
+        || !is_known_main(conn, &repo.id, None)?)
 }
 
 fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfileRow, SeedError> {
@@ -972,6 +1021,17 @@ fn fetch_source(
         ));
     }
     Ok(())
+}
+
+/// The commit canonical `main` is at, `None` when git says that there is no such ref. One that
+/// cannot be read is an error, never taken for a new repository.
+fn canonical_main(canonical: &Path) -> Result<Option<String>, SeedError> {
+    let main = rev_parse_commit(canonical, "refs/heads/main");
+    let args = ["rev-parse", "--verify", "--quiet", "refs/heads/main"];
+    if main.is_none() && git_exit_code(canonical, PLUMBING, &args) != Some(1) {
+        return Err(SeedError::GitFailed("canonical main cannot be read"));
+    }
+    Ok(main)
 }
 
 fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
@@ -1922,6 +1982,146 @@ mod tests {
         move_main(&theirs);
         prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
         assert!(known(&conn));
+    }
+
+    /// What was merged there and not landed yet would be on no `main` any more (§7.1).
+    #[test]
+    fn a_canonical_main_that_is_gone_gets_no_new_one() {
+        for kind in [FolderKind::Git, FolderKind::Empty] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = if kind == FolderKind::Git {
+                git_source(tmp.path())
+            } else {
+                let source = tmp.path().join("project");
+                fs::create_dir_all(&source).unwrap();
+                source
+            };
+            let canonical = tmp.path().join("canonical.git");
+            let (_db_dir, mut conn) = setup_db(&source, &canonical);
+            let bp = scenario_blueprint();
+            let req = SeedRequest {
+                source_kind: kind,
+                ..git_request(&source, &canonical, &bp)
+            };
+            let main = || rev_parse_commit(&canonical, "refs/heads/main");
+            let first = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+            let refused = |conn: &mut Connection| {
+                let again = prepare_seed(conn, &req, NOW, |_| panic!("a check ran"));
+                assert!(matches!(again, Err(SeedError::MainMoved)), "{again:?}");
+            };
+
+            let gone = ["update-ref", "-d", "refs/heads/main"];
+            assert!(run_git(&canonical, false, PLUMBING, &gone).is_some());
+            refused(&mut conn);
+            assert_eq!(main(), None);
+            // Its objects are still there, and once it is back a goal starts from it.
+            let back = ["update-ref", "refs/heads/main", &first.seed_sha];
+            assert!(run_git(&canonical, false, PLUMBING, &back).is_some());
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+            assert!(main_is_known(&conn, &canonical));
+
+            // Nor is a new repository made where the whole one is gone.
+            let away = tmp.path().join("away.git");
+            fs::rename(&canonical, &away).unwrap();
+            refused(&mut conn);
+            assert!(!canonical.exists());
+        }
+    }
+
+    /// Git reads such a ref, but not the commit. That is neither a new project nor a `main` that
+    /// somebody moved: the person is shown the step that failed.
+    #[test]
+    fn a_canonical_main_that_cannot_be_read_fails_the_preparation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = git_request(&source, &canonical, &bp);
+        prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        fs::rename(canonical.join("objects"), canonical.join("away")).unwrap();
+        fs::create_dir(canonical.join("objects")).unwrap();
+        let again = prepare_seed(&mut conn, &req, NOW, |_| panic!("a check ran"));
+        assert!(
+            matches!(&again, Err(SeedError::GitFailed(m)) if *m == "canonical main cannot be read"),
+            "{again:?}"
+        );
+    }
+
+    /// A database from before there were records of `main` has its merges.
+    #[test]
+    fn a_repository_with_merges_had_a_main() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_db_dir, conn) = setup_db(tmp.path(), tmp.path());
+        let known = || is_known_main(&conn, "R1", None).unwrap();
+        assert!(known());
+        conn.execute_batch(
+            "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, \
+                                updated_at) \
+             VALUES ('G1', 'R1', 'p', 'running', '[]', 1, 1); \
+             INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at) \
+             VALUES ('L1', 'R1', '[]', '[]', 1, 1); \
+             INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                                created_at, updated_at) \
+             VALUES ('C00001', 'G1', 'R1', 'L1', 's', 'build', '{}', 'merged', 1, 1); \
+             INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at) \
+             VALUES ('M1', 'R1', 'C00001', 'queued', 1, 1);",
+        )
+        .unwrap();
+        assert!(known(), "nothing was merged yet");
+        for status in ["committing", "merged"] {
+            conn.execute("UPDATE merges SET status = ?1", [status])
+                .unwrap();
+            assert!(!known(), "{status}");
+        }
+    }
+
+    /// The cancel emptied the canonical repository, unless a goal was planned on it or worked
+    /// there.
+    #[test]
+    fn a_main_is_only_missed_until_the_goal_it_was_made_for_is_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_db_dir, mut conn) = setup_db(tmp.path(), tmp.path());
+        let known = |conn: &Connection| is_known_main(conn, "R1", None).unwrap();
+        conn.execute_batch(
+            "INSERT INTO goals (id, repo_id, prompt, state, phase, allowed_effects, created_at, \
+                                updated_at) \
+             VALUES ('G1', 'R1', 'p', 'cancelled', 'cancelled', '[]', 1, 4), \
+                    ('G2', 'R1', 'p', 'active', 'blueprint', '[]', 1, 9); \
+             INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at) \
+             VALUES ('L1', 'R1', '[]', '[]', 1, 1); \
+             INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                                created_at, updated_at) \
+             VALUES ('C00001', 'G1', 'R1', 'L1', 's', 'build', '{}', 'ready', 1, 1);",
+        )
+        .unwrap();
+        let main = [Some("a".repeat(40))];
+        orch_store::write(&mut conn, |tx| remember_main(tx, "R1", &main, 5.0)).unwrap();
+        assert!(!known(&conn), "a goal cancelled before that main was made");
+        conn.execute("UPDATE goals SET updated_at = 6 WHERE id = 'G1'", [])
+            .unwrap();
+        for (phase, new) in [
+            ("blueprint", true),
+            ("preparing", true),
+            ("prep_failed", true),
+            ("planning", false),
+            ("launching", false),
+            ("running", false),
+            ("done", false),
+            ("cancelled", true),
+        ] {
+            conn.execute("UPDATE goals SET phase = ?1 WHERE id = 'G2'", [phase])
+                .unwrap();
+            assert_eq!(known(&conn), new, "{phase}");
+        }
+        conn.execute(
+            "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha, \
+                                   start_tree, started_at) \
+             VALUES ('A1', 'C00001', 'L1', 'chore', 'o', 'local', 'b', 't', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(!known(&conn), "somebody worked there");
     }
 
     #[test]

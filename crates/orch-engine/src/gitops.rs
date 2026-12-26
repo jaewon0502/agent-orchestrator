@@ -19,6 +19,7 @@ pub const GITLINK_MODE: &str = "160000";
 mod blobhash;
 mod canonical;
 mod check;
+mod killed;
 mod lock;
 #[cfg(test)]
 pub(crate) mod lure;

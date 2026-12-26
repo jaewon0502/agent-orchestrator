@@ -93,17 +93,18 @@ use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
 use crate::phase0::folder::{
-    FolderGuard, begin_repository, dirty_files, has_branch, inspect_soon as inspect_folder,
-    make_repository, make_subfolder,
+    FolderGuard, begin_repository, dirty_files, inspect_soon as inspect_folder, make_repository,
+    make_subfolder,
 };
 use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
     parse_artifact_id, proof_picture, valid_id as valid_proof_id,
 };
+use crate::phase0::seed::ever_had_main;
 use crate::phase0::session::{
     LaunchMode, SessionError, StartSessionRequest, answer_question, cancel_session,
-    finish_questions, launch_goal, open_draft, prepare_back_to_blueprint, prepare_retry,
-    start_prompt, start_session,
+    finish_questions, launch_goal, open_draft, plan_design_version, prepare_back_to_blueprint,
+    prepare_retry, start_prompt, start_session,
 };
 use crate::phase0::{drive, gate};
 use crate::platform::promote::Platform;
@@ -159,6 +160,9 @@ const WITHDRAWN: u8 = 2;
 /// One action waiting for the manager thread, with the way back to its asker.
 pub struct Ticket {
     request: ActionRequest,
+    /// Whether the screen of the asker shows the folders of a design
+    /// ([`PeerContext::shows_folders`]).
+    shows_folders: bool,
     state: Arc<AtomicU8>,
     reply: SyncSender<Result<ActionResponse, WireError>>,
 }
@@ -168,6 +172,10 @@ impl Ticket {
     #[must_use]
     pub fn request(&self) -> &ActionRequest {
         &self.request
+    }
+
+    pub(crate) fn shows_folders(&self) -> bool {
+        self.shows_folders
     }
 
     /// Runs `answer` unless the asker already gave up on it, and sends the result back.
@@ -1839,7 +1847,7 @@ impl Board {
             }
             (FolderKind::Plain, "subdir") => {
                 // The canonical `main` of a repository that has one came from this folder.
-                if has_branch(Path::new(&repo.canonical_path), "main") {
+                if ever_had_main(conn, &repo).map_err(drop)? {
                     return Ok(refused(req));
                 }
                 let repos = orch_store::work::list_repos(conn).map_err(drop)?;
@@ -3137,12 +3145,23 @@ impl Board {
             .numstat::<&str>(source_tree.unwrap_or(start_tree), &result_tree, &[])
             .map_err(drop)?;
         let rules = hand_over_rules(conn, &card)?;
+        let attempts = orch_store::read::list_attempts_for_card(conn, card_id).map_err(drop)?;
+        let started_at = crate::hold_actions::fix_started_at(ws, &attempts, now);
+        // A record without its base is an older one, and is answered as stale below.
+        let decisions = match ws.get("base_sha").and_then(Value::as_str) {
+            Some(base) => {
+                crate::decisions::for_attempt(&canonical, base, started_at, &rules.card.spec)
+                    .map_err(drop)?
+            }
+            None => Vec::new(),
+        };
         let inspection = crate::manager::checker::inspect(
             &canonical,
             &rules.card.spec,
             start_tree,
             &result_tree,
             &rules.acceptance_paths,
+            &decisions,
             &rules.test_ids,
             rules.full_test.as_ref(),
             None,
@@ -3649,17 +3668,20 @@ impl EngineHandler {
     fn forward(
         &self,
         req: ActionRequest,
+        shows_folders: bool,
         wait: Duration,
     ) -> Option<Result<ActionResponse, WireError>> {
-        self.send(req).and_then(|sent| sent.wait(wait))
+        self.send(req, shows_folders)
+            .and_then(|sent| sent.wait(wait))
     }
 
     /// Hands `req` to the manager thread; `None` when no one takes actions any more.
-    fn send(&self, req: ActionRequest) -> Option<Sent> {
+    fn send(&self, req: ActionRequest, shows_folders: bool) -> Option<Sent> {
         let (reply, answer) = mpsc::sync_channel(1);
         let state = Arc::new(AtomicU8::new(PENDING));
         let ticket = Ticket {
             request: req,
+            shows_folders,
             state: Arc::clone(&state),
             reply,
         };
@@ -3668,7 +3690,7 @@ impl EngineHandler {
     }
 
     /// A request [`Board::take`] let run.
-    fn run(&self, req: ActionRequest) -> Result<ActionResponse, WireError> {
+    fn run(&self, req: ActionRequest, shows_folders: bool) -> Result<ActionResponse, WireError> {
         if matches!(req.params, ActionParams::Se4Decide { .. }) {
             return Ok(refused(&req));
         }
@@ -3697,7 +3719,7 @@ impl EngineHandler {
                         .is_ok_and(|m| m.file_type().is_file()),
                     Err(_) => false,
                 };
-                (left, self.send(req))
+                (left, self.send(req, shows_folders))
             };
             return match sent.and_then(|sent| sent.wait(self.stop_wait)) {
                 Some(result) => result,
@@ -3716,7 +3738,7 @@ impl EngineHandler {
         }
         let leaving = matches!(req.params, ActionParams::ExitChoice { .. });
         let answer = self
-            .forward(req, self.human_wait)
+            .forward(req, shows_folders, self.human_wait)
             .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)));
         if leaving
             && answer
@@ -4641,6 +4663,41 @@ fn resolve_phase0_goal(
         }
         _ => Ok(Err(bad_request_response(req))),
     }
+}
+
+/// The answer to a screen without folders that agrees to a design in folders, which it was not
+/// sent (DESIGN.md §27.1): its `blueprint_confirm`, or the start of the plan made from
+/// that design. `None` for every other request.
+pub(crate) fn unseen_design(
+    conn: &Connection,
+    req: &ActionRequest,
+) -> Result<Option<ActionResponse>, WireError> {
+    let phase = match req.params {
+        ActionParams::BlueprintConfirm {} => "blueprint",
+        ActionParams::LaunchNow {} | ActionParams::LaunchSeedOnly {} => "launching",
+        _ => return Ok(None),
+    };
+    let internal = || WireError::new(ErrorCode::Internal);
+    // A request for no such goal gets the answer of the action itself.
+    let Ok(goal_id) = resolve_phase0_goal(conn, req, &[phase], true).map_err(|()| internal())?
+    else {
+        return Ok(None);
+    };
+    // A start goes by the design of the plan, which is not the newest one when a later version
+    // waits for its confirmation.
+    let version = match phase {
+        "launching" => plan_design_version(conn, &goal_id).map_err(|_| internal())?,
+        _ => None,
+    };
+    let design = load_blueprint(conn, &goal_id, version).map_err(|_| internal())?;
+    let unseen = design.is_some_and(|bp| bp.contracts.in_folders());
+    Ok(unseen.then(|| {
+        crate::control::rejected(
+            req.request_id.clone(),
+            ErrorCode::BadVersion.as_str(),
+            ErrorCode::BadVersion.key(),
+        )
+    }))
 }
 
 fn blueprint_cancel_preflight(
@@ -6191,7 +6248,7 @@ impl Handler for EngineHandler {
         }
     }
 
-    fn act(&self, req: ActionRequest, _peer: &PeerContext) -> Result<ActionResponse, WireError> {
+    fn act(&self, req: ActionRequest, peer: &PeerContext) -> Result<ActionResponse, WireError> {
         let run = match self.board.take(&req) {
             Take::Answer(answer) => return *answer,
             Take::Run(run) => run,
@@ -6202,7 +6259,7 @@ impl Handler for EngineHandler {
             req: req.clone(),
             landed: false,
         };
-        let answer = self.run(req);
+        let answer = self.run(req, peer.shows_folders);
         self.board.land(run, &landing.req, &answer);
         landing.landed = true;
         answer
@@ -9265,6 +9322,7 @@ mod tests {
             amendments: Vec::new(),
             one_way: Vec::new(),
             one_way_left_out: None,
+            suites_left_out: None,
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share: orch_contract::VerifyShare {

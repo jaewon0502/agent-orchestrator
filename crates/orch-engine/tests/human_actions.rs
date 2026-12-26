@@ -475,6 +475,22 @@ fn a_new_folder_never_takes_the_place_of_an_earlier_projects_folder() {
     assert!(!gone.exists(), "no empty folder stays behind");
 }
 
+/// The canonical `main` came from the folder, also when it is gone (§7.1).
+#[test]
+fn a_project_whose_main_is_gone_does_not_move_into_a_new_folder() {
+    let mut db = Db::new("done");
+    let source = db.dir.path().join("source");
+    fs::write(source.join("notes.txt"), "keep\n").unwrap();
+    let took = serde_json::json!({"commits": ["a".repeat(40)], "at": 1.0});
+    orch_store::write(&mut db.conn, |tx| {
+        orch_store::write::kv_set(tx, "repo:R1:known_main", &took, 1.0)
+    })
+    .unwrap();
+    let r = db.act("g-1", start_in("add search", "subdir"), None);
+    assert_ne!(r.status, ActionStatus::Done, "{r:?}");
+    assert!(!source.join("orch-project").exists());
+}
+
 /// The folder was registered before it had a repository. The goal starts from the branch that
 /// the screen shows, not from a `main` that never was there.
 #[test]
@@ -893,6 +909,37 @@ fn a_fix_the_rules_refuse_names_the_rule_and_the_files() {
     assert_eq!(told.args["check_id"], Scalar::Str("secret".into()));
 }
 
+/// The folder has what the worker did, also where a decision forbids it. Handed in, the
+/// person's change is held to the decisions of its base like any other.
+#[test]
+fn a_fix_keeps_to_the_decisions_of_its_base() {
+    let mut db = Db::new("running");
+    let shared = held_card(&mut db);
+    let source = db.dir.path().join("source");
+    git(&source, &["checkout", "-q", "main"]);
+    fs::create_dir_all(source.join("docs/decisions")).unwrap();
+    let record = "+++\nscope = [\"*.txt\"]\nforbid_paths = [\"app.txt\"]\n+++\n# Leave app.txt\n";
+    fs::write(source.join("docs/decisions/0001-app.md"), record).unwrap();
+    git(&source, &["add", "docs"]);
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    git(&source, &[&who[..], &["commit", "-q", "-m", "x"]].concat());
+    git(&source, &["push", "-q", shared.to_str().unwrap(), "main"]);
+    worker_attempt(&mut db, &shared, NOW - 50.0);
+
+    let folder = open_folder(&mut db, "o-1");
+    let app = folder.join("app.txt");
+    assert_eq!(fs::read_to_string(&app).unwrap(), "worker\n");
+    fs::write(&app, "person\n").unwrap();
+    let told = hand_in_refused(&mut db, "d-1");
+    assert_eq!(told.key, MessageKey::HoldWorkspaceBrokenRule);
+    assert_eq!(told.args["code"], Scalar::Str("decision_path".into()));
+    assert_eq!(told.text_args["paths"].text(), "app.txt");
+
+    fs::write(&app, "start\n").unwrap();
+    fs::write(folder.join("notes.txt"), "person\n").unwrap();
+    hand_back(&mut db, "d-2");
+}
+
 /// The folder a person wrote in is moved only for a new one that is there, and they hear where
 /// it went as often as they ask.
 #[test]
@@ -1283,6 +1330,14 @@ fn cards_held_by_the_same_failure_are_tried_again_together_or_not_at_all() {
     let keys: Vec<_> = group.actions.iter().map(|a| a.key.as_str()).collect();
     assert_eq!(keys, ["enter", "d"]);
     assert!(group.actions[0].human_only);
+    // Each of the others is a decision of its own (§11.1).
+    let rows = db.snapshot().todo.decide_now;
+    let alone = rows.iter().filter(|i| i.covers.is_none());
+    let alone: Vec<_> = alone.map(|i| (i.item_id.as_str(), i.title.key)).collect();
+    let title = MessageKey::TodoUnholdBlockedTitle;
+    let ids_alone = [2, 4, 6, 7, 8, 9, 10, 11].map(|n| format!("unhold:C{n:05}"));
+    let want: Vec<_> = ids_alone.iter().map(|id| (id.as_str(), title)).collect();
+    assert_eq!(alone, want);
 
     let state = |db: &Db, id: &str| read::get_card(&db.conn, id).unwrap().unwrap().state;
     let ask = |db: &mut Db, id: &str, ids: &[String], version| {

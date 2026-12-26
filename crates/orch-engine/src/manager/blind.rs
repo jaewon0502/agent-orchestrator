@@ -21,6 +21,7 @@ use super::diff_view::{self, DiffView};
 use super::envcache::Project;
 use super::ports::{FixDelta, Review, Verdict, WorkerFailure};
 use super::worker_status::clean_text;
+use crate::decisions::{self, Decision};
 use crate::gitops::Canonical;
 use crate::model::{CardKind, CardSpec, kind_str};
 use crate::problem_codes::{
@@ -322,6 +323,7 @@ fn finding_rule(
     findings: &[Value],
     card: &CardSpec,
     acceptance_paths: &[String],
+    decisions: &[Decision],
     root: &Path,
 ) -> Option<Problem> {
     if value == VerdictValue::Pass {
@@ -335,6 +337,10 @@ fn finding_rule(
     let (mut fixed, mut outside) = (Vec::new(), Vec::new());
     for finding in findings {
         let path = finding["path"].as_str().and_then(finding_path)?;
+        if let Some(decision) = decisions::forbidding(decisions, &path) {
+            fixed.push(format!("{path} (decision {})", decision.number));
+            continue;
+        }
         if protected::matches_any(&path, &card.owns_paths, false) {
             return None;
         }
@@ -601,6 +607,7 @@ pub fn run(
         &details.0,
         &job.card.spec,
         job.acceptance_paths,
+        job.decisions,
         root,
     ));
     // Its findings are kept, but it decides nothing. A fix that no worker of the card may make
@@ -768,12 +775,15 @@ mod tests {
         let mut card = CardSpec::new("one", CardKind::Build, "card title", "text");
         card.owns_paths = vec!["src/**".into()];
         let pinned = ["tests/acceptance/**".to_owned()];
+        let header = "scope = [\"src/**\"]\nforbid_paths = [\"src/Old/**\"]";
+        let decided = [decisions::record("0001-a.md", header).unwrap()];
         let rule = |value, paths: &[Value]| {
             let findings: Vec<_> = paths
                 .iter()
                 .map(|path| json!({"severity":"low","text":"wrong","path":path}))
                 .collect();
-            finding_rule(value, &findings, &card, &pinned, root.path()).map(|p| (p.code, p.detail))
+            finding_rule(value, &findings, &card, &pinned, &decided, root.path())
+                .map(|p| (p.code, p.detail))
         };
         let outside = |paths: &str| Some((JUDGE_FIX_OUTSIDE_OWNS.to_owned(), paths.to_owned()));
         let fixed = |paths: &str| Some((JUDGE_FIX_ON_FIXED_PATHS.to_owned(), paths.to_owned()));
@@ -793,6 +803,12 @@ mod tests {
                 vec![json!("other.py"), json!("conftest.py"), test],
                 fixed("conftest.py, tests/acceptance/test_a.py"),
             ),
+            // Nor a path of its own that a decision forbids to the card.
+            (
+                vec![json!("src/old/a.py:3")],
+                fixed("src/old/a.py (decision 0001)"),
+            ),
+            (vec![json!("src/old/a.py"), json!("src/a.py")], None),
         ] {
             let found = rule(VerdictValue::PassConditional, &paths);
             assert_eq!(found, expected, "{paths:?}");
@@ -1009,6 +1025,7 @@ GIT binary patch\nliteral 5\nMcmZ?wbhEHbM\n\nliteral 0\nHcmV?d00001\n\n";
                 diff,
                 rubric: "rubric",
                 acceptance_paths: &[],
+                decisions: &[],
                 fix: None,
             };
             let result = run(review, "passed", &workspace, |request| {
@@ -1078,6 +1095,7 @@ GIT binary patch\nliteral 5\nMcmZ?wbhEHbM\n\nliteral 0\nHcmV?d00001\n\n";
             diff: b"diff --git a/docs/a.txt b/docs/a.txt\n+hello",
             rubric: "Block a change that breaks the card.",
             acceptance_paths: &[],
+            decisions: &[],
             fix: None,
         };
         let mut location = PathBuf::new();
@@ -1189,6 +1207,7 @@ GIT binary patch\nliteral 5\nMcmZ?wbhEHbM\n\nliteral 0\nHcmV?d00001\n\n";
                 diff: b"diff --git a/a.txt b/a.txt\n+hello",
                 rubric: "rubric",
                 acceptance_paths: &[],
+                decisions: &[],
                 fix: None,
             };
             let (result, reported) = run_measured(review, "passed", &workspace, |_| Err(reply));

@@ -79,6 +79,8 @@ use std::{
 /// New content must have been on the screen this long before a key may act on it. It is also the
 /// shortest gap between two Enters, since many terminals report a held key as repeated presses.
 pub(super) const SETTLE: Duration = Duration::from_millis(750);
+/// The row of a page on which nothing is selected.
+const NO_ROW: usize = usize::MAX;
 const RETRY: Duration = Duration::from_secs(1);
 
 use cards::About;
@@ -289,6 +291,8 @@ pub struct Operate {
     /// The name of the row to select again once the page can be read.
     picked: Option<String>,
     fetch: Option<Fetch>,
+    /// A key was refused because the page was still being looked up, and the screen says so.
+    refused: bool,
     /// What the engine returned with the last accepted request of this page.
     result: Option<ActionResult>,
     /// Which module draws a goal after launch.
@@ -354,6 +358,11 @@ pub struct Operate {
     /// Whether the rows or cards of the home were on the screen before.
     home_seen: bool,
     last_enter: Option<Instant>,
+    /// Where the line stood that left the page of what can be stopped while it was selected.
+    gone_at: Option<usize>,
+    /// When the arrows put the selection on a line of that page while nothing was selected. The
+    /// line can be the one that stops everything.
+    landed: Option<Instant>,
     /// The last key that asked a page for something, to tell a held key from a new press.
     last_act: Option<(KeyCode, usize, Instant)>,
     ahead: Option<Ahead>,
@@ -563,6 +572,7 @@ impl Operate {
             open: Vec::new(),
             picked: None,
             fetch: None,
+            refused: false,
             result: None,
             modules: page::module,
             over: Vec::new(),
@@ -604,6 +614,8 @@ impl Operate {
             last_act: None,
             ahead: None,
             held: false,
+            gone_at: None,
+            landed: None,
             asker: None,
             asked: None,
             named: None,
@@ -976,6 +988,10 @@ impl Operate {
         };
         let Some((want, base)) = wanted else {
             self.fetch = None;
+            // The person has left the page that the key was for.
+            if mem::take(&mut self.refused) {
+                self.notice.take_if(|n| n.text == T::Loading);
+            }
             return;
         };
         let old = self.fetch.take();
@@ -1009,6 +1025,7 @@ impl Operate {
             Some(Err(LinkError::Late)) if matches!(fetch.answer, Some(Ok(_))) => {
                 fetch.reply = None;
                 fetch.late = true;
+                self.refused = false;
                 self.notice.take_if(|n| n.text == T::Loading);
                 if self.notice.is_none() {
                     self.tell(T::LoadFailed);
@@ -1022,8 +1039,14 @@ impl Operate {
         if let Some(answer) = got {
             fetch.reply = None;
             let late = mem::take(&mut fetch.late);
-            self.notice
+            let refused = mem::take(&mut self.refused);
+            let was = self
+                .notice
                 .take_if(|n| n.text == T::Loading || late && n.text == T::LoadFailed);
+            if refused && was.is_some_and(|n| n.text == T::Loading) {
+                // The answer can come before the refusal was ever drawn.
+                self.tell(T::Changed);
+            }
             changed = fetch.answer.as_ref() != Some(&answer);
             self.fetch = Some(fetch);
             if changed && self.at_last_event() {
@@ -1052,6 +1075,13 @@ impl Operate {
             .is_some_and(|f| f.reply.is_some() || f.again)
     }
 
+    /// Refuse a key that came before the page was there. What came of it stays on the screen once
+    /// the page is there, since nothing else shows that the key did nothing.
+    fn refuse(&mut self) {
+        self.tell(T::Loading);
+        self.refused = true;
+    }
+
     /// Run the open page's lookup again, unless one is on its way. Its answer would be dropped,
     /// and the lookups run one after another. Every one ends, if only as too late.
     fn read_again(&mut self) {
@@ -1065,6 +1095,23 @@ impl Operate {
     fn outdated(&self) -> bool {
         self.fetch.as_ref().is_some_and(|f| f.late)
             && !matches!(self.over.last(), Some(over) if matches!(over.page, over::Page::Peek(..)))
+    }
+
+    /// Where the arrows start while nothing is selected: at the place of the line that went, so
+    /// that who stops one card after another meets the next one, and not the full stop.
+    fn first_line(&self) -> usize {
+        // The top is no place to go on from: the line of the full stop can have come back there.
+        self.gone_at.filter(|at| *at > 0).unwrap_or_else(|| {
+            let rows = self.over_rows().unwrap_or_default();
+            let card = rows.iter().position(|name| stop::is_card(name));
+            card.unwrap_or(0)
+        })
+    }
+
+    /// The page of what can be stopped is open. Its row never moves by itself: Enter there
+    /// stops something, and the goal that was open before goes on.
+    fn stopping(&self) -> bool {
+        matches!(self.over.last(), Some(over) if over.page == over::Page::Stop)
     }
 
     fn row_name(&self) -> Option<String> {
@@ -1101,6 +1148,19 @@ impl Operate {
             self.picked = name;
             return;
         };
+        let bare = self.row == NO_ROW;
+        if self.stopping() && at.is_none() && (bare || name.is_some()) {
+            // What was selected is gone, and nothing is selected until the person selects it.
+            let at = mem::replace(&mut self.row, NO_ROW);
+            if !bare {
+                self.gone_at = Some(at);
+                self.repaint(now);
+                if self.notice.is_none() && !self.busy() {
+                    self.tell(T::RowGone);
+                }
+            }
+            return;
+        }
         self.row = at.unwrap_or(self.row.min(rows.saturating_sub(1)));
         if at.is_some() || name.is_none() {
             return;
@@ -1240,7 +1300,9 @@ impl Operate {
         // A lost connection has no phase to compare; the same goal comes back as it was.
         if phase.is_some() && phase != self.phase() {
             self.open.clear();
-            (name, self.picked) = (None, None);
+            if !self.stopping() {
+                (name, self.picked) = (None, None);
+            }
         }
         if asks.is_some()
             && asks != asked
@@ -1264,7 +1326,7 @@ impl Operate {
             self.at_input = false;
             self.refusals.clear();
             self.scroll.set(0);
-            if let Some(s) = self.session() {
+            if let Some(s) = self.session().filter(|_| !self.stopping()) {
                 self.row = s
                     .questions
                     .iter()
@@ -1867,7 +1929,11 @@ impl Operate {
                     _ => 0,
                 };
                 if rows > 0 && matches!(code, Up | Down) {
-                    self.row = if code == Up {
+                    self.row = if self.row == NO_ROW {
+                        self.landed = Some(now);
+                        self.repaint(now);
+                        self.first_line().min(rows - 1)
+                    } else if code == Up {
                         self.row.saturating_sub(1)
                     } else {
                         (self.row + 1).min(rows - 1)
@@ -2035,10 +2101,16 @@ impl Operate {
             return false;
         }
         if self.fetch.as_ref().is_some_and(|f| f.late) {
+            // Over a line that is written, Enter is the key that reads an old page again.
+            let asks = !self.looking() && self.draft.get_mut().is_some();
             self.read_again();
+            if asks {
+                self.tell(T::Loading);
+                return false;
+            }
         }
         if self.looking() {
-            self.tell(T::Loading);
+            self.refuse();
             return false;
         }
         if self.cut.get() {
@@ -2614,6 +2686,7 @@ impl Operate {
     fn run_step(&mut self, step: Step, now: Instant) {
         match step {
             Step::Nothing => {}
+            Step::Tell(T::Loading) if self.looking() => self.refuse(),
             Step::Tell(text) => self.tell(text),
             Step::Copy(_) if !self.readable(None, now) => {}
             Step::CopyEntry(_, lines) if !self.readable(Some(lines), now) => {}

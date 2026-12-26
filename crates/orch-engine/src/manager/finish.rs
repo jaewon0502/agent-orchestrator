@@ -293,10 +293,16 @@ pub(super) fn judged_by_another(config: &ControlConfig) -> bool {
 /// Let Auto land the goal by itself, in the step that finishes it. A goal that an older version
 /// finished has no such word: none of those versions landed one without the person.
 pub(super) fn lands_alone(tx: &Transaction<'_>, goal_id: &str, now: f64) -> Result<(), StoreError> {
-    kv_set(tx, &lands_alone_key(goal_id), &json!(true), now)
+    kv_set(tx, &alone_key(goal_id), &json!(true), now)
 }
 
-fn lands_alone_key(goal_id: &str) -> String {
+/// Leave the landing of the goal to the person, also in Auto.
+pub(crate) fn leaves_landing(tx: &Transaction<'_>, goal_id: &str) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM kv WHERE key = ?1", [&alone_key(goal_id)])?;
+    Ok(())
+}
+
+fn alone_key(goal_id: &str) -> String {
     format!("goal:{goal_id}:lands_alone")
 }
 
@@ -346,7 +352,7 @@ pub(super) fn land_alone(
             continue;
         };
         let (reason, detail) = why.reason();
-        let word = lands_alone_key(&goal_id);
+        let word = alone_key(&goal_id);
         let again = matches!(why, LandingError::NoAnswer { .. })
             && read::kv_get(conn, &word)? != Some(json!(TRIED));
         let landing = if again { "again" } else { "failed" };
@@ -444,7 +450,9 @@ mod tests {
     use super::super::landing::tests::Repos;
     use super::super::resident::tests::apply_policy;
     use super::*;
-    use crate::uxview::briefing::{decode_raw_briefing, generate_goal_done_briefing};
+    use crate::uxview::briefing::{
+        decode_raw_briefing, generate_goal_done_briefing, generate_plain_briefing,
+    };
     use orch_contract::ActionKind;
 
     /// G3 is finished and has its briefing.
@@ -553,6 +561,33 @@ mod tests {
         let phase = v4::get_goal_v4_meta(&conn, "G3").unwrap().unwrap().phase;
         assert_eq!(phase, "landed");
         assert!(alone(&mut conn).is_empty());
+    }
+
+    /// Nobody would hear of a change that is hard to undo.
+    #[test]
+    fn a_goal_whose_hard_to_undo_changes_cannot_be_read_is_for_the_person_to_land() {
+        let repos = Repos::new("main");
+        repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+        let (_dir, mut conn) = finished(&repos);
+        in_mode(&conn, "auto", "branch");
+        conn.execute_batch(
+            "INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at)
+                 VALUES ('L1', 'R1', '[]', '[]', 1, 1);
+             INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state,
+                     created_at, updated_at)
+                 VALUES ('C00001', 'G3', 'R1', 'L1', 'a', 'chore', '{}', 'merged', 1, 1);
+             INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha,
+                     start_tree, result_tree, outcome, started_at, one_way_json)
+                 VALUES ('A00001', 'C00001', 'L1', 'R1', 'o', 'local', 'b', 's', 't',
+                     'succeeded', 1, '{');",
+        )
+        .unwrap();
+        assert!(generate_goal_done_briefing(&mut conn, None, "G3", 0.7, 2.0).is_err());
+        assert!(waits_in_auto(&conn, "R1").unwrap());
+        generate_plain_briefing(&mut conn, None, "G3", 0.7, 2.0).unwrap();
+        assert!(!waits_in_auto(&conn, "R1").unwrap());
+        assert!(matches!(to_branch(&mut conn, &repos).1, End::Landed));
+        assert_eq!(landing(&conn).state, LandingStateKind::Landed);
     }
 
     /// What the event log says about the landings of Auto.

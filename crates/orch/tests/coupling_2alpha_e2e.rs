@@ -35,6 +35,9 @@
 //!      `Resident::step` dispatches the ready card without re-pausing.
 #![cfg(unix)]
 
+#[path = "../src/test_program.rs"]
+mod test_program;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
@@ -433,6 +436,7 @@ impl Checker for NonexecChecker {
             job.from_tree,
             job.tree,
             job.acceptance_paths,
+            job.decisions,
             job.test_ids,
             None,
             None,
@@ -871,6 +875,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
                 failed_detail: None,
                 log_tail: Vec::new(),
                 skipped_detail: None,
+                suites_left_out: None,
             },
             None,
             NOW + 8.5,
@@ -1439,8 +1444,7 @@ fi
 printf '\nVERSIONS 3.12.0 8.0.0\nROOT json re\nSRC\n'
 exit 1
 "#;
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::install(path, script);
 }
 
 #[test]

@@ -1365,6 +1365,19 @@ mod tests {
         }
     }
 
+    /// The file is a design as the engine wrote it before checks and packages had a folder.
+    #[test]
+    fn a_design_from_before_folders_keeps_its_bytes_and_its_hash() {
+        let stored = include_str!("../../tests/fixtures/design_before_folders.json").trim_end();
+        let mut bp: Blueprint = serde_json::from_str(stored).unwrap();
+        assert!(!bp.contracts.in_folders());
+        assert_eq!(serde_json::to_string(&bp).unwrap(), stored);
+        assert_eq!(canonical_blueprint_hash(&bp).unwrap(), bp.hash);
+        // The person confirms the folder too.
+        bp.contracts.environment.packages[0].cwd = "web".into();
+        assert_ne!(canonical_blueprint_hash(&bp).unwrap(), bp.hash);
+    }
+
     #[test]
     fn roundtrip_save_load_stale_confirm_and_confirm_on_s1_web_scenario() {
         let (_dir, mut conn) = setup_db();
