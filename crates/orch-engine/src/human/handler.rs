@@ -33,7 +33,7 @@ use std::fs;
 use std::io::{self, Read as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -129,7 +129,7 @@ use crate::uxview::settings::{
     setting_change, settings_view, subscription_vendors,
 };
 use crate::uxview::{Catchup, EngineFacts, Feed, HEARTBEAT_S, PendingApply, SnapshotError};
-use crate::uxview::{card_spec, event_log};
+use crate::uxview::{autocomplete, card_spec, event_log};
 
 /// How long an action waits for the manager thread (the reference's `HUMAN_TIMEOUT_S`).
 pub const HUMAN_WAIT: Duration = Duration::from_secs(4);
@@ -429,6 +429,8 @@ struct Control {
     shown: Mutex<Option<PendingApply>>,
     /// Lock after `Board::feed` whenever both are taken.
     settings: Mutex<Option<SettingsView>>,
+    /// `[ui] autocomplete` of the last applied policy, which [`Self::read`] brings up to date.
+    autocomplete: AtomicBool,
     /// The last applied bundle and the folder's plan as last read, with what they were read
     /// from. Only the manager thread takes them.
     applied: Mutex<Option<Kept<Written, Option<ControlConfig>>>>,
@@ -513,6 +515,8 @@ impl Control {
         read.no_route &= read.pending_apply.is_none();
         shown.clone_from(&read.pending_apply);
         let view = live.view();
+        let autocomplete = live.policy.ui.autocomplete;
+        self.autocomplete.store(autocomplete, Ordering::Relaxed);
         read.roles = live.roles;
         (read, view)
     }
@@ -761,6 +765,7 @@ impl Board {
                 lang,
                 shown: Mutex::default(),
                 settings: Mutex::default(),
+                autocomplete: AtomicBool::new(true),
                 applied: Mutex::default(),
                 planned: Mutex::default(),
             }),
@@ -3203,12 +3208,23 @@ impl Board {
             .numstat::<&str>(source_tree.unwrap_or(start_tree), &result_tree, &[])
             .map_err(drop)?;
         let rules = hand_over_rules(conn, &card)?;
+        let attempts = orch_store::read::list_attempts_for_card(conn, card_id).map_err(drop)?;
+        let started_at = crate::hold_actions::fix_started_at(ws, &attempts, now);
+        // A record without its base is an older one, and is answered as stale below.
+        let decisions = match ws.get("base_sha").and_then(Value::as_str) {
+            Some(base) => {
+                crate::decisions::for_attempt(&canonical, base, started_at, &rules.card.spec)
+                    .map_err(drop)?
+            }
+            None => Vec::new(),
+        };
         let inspection = crate::manager::checker::inspect(
             &canonical,
             &rules.card.spec,
             start_tree,
             &result_tree,
             &rules.acceptance_paths,
+            &decisions,
             &rules.test_ids,
             rules.full_test.as_ref(),
             None,
@@ -5351,6 +5367,13 @@ fn parse_folder_path_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
     Ok(path.as_str())
 }
 
+fn parse_autocomplete_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
+    match (args.len(), args.get("prefix")) {
+        (1, Some(Value::String(prefix))) => Ok(prefix),
+        _ => Err(WireError::new(ErrorCode::BadRequest)),
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum DiffSelector<'a> {
     Goal(&'a str),
@@ -6139,6 +6162,23 @@ impl Handler for EngineHandler {
                         ProofTextError::Store(_) => WireError::new(ErrorCode::Internal),
                     })?;
                 serde_json::to_value(text).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "autocomplete" => {
+                let prefix = parse_autocomplete_arg(args)?;
+                let snapshot = feed
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                    .snapshot()
+                    .clone();
+                drop(feed);
+                let control = self.board.control.as_ref();
+                if control.is_some_and(|c| !c.autocomplete.load(Ordering::Relaxed)) {
+                    return Ok(Value::Array(Vec::new()));
+                }
+                let stopped = orch_store::read::past_stops(&self.read_only()?)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                serde_json::to_value(autocomplete::candidates(&snapshot, &stopped, prefix))
+                    .map_err(|_| WireError::new(ErrorCode::Internal))
             }
             "detect" => {
                 if !args.is_empty() {
@@ -7348,6 +7388,61 @@ mod tests {
                     .answer(&mut conn, &facts, &act("x-1", choice), 0, NOW + 1.0)
                     .unwrap();
                 assert_eq!(answer.status, want, "{mode}");
+            }
+        }
+
+        /// `[ui] autocomplete` of the applied policy turns the suggestions off, and a stop that a
+        /// person lifted can be said again (§26.8).
+        #[test]
+        fn suggestions_follow_the_applied_setting_and_the_stops_of_before() {
+            for (setting, want) in [(true, 1), (false, 0)] {
+                let f = super::Fixture::new();
+                let dir = folder(HOSTS, ROUTES);
+                let policy = dir.path().join("policy.toml");
+                let text = fs::read_to_string(&policy).unwrap_or_default();
+                fs::write(&policy, format!("{text}\n[ui]\nautocomplete = {setting}\n")).unwrap();
+                let board = Board::reading(dir.path().to_owned(), None);
+                let (handler, desk) = Desk::pair_with(f.stop_file.clone(), || NOW, board);
+                let mut conn = f.conn();
+                let facts = EngineFacts::new("run-1", NOW);
+                apply_now(&mut conn, desk.board(), dir.path(), &facts, NOW);
+                let ask = |args: Value| {
+                    let args = args.as_object().unwrap();
+                    handler.query("autocomplete", args, &super::peer())
+                };
+                let go = || ask(serde_json::json!({"prefix": "goo"})).unwrap();
+                assert_eq!(go(), serde_json::json!([]));
+                let (scope, target) = ("vendor".to_owned(), Some("google".to_owned()));
+                let stop = ActionParams::Stop {
+                    scope: scope.clone(),
+                    target: target.clone(),
+                };
+                for (n, params) in [stop, ActionParams::Resume { scope, target }]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let found = go();
+                    let found = found.as_array().unwrap();
+                    assert!(found.iter().all(|c| c["source"] == "todo"), "{found:?}");
+                    let at = NOW + n as f64 + 1.0;
+                    let done = desk
+                        .board()
+                        .answer(&mut conn, &facts, &act(&format!("s-{n}"), params), 0, at)
+                        .unwrap();
+                    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+                }
+                let found = go();
+                assert_eq!(found.as_array().unwrap().len(), want, "{found}");
+                if setting {
+                    assert_eq!(found[0]["source"], "recent");
+                }
+                for bad in [
+                    serde_json::json!({}),
+                    serde_json::json!({"prefix": 1}),
+                    serde_json::json!({"prefix": "a", "more": "b"}),
+                ] {
+                    assert_eq!(ask(bad).unwrap_err().code, ErrorCode::BadRequest);
+                }
             }
         }
 

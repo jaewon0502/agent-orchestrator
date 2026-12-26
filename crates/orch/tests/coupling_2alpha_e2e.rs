@@ -35,6 +35,9 @@
 //!      `Resident::step` dispatches the ready card without re-pausing.
 #![cfg(unix)]
 
+#[path = "../src/test_program.rs"]
+mod test_program;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
@@ -433,6 +436,7 @@ impl Checker for NonexecChecker {
             job.from_tree,
             job.tree,
             job.acceptance_paths,
+            job.decisions,
             job.test_ids,
             None,
             None,
@@ -1439,8 +1443,7 @@ fi
 printf '\nVERSIONS 3.12.0 8.0.0\nROOT json re\nSRC\n'
 exit 1
 "#;
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::install(path, script);
 }
 
 #[test]
@@ -1667,7 +1670,8 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
         thread::sleep(Duration::from_millis(15));
     };
     let peek = link3.peek("C00001", &attempt, Instant::now()).unwrap();
-    assert_eq!(peek.view().entries.len(), 2);
+    // Its limit, still allowed, stands among the limits alone.
+    assert_eq!(peek.view().entries.len(), 1);
     assert_eq!(peek.view().model, model);
     assert_eq!(
         link3.raw_log(&peek, 0).unwrap().lines[0].text,

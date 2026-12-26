@@ -146,18 +146,38 @@ pub(super) fn approval(l: Locale, mode: ApprovalMode) -> Badge {
     }
 }
 
-/// An account's usage as far as the engine knows it (§26.1). A missing value is named as missing.
-fn limit(l: Locale, s: &Snapshot, row: &LimitRow) -> Badge {
-    let mut name = match row.vendor.as_str() {
-        "anthropic" => "Claude".to_owned(),
+/// The product that an account pays for.
+pub(super) fn product(vendor: &str) -> String {
+    match vendor {
+        "anthropic" => "Claude".into(),
         "google" => "Gemini".into(),
         "openai" => "Codex".into(),
         vendor => plain(vendor),
-    };
-    let twin = |r: &LimitRow| r.vendor == row.vendor && r.account != row.account;
-    if s.limits.iter().any(twin) {
-        name.push_str(&format!("({})", plain(&row.account)));
     }
+}
+
+/// The name of an account: its product, and its own name where the product has two.
+pub(super) fn account(rows: &[LimitRow], row: &LimitRow) -> String {
+    let name = product(&row.vendor);
+    let twin = |r: &LimitRow| r.vendor == row.vendor && r.account != row.account;
+    if rows.iter().any(twin) {
+        format!("{name}({})", plain(&row.account))
+    } else {
+        name
+    }
+}
+
+pub(super) fn window(l: Locale, name: &str) -> String {
+    match name {
+        "weekly" | "seven_day" => T::WindowWeek.text(l).into(),
+        "5h" | "five_hour" => T::WindowHours.text(l).into(),
+        other => plain(other),
+    }
+}
+
+/// An account's usage as far as the engine knows it (§26.1). A missing value is named as missing.
+fn limit(l: Locale, s: &Snapshot, row: &LimitRow) -> Badge {
+    let name = account(&s.limits, row);
     let text = match (row.knowledge, row.used_pct) {
         (QuotaKnowledge::Exact, Some(used)) => Some((T::LimitExact, used)),
         (QuotaKnowledge::LowerBound, Some(used)) => Some((T::LimitAtLeast, used)),
@@ -171,11 +191,7 @@ fn limit(l: Locale, s: &Snapshot, row: &LimitRow) -> Badge {
         };
         return (text, MUTED);
     };
-    let window = match row.window.as_deref() {
-        Some("weekly" | "seven_day") => T::WindowWeek.text(l).into(),
-        Some("5h" | "five_hour") => T::WindowHours.text(l).into(),
-        other => plain(other.unwrap_or_default()),
-    };
+    let window = window(l, row.window.as_deref().unwrap_or_default());
     let values = [
         ("name", &*name),
         ("window", &window),

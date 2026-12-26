@@ -999,8 +999,7 @@ mod tests {
             let text = format!(
                 "#!/bin/sh\ncd \"$(dirname \"$(readlink -f \"$0\")\")/..\" && cat Info.plist Link >/dev/null && echo {v}\n"
             );
-            fs::write(&exe, text).unwrap();
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::install(&exe, &text);
             fs::write(app.join("Contents/Info.plist"), "plist").unwrap();
             symlink("Info.plist", app.join("Contents/Link")).unwrap();
             symlink(exe, builds.join(v)).unwrap();
@@ -1080,8 +1079,7 @@ mod tests {
             let script = format!(
                 "#!/bin/sh\nif [ \"$1\" = --help ]; then\ncat >&2 <<'E'\n{help}\nE\nelse echo {version}; fi\n"
             );
-            fs::write(&found, script).unwrap();
-            fs::set_permissions(&found, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::install(&found, &script);
         };
         let pin = || pin_tested(&paths, "fake", TESTED, &["-p", "--model"], &[], &found);
         let state = base.join("cli/fake/state.json");
@@ -1154,8 +1152,7 @@ mod tests {
         let found = base.join("fake");
         cli(&base.join("inner"), "1.2.3");
         // It needs the file beside it.
-        fs::write(&found, "#!/bin/sh\nexec \"$(dirname \"$0\")/inner\"\n").unwrap();
-        fs::set_permissions(&found, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::install(&found, "#!/bin/sh\nexec \"$(dirname \"$0\")/inner\"\n");
         assert_eq!(version_of(&found, &[]).as_deref(), Some("1.2.3"));
         assert_eq!(
             pin_tested(&paths, "fake", TESTED, &[], &[], &found),
@@ -1175,8 +1172,7 @@ mod tests {
             ("9.0.0", Some("9.0.0"), false),
             ("no version", None, false),
         ] {
-            std::fs::write(&exe, format!("#!/bin/sh\necho '{prints}'\n")).unwrap();
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::test_program::install(&exe, &format!("#!/bin/sh\necho '{prints}'\n"));
             let seen = look(&paths, "fake", TESTED, &[], Some(&exe));
             assert_eq!(seen.version.as_deref(), version);
             assert_eq!((seen.tested, seen.pinned), (tested, false));

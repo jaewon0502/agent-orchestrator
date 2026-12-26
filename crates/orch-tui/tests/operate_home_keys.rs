@@ -52,7 +52,7 @@ fn the_stop_menu_stops_one_card_one_route_or_one_vendor() {
         (
             "vendor",
             "google",
-            ko_with(T::StopVendor, &[("name", "google")]),
+            ko_with(T::StopVendor, &[("name", "Google")]),
         ),
     ] {
         let mut r = Rig::home(&data);
@@ -74,6 +74,25 @@ fn the_stop_menu_stops_one_card_one_route_or_one_vendor() {
         let about = sent[0].target.as_ref().map(|t| (t.kind, t.id.as_str()));
         assert_eq!(about, (scope == "card").then_some((Kind::Card, target)));
     }
+}
+
+#[test]
+fn the_stop_menu_names_a_route_in_words_and_sends_its_id() {
+    let id = "claude.claude_plan.default.high";
+    let mut data = answering("home_running", &["stop"]);
+    for card in data["snapshot"]["cards"].as_array_mut().unwrap() {
+        if !card["route"].is_null() {
+            card["route"] = json!(id);
+        }
+    }
+    let name = format!("claude · {} · high", ko(T::RouteDefault));
+    let mut r = Rig::home(&data);
+    r.key('s');
+    r.settle();
+    pick(&mut r, &ko_with(T::StopRoute, &[("name", &name)]));
+    r.enter();
+    r.idle();
+    assert!(matches!(&r.sent()[0].params, P::Stop { target: Some(t), .. } if t == id));
 }
 
 #[test]

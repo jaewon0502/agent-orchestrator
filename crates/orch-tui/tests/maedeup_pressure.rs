@@ -91,7 +91,7 @@ fn a_place_blocks_once_then_disappears_without_hiding_independent_decisions() {
     reason.text_args.clear();
     reason.key = MessageKey::PlaceBlockedMemory;
     let mut second = s.places[0].clone();
-    second.place = "build".into();
+    (second.place, second.kind) = ("build".into(), "ssh_vm".into());
     second.free_gib = Some(32. / 1024.);
     second.pressure = Some("critical".into());
     second.blocked_reason = Some(reason);

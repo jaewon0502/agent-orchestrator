@@ -2,7 +2,6 @@
 //! The linter is a stand-in that finds what a line names in a comment, such as `# F401`.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use orch_contract::{
@@ -16,6 +15,7 @@ use serde_json::Value;
 
 use super::local_flow::{ReviewScript, add_to_main, attempt, finish, local_worker};
 use super::*;
+use crate::test_program::install;
 use orch_engine::manager::runtime::check_local;
 
 const LINTER: &str = r##"
@@ -39,11 +39,7 @@ impl Machine {
     fn new(linter: bool) -> Option<Self> {
         let python = pytest::python()?;
         let dir = tempfile::tempdir().unwrap();
-        let script = |name: &str, text: String| {
-            let file = dir.path().join(name);
-            fs::write(&file, text).unwrap();
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-        };
+        let script = |name: &str, text: String| install(&dir.path().join(name), &text);
         let real = python.display();
         script("python3", format!("#!/bin/sh\nexec '{real}' \"$@\"\n"));
         if linter {

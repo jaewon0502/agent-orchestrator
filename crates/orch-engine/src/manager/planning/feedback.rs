@@ -14,11 +14,11 @@ use serde_json::{Value, json};
 
 use super::super::engine::{Result, event, hold_overlap, insert_batch, test_ids};
 use super::super::premise;
-use super::{Context, Goal, PLAN_ROUNDS, draft, main_paths, malformed, note, reason};
+use super::{Context, Goal, PLAN_ROUNDS, draft, main_base, malformed, note, reason};
 use crate::events::Level;
 use crate::feedback::{self, TransitionOutcome};
 use crate::hold_actions::{asked_change, tests_of};
-use crate::intake::{self, IntakeInput, IntakeResult};
+use crate::intake::{self, Base, IntakeInput, IntakeResult};
 use crate::manager::codec::{goal_from_row, spec_to_value};
 use crate::model::{Card, CardKind, CardSpec};
 use crate::phase0::drive::{self, Drive, Step};
@@ -188,10 +188,9 @@ pub(super) fn take(
         Ok((Ok(specs), taken)) => {
             let wrong = misnamed(&batch, &specs, &taken);
             if wrong.is_empty() {
-                let paths = main_paths(cx.git);
-                let stored = orch_store::write(conn, |tx| {
-                    store(tx, id, specs, paths.as_deref(), &taken, now)
-                })?;
+                let base = main_base(cx.git, now);
+                let stored =
+                    orch_store::write(conn, |tx| store(tx, id, specs, base.as_ref(), &taken, now))?;
                 match stored {
                     Ok(told) => return Ok(told),
                     Err(problems) => problems,
@@ -237,7 +236,7 @@ fn store(
     tx: &Transaction<'_>,
     goal_id: &str,
     specs: Vec<CardSpec>,
-    paths: Option<&[String]>,
+    base: Option<&Base>,
     taken: &draft::Taken,
     now: f64,
 ) -> Checked<Vec<UxEventBody>> {
@@ -245,7 +244,7 @@ fn store(
     let left: Vec<&String> = left.iter().map(|c| &c.id).collect();
     let mut ids: HashMap<String, String> = HashMap::new();
     if !specs.is_empty() {
-        match revise(tx, goal_id, specs, paths, now)? {
+        match revise(tx, goal_id, specs, base, now)? {
             Ok(cards) => ids.extend(cards),
             Err(problems) => return Ok(Err(problems)),
         }
@@ -342,7 +341,7 @@ fn revise(
     tx: &Transaction<'_>,
     goal_id: &str,
     mut changes: Vec<CardSpec>,
-    paths: Option<&[String]>,
+    base: Option<&Base>,
     now: f64,
 ) -> Checked<Vec<(String, String)>> {
     let row = read::get_goal(tx, goal_id)?.ok_or(StoreError::Invalid("missing_goal"))?;
@@ -401,7 +400,7 @@ fn revise(
         existing_cards: &rest,
         lineages: &lineages,
         now,
-        base_paths: paths,
+        base,
         repair: true,
     };
     let mut failure = None;

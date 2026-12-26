@@ -4,8 +4,9 @@
 mod rig;
 
 use crossterm::event::KeyCode;
-use orch_contract::{ActionParams as P, LandingTarget};
+use orch_contract::{ActionParams as P, LandingTarget, Locale};
 use orch_tui::i18n::ScreenText as T;
+use ratatui::{Terminal, backend::TestBackend};
 use rig::*;
 use serde_json::{Value, json};
 
@@ -156,4 +157,101 @@ fn undoing_the_last_merge_does_not_read_like_a_milestone() {
     let said = format!("{parts:?}");
     let [card, merge] = ["card_id", "merge_id"].map(|k| asked["op_label"]["args"][k].to_string());
     assert!(said.contains(&card) && !said.contains(&merge), "{said}");
+}
+
+#[test]
+fn what_differs_from_the_request_is_said_in_words() {
+    let row = |card: &str, kind: &str, by: &str| {
+        json!({"card_id": card, "kind": kind, "tests": ["tests/test_a.py::test_a"],
+            "evidence": [], "decided_by": by})
+    };
+    let mut r = page(|b| {
+        b["amendments"] = json!([
+            row("C00010", "weaken", "human"),
+            row("C00011", "neutral", "auto"),
+            row("C00012", "strengthen", "auto"),
+        ]);
+    });
+    let shown = r.draw();
+    for (card, kind, by) in [
+        ("C00010", T::AmendWeaken, T::AmendHuman),
+        ("C00011", T::AmendNeutral, T::AmendAuto),
+        ("C00012", T::AmendStrengthen, T::AmendAuto),
+    ] {
+        let row = format!(
+            "{card} · {} · tests/test_a.py::test_a · {}",
+            ko(kind),
+            ko(by)
+        );
+        assert!(shown.contains(&row), "{row}\n{shown}");
+    }
+    // A bar that was lowered stands out.
+    let mut terminal = Terminal::new(TestBackend::new(140, 120)).unwrap();
+    let done = terminal
+        .draw(|f| f.render_widget(&r.screen, f.area()))
+        .unwrap();
+    let color = |card: &str| {
+        let y = shown
+            .lines()
+            .position(|l| l.contains(&format!("{card} · ")));
+        done.buffer[(5, u16::try_from(y.unwrap()).unwrap())].fg
+    };
+    assert_ne!(color("C00010"), color("C00011"));
+    assert_eq!(color("C00011"), color("C00012"));
+}
+
+/// The words of the label alone do not say that a bug can hide behind a lowered bar.
+#[test]
+fn a_lowered_bar_comes_first_with_its_warning_also_in_a_small_window() {
+    let bare = |text: &str| text.replace(|c: char| c.is_whitespace() || c == '│', "");
+    for (locale, l) in [("ko", Locale::Ko), ("en", Locale::En)] {
+        for size in [(140, 120), (48, 200)] {
+            for lowered in [true, false] {
+                let row = |card: &str, kind: &str| {
+                    json!({"card_id": card, "kind": kind, "tests": ["tests/test_a.py::test_a"],
+                        "evidence": [], "decided_by": "human"})
+                };
+                let last = if lowered { "weaken" } else { "neutral" };
+                let mut data = scenario("s5_requirements");
+                data["snapshot"]["modes"]["locale"] = json!(locale);
+                data["queries"]["briefing"]["amendments"] =
+                    json!([row("C00011", "strengthen"), row("C00010", last)]);
+                let mut r = Rig::start(&data, 5.0, OPERATE);
+                r.size = size;
+                r.draw_goal();
+                r.until_shown(T::Amendments.text(l));
+                let shown = bare(&r.draw());
+                let warns = shown.contains(&bare(T::Weakens.text(l)));
+                assert_eq!(warns, lowered, "{locale} {size:?}\n{shown}");
+                let [low, other] = ["C00010·", "C00011·"].map(|card| shown.find(card).unwrap());
+                assert_eq!(low < other, lowered, "{shown}");
+            }
+        }
+    }
+}
+
+/// The engine gives one ref of Git for each test card.
+#[test]
+fn the_trusted_base_names_no_git_refs_and_the_judges_by_their_name() {
+    for (given, tests) in [
+        ("a41c07e", "12 · a41c07e"),
+        ("refs/orch/acceptance/C00001", "12"),
+        (
+            "refs/orch/acceptance/C00001, refs/orch/acceptance/C00003",
+            "12",
+        ),
+    ] {
+        let mut r = page(|b| b["trusted_base"]["acceptance_ref"] = json!(given));
+        let shown = r.draw();
+        let fact = |name: T| {
+            let head = format!("  {}  ", ko(name));
+            let line = shown.lines().find_map(|l| l.split_once(&head));
+            line.unwrap_or_else(|| panic!("{shown}"))
+                .1
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(fact(T::AcceptanceTests), tests);
+        assert_eq!(fact(T::Judges), "Anthropic, Google");
+    }
 }

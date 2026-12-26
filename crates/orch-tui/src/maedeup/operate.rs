@@ -31,6 +31,7 @@ mod running;
 mod settings;
 mod skills;
 mod stop;
+mod suggest;
 mod summaries;
 
 pub use by_hand::Job;
@@ -139,7 +140,20 @@ struct Draft {
 struct Dialog {
     title: T,
     detail: Option<String>,
-    request: Request,
+    /// More than one are listed, each with its number, and `row` is the one that Enter takes. An
+    /// answer without a request starts the written sentence as a new goal.
+    answers: Vec<(String, Option<Request>)>,
+    row: usize,
+}
+
+impl Dialog {
+    fn keys(&self) -> T {
+        if self.answers.len() > 1 {
+            T::KeysAnswers
+        } else {
+            T::KeysDialog
+        }
+    }
 }
 
 /// What a request depends on. Two equal values read the same to the person.
@@ -339,6 +353,8 @@ pub struct Operate {
     shown_since: Instant,
     /// When the feed of the home last put another row under the selection.
     row_since: Option<Instant>,
+    /// Whether the rows or cards of the home were on the screen before.
+    home_seen: bool,
     last_enter: Option<Instant>,
     /// The last key that asked a page for something, to tell a held key from a new press.
     last_act: Option<(KeyCode, usize, Instant)>,
@@ -586,6 +602,7 @@ impl Operate {
             turn: now,
             shown_since: now,
             row_since: None,
+            home_seen: false,
             last_enter: None,
             last_act: None,
             ahead: None,
@@ -924,9 +941,11 @@ impl Operate {
         self.home.set_writable(writable);
         self.home
             .set_keys(self.row_keys(), self.card_keys(), self.quick_keys());
+        self.home.refused = self.enter_refused();
         self.follow_settings();
         self.follow_alone(now);
         self.keep_canvas(now);
+        self.follow_suggestions();
         self.see_rows(now);
         self.follow_events(now);
         self.look_up(now);
@@ -1672,18 +1691,23 @@ impl Operate {
         }
         if self.dialog.is_some() {
             match key.code {
-                Enter if modifiers.is_empty() && self.ready(now) => {
-                    match self.dialog.take().map(|dialog| dialog.request) {
-                        // The link takes a full stop only as the one of `!`.
-                        Some(request) if matches!(request.params, P::Stop { target: None, .. }) => {
-                            self.close_compose(now);
-                            self.stop_all();
-                        }
-                        Some(request) => {
-                            let written = matches!(request.params, P::Phase0Start { .. });
-                            self.submit_request(request, written, now);
-                        }
-                        None => {}
+                Enter if modifiers.is_empty() && self.ready(now) => self.answer(None, now),
+                Char(c @ '1'..='9') if modifiers.is_empty() => {
+                    let n = c as usize - '1' as usize;
+                    let listed = self.dialog.as_ref().map_or(0, |d| d.answers.len());
+                    if listed > 1 && n < listed && self.ready(now) {
+                        // Held, it must not answer the question that this answer opens.
+                        self.last_act = Some((key.code, 0, now));
+                        self.answer(Some(n), now);
+                    }
+                }
+                Up | Down => {
+                    if let Some(dialog) = &mut self.dialog {
+                        let last = dialog.answers.len() - 1;
+                        dialog.row = match key.code {
+                            Up => dialog.row.saturating_sub(1),
+                            _ => last.min(dialog.row + 1),
+                        };
                     }
                 }
                 Esc => self.back(now),
@@ -1878,6 +1902,25 @@ impl Operate {
             }
         }
         false
+    }
+
+    /// Do what the question on the screen was answered with: the marked answer, or this one.
+    fn answer(&mut self, row: Option<usize>, now: Instant) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        match dialog.answers.swap_remove(row.unwrap_or(dialog.row)).1 {
+            // The link takes a full stop only as the one of `!`.
+            Some(request) if matches!(request.params, P::Stop { target: None, .. }) => {
+                self.close_compose(now);
+                self.stop_all();
+            }
+            Some(request) => {
+                let written = matches!(request.params, P::Phase0Start { .. });
+                self.submit_request(request, written, now);
+            }
+            None => self.start_new(false, now),
+        }
     }
 
     fn open_page(&mut self, now: Instant) {
@@ -2088,12 +2131,14 @@ impl Operate {
         let basis = self.basis((!starts).then_some(goal.as_str()));
         // Without a target it concerns more than the goal whose page it was sent from.
         let about = match (&target, self.snapshot()) {
-            (Some(target), Some(s)) if self.at_home() => home::goal_of(s, target),
+            (Some(target), Some(s)) if self.at_home() || self.compose.is_some() => {
+                home::goal_of(s, target)
+            }
             _ => self.goal.clone().filter(|_| target.is_some()),
         };
         let named = match &params {
             P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
-                Some(mapping::plain(offering_id))
+                Some(mapping::route_and_id(self.locale(), offering_id))
             }
             P::Se4Decide { decision, .. } => self.snapshot().map(|s| {
                 let what = if decision == "approve" {
@@ -2109,6 +2154,18 @@ impl Operate {
                 let row = rows.find(|row| Some(&row.item_id) == item_id.as_ref())?;
                 Some(mapping::notice(s.modes.locale, &row.title))
             }),
+            // The question speaks of the hold alone.
+            P::HoldAcceptReplan { .. } => {
+                let rows = self.snapshot().map(|s| &s.todo.decide_now);
+                let mut rows = rows.into_iter().flatten();
+                let row = rows.find(|row| Some(&row.item_id) == item_id.as_ref());
+                let row = row.and_then(|row| row.premise_report.as_ref());
+                let seen = shown
+                    .as_ref()
+                    .and_then(|d| d.report().premise_report.as_ref());
+                let weakens = seen.or(row).is_some_and(|report| report.weakens_acceptance);
+                weakens.then(|| T::Weakens.text(self.locale()).to_owned())
+            }
             _ => None,
         };
         let request = ActionRequest::new(request_id(), params, item_id, target, expect);
@@ -2308,11 +2365,23 @@ impl Operate {
     }
 
     fn ask_first(&mut self, title: T, detail: Option<String>, request: Request, now: Instant) {
+        let answers = vec![(String::new(), Some(request))];
+        self.ask_among(title, detail, answers, now);
+    }
+
+    fn ask_among(
+        &mut self,
+        title: T,
+        detail: Option<String>,
+        answers: Vec<(String, Option<Request>)>,
+        now: Instant,
+    ) {
         if self.ready(now) {
             self.dialog = Some(Dialog {
                 title,
                 detail,
-                request,
+                answers,
+                row: 0,
             });
             self.notice = None;
             self.repaint(now);
