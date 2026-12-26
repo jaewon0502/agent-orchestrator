@@ -200,8 +200,9 @@ pub const PS_ARGV: [&str; 5] = [
 pub const PS_PATH: &str = "/bin:/usr/bin";
 /// How long `ps` may take, but in the human socket's peer check ([`PEER_PS_LIMIT`]).
 pub const PS_TIMEOUT_S: u64 = 5;
-/// How long `ps` may take while a connection to the human socket waits to be greeted: less than
-/// the client of an action waits, so that it is always answered. Elsewhere a missing table ends
+/// How long `ps` may take while a connection to the human socket waits to be greeted: a second
+/// less than the client of an action waits. That second is for the rest of the look, such as
+/// reading what `ps` printed, which has no limit of its own. Elsewhere a missing table ends
 /// a worker's turn or keeps the person out, and nobody waits on a clock: those keep
 /// [`PS_TIMEOUT_S`].
 pub const PEER_PS_LIMIT: Duration = Duration::from_secs(3);

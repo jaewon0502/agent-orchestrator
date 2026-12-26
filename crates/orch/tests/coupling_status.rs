@@ -718,17 +718,16 @@ fn an_answer_slower_than_two_seconds_still_reaches_the_client() {
 /// The limits of the two sides of the human socket, which do not see each other's (see
 /// docs/RUST_ARCHITECTURE.md §5). This does not compile once one is raised past another.
 const _: () = {
-    use orch_client::{ACTION_GREETING, ACTION_LIMIT, RENEW_EVERY};
+    use orch_client::{ACTION_GREETING, ACTION_LIMIT, LEASE_LASTS};
     use orch_engine::human::handler::{HUMAN_WAIT, LEASE_TTL};
     use orch_engine::peercheck::PEER_PS_LIMIT;
 
-    // The engine gives up its look at who connected half a second before the client of an
-    // action gives up its wait for a greeting, so it always answers one that still listens.
-    assert!(PEER_PS_LIMIT.as_millis() + 500 <= ACTION_GREETING.as_millis());
+    // A `ps` out of time leaves the engine a second to say so to the client of an action.
+    assert!(PEER_PS_LIMIT.as_millis() + 1000 <= ACTION_GREETING.as_millis());
     // The client outwaits the manager, which may start on the action at the last moment.
     assert!(ACTION_GREETING.as_millis() + HUMAN_WAIT.as_millis() < ACTION_LIMIT.as_millis());
-    // The screen renews no lease while an action of its own runs.
-    assert!(RENEW_EVERY.as_millis() + ACTION_LIMIT.as_millis() < LEASE_TTL.as_millis());
+    // The client ends an action before the lease that its screen cannot renew meanwhile.
+    assert!(LEASE_LASTS.as_millis() == LEASE_TTL.as_millis());
 };
 
 /// The engine looks at every process before it reads what a connection sends (DESIGN.md §2.1).

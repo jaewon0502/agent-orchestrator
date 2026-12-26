@@ -184,7 +184,7 @@ fn timed_peer_check(
         };
         let asked = Instant::now();
         let table = table();
-        let ps = asked.elapsed();
+        let read = asked.elapsed();
         let peer = match table {
             Ok(table) => {
                 let ck = HumanCheck {
@@ -202,8 +202,9 @@ fn timed_peer_check(
                 }),
             ),
         };
-        if let Some(line) = late::slow_check(started.elapsed(), ps)
-            && let Some(line) = noted.pass(Instant::now(), line)
+        let took = started.elapsed();
+        if let Some(line) = late::slow_check(took, read)
+            && let Some(line) = noted.pass(Instant::now(), took, line)
         {
             note(&line);
         }
@@ -306,6 +307,8 @@ pub struct ServerOptions {
     pub on_refusal: Option<OnRefusal>,
     pub max_connections: usize,
     pub read_timeout: Duration,
+    /// Writes a line to the manager's log.
+    pub(crate) note: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl ServerOptions {
@@ -316,6 +319,7 @@ impl ServerOptions {
             on_refusal: None,
             max_connections: MAX_CONNECTIONS,
             read_timeout: READ_TIMEOUT,
+            note: Box::new(late::write),
         }
     }
 }
@@ -324,6 +328,10 @@ struct Shared {
     handler: Arc<dyn Handler>,
     opts: ServerOptions,
     refusals: RefusalLog,
+    /// Connections that got no place or no thread, for the log.
+    unserved: late::Seldom,
+    /// Connections whose thread ran late, for the log.
+    delayed: late::Seldom,
     stop: AtomicBool,
     conns: Mutex<Conns>,
     /// Signalled each time a connection gives its slot back.
@@ -333,6 +341,24 @@ struct Shared {
 impl Shared {
     fn conns(&self) -> MutexGuard<'_, Conns> {
         self.conns.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes down a connection that nobody serves.
+    fn note_unserved(&self, line: String) {
+        if let Some(line) = self.unserved.pass(Instant::now(), Duration::ZERO, line) {
+            (self.opts.note)(&line);
+        }
+    }
+
+    /// Writes down a connection whose thread runs only now, though it was accepted at
+    /// `accepted`. How long it waited to be accepted is not known here.
+    fn note_delay(&self, accepted: Instant) {
+        let took = accepted.elapsed();
+        if let Some(line) = late::slow_start(took)
+            && let Some(line) = self.delayed.pass(Instant::now(), took, line)
+        {
+            (self.opts.note)(&line);
+        }
     }
 
     /// Shuts every open connection down, which ends a read under way, and waits at most
@@ -500,6 +526,8 @@ impl HumanServer {
                 handler,
                 opts,
                 refusals: RefusalLog::default(),
+                unserved: late::Seldom::default(),
+                delayed: late::Seldom::default(),
                 stop: AtomicBool::new(false),
                 conns: Mutex::default(),
                 conn_done: Condvar::new(),
@@ -561,22 +589,33 @@ impl HumanServer {
             if conn.set_nonblocking(false).is_err() {
                 continue;
             }
+            let accepted = Instant::now();
             let conn = Arc::new(conn);
             let Some(slot) = ConnSlot::take(&self.shared, &conn) else {
                 send_and_close(
                     &conn,
                     &error_line(UNKNOWN_ID, &WireError::new(ErrorCode::Busy)),
                 );
+                self.shared.note_unserved(format!(
+                    "human socket: a connection was turned away, all {} places were taken",
+                    self.shared.opts.max_connections
+                ));
                 continue;
             };
             // A thread that cannot start drops its closure, and the slot with it.
-            let _ = std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name("orch-human-conn".into())
                 .spawn(move || {
+                    slot.shared.note_delay(accepted);
                     serve_conn(&slot.shared, &conn, slot.id);
                     let _ = conn.shutdown(Shutdown::Both);
                     drop(slot);
                 });
+            if thread.is_err() {
+                self.shared.note_unserved(
+                    "human socket: a connection was dropped, no thread could start for it".into(),
+                );
+            }
         }
         Ok(())
     }
@@ -1617,6 +1656,14 @@ mod tests {
 
     impl Running {
         fn start(level: PeerLevel, max_connections: usize) -> Self {
+            Self::noting(level, max_connections, |_| ())
+        }
+
+        fn noting(
+            level: PeerLevel,
+            max_connections: usize,
+            note: impl Fn(&str) + Send + Sync + 'static,
+        ) -> Self {
             let dir = tempfile::Builder::new()
                 .prefix("hs")
                 .tempdir_in("/tmp")
@@ -1628,6 +1675,7 @@ mod tests {
                 ctx(level, &["agent_host_app:Codex"], Some("Codex\u{1b}[31m"))
             }));
             opts.max_connections = max_connections;
+            opts.note = Box::new(note);
             opts.read_timeout = Duration::from_secs(2);
             opts.on_refusal = Some(Box::new(move |r: &Refusal| {
                 seen.lock().unwrap().push(r.clone())
@@ -2732,6 +2780,52 @@ mod tests {
         // Within the same minute.
         check(&a);
         assert_eq!(*lines.lock().unwrap(), first);
+    }
+
+    /// A lookup's mild check must not hide the one that cost an action its answer.
+    #[test]
+    fn a_much_slower_peer_check_is_told_within_the_same_minute() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&lines);
+        let waits = Mutex::new(vec![1_050, 2_300, 1_050]);
+        let check = timed_peer_check(
+            HumanCheck::default(),
+            BTreeSet::new,
+            move || {
+                let ms = waits.lock().unwrap().pop().unwrap();
+                std::thread::sleep(Duration::from_millis(ms));
+                Err(ProcessTableError("no table".into()))
+            },
+            move |line| told.lock().unwrap().push(line.to_owned()),
+        );
+        for _ in 0..3 {
+            check(&a);
+        }
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(" took 2."), "{lines:?}");
+    }
+
+    /// Nobody looks at who these are, so the line about a slow look says nothing of them.
+    #[test]
+    fn a_connection_without_a_place_is_told() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&lines);
+        let s = Running::noting(PeerLevel::Operate, 1, move |line| {
+            told.lock().unwrap().push(line.to_owned());
+        });
+        let (mut c, mut r) = s.connect();
+        ask(&mut c, &mut r, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
+        assert!(lines.lock().unwrap().is_empty());
+        assert!(!s.has_slot());
+        assert!(!s.has_slot());
+        let mut lines = lines.lock().unwrap().clone();
+        lines.retain(|line| !line.contains("for its thread"));
+        assert_eq!(
+            lines,
+            ["human socket: a connection was turned away, all 1 places were taken"]
+        );
     }
 
     /// Nothing is known against this peer, and it may do nothing: `denied` would tell the

@@ -697,7 +697,7 @@ fn reply(
     running: i64,
     now: f64,
 ) {
-    let _part = desk.board().doing().within("another action");
+    let _part = desk.board().doing().within("an action");
     let stopped = |conn: &Connection| crate::control::has_full_stop(conn).unwrap_or(false);
     let was_stopped = stopped(conn);
     // A stop pressed meanwhile leaves its file after this, or has its ticket waiting.
