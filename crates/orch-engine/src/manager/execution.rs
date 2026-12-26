@@ -2360,6 +2360,48 @@ mod tests {
         }
     }
 
+    /// A bracket at the end of a title is a parameter for pytest alone.
+    #[test]
+    fn a_title_that_ends_in_brackets_is_compared_as_it_stands() {
+        for (stack, path, name, id) in [
+            (
+                Stack::Vitest,
+                "a.test.ts",
+                "empty array []",
+                "empty array []",
+            ),
+            (Stack::Jest, "a.test.js", "list > rows[0]", "list > rows[0]"),
+            (Stack::Vitest, "a.test.ts", "adds [%i]", "adds [3]"),
+            (Stack::Vitest, "a.test.ts", "reads ${x}", "reads rows[1]"),
+            (Stack::Go, "a_test.go", "TestA", "TestA"),
+            (Stack::Cargo, "tests/a.rs", "tests::a", "tests::a"),
+            (Stack::Pytest, "test_a.py", "test_a", "test_a[rows[0]]"),
+            (Stack::Pytest, "test_a.py", "T::test_a", "T::test_a[::1]"),
+        ] {
+            let tests = BTreeSet::from([name.to_owned()]);
+            let titles = Titles::of(&tests);
+            let runs = [sample(&[(&format!("{path}::{id}"), Passed)])];
+            let off = off_base(&runs, (stack, path), &titles, false, &HashSet::new());
+            assert_eq!(off, [name], "{stack:?} {id}");
+        }
+        // One of two that differ in their brackets fails there, and the other does not.
+        let tests = BTreeSet::from(["rows[0]".to_owned(), "rows[1]".to_owned()]);
+        let runs = [sample(&[
+            ("a.test.ts::rows[0]", Failed),
+            ("a.test.ts::rows[1]", Passed),
+        ])];
+        let titles = Titles::of(&tests);
+        let at = (Stack::Vitest, "a.test.ts");
+        assert_eq!(
+            off_base(&runs, at, &titles, false, &HashSet::new()),
+            ["rows[1]"]
+        );
+        assert_eq!(
+            off_base(&runs, at, &titles, true, &HashSet::new()),
+            ["rows[0]"]
+        );
+    }
+
     /// Merged, the tree becomes the next base: what the full test said of it is kept.
     #[test]
     fn a_tree_that_passes_the_full_test_is_measured_as_the_next_base() {

@@ -16,6 +16,8 @@
 //! id lists, not Korean sentences; the screen shortens a list (the reference shows five ids
 //! and a count of the rest). A refusal is a [`Refused`] value. [`flaky_decision`] takes statuses, not
 //! arbitrary strings, and answers `None` where the reference raises on no candidate runs.
+//! Only an id of pytest loses its parameters ([`strip_params`]): the reference cuts the title
+//! `empty array []` of JavaScript as well.
 
 use std::io::Read;
 
@@ -26,6 +28,7 @@ use crate::junit::{
     format_for_runner,
 };
 use crate::pystr::py_strip;
+use crate::testfiles;
 
 /// Where R2 puts JUnit files (a tmpfs owned by the test user).
 pub const DEFAULT_JUNIT_DIR: &str = "/out";
@@ -395,10 +398,14 @@ pub fn checked(criterion: &DoneCriterion) -> Result<(), Refused> {
 // Matching test ids
 
 /// `a.py::test_x[1-2]` -> `a.py::test_x`: only a trailing bracket, and not one in the file
-/// name. A parameter may hold `::` itself, as in `a.py::test_x[::1]`.
+/// name. A parameter may hold `::` itself, as in `a.py::test_x[::1]`. No other runner writes
+/// parameters there: in `a.test.ts::empty array []` the bracket is part of the title, so an id
+/// of a file in another language stays whole.
 pub(crate) fn strip_params(tid: &str) -> &str {
     let after_file = tid.find("::").map_or(0, |i| i + 2);
+    let file = tid[..after_file].trim_end_matches(':');
     if tid.ends_with(']')
+        && testfiles::language(file).is_none_or(|lang| lang == "python")
         && let Some(open) = tid[after_file..].find('[')
     {
         return &tid[..after_file + open];
@@ -848,5 +855,42 @@ mod tests {
         assert_eq!(strip_params("a[1]::t[b::c]"), "a[1]::t");
         assert_eq!(strip_params("t[x"), "t[x");
         assert_eq!(strip_params("[x]"), "");
+        // Only pytest writes parameters there. Elsewhere the bracket is part of the name.
+        for whole in [
+            "a.test.ts::empty array []",
+            "src/a.spec.js::list > reads rows[0]",
+            "a_test.go::TestRead/rows[0]",
+            "tests/a.rs::reads[0]",
+        ] {
+            assert_eq!(strip_params(whole), whole);
+        }
+    }
+
+    #[test]
+    fn a_test_whose_title_ends_in_brackets_does_not_stand_for_another_one() {
+        let case = |id: &str| CaseResult {
+            id: id.to_owned(),
+            status: CaseStatus::Passed,
+            xfail: false,
+            xpass_strict: false,
+            retried: false,
+            message: String::new(),
+        };
+        let report = JunitReport {
+            format: crate::junit::VITEST,
+            cases: vec![case("a.test.ts::rows[0]"), case("a.test.ts::list > sum[]")],
+            collection_errors: vec![],
+            deselected: 0,
+            collection_missing: vec![],
+        };
+        for (required, found) in [
+            ("a.test.ts::rows", 0),
+            ("rows", 0),
+            ("a.test.ts::rows[0]", 1),
+            ("rows[0]", 1),
+            ("a.test.ts::list > sum", 0),
+        ] {
+            assert_eq!(match_test_ids(required, &report).len(), found, "{required}");
+        }
     }
 }
