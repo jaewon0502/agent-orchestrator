@@ -195,6 +195,8 @@ fn a_running_goal_and_its_cards_take_other_models_from_the_goal_page() {
     go(&mut r, "C000");
     r.key('w');
     r.until_shown(ko(T::CardModelAbout));
+    // The page is there before the answer.
+    r.settle();
     // The attempt that runs is not changed.
     assert!(r.draw().contains(ko(T::ModelNextTry)), "{}", r.draw());
 }
