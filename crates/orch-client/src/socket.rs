@@ -4,6 +4,7 @@ mod json;
 mod live;
 mod stream;
 pub use live::SocketClient;
+pub use stream::LEASE_LASTS;
 
 use crate::ClientError;
 use orch_contract::{CONTRACT_VERSION, DisplayText, MessageRef, Snapshot};
@@ -25,10 +26,10 @@ const MAX_LINE: usize = 256 * 1024; // Server limit, including LF.
 const TIMEOUT: Duration = Duration::from_secs(2);
 const VERSION: u8 = 1;
 
-/// How long an action waits to connect and to be greeted. The engine looks at every process
-/// before it reads the hello (DESIGN §2.1), which takes seconds on a busy machine. It stops
-/// looking sooner than this, so it always answers a client that still waits. Lookups,
-/// snapshots and lease renewals keep [`TIMEOUT`]: they can simply be asked again.
+/// How long an action waits at most to connect and to be greeted. The engine looks at every
+/// process before it reads the hello (DESIGN §2.1), which takes seconds on a busy machine. It
+/// gives `ps` less than this, so that one out of time is still told so. Lookups, snapshots and
+/// lease renewals keep [`TIMEOUT`]: they can simply be asked again.
 pub const ACTION_GREETING: Duration = Duration::from_secs(4);
 /// What an action has left to write its request in when the greeting took all of its time.
 const ACTION_WRITE: Duration = Duration::from_millis(500);
@@ -40,21 +41,36 @@ pub const ACTION_LIMIT: Duration =
     Duration::from_millis(millis(ACTION_GREETING) + millis(ACTION_WRITE) + millis(ACTION_REPLY));
 /// How often a screen renews its lease (DESIGN §27.6). It does not while an action runs.
 pub const RENEW_EVERY: Duration = Duration::from_secs(5);
+/// What an action leaves of the lease, for the renewal that follows it.
+const LEASE_SPARE: Duration = Duration::from_secs(1);
 
-// An action that starts just before a renewal is due, and takes as long as it can, ends in
-// time for that renewal: 5 s + 9.5 s, of the 15 s that a lease lasts. A lookup that a screen
-// makes just before its action, up to 2 s, is not in this sum.
-const _: () = assert!(millis(RENEW_EVERY) + millis(ACTION_LIMIT) < millis(stream::LOST));
+// Of the lease: a renewal that was just not due, a lookup that the screen made for its action,
+// the least an action waits to write its request, its answer, and the spare.
+const _: () = assert!(
+    millis(RENEW_EVERY) + 2 * millis(TIMEOUT) + millis(ACTION_REPLY) + millis(LEASE_SPARE)
+        <= millis(LEASE_LASTS)
+);
+// Without such a lookup an action has its whole time to be greeted.
+const _: () = assert!(
+    millis(RENEW_EVERY) + millis(ACTION_GREETING) + millis(ACTION_REPLY) + millis(LEASE_SPARE)
+        <= millis(LEASE_LASTS)
+);
 
 const fn millis(d: Duration) -> u64 {
     d.as_secs() * 1000 + d.subsec_millis() as u64
 }
 
 /// Until when an action that starts at `now` may wait for its greeting, and until when it may
-/// write its request.
-fn action_deadlines(now: Instant) -> (Instant, Instant) {
-    let greeted = now + ACTION_GREETING;
-    (greeted, greeted + ACTION_WRITE)
+/// write its request. `lease` is when the caller's lease was renewed, if it holds one: an
+/// action that then waits `reply` for its answer ends before that lease does. It always has
+/// [`TIMEOUT`], since a person who acts matters more than a lease already that old.
+fn action_deadlines(now: Instant, lease: Option<Instant>, reply: Duration) -> (Instant, Instant) {
+    let mut written = now + ACTION_GREETING + ACTION_WRITE;
+    if let Some(renewed) = lease {
+        let last = renewed + (LEASE_LASTS - LEASE_SPARE - reply);
+        written = written.min(last.max(now + TIMEOUT));
+    }
+    (written.min(now + ACTION_GREETING), written)
 }
 
 /// Read the human socket's current snapshot without acquiring a lease.
@@ -121,7 +137,7 @@ pub(crate) fn act(
     path: &Path,
     request: &orch_contract::ActionRequest,
 ) -> Result<orch_contract::ActionResponse, ClientError> {
-    let (greeted, written) = action_deadlines(Instant::now());
+    let (greeted, written) = action_deadlines(Instant::now(), None, live::reply_timeout(request));
     let (mut stream, hello) = handshake(path, greeted)?;
     live::act(&mut stream, written, &hello, request)
 }

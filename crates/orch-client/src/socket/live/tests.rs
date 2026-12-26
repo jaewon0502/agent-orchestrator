@@ -221,6 +221,41 @@ fn an_action_outwaits_a_slow_greeting_and_a_lookup_does_not() {
     );
 }
 
+/// A screen renews no lease during an action. After a renewal due and a lookup, the lease has
+/// eight seconds left: the action gives up its greeting early enough to end within them.
+#[test]
+fn an_action_waits_no_longer_for_its_greeting_than_the_lease_allows() {
+    let pause = ActionRequest {
+        action: ActionKind::Pause,
+        params: ActionParams::Pause {
+            scope: "all".into(),
+            target: None,
+        },
+        ..stop()
+    };
+    let (gave_up, given_up) = std::sync::mpsc::channel();
+    exercise(
+        move |listener| {
+            let _sub = Peer::foreground(listener, "");
+            ready(listener, PollFlags::IN, Instant::now() + TIMEOUT).unwrap();
+            let _action = listener.accept().unwrap();
+            given_up.recv().unwrap();
+        },
+        |mut c| {
+            c.snapshot().unwrap();
+            let sub = c.subscription.as_mut().unwrap();
+            sub.age_lease(crate::socket::RENEW_EVERY + TIMEOUT);
+            let started = Instant::now();
+            let reply = c.act(&pause);
+            let took = started.elapsed();
+            gave_up.send(()).unwrap();
+            assert!(matches!(reply, Err(ClientError::Offline(_))), "{reply:?}");
+            assert!(took >= TIMEOUT, "{took:?}");
+            assert!(took < Duration::from_millis(3_500), "{took:?}");
+        },
+    );
+}
+
 #[test]
 fn renews_in_place_while_queries_and_actions_have_their_own_channels() {
     exercise(

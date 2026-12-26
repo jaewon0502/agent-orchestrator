@@ -34,7 +34,7 @@ use orch_engine::phase0::folder::{FolderGuard, inspect};
 use orch_engine::state::StatePaths;
 use orch_engine::uxview::doctor::DoctorInputs;
 use orch_tui::i18n::{self, Part};
-use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, Left, LinkAccess, left};
+use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, Left, LinkAccess, LinkError, left};
 use orch_tui::maedeup::first::{self, Places};
 use orch_tui::maedeup::{Preferences, operate, terminal};
 
@@ -42,8 +42,6 @@ use crate::light::{self, Msg, Reply, line, locale, say, why};
 
 /// How long a manager may take to answer first: it may convert a database and look at the CLIs.
 const START: Duration = Duration::from_secs(90);
-/// How long the manager may take to answer an exit choice.
-const LEAVE: Duration = Duration::from_secs(5);
 /// How long the manager may take to show the lease a screen just took.
 const SHOWN: Duration = Duration::from_secs(10);
 /// How often a lost lease is looked for and asked for again.
@@ -830,6 +828,8 @@ fn hold(root: &Path) -> Option<Held> {
             thread::sleep(Duration::from_millis(100));
             link.poll().ok()?;
         }
+        // Nothing else renews the lease before the watch does, five seconds after it starts.
+        link.client_mut().renew_lease().ok()?;
         if let Some(banner) = interrupted(link.snapshot()?) {
             let resumed = request_id()
                 .and_then(|id| link.resume_interrupted(id, &banner).ok())
@@ -840,6 +840,8 @@ fn hold(root: &Path) -> Option<Held> {
                 Msg::OpenStillPaused
             };
             news = Some((msg, banner.goal_ids.join(", ")));
+            // If this fails the watch ends at once, and `kept` keeps the news.
+            let _ = link.client_mut().renew_lease();
         }
     }
     let watch = link.watch_foreground(SocketClient::renew_lease).ok()?;
@@ -957,18 +959,25 @@ fn leave(watch: &ForegroundWatch, paths: &StatePaths) {
         }
         _ => return tell(Msg::LeavePaused, &[]),
     }
-    let done = request_id()
+    tell(to_background(watch), &[]);
+}
+
+/// Asks the manager to go on without a screen, and says what came of it. The watch answers
+/// every request it takes, within the limits of its connection, and its end waits for that
+/// answer anyway: a shorter limit here would only tell the person something else than what
+/// then happens.
+fn to_background(watch: &ForegroundWatch) -> Msg {
+    let answer = request_id()
         .and_then(|id| watch.exit_choice(id, ExitChoice::Background).ok())
-        .and_then(|reply| reply.recv_timeout(LEAVE).ok())
-        .is_some_and(|a| a.is_ok_and(|a| a.status == ActionStatus::Done));
-    tell(
-        if done {
-            Msg::LeaveBackground
-        } else {
+        .and_then(|reply| reply.recv().ok());
+    match answer {
+        Some(Ok(a)) if a.status == ActionStatus::Done => Msg::LeaveBackground,
+        Some(Ok(_) | Err(LinkError::InvalidAction | LinkError::ReadOnly)) | None => {
             Msg::LeaveUnclear
-        },
-        &[],
-    );
+        }
+        // It may have been carried out all the same: the answer can be what was lost.
+        Some(Err(_)) => Msg::LeaveUnknown,
+    }
 }
 
 /// `orch`: the screen, or the status without a terminal (§22.4). `mouse` goes before the setting.
@@ -1324,12 +1333,174 @@ pub(crate) fn doctor(place: &Place) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_contract::{EngineState, GoalPhase};
+    use orch_contract::{ActionRequest, ActionResponse, EngineState, GoalPhase, UxEvent};
+    use orch_engine::human::server::{
+        EventSource, Handler, HumanServer, PeerContext, ServerOptions,
+    };
+    use orch_engine::human::wire::WireError;
+    use orch_engine::peercheck::{PeerLevel, PeerVerdict};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn picture() -> Snapshot {
         let text = include_str!("../../orch-mock/scenarios/exit_foreground_busy.json");
         let scenario: serde_json::Value = serde_json::from_str(text).unwrap();
         serde_json::from_value(scenario["snapshot"].clone()).unwrap()
+    }
+
+    /// A manager that shows `picture`, takes `answers` for an action and writes down in `seen`
+    /// what it was asked.
+    struct Manager {
+        picture: Snapshot,
+        answers: Duration,
+        status: ActionStatus,
+        seen: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    struct Stream(Arc<Mutex<Vec<&'static str>>>);
+
+    impl EventSource for Stream {
+        fn next(&mut self, wait: Duration) -> Option<UxEvent> {
+            thread::sleep(wait.min(Duration::from_millis(20)));
+            None
+        }
+
+        fn renew_lease(&mut self) -> bool {
+            self.0.lock().unwrap().push("renewal");
+            true
+        }
+    }
+
+    impl Handler for Manager {
+        fn query(
+            &self,
+            _: &str,
+            _: &serde_json::Map<String, serde_json::Value>,
+            _: &PeerContext,
+        ) -> Result<serde_json::Value, WireError> {
+            Ok(serde_json::to_value(&self.picture).unwrap())
+        }
+
+        fn act(&self, req: ActionRequest, _: &PeerContext) -> Result<ActionResponse, WireError> {
+            thread::sleep(self.answers);
+            self.seen.lock().unwrap().push(req.action.as_str());
+            Ok(ActionResponse {
+                request_id: req.request_id,
+                status: self.status,
+                receipt: None,
+                error: None,
+                challenge: None,
+                effects: Vec::new(),
+                result: None,
+            })
+        }
+
+        fn subscribe(
+            &self,
+            _: Option<i64>,
+            _: bool,
+            _: &PeerContext,
+        ) -> Result<Box<dyn EventSource>, WireError> {
+            Ok(Box::new(Stream(Arc::clone(&self.seen))))
+        }
+    }
+
+    /// Runs `with` on the state root of `manager`, which looks at who connected for `greets`
+    /// on every connection after the first.
+    fn managed(manager: Manager, greets: Duration, with: impl FnOnce(&Path)) {
+        static ROOTS: AtomicUsize = AtomicUsize::new(0);
+        let n = ROOTS.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(format!("/tmp/orch-leave-{}-{n}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let connections = AtomicUsize::new(0);
+        let check = move |_: &UnixStream| {
+            if connections.fetch_add(1, Ordering::SeqCst) > 0 {
+                thread::sleep(greets);
+            }
+            let verdict = PeerVerdict {
+                level: PeerLevel::Operate,
+                reasons: Vec::new(),
+                agent: None,
+            };
+            PeerContext::new(None, verdict)
+        };
+        let options = ServerOptions::new(Arc::new(check));
+        let server = HumanServer::bind(&human_socket(&root), Arc::new(manager), options).unwrap();
+        let stopper = server.stopper();
+        let ran = thread::scope(|s| {
+            s.spawn(|| server.serve().unwrap());
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with(&root)));
+            stopper.stop();
+            ran
+        });
+        drop(server);
+        std::fs::remove_dir_all(&root).unwrap();
+        ran.unwrap_or_else(|e| std::panic::resume_unwind(e));
+    }
+
+    fn manager(picture: Snapshot, answers: Duration, status: ActionStatus) -> Manager {
+        // The scenario is from an earlier minor version.
+        let picture = Snapshot {
+            contract_version: orch_contract::CONTRACT_VERSION.into(),
+            ..picture
+        };
+        Manager {
+            picture,
+            answers,
+            status,
+            seen: Arc::default(),
+        }
+    }
+
+    /// Neither the look at who connected nor the manager is out of time here, but both together
+    /// take over five seconds.
+    #[test]
+    fn a_slow_switch_to_the_background_is_told_as_it_ended() {
+        let slow = manager(picture(), Duration::from_millis(3_000), ActionStatus::Done);
+        let seen = Arc::clone(&slow.seen);
+        managed(slow, Duration::from_millis(2_500), |root| {
+            let held = hold(root).expect("the lease");
+            let told = to_background(&held.watch);
+            drop(held);
+            assert_eq!(seen.lock().unwrap().last(), Some(&"exit_choice"));
+            assert_eq!(told, Msg::LeaveBackground);
+        });
+    }
+
+    /// What the manager refused did not happen. What it did not answer may have.
+    #[test]
+    fn a_switch_to_the_background_without_an_answer_is_not_told_as_failed() {
+        for (answers, status, expected) in [
+            (0, ActionStatus::Rejected, Msg::LeaveUnclear),
+            (5_500, ActionStatus::Done, Msg::LeaveUnknown),
+        ] {
+            let manager = manager(picture(), Duration::from_millis(answers), status);
+            managed(manager, Duration::ZERO, |root| {
+                let held = hold(root).expect("the lease");
+                assert_eq!(to_background(&held.watch), expected);
+            });
+        }
+    }
+
+    #[test]
+    fn a_resume_starts_and_ends_with_a_fresh_lease() {
+        let mut interrupted = picture();
+        interrupted.engine.state = EngineState::Paused;
+        interrupted.engine.paused_reason = Some("lease_lost".into());
+        interrupted.goals[0].interrupted = true;
+        interrupted.recovery = Some(orch_contract::RecoveryBanner {
+            goal_ids: vec![interrupted.goals[0].goal_id.clone()],
+            cards_left: 1,
+            cause: "lease_lost".into(),
+        });
+        let manager = manager(interrupted, Duration::ZERO, ActionStatus::Done);
+        let seen = Arc::clone(&manager.seen);
+        managed(manager, Duration::ZERO, |root| {
+            let held = hold(root).expect("the lease");
+            assert!(matches!(held.news, Some((Msg::OpenResumed, _))));
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen, ["renewal", "recovery_resume", "renewal"]);
+        });
     }
 
     #[test]

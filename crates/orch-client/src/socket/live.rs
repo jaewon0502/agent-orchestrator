@@ -34,7 +34,7 @@ fn full_stop(action: &ActionRequest) -> bool {
 // Give the manager's two- and four-second waits one second of headroom
 // (backend.py STOP_TIMEOUT_S / CALL_TIMEOUT_S). Only a full stop has the
 // shorter wait and a file fallback. A scoped stop uses the normal inbox.
-fn reply_timeout(action: &ActionRequest) -> Duration {
+pub(super) fn reply_timeout(action: &ActionRequest) -> Duration {
     if full_stop(action) {
         Duration::from_secs(3)
     } else {
@@ -145,7 +145,8 @@ impl SocketClient {
             return Err(ClientError::Protocol("action unavailable".into()));
         }
         authorize(hello, action)?;
-        let (greeted, written) = action_deadlines(Instant::now());
+        let lease = self.subscription.as_ref().and_then(Subscription::leased_at);
+        let (greeted, written) = action_deadlines(Instant::now(), lease, reply_timeout(action));
         let mut stream = self.rpc(greeted)?;
         Ok(act(&mut stream, written, hello, action))
     }
