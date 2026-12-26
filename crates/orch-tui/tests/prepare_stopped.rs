@@ -134,31 +134,98 @@ fn a_preparation_that_goes_on_stays_as_it_was() {
     }
 }
 
-/// The pause and the full stop have their own line above the page, and hold more than this goal.
+/// The engine as a person paused it, or stopped all of it. It calls itself paused in both.
+fn held(mut data: Value, all: bool) -> Value {
+    let engine = &mut data["snapshot"]["engine"];
+    engine["state"] = json!("paused");
+    engine["paused_reason"] = json!("human");
+    if all {
+        let stop = json!({"scope": "all", "targets": [], "since": 1765399970.0});
+        engine["stops"].as_array_mut().unwrap().push(stop);
+    }
+    data
+}
+
+/// The line above the page tells a full stop from a pause.
+fn told(l: Locale, page: &str, all: bool) -> bool {
+    has(page, T::Stopped.text(l)) == all && has(page, T::Paused.text(l)) != all
+}
+
+/// Neither starts a preparation, so it stands still, and none is said to go on.
 #[test]
-fn a_pause_and_a_full_stop_keep_their_own_words() {
+fn a_pause_and_a_full_stop_say_nothing_of_a_preparation_at_work() {
     for (l, name) in LOCALES {
         for all in [false, true] {
-            for repo in [false, true] {
-                let mut data = if repo {
-                    stopped(name, "R1")
-                } else {
-                    working(name)
-                };
-                let engine = &mut data["snapshot"]["engine"];
-                engine["state"] = json!("paused");
-                engine["paused_reason"] = json!("human");
-                if all {
-                    let stop = json!({"scope": "all", "targets": [], "since": 1765399970.0});
-                    engine["stops"].as_array_mut().unwrap().push(stop);
+            for level in [OPERATE, STOP_ONLY, READ_ONLY] {
+                for size in SIZES {
+                    let mut r = open(&held(working(name), all), level);
+                    r.size = size;
+                    let shown = page(&mut r);
+                    let at = format!("{name} all {all} {level} {size:?}\n{}", r.draw());
+                    assert!(told(l, &shown, all), "{at}");
+                    let step = format!("· {}", T::StepCanonical.text(l));
+                    assert!(has(&shown, &step) && has(&shown, &head(l)), "{at}");
+                    let wrong = [T::MakingReady.text(l), T::Elapsed.text(l), &at_work(l)];
+                    for text in wrong {
+                        assert!(!has(&shown, text), "{text} {at}");
+                    }
                 }
+            }
+        }
+    }
+}
+
+/// A pause lets the preparation at work end, and a full stop takes a moment to end it.
+#[test]
+fn a_preparation_at_work_is_shown_in_a_pause_too() {
+    for (l, name) in LOCALES {
+        for all in [false, true] {
+            let mut data = held(working(name), all);
+            data["snapshot"]["phase0"][0]["running"] =
+                json!({"started_at": 1765399960.0, "eta": null});
+            for size in SIZES {
                 let mut r = open(&data, OPERATE);
+                r.size = size;
                 let shown = page(&mut r);
-                let at = format!("{name} all {all} repo {repo}\n{}", r.draw());
-                assert!(has(&shown, T::Paused.text(l)), "{at}");
-                assert_eq!(has(&shown, &head(l)), repo, "{at}");
-                assert_eq!(goes_on(l, &shown), !repo, "{at}");
-                assert!(!has(&shown, T::StoppedInPart.text(l)), "{at}");
+                let right = told(l, &shown, all) && goes_on(l, &shown);
+                assert!(right, "{name} all {all} {size:?}\n{}", r.draw());
+            }
+        }
+    }
+}
+
+/// What the repository needs is said beside it, but not that nothing else stands still.
+#[test]
+fn a_changed_repository_is_told_in_a_pause_and_a_full_stop_too() {
+    for (l, name) in LOCALES {
+        for all in [false, true] {
+            let mut r = open(&held(stopped(name, "R1"), all), OPERATE);
+            let shown = page(&mut r);
+            let right = told(l, &shown, all) && has(&shown, &head(l));
+            assert!(right, "{name} all {all}\n{}", r.draw());
+            assert!(!has(&shown, T::StoppedInPart.text(l)), "{}", r.draw());
+        }
+    }
+}
+
+/// After the resume the page is again what it was.
+#[test]
+fn a_lifted_pause_and_full_stop_leave_no_word() {
+    for (l, name) in LOCALES {
+        for all in [false, true] {
+            let mut data = held(working(name), all);
+            let engine = working(name)["snapshot"]["engine"].clone();
+            data["script"] =
+                json!([{"after_s": 1, "event": {"kind": "engine_health", "engine": engine}}]);
+            let mut r = open(&data, OPERATE);
+            assert!(told(l, &page(&mut r), all), "{}", r.draw());
+            r.advance(2.0);
+            r.until("the resume", |r| r.screen.connected());
+            r.until_shown(T::MakingReady.text(l));
+            let shown = page(&mut r);
+            assert!(goes_on(l, &shown), "{}", r.draw());
+            for text in [T::Paused, T::Stopped] {
+                assert!(!has(&shown, text.text(l)), "{}", r.draw());
             }
         }
     }
