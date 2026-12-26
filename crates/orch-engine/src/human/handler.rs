@@ -100,7 +100,7 @@ use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
     parse_artifact_id, proof_picture, valid_id as valid_proof_id,
 };
-use crate::phase0::seed::{ever_had_main, is_known_main, remember_main};
+use crate::phase0::seed::ever_had_main;
 use crate::phase0::session::{
     LaunchMode, SessionError, StartSessionRequest, answer_question, cancel_session,
     finish_questions, launch_goal, open_draft, prepare_back_to_blueprint, prepare_retry,
@@ -2869,7 +2869,7 @@ impl Board {
             Ok(()) => {
                 // The goal is cancelled whether or not this works: the next preparation goes on
                 // from whatever `main` it finds.
-                let _ = self.empty_unused_canonical(conn, &goal_id, now);
+                let _ = self.empty_unused_canonical(conn, &goal_id);
                 Ok(done_with_goal_effect(req, goal_id))
             }
             Err(err) => map_session_error(req, err),
@@ -2878,12 +2878,7 @@ impl Board {
 
     /// A cancelled preparation leaves nothing in the canonical repository when only it used
     /// that (§25.3). The person's folder is not touched.
-    fn empty_unused_canonical(
-        &self,
-        conn: &mut Connection,
-        goal_id: &str,
-        now: f64,
-    ) -> Result<(), ()> {
+    fn empty_unused_canonical(&self, conn: &Connection, goal_id: &str) -> Result<(), ()> {
         let goal = orch_store::read::get_goal(conn, goal_id)
             .map_err(drop)?
             .ok_or(())?;
@@ -2911,16 +2906,7 @@ impl Board {
         let git = Git::new(&root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
         let canonical = Canonical::new(git, &path);
         let _lock = canonical.lock(Duration::from_secs(1)).map_err(drop)?;
-        let refs = canonical.list_refs("refs").map_err(drop)?;
-        if !refs.is_empty() {
-            // Written first: nobody is to take it for a `main` that somebody else removed.
-            let mut mains = vec![None];
-            if let Some(main) = refs.get("refs/heads/main")
-                && is_known_main(conn, &repo.id, Some(main)).map_err(drop)?
-            {
-                mains.push(Some(main.clone()));
-            }
-            orch_store::write(conn, |tx| remember_main(tx, &repo.id, &mains, now)).map_err(drop)?;
+        if !canonical.list_refs("refs").map_err(drop)?.is_empty() {
             canonical.empty().map_err(drop)?;
         }
         Ok(())

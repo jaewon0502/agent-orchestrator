@@ -2177,6 +2177,63 @@ fn a_cancelled_preparation_leaves_nothing_in_a_canonical_repository_only_it_used
     Ok(())
 }
 
+/// The person gives up the only goal that was prepared. Whether the manager emptied the canonical
+/// repository then or its `main` was gone before that, the next goal is the first one again. The
+/// record still has the old `main`, as managers have left it that long.
+#[test]
+fn the_goal_after_the_only_prepared_one_was_cancelled_starts_a_new_project() -> Test {
+    for lost in [false, true] {
+        let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+        room.db
+            .execute("UPDATE goals SET phase = 'cancelled' WHERE id = 'G1'", [])?;
+        let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+        run_until_settled(&room, &script);
+        room.confirm();
+        run_until_settled(&room, &script);
+        assert_eq!(room.phase(), GoalPhase::Launching);
+        let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+        let main = git.rev_parse("refs/heads/main")?;
+        let key = "repo:R1:known_main";
+        let record = read::kv_get(&room.db, key)?.ok_or("no record")?;
+        assert_eq!(record["commits"], json!([main]));
+
+        room.clock.0.set(30.0);
+        room.back_to_the_design()?;
+        if lost {
+            git.delete_ref("refs/heads/main", Some(&main))?;
+            run_until_settled(&room, &script);
+            let stop = crate::control::repository_stop(&room.db)?.ok_or("no stop")?;
+            assert_eq!(stop["changes"], json!(["main: removed"]));
+        }
+        let cancel = ActionParams::BlueprintCancel {};
+        let board = Board::new();
+        let asked = room.send_to(&board, "c-1", None, cancel);
+        let challenge_id = asked.challenge.ok_or("no confirmation")?.challenge_id;
+        let done = room.send_to(&board, "c-2", None, ActionParams::Confirm { challenge_id });
+        assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+        assert!(git.list_refs("refs")?.is_empty());
+        orch_store::write(&mut room.db, |tx| {
+            if lost {
+                crate::control::resume(tx, "repo", Some("R1"), 30.0).expect("resume");
+            }
+            kv_set(tx, key, &record, 10.0)
+        })?;
+
+        room.goal = room.start(ApprovalMode::ReviewImportant)?;
+        script.say(NO_QUESTIONS);
+        script.say(&design("Other notes"));
+        script.say(&cards());
+        run_until_settled(&room, &script);
+        assert!(!crate::control::repository_changed(&room.db)?, "{lost}");
+        room.confirm();
+        run_until_settled(&room, &script);
+        assert_eq!(room.phase(), GoalPhase::Launching, "{lost}");
+        // This one has a `main` to lose again.
+        assert!(!seed::is_known_main(&room.db, "R1", None)?);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_cancelled_preparation_keeps_the_main_another_goal_uses() -> Test {
     let mut room = Room::failed_over_a_repository()?;

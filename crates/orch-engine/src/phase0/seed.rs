@@ -765,7 +765,8 @@ pub(crate) fn remember_main(
 /// Whether canonical `main` is on a commit the manager put there, or a person accepted (§7.1):
 /// a recorded one, or that of a merge or an undo, as long as no later merge built on it. One
 /// that was interrupted after it moved `main` counts. A repository without a record passes.
-/// No `main` (`None`, or [`ZERO_OID`] as git writes it) is known only before the first one.
+/// No `main` (`None`, or [`ZERO_OID`] as git writes it) is known only before the first one, and
+/// again once every goal it was made for is cancelled.
 pub(crate) fn is_known_main(
     conn: &Connection,
     repo_id: &str,
@@ -785,7 +786,26 @@ pub(crate) fn is_known_main(
             [repo_id],
             |r| r.get(0),
         )?;
-        return Ok((recorded || record.is_none()) && !merged);
+        let Some(record) = record.filter(|_| !recorded && !merged) else {
+            return Ok(!merged);
+        };
+        // The cancel emptied the repository (§25.3), or would have if `main` was still there. It
+        // records nothing itself. Of a goal that is only prepared `main` has no more than a seed.
+        return conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM goals \
+                                WHERE repo_id = ?1 AND phase = 'cancelled' AND updated_at >= ?2) \
+                    AND NOT EXISTS (SELECT 1 FROM goals \
+                                    WHERE repo_id = ?1 AND phase NOT IN \
+                                          ('intake', 'questioning', 'blueprint', 'preparing', \
+                                           'prep_failed', 'cancelled')) \
+                    AND NOT EXISTS (SELECT 1 FROM attempts \
+                                    JOIN cards ON cards.id = attempts.card_id \
+                                    WHERE cards.repo_id = ?1)",
+                (repo_id, record["at"].as_f64()),
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from);
     };
     let Some(record) = record else {
         return Ok(true);
@@ -2047,6 +2067,54 @@ mod tests {
                 .unwrap();
             assert!(!known(), "{status}");
         }
+    }
+
+    /// The cancel emptied the canonical repository, unless a goal was planned on it or worked
+    /// there.
+    #[test]
+    fn a_main_is_only_missed_until_the_goal_it_was_made_for_is_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_db_dir, mut conn) = setup_db(tmp.path(), tmp.path());
+        let known = |conn: &Connection| is_known_main(conn, "R1", None).unwrap();
+        conn.execute_batch(
+            "INSERT INTO goals (id, repo_id, prompt, state, phase, allowed_effects, created_at, \
+                                updated_at) \
+             VALUES ('G1', 'R1', 'p', 'cancelled', 'cancelled', '[]', 1, 4), \
+                    ('G2', 'R1', 'p', 'active', 'blueprint', '[]', 1, 9); \
+             INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at) \
+             VALUES ('L1', 'R1', '[]', '[]', 1, 1); \
+             INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                                created_at, updated_at) \
+             VALUES ('C00001', 'G1', 'R1', 'L1', 's', 'build', '{}', 'ready', 1, 1);",
+        )
+        .unwrap();
+        let main = [Some("a".repeat(40))];
+        orch_store::write(&mut conn, |tx| remember_main(tx, "R1", &main, 5.0)).unwrap();
+        assert!(!known(&conn), "a goal cancelled before that main was made");
+        conn.execute("UPDATE goals SET updated_at = 6 WHERE id = 'G1'", [])
+            .unwrap();
+        for (phase, new) in [
+            ("blueprint", true),
+            ("preparing", true),
+            ("prep_failed", true),
+            ("planning", false),
+            ("launching", false),
+            ("running", false),
+            ("done", false),
+            ("cancelled", true),
+        ] {
+            conn.execute("UPDATE goals SET phase = ?1 WHERE id = 'G2'", [phase])
+                .unwrap();
+            assert_eq!(known(&conn), new, "{phase}");
+        }
+        conn.execute(
+            "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha, \
+                                   start_tree, started_at) \
+             VALUES ('A1', 'C00001', 'L1', 'chore', 'o', 'local', 'b', 't', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(!known(&conn), "somebody worked there");
     }
 
     #[test]
