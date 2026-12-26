@@ -69,7 +69,11 @@ pub(super) fn place(conn: &Connection, config: &Snapshot, now: f64) -> Option<Pl
     None
 }
 
-const CHECK_RULES_VERSION: u32 = 1;
+/// The version of the rules a change is checked by. One more whenever they turn down what they
+/// let pass before: a pass from before then counts for nothing (DN-13).
+const CHECK_RULES_VERSION: u32 = 2;
+/// The same for how the whole suite is read on main, where no change is looked at.
+const BASELINE_RULES_VERSION: u32 = 1;
 
 impl Place {
     pub(super) fn local(runner: &super::local::Local, policy: &Snapshot) -> Self {
@@ -203,7 +207,7 @@ pub(super) fn full_test_key(place: &Place, c: &DoneCriterion) -> String {
     let mut inputs = json!({
         "full_test": codec::criterion_value(c),
         "place": place.parts(),
-        "rules": CHECK_RULES_VERSION,
+        "rules": BASELINE_RULES_VERSION,
     });
     if let Some(programs) = place.programs(std::iter::once(c)) {
         inputs["programs"] = programs;
