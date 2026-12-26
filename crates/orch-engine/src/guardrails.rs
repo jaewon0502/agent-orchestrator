@@ -10,6 +10,7 @@ use orch_contract::{
 };
 use serde_json::{Map, Value};
 
+use crate::hex::sha256;
 use crate::policy::schema::Guardrails;
 use crate::stacks::Stack;
 
@@ -17,8 +18,10 @@ use crate::stacks::Stack;
 pub const SEED: &str = "seed";
 pub const DETECTED: &str = "detected";
 
-/// The version of the templates, on the first line of each file they write.
+/// The version of the templates, on the first line of each file of settings they write.
 const VERSION: u32 = 1;
+/// What that line starts with. The version and a digest of the lines below follow.
+const HEAD: &str = "# orch guardrails ";
 /// Longest run of one tool, in seconds.
 const TOOL_TIMEOUT_S: u64 = 600;
 
@@ -472,7 +475,6 @@ pub fn files(bp: &Blueprint) -> Vec<(String, String)> {
     };
     let rules: Vec<&Template> = PYTHON.iter().filter(on).collect();
     let uses = |tool: &str| rules.iter().any(|t| t.tool == tool);
-    let head = format!("# orch guardrails {VERSION}\n");
     let mut out = Vec::new();
     if uses("ruff") {
         let mut select: Vec<&str> = rules.iter().flat_map(|t| t.codes).copied().collect();
@@ -484,24 +486,24 @@ pub fn files(bp: &Blueprint) -> Vec<(String, String)> {
             let codes: Vec<_> = codes.iter().map(|c| format!("\"{c}\"")).collect();
             codes.join(", ")
         };
-        let mut text = format!("{head}[lint]\nselect = [{}]\n", quoted(&select));
+        let mut text = format!("[lint]\nselect = [{}]\n", quoted(&select));
         // The codes of a rule that is off are part of a wider one that is on.
         if has("py.ruff.pyflakes") && !has("py.ruff.unused") {
             text.push_str(&format!("ignore = [{}]\n", quoted(PYTHON[1].codes)));
         }
-        out.push(("ruff.toml".to_owned(), text));
+        out.push(("ruff.toml".to_owned(), signed(&text)));
     }
     if uses("mypy") {
         // A test comes before the code it names, and may not have types of its own. What comes
         // from a package without types is `Any`, which a class may extend and a decorator be.
         out.push((
             "mypy.ini".to_owned(),
-            format!(
-                "{head}[mypy]\nstrict = True\nignore_missing_imports = True\n\
+            signed(
+                "[mypy]\nstrict = True\nignore_missing_imports = True\n\
                  disallow_subclassing_any = False\ndisallow_untyped_decorators = False\n\
                  mypy_path = src\n\
                  explicit_package_bases = True\n\
-                 exclude = (^|/)(tests?/|test_[^/]*\\.py$|[^/]*_test\\.py$|conftest\\.py$)\n"
+                 exclude = (^|/)(tests?/|test_[^/]*\\.py$|[^/]*_test\\.py$|conftest\\.py$)\n",
             ),
         ));
     }
@@ -521,7 +523,7 @@ pub fn files(bp: &Blueprint) -> Vec<(String, String)> {
             .collect();
         roots.sort_unstable();
         roots.dedup();
-        let mut text = format!("{head}[importlinter]\nroot_packages =\n");
+        let mut text = "[importlinter]\nroot_packages =\n".to_owned();
         for root in &roots {
             text.push_str(&format!("    {root}\n"));
         }
@@ -529,10 +531,33 @@ pub fn files(bp: &Blueprint) -> Vec<(String, String)> {
         for modules in &layers {
             text.push_str(&format!("    {}\n", modules.join(" : ")));
         }
-        out.push((".importlinter".to_owned(), text));
+        out.push((".importlinter".to_owned(), signed(&text)));
         out.extend(packages_of(bp));
     }
     out
+}
+
+/// `text` below the line that says what wrote it.
+fn signed(text: &str) -> String {
+    let digest = sha256(text);
+    format!("{HEAD}{VERSION} {digest}\n{text}")
+}
+
+/// Whether `text` is a file of settings as a template wrote it. One that a person changed since
+/// is theirs.
+#[must_use]
+pub fn is_own(text: &str) -> bool {
+    let signed = text.strip_prefix(HEAD).and_then(|t| t.split_once('\n'));
+    signed.is_some_and(|(line, rest)| {
+        let digest = line.split_once(' ').map(|(_, digest)| digest);
+        digest == Some(sha256(rest).as_str())
+    })
+}
+
+/// The files of settings the templates may write.
+pub fn setting_files() -> impl Iterator<Item = &'static str> {
+    let files: BTreeSet<_> = PYTHON.iter().map(|t| t.file).collect();
+    files.into_iter()
 }
 
 /// `__init__.py` of every folder that has a layer, and of those around it.
