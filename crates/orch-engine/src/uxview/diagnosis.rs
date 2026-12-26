@@ -210,7 +210,14 @@ pub fn detect_same_gate(
                     vec![("failed_test", test.clone())],
                 ),
                 // Without a name only the check is known to be the same.
-                _ => check_failed(stage, times),
+                _ => msg(
+                    MessageKey::DiagnosisSameGateCheck,
+                    &[
+                        ("check_id", Scalar::Str(stage.to_owned())),
+                        ("times", times),
+                    ],
+                    Vec::new(),
+                ),
             });
         }
     }
@@ -244,15 +251,11 @@ pub fn detect_same_gate(
     None
 }
 
-/// Names only the check. No message names one failed check without its test, so for a single
-/// failure the count is one.
-fn check_failed(stage: &str, times: Scalar) -> MessageRef {
+/// Names only the check, where no test of it is known.
+fn check_failed(stage: &str) -> MessageRef {
     msg(
-        MessageKey::DiagnosisSameGateCheck,
-        &[
-            ("check_id", Scalar::Str(stage.to_owned())),
-            ("times", times),
-        ],
+        MessageKey::PrepareDetailCheckFailed,
+        &[("check_id", Scalar::Str(stage.to_owned()))],
         Vec::new(),
     )
 }
@@ -1412,7 +1415,7 @@ fn turned_down(
         )),
         (Some(stage), _) => {
             let named = broken.message(num, stage);
-            named.or_else(|| Some(check_failed(stage, Scalar::Int(1))))
+            named.or_else(|| Some(check_failed(stage)))
         }
         _ => None,
     }
@@ -1516,7 +1519,7 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
                 &[("attempt", Scalar::Int(attempt_num))],
                 vec![("failed_test", test.clone())],
             ),
-            None => check_failed("acceptance", Scalar::Int(1)),
+            None => check_failed("acceptance"),
         }
     } else {
         let judged =
@@ -1981,7 +1984,7 @@ mod tests {
         failed_at("A5", "red_check");
         strike("A5", None, "the test card has no red check");
         let report = load();
-        assert_eq!(report.summary.0.key, MessageKey::DiagnosisSameGateCheck);
+        assert_eq!(report.summary.0.key, MessageKey::PrepareDetailCheckFailed);
         assert_eq!(
             report.summary.0.args["check_id"],
             Scalar::Str("red_check".into())
@@ -2189,9 +2192,14 @@ mod tests {
 
     #[track_caller]
     fn names_only_the_check(line: &MessageRef, check: &str, times: i64) {
-        assert_eq!(line.key, MessageKey::DiagnosisSameGateCheck);
+        let key = match times {
+            1 => MessageKey::PrepareDetailCheckFailed,
+            _ => MessageKey::DiagnosisSameGateCheck,
+        };
+        assert_eq!(line.key, key);
         assert_eq!(line.args["check_id"], Scalar::Str(check.into()));
-        assert_eq!(line.args["times"], Scalar::Int(times));
+        let counted = (times > 1).then_some(Scalar::Int(times));
+        assert_eq!(line.args.get("times").cloned(), counted);
         assert!(line.text_args.is_empty());
     }
 

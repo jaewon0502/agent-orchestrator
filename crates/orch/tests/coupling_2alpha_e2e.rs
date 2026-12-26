@@ -1667,7 +1667,8 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
         thread::sleep(Duration::from_millis(15));
     };
     let peek = link3.peek("C00001", &attempt, Instant::now()).unwrap();
-    assert_eq!(peek.view().entries.len(), 2);
+    // Its limit, still allowed, stands among the limits alone.
+    assert_eq!(peek.view().entries.len(), 1);
     assert_eq!(peek.view().model, model);
     assert_eq!(
         link3.raw_log(&peek, 0).unwrap().lines[0].text,
