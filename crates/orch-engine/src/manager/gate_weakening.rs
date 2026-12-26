@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::added::{MAX_SCAN_CHARS, Touched};
 use super::asserts::{self, Less};
-use super::code_text::{Mark, Quiet, Source, Test, line, squeezed};
+use super::code_text::{Handler, Mark, Quiet, Source, Test, line, squeezed};
 use super::worker_status::clean_text;
 use crate::gitops::{Canonical, CanonicalError, Change, EXEC_MODE, FILE_MODE, glob_text};
 use crate::guardrails;
@@ -333,12 +333,23 @@ type Read<'a> = (&'a File<'a>, &'static str, Source, Source);
 struct Spot<'a> {
     file: &'a File<'a>,
     line: usize,
+    /// The line of code it stands on, or else the code before that as well when the line is one
+    /// that is found everywhere.
     code: String,
+    own: String,
+    /// The words of its code, and those of them that say what it is about.
+    words: [BTreeSet<String>; 2],
     /// The lines around it.
     near: [String; 2],
-    /// What it lets pass.
+    /// What it lets pass, and from which line to which.
     lets: Lets,
+    range: (usize, usize),
     what: String,
+    /// The lines of its own side of the file and of the other one, without comments.
+    sides: [&'a [String]; 2],
+    /// Its code stands in the other side of the file as often as in its own. So it did not come
+    /// from another file, nor go to one.
+    remains: bool,
 }
 
 /// How much a spot lets pass: how far it reaches, and the rules it names, or all.
@@ -348,6 +359,8 @@ struct Lets {
     rules: Option<BTreeSet<String>>,
 }
 
+/// The reach of a spot that holds until something ends it.
+const BLOCK: u8 = 1;
 /// The reach of a spot that holds for the whole file.
 const FILE: u8 = 2;
 
@@ -368,8 +381,115 @@ impl Lets {
     }
 }
 
-/// The words of a code that say what it is about: those of the language say nothing, nor do the
-/// names every handler gives to its error.
+impl<'a> Spot<'a> {
+    /// The spot at `line` that stands on the line of code `at`.
+    fn at(file: &'a File<'a>, line: usize, at: usize, sides: [&'a [String]; 2]) -> Self {
+        let own = sides[0].get(at - 1).cloned().unwrap_or_default();
+        let mut spot = Self::with(file, line, own, near(sides[0], at, at), sides);
+        spot.remains = spot.does_remain();
+        spot
+    }
+
+    fn with(
+        file: &'a File<'a>,
+        line: usize,
+        own: String,
+        near: [String; 2],
+        sides: [&'a [String]; 2],
+    ) -> Self {
+        let code = if tells(&own) || near[0].is_empty() {
+            own.clone()
+        } else {
+            format!("{} {own}", near[0])
+        };
+        let owned = |all: BTreeSet<&str>| all.into_iter().map(str::to_owned).collect();
+        Self {
+            file,
+            line,
+            words: [owned(words(&code)), owned(telling(&code))],
+            code,
+            own,
+            near,
+            lets: Lets::default(),
+            range: (line, line),
+            what: String::new(),
+            sides,
+            remains: false,
+        }
+    }
+
+    fn is_near(&self, near: &[String; 2]) -> bool {
+        let same = |(a, b): (&String, &String)| !a.is_empty() && a == b;
+        self.near.iter().zip(near).any(same)
+    }
+
+    fn does_remain(&self) -> bool {
+        let count = |lines: &[String]| {
+            let here = |(i, l): &(usize, &String)| {
+                **l == self.own && (tells(l) || self.is_near(&near(lines, i + 1, i + 1)))
+            };
+            lines.iter().enumerate().filter(here).count()
+        };
+        if self.own.is_empty() {
+            return false;
+        }
+        let here = count(self.sides[0]);
+        here > 0 && count(self.sides[1]) >= here
+    }
+
+    /// The lines of code in its range that the change left alone, as numbers of the old file.
+    fn kept(&self) -> impl Iterator<Item = usize> + '_ {
+        let lines = self.sides[0].iter().enumerate();
+        let lines = lines.map(|(i, l)| (i + 1, l));
+        let (from, to) = self.range;
+        lines
+            .filter(move |(at, l)| (from..=to).contains(at) && !l.is_empty())
+            .filter_map(|(at, _)| self.file.touched?.before(at))
+    }
+
+    /// Whether the old spot `was` let pass already what this one does, on the same code. It
+    /// reached further than its own line then.
+    fn is_within(&self, was: &Self) -> bool {
+        let (from, to) = was.range;
+        if from == to || !was.lets.covers(&self.lets) {
+            return false;
+        }
+        if was.file.path != self.file.path {
+            // The code may have moved out of there.
+            let here = |(i, l): (usize, &String)| {
+                *l == self.own
+                    && (from..=to).contains(&(i + 1))
+                    && self.is_near(&near(was.sides[0], i + 1, i + 1))
+            };
+            return self.lets.reach == 0
+                && !self.remains
+                && was.sides[0].iter().enumerate().any(here);
+        }
+        if was.lets.reach == FILE {
+            return true;
+        }
+        let Some(t) = self.file.touched else {
+            return false;
+        };
+        let before = (1..self.range.0).rev().find_map(|l| t.before(l));
+        let after =
+            (self.range.1.saturating_add(1)..=self.sides[0].len()).find_map(|l| t.before(l));
+        before.is_none_or(|l| l < to)
+            && after.is_none_or(|l| l > from)
+            && self.kept().all(|l| (from..=to).contains(&l))
+    }
+
+    /// Whether it holds for code that `was`, the same spot before, did not hold for.
+    fn is_wider(&self, was: &Self) -> bool {
+        let (from, to) = was.range;
+        self.lets.reach == BLOCK
+            && was.lets.reach == BLOCK
+            && self.file.path == was.file.path
+            && self.kept().any(|l| !(from..=to).contains(&l))
+    }
+}
+
+/// The words of a code that are not of the language, nor names every handler gives to its error.
 fn words(code: &str) -> BTreeSet<&str> {
     static WORD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[^\W\d]\w+").expect("words of a code"));
@@ -384,28 +504,74 @@ fn words(code: &str) -> BTreeSet<&str> {
     all.filter(|w| !KNOWN.contains(w)).collect()
 }
 
-/// The last line before `line` and the first one after it that say what the code is about.
-fn near(lines: &[&str], line: usize) -> [String; 2] {
-    let about = |l: &&&str| {
-        let l = l.trim_start();
-        !["import ", "from ", "use ", "#", "//"]
-            .iter()
-            .any(|s| l.starts_with(s))
-            && !words(l).is_empty()
-    };
-    let before = lines.iter().take(line - 1).rev().take(5).find(about);
-    let after = lines.iter().skip(line).take(5).find(about);
-    [before, after].map(|l| l.map_or(String::new(), |l| squeezed(l)))
+/// Those that say what the code is about: not the names that stand in any code.
+fn telling(code: &str) -> BTreeSet<&str> {
+    const ANY: [&str; 16] = [
+        "data", "item", "items", "key", "obj", "out", "output", "res", "response", "result",
+        "results", "ret", "val", "value", "values", "args",
+    ];
+    let mut all = words(code);
+    all.retain(|w| !ANY.contains(w));
+    all
 }
 
-/// Those of `new` that are not among `old`, and whether each may be one of them on other code.
-/// One that only moved, with the code it is about, is not told, nor is one whose line was edited.
-fn come<'a>(mut old: Vec<Spot<'a>>, new: Vec<Spot<'a>>) -> Vec<(Spot<'a>, bool)> {
+fn tells(code: &str) -> bool {
+    !telling(code).is_empty()
+}
+
+/// The last line before `from` and the first one after `to` that say what the code is about.
+fn near(lines: &[String], from: usize, to: usize) -> [String; 2] {
+    let about = |l: &&String| {
+        let import = ["import ", "from ", "use "];
+        !import.iter().any(|s| l.starts_with(s)) && tells(l)
+    };
+    let before = lines.iter().take(from - 1).rev().take(5).find(about);
+    let after = lines.iter().skip(to).take(5).find(about);
+    [before, after].map(|l| l.cloned().unwrap_or_default())
+}
+
+/// The lines of a text without its comments and layout.
+fn code_lines(data: Option<&Vec<u8>>, source: &Source) -> Vec<String> {
+    let text = String::from_utf8_lossy(data.map_or(&[], Vec::as_slice));
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    for (first, comment) in &source.comments {
+        for (at, part) in (*first..).zip(comment.lines()) {
+            let Some(line) = lines.get_mut(at - 1) else {
+                continue;
+            };
+            // Strings are blank in what is known of an attribute.
+            if comment.trim_start().starts_with("#[") || comment.trim_start().starts_with("#!") {
+                let from = line.len() - line.trim_start().len();
+                let to = from + part.trim_start().len();
+                if line.is_char_boundary(to.min(line.len())) {
+                    line.replace_range(from..to.min(line.len()), "");
+                }
+            } else if let Some(from) = line.rfind(part.trim_end()) {
+                line.replace_range(from..from + part.trim_end().len(), "");
+            }
+        }
+    }
+    let empty = |l: String| if l == "{}" { String::new() } else { l };
+    lines.iter().map(|l| empty(squeezed(l))).collect()
+}
+
+/// What a spot of the new side is, when it is not one that was there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Came {
+    New,
+    /// It may be one that was there, on other code now.
+    Perhaps,
+    /// It was there, and holds for more code now.
+    Wider,
+}
+
+/// Those of `new` that are not among `old`. One that only moved, with the code it is about, is
+/// not told, nor is one whose line was edited, or that holds for less than before.
+fn come<'a>(mut old: Vec<Spot<'a>>, new: Vec<Spot<'a>>) -> Vec<(Spot<'a>, Came)> {
     let one_file = |a: &Spot<'_>, b: &Spot<'_>| a.file.path == b.file.path;
-    let of_one = |a: &Spot<'_>, b: &Spot<'_>| !words(&a.code).is_disjoint(&words(&b.code));
+    let of_one = |a: &Spot<'_>, b: &Spot<'_>| !a.words[0].is_disjoint(&b.words[0]);
     let alike = |a: &Spot<'_>, b: &Spot<'_>| {
-        let near = |(a, b): (&String, &String)| !a.is_empty() && a == b;
-        of_one(a, b) || a.near.iter().zip(&b.near).any(near)
+        !a.words[1].is_disjoint(&b.words[1]) || a.is_near(&b.near) || a.code == b.code
     };
     // The line stands where that of the old one stood.
     let edited = |was: &Spot<'_>, now: &Spot<'_>| {
@@ -418,15 +584,21 @@ fn come<'a>(mut old: Vec<Spot<'a>>, new: Vec<Spot<'a>>) -> Vec<(Spot<'a>, bool)>
         let before = now.file.touched.and_then(|t| t.before(now.line));
         one_file(was, now) && before == Some(was.line)
     };
-    let moved = |was: &Spot<'_>, now: &Spot<'_>| was.code == now.code;
-    // One for a whole file does not go into another that was there.
+    // A line that is found everywhere is the same one only beside the same code.
+    let moved = |was: &Spot<'_>, now: &Spot<'_>| {
+        was.code == now.code
+            && (one_file(was, now) || !was.words[1].is_empty() || was.is_near(&now.near))
+    };
     let may = |was: &Spot<'_>, now: &Spot<'_>| {
-        was.lets.covers(&now.lets)
-            && (one_file(was, now) || now.lets.reach < FILE || now.file.old.is_none())
+        // One for a whole file, or that nothing ends, does not go into another that was there.
+        let whole = now.lets.reach == FILE || now.range.1 == usize::MAX;
+        let goes = was.lets.reach == now.lets.reach && (!whole || now.file.old.is_none());
+        was.lets.covers(&now.lets) && (one_file(was, now) || goes && !was.remains && !now.remains)
     };
     let mut left = new;
     let mut found = Vec::new();
-    // From the surest way to know one again to the least.
+    // From the surest way to know one again to the least. The first ones look at one file.
+    const IN_ITS_FILE: usize = 2;
     type Is<'f> = &'f dyn Fn(&Spot<'_>, &Spot<'_>) -> bool;
     let ways: [(Is<'_>, bool); 6] = [
         (&stays, false),
@@ -436,90 +608,129 @@ fn come<'a>(mut old: Vec<Spot<'a>>, new: Vec<Spot<'a>>) -> Vec<(Spot<'a>, bool)>
         (&edited, true),
         (&alike, true),
     ];
-    for (is, told) in ways {
+    for (i, (is, told)) in ways.into_iter().enumerate() {
+        if i == IN_ITS_FILE {
+            // One that held for more becomes one or many that hold for less.
+            let mut held = vec![false; old.len()];
+            left.retain(|now| {
+                let was = old.iter().position(|was| now.is_within(was));
+                was.inspect(|at| held[*at] = true).is_none()
+            });
+            let mut held = held.into_iter();
+            old.retain(|_| held.next() != Some(true));
+        }
         let mut rest = Vec::new();
         for now in left {
             let known = old.iter().position(|was| may(was, &now) && is(was, &now));
             match known {
                 Some(at) => {
-                    old.swap_remove(at);
-                    found.extend(told.then_some((now, true)));
+                    let was = old.swap_remove(at);
+                    if told {
+                        found.push((now, Came::Perhaps));
+                    } else if now.is_wider(&was) {
+                        found.push((now, Came::Wider));
+                    }
                 }
                 None => rest.push(now),
             }
         }
         left = rest;
     }
-    found.extend(left.into_iter().map(|now| (now, false)));
+    found.extend(left.into_iter().map(|now| (now, Came::New)));
     found
 }
 
-fn text_of(data: Option<&Vec<u8>>) -> String {
-    String::from_utf8_lossy(data.map_or(&[], Vec::as_slice)).into_owned()
+/// The lines of both sides of each file, without comments.
+fn lines_of(read: &[&Read<'_>]) -> Vec<[Vec<String>; 2]> {
+    let both = |(file, _, was, now): &&Read<'_>| {
+        [
+            code_lines(file.old.as_ref(), was),
+            code_lines(file.new.as_ref(), now),
+        ]
+    };
+    read.iter().map(both).collect()
+}
+
+/// Whether the handler `h`, that lets errors pass now, did something with them before: it stands
+/// where it stood, or its first line was written again there.
+fn is_emptied(file: &File<'_>, was: &Source, now: &Source, h: &Handler) -> bool {
+    let Some(t) = file.touched else { return false };
+    if let Some(stood) = t.before(h.from) {
+        // The line before it too, since a line like `} catch (e) {` can be of another.
+        let same = h.from == 1 || stood > 1 && t.before(h.from - 1) == Some(stood - 1);
+        let quiet = |old: &Handler| old.from == stood && old.quiet.is_some();
+        return same && !was.handlers.iter().any(quiet);
+    }
+    let place = t.kept_before(h.from);
+    let old: Vec<_> = was
+        .handlers
+        .iter()
+        .filter(|old| old.head == h.head && t.removed.contains(&old.from))
+        .filter(|old| t.kept_before_old(old.from) == place)
+        .collect();
+    let new: Vec<_> = now
+        .handlers
+        .iter()
+        .filter(|new| new.head == h.head && t.before(new.from).is_none())
+        .filter(|new| t.kept_before(new.from) == place)
+        .collect();
+    if new.len() == old.len() {
+        let at = new.iter().position(|new| new.from == h.from);
+        at.is_some_and(|at| old[at].quiet.is_none())
+    } else {
+        // Some went, and nobody knows which. One that spoke was emptied when all did.
+        new.len() < old.len() && old.iter().all(|old| old.quiet.is_none())
+    }
 }
 
 /// The handlers of `read` that let errors pass now and did not before. A change can also empty
 /// one by taking lines away alone.
 fn handlers(read: &[&Read<'_>], found: &mut Weakening) {
-    let (mut old, mut new, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
-    for (file, _, was, now) in read {
-        let sides = [(&file.old, was, &mut old), (&file.new, now, &mut new)];
-        for (data, source, all) in sides {
-            let text = text_of(data.as_ref());
-            let lines: Vec<&str> = text.lines().collect();
-            for h in &source.quiet {
-                let own = lines.get(h.from - 1..h.to).unwrap_or_default().join(" ");
-                let mut before = lines.iter().take(h.from - 1).rev();
-                let before = before.find(|l| !l.trim().is_empty());
-                // What it is about stands in it, or before it.
-                let code = match before {
-                    Some(before) if words(&own).is_empty() => format!("{before} {own}"),
-                    _ => own,
-                };
-                all.push(Spot {
-                    file,
-                    line: h.from,
-                    code: squeezed(&code),
-                    near: Default::default(),
-                    lets: Lets::default(),
-                    what: String::new(),
-                });
+    let lines = lines_of(read);
+    let (mut old, mut new, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+    let mut kinds = Vec::new();
+    for ((file, _, was, now), [before, after]) in read.iter().zip(&lines) {
+        let spot = |h: &Handler, sides: [&'_ [String]; 2]| {
+            let own = sides[0].get(h.from - 1..h.to).unwrap_or_default().join(" ");
+            (squeezed(&own), near(sides[0], h.from, h.to))
+        };
+        for h in was.handlers.iter().filter(|h| h.quiet.is_some()) {
+            let sides = [&before[..], &after[..]];
+            let (own, near) = spot(h, sides);
+            old.push(Spot::with(file, h.from, own, near, sides));
+        }
+        for h in &now.handlers {
+            let Some(quiet) = h.quiet else { continue };
+            let sides = [&after[..], &before[..]];
+            let (own, near) = spot(h, sides);
+            let spot = Spot::with(file, h.from, own, near, sides);
+            kinds.push((&file.path, h.from, quiet));
+            if is_emptied(file, was, now, h) {
+                gone.push(spot);
+            } else {
+                new.push(spot);
             }
         }
-        // Those that stand where they stood, and said something of the error there.
-        for h in &now.quiet {
-            let before = |line: usize| file.touched.and_then(|t| t.before(line));
-            let stood = before(h.from).filter(|was| {
-                // The line before it too, since a line like `} catch (e) {` can be of another.
-                h.from == 1 || *was > 1 && before(h.from - 1) == Some(was - 1)
-            });
-            let emptied = stood.is_some_and(|line| !was.quiet.iter().any(|h| h.from == line));
-            kinds.push((&file.path, h.from, h.quiet, emptied));
-        }
     }
-    let kind = |spot: &Spot<'_>| {
-        let mut all = kinds.iter();
-        let here = |(path, line, ..): &&(&String, usize, Quiet, bool)| {
+    let gone = gone.into_iter().map(|spot| (spot, None));
+    let came = come(old, new)
+        .into_iter()
+        .map(|(spot, came)| (spot, Some(came)));
+    for (spot, came) in came.chain(gone) {
+        let here = |(path, line, _): &&(&String, usize, Quiet)| {
             **path == spot.file.path && *line == spot.line
         };
-        all.find(here)
-            .map(|(.., quiet, emptied)| (*quiet, *emptied))
-    };
-    let (gone, new): (Vec<_>, Vec<_>) = new
-        .into_iter()
-        .partition(|spot| kind(spot).is_some_and(|(_, emptied)| emptied));
-    let gone = gone.into_iter().map(|spot| (spot, false));
-    for (spot, perhaps) in come(old, new).into_iter().chain(gone) {
-        let Some((quiet, emptied)) = kind(&spot) else {
+        let Some((.., quiet)) = kinds.iter().find(here) else {
             continue;
         };
-        let (sure, what) = match quiet {
-            Quiet::Every | Quiet::Empty if emptied => (true, "lets every error pass in silence"),
-            Quiet::Every if !perhaps => (true, "lets every error pass in silence"),
-            Quiet::Empty if !perhaps => (false, "may let errors pass in silence"),
-            Quiet::Every | Quiet::Empty => (false, "may let errors of other code pass in silence"),
-            Quiet::Leaves if emptied => (false, "leaves without a word of the error now"),
-            Quiet::Leaves => continue,
+        let (sure, what) = match (quiet, came) {
+            (Quiet::Leaves, None) => (false, "leaves without a word of the error now"),
+            (Quiet::Leaves, _) => continue,
+            (_, None) | (Quiet::Every, Some(Came::New)) => {
+                (true, "lets every error pass in silence")
+            }
+            (Quiet::Empty, Some(Came::New)) => (false, "may let errors pass in silence"),
+            _ => (false, "may let errors of other code pass in silence"),
         };
         let hit = broken(SWALLOW, spot.file, spot.line, what.to_owned());
         if sure {
@@ -608,57 +819,97 @@ fn reach(comment: &str) -> u8 {
     });
     if WHOLE.is_match(comment) {
         FILE
+    } else if ON.is_match(comment) {
+        BLOCK
     } else {
-        u8::from(ON.is_match(comment))
+        0
     }
+}
+
+/// The names in a list of rules, without the reason that may stand beside them.
+fn names(list: &str) -> BTreeSet<String> {
+    static REASON: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)\breason\s*=.*|\s--\s.*").expect("reasons"));
+    let list = REASON.replace(list, "");
+    let all = list.split(|c: char| c == ',' || c.is_whitespace());
+    let all = all.filter(|n| n.contains(char::is_alphanumeric));
+    all.map(str::to_owned).collect()
+}
+
+/// The line of the comment after `at` that turns on again what `rules` names.
+fn end_of(source: &Source, at: usize, rules: Option<&BTreeSet<String>>) -> Option<usize> {
+    static ENDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:eslint-enable|ruff:\s*enable|ignore\s+(?:stop|end))\b[\s\[]*([^\]*]*)")
+            .expect("ends")
+    });
+    let after = source.comments.iter().filter(|(line, _)| *line > at);
+    let ends = after.filter_map(|(line, comment)| Some((*line, ENDS.captures(comment)?)));
+    let all = ends.filter(|(_, end)| {
+        let named = names(&end[1]);
+        named.is_empty() || rules.is_some_and(|rules| rules.is_subset(&named))
+    });
+    all.map(|(line, _)| line).min()
+}
+
+/// The last line of the item or the block that begins at the line `at` of `text`.
+fn block_end(text: &str, at: usize, braces: bool) -> usize {
+    let deep = |l: &str| l.len() - l.trim_start().len();
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(first) = lines.get(at - 1) else {
+        return at;
+    };
+    let after = (at + 1..).zip(&lines[at..]);
+    if braces {
+        if first.trim_end().ends_with([';', '}', ',']) {
+            return at;
+        }
+        let mut ends =
+            after.filter(|(_, l)| deep(l) <= deep(first) && l.trim_start().starts_with('}'));
+        return ends.next().map_or(at, |(line, _)| line);
+    }
+    let inside = after.take_while(|(_, l)| l.trim().is_empty() || deep(l) > deep(first));
+    let inside = inside.filter(|(_, l)| !l.trim().is_empty());
+    inside.last().map_or(at, |(line, _)| line)
 }
 
 /// The places in one side of a file where `switch` turns a rule off.
 fn switched<'a>(
     file: &'a File<'a>,
     (data, source): (Option<&Vec<u8>>, &Source),
-    lang: &str,
+    sides: [&'a [String]; 2],
+    switch: &Switch,
     [pattern, rules]: [&Regex; 2],
 ) -> Vec<Spot<'a>> {
-    let text = text_of(data);
-    let lines: Vec<&str> = text.lines().collect();
+    let text = String::from_utf8_lossy(data.map_or(&[], Vec::as_slice));
     let hits = source.comments.iter();
     let hits = hits.filter_map(|(at, comment)| Some((*at, comment, pattern.find(comment)?)));
     hits.map(|(at, comment, hit)| {
-        let own = lines.get(at - 1).copied().unwrap_or_default();
-        // An attribute stands before its item, and a comment beside its code or above it.
-        let beside = if lang == "rust" {
-            own.rsplit_once(']').map_or("", |(_, item)| item).to_owned()
-        } else {
-            own.replace(comment.trim_end(), "")
-        };
-        let about = |line: &&&str| {
-            let line = line.trim_start();
-            !line.starts_with(['#', '/', '*']) && !line.is_empty()
-        };
-        let code = if beside.trim().is_empty() {
-            let below = lines.iter().skip(at).take(5).find(about);
-            below.map_or(String::new(), |l| squeezed(l))
-        } else {
-            squeezed(&beside)
-        };
+        // A comment stands beside its code or above it, and an attribute before its item.
+        let last = at + comment.matches('\n').count();
+        let own = (last..).zip(sides[0].iter().skip(last - 1).take(6));
+        let own = own.into_iter().find(|(_, l)| !l.is_empty());
+        let on = own.map_or(last, |(line, _)| line);
         let named = rules.captures(&comment[hit.start()..]);
         let named = named.and_then(|n| n.iter().skip(1).flatten().next());
-        let named = named.map(|n| {
-            let names = n.as_str().split([',', ' ', '\t']).map(str::trim);
-            let names = names.filter(|n| !n.is_empty() && !n.starts_with("reason"));
-            names.map(str::to_owned).collect::<BTreeSet<_>>()
-        });
+        let named = named.map(|n| names(n.as_str())).filter(|n| !n.is_empty());
+        let reach = reach(comment);
+        let to = match reach {
+            FILE => usize::MAX,
+            BLOCK => end_of(source, at, named.as_ref()).unwrap_or(usize::MAX),
+            _ if matches!(switch.lang, "rust" | "go") => block_end(&text, on, true),
+            _ if switch.tools == ["coverage"] && switch.lang == "python" => {
+                block_end(&text, on, false)
+            }
+            _ => at,
+        };
         Spot {
-            file,
-            line: at,
-            code,
-            near: near(&lines, at),
             lets: Lets {
-                reach: reach(comment),
-                rules: named.filter(|n| !n.is_empty()),
+                reach,
+                rules: named,
             },
+            range: (at, to.max(at)),
             what: clean_text(hit.as_str()),
+            ..Spot::at(file, at, on, sides)
         }
     })
     .collect()
@@ -677,56 +928,38 @@ fn suppressions(read: &[Read<'_>], tools: &[guardrails::Configured], found: &mut
         let two = |s: &Switch| [s.pattern, rules(s)].map(|p| Regex::new(p).expect("switches"));
         SWITCHES.iter().map(two).collect()
     });
-    static ENDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"eslint-enable|ruff:\s*enable|ignore\s+(?:stop|end)\b").expect("ends")
-    });
+    let lines = lines_of(&read.iter().collect::<Vec<_>>());
     for (switch, [pattern, rules]) in SWITCHES.iter().zip(&*PATTERNS) {
         let on = tools.iter().any(|t| switch.tools.contains(&t.tool));
         let (mut old, mut new) = (Vec::new(), Vec::new());
-        for (file, lang, was, now) in read.iter().filter(|(_, lang, ..)| *lang == switch.lang) {
-            let patterns = [pattern, rules];
-            old.extend(switched(file, (file.old.as_ref(), was), lang, patterns));
-            new.extend(switched(file, (file.new.as_ref(), now), lang, patterns));
-        }
-        for (file, _, was, now) in read.iter().filter(|_| on) {
-            // What turns the rules on again can go alone.
-            let ends = |s: &Source| s.comments.iter().filter(|(_, l)| ENDS.is_match(l)).count();
-            let open = |all: &[Spot<'_>]| -> Vec<usize> {
-                let all = all
-                    .iter()
-                    .filter(|s| s.file.path == file.path && s.lets.reach == 1);
-                all.map(|s| s.line).collect()
-            };
-            let (before, open) = (open(&old).len(), open(&new));
-            if let Some(line) = open.last()
-                && ends(now) < ends(was)
-                && before <= open.len()
-            {
-                let what = "may turn a rule off for more lines than before".to_owned();
-                found.facts.push(broken(DISABLED, file, *line, what));
-            }
-        }
-        for (spot, perhaps) in come(old, new) {
-            if perhaps {
-                if on {
-                    let what = format!(
-                        "may turn a rule off on other code than before ({})",
-                        spot.what
-                    );
-                    found
-                        .facts
-                        .push(broken(DISABLED, spot.file, spot.line, what));
-                }
+        for ((file, lang, was, now), [before, after]) in read.iter().zip(&lines) {
+            if *lang != switch.lang {
                 continue;
             }
-            let what = format!("turns a rule off ({})", spot.what);
+            let patterns = [pattern, rules];
+            let sides = [&before[..], &after[..]];
+            let data = file.old.as_ref();
+            old.extend(switched(file, (data, was), sides, switch, patterns));
+            let (sides, data) = ([sides[1], sides[0]], file.new.as_ref());
+            new.extend(switched(file, (data, now), sides, switch, patterns));
+        }
+        for (spot, came) in come(old, new) {
+            let what = match came {
+                Came::New => format!("turns a rule off ({})", spot.what),
+                Came::Perhaps => format!(
+                    "may turn a rule off on other code than before ({})",
+                    spot.what
+                ),
+                Came::Wider => "may turn a rule off for more lines than before".to_owned(),
+            };
             let hit = broken(DISABLED, spot.file, spot.line, what);
             // The types of a test that comes before its code cannot be right yet.
             let early = spot.file.test && switch.tools.iter().any(|t| matches!(*t, "mypy" | "tsc"));
-            if on && !early {
-                found.broken.push(hit);
-            } else {
-                found.facts.push(hit);
+            match came {
+                Came::New if on && !early => found.broken.push(hit),
+                Came::New => found.facts.push(hit),
+                _ if on => found.facts.push(hit),
+                _ => {}
             }
         }
     }
@@ -882,7 +1115,9 @@ fn commands(file: &File<'_>, found: &mut Weakening) {
 #[cfg(test)]
 mod tests {
     mod asserts;
+    mod handlers;
     mod skips;
+    mod suppressions;
 
     use std::fs;
     use std::path::Path;

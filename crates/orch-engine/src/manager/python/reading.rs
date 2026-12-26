@@ -67,7 +67,8 @@ pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
             owner: String::new(),
             first: false,
             found: &mut found.marks,
-            quiet: &mut found.quiet,
+            handlers: &mut found.handlers,
+            text: &text,
             names: names(body),
             waiting: HashMap::new(),
             at: &at,
@@ -615,7 +616,8 @@ struct Marks<'b> {
     /// The next statement is one of the function or the file itself, not of a branch in it.
     first: bool,
     found: &'b mut Vec<Mark>,
-    quiet: &'b mut Vec<Handler>,
+    handlers: &'b mut Vec<Handler>,
+    text: &'b str,
     /// See [`names`].
     names: HashMap<String, String>,
     /// The marks that the file gave a name of its own, for the tests that take them.
@@ -800,13 +802,14 @@ impl<'a> Visitor<'a> for Marks<'_> {
             }
             Stmt::Try(t) => {
                 for ExceptHandler::ExceptHandler(h) in &t.handlers {
-                    if any_error(h.type_.as_deref())
-                        && let Some(quiet) = quiet(&h.body)
-                    {
-                        self.quiet.push(Handler {
+                    if any_error(h.type_.as_deref()) {
+                        let of = h.type_.as_ref().map(|t| Range::<usize>::from(t.range()));
+                        let of = of.and_then(|at| self.text.get(at)).unwrap_or_default();
+                        self.handlers.push(Handler {
                             from: (self.at)(h.start()),
                             to: (self.at)(h.end()),
-                            quiet,
+                            head: squeezed(&format!("except {of}")),
+                            quiet: quiet(&h.body),
                         });
                     }
                 }
@@ -818,10 +821,11 @@ impl<'a> Visitor<'a> for Marks<'_> {
                         && c.arguments.args.iter().any(|e| any_error(Some(e)))
                     {
                         let first = w.body.first().map_or(w.start(), |s| s.start());
-                        self.quiet.push(Handler {
+                        self.handlers.push(Handler {
                             from: (self.at)(w.start()),
                             to: (self.at)(first),
-                            quiet: Quiet::Every,
+                            head: "suppress".to_owned(),
+                            quiet: Some(Quiet::Every),
                         });
                     }
                 }

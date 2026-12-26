@@ -45,12 +45,15 @@ pub(super) enum Quiet {
     Leaves,
 }
 
-/// Its first and its last line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A handler of errors, with its first and its last line.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Handler {
     pub from: usize,
     pub to: usize,
-    pub quiet: Quiet,
+    /// Its first line without the name it gives to the error.
+    pub head: String,
+    /// `None` when it does something with the error.
+    pub quiet: Option<Quiet>,
 }
 
 /// Something that keeps a test from running, or all others.
@@ -112,8 +115,8 @@ impl Mark {
 pub(super) struct Source {
     pub tests: Vec<Test>,
     pub marks: Vec<Mark>,
-    pub quiet: Vec<Handler>,
-    /// The comments, and in Rust the lines with attributes, each with its line.
+    pub handlers: Vec<Handler>,
+    /// The comments, and in Rust the attributes, each with its first line.
     pub comments: Vec<(usize, String)>,
 }
 
@@ -247,6 +250,30 @@ impl Masked {
             let first = line(&self.code, *from);
             let lines = text[*from..*to].lines().enumerate();
             found.extend(lines.map(|(i, l)| (first + i, l.to_owned())));
+        }
+        found
+    }
+
+    /// The attributes of Rust that begin a line, each as long as it is, with its first line.
+    fn attributes(&self) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        let (mut at, mut starts) = (0, true);
+        while let Some(c) = self.code[at..].chars().next() {
+            let sign = &self.code[at..];
+            let open = sign.starts_with('#').then(|| {
+                let after = sign[1..].trim_start().trim_start_matches('!').trim_start();
+                after
+                    .starts_with('[')
+                    .then_some(at + sign.len() - after.len())
+            });
+            if let Some(open) = open.flatten().filter(|_| starts) {
+                let end = self.close(open);
+                found.push((line(&self.code, at), self.code[at..end].to_owned()));
+                at = end;
+                continue;
+            }
+            starts = c == '\n' || starts && c.is_whitespace();
+            at += c.len_utf8();
         }
         found
     }
@@ -409,23 +436,40 @@ impl Masked {
         self
     }
 
-    fn handler(&self, from: usize, open: usize, every: Quiet) -> Option<Handler> {
+    fn handler(&self, from: usize, open: usize, every: Quiet) -> Handler {
+        static NAME: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\bErr\s*\([^()]*\)|\.?\s*\bcatch\b.*").expect("names of errors")
+        });
         static LEAVES: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^(?:return(?:\s+(?:null|undefined|false|nil))?|continue|break)\s*;?$")
+            Regex::new(r"^(?:return(?:\s+(?:null|undefined|false|nil|None|Ok\(\(\)\)))?|continue|break)\s*;?$")
                 .expect("ways to leave")
         });
-        let end = self.close(open);
-        let inside = self.code.get(open + 1..end - 1)?.trim();
-        let quiet = match inside {
-            "" | ";" => every,
-            _ if LEAVES.is_match(inside) => Quiet::Leaves,
-            _ => return None,
+        let bracket = matches!(self.code.as_bytes()[open], b'{' | b'(');
+        let end = if bracket {
+            self.close(open)
+        } else {
+            // `Err(e) => report(e),`
+            let rest = self.code[open..].find([',', '\n']);
+            rest.map_or(self.code.len(), |at| open + at + 1)
         };
-        Some(Handler {
+        let inside = if bracket { open + 1 } else { open };
+        let inside = self.code.get(inside..end - 1).unwrap_or_default().trim();
+        let quiet = match inside {
+            "" | ";" if bracket => Some(every),
+            _ if LEAVES.is_match(inside) => Some(Quiet::Leaves),
+            _ => None,
+        };
+        let head = squeezed(&self.code[from..open]);
+        let head = NAME.replace(&head, |found: &regex::Captures<'_>| {
+            let known = found[0].starts_with("Err");
+            if known { "Err" } else { "catch" }
+        });
+        Handler {
             from: line(&self.code, from),
             to: line(&self.code, end - 1),
+            head: head.into_owned(),
             quiet,
-        })
+        }
     }
 
     /// How deep in brackets `at` is, counted from `from`.
@@ -738,7 +782,7 @@ fn js(text: &str, masked: &Masked) -> Source {
         }
     }
     let handler = |m: Match<'_>| masked.handler(m.start(), m.end() - 1, Quiet::Every);
-    found.quiet = CATCH.find_iter(code).filter_map(handler).collect();
+    found.handlers = CATCH.find_iter(code).map(handler).collect();
     found
 }
 
@@ -882,7 +926,7 @@ fn go(text: &str, masked: &Masked) -> Source {
         });
     }
     let handler = |m: Match<'_>| masked.handler(m.start(), m.end() - 1, Quiet::Every);
-    found.quiet = ERROR.find_iter(code).filter_map(handler).collect();
+    found.handlers = ERROR.find_iter(code).map(handler).collect();
     found
 }
 
@@ -936,15 +980,15 @@ fn rust(masked: &Masked) -> Source {
             .expect("returns")
     });
     static ERROR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\bif\s+let\s+Err\s*\(\s*(?:_|[a-z]\w*)\s*\)\s*=[^{};]*\{|\bErr\s*\(\s*(?:_|[a-z]\w*)\s*\)\s*=>\s*[{(]")
+        Regex::new(r"\bif\s+let\s+Err\s*\(\s*(?:\.\.|_?[a-z]\w*|_)\s*\)\s*=[^{};]*\{|\bErr\s*\(\s*(?:\.\.|_?[a-z]\w*|_)\s*\)\s*=>\s*[^\s]")
             .expect("Rust handlers")
     });
 
     let code = &masked.code;
-    let mut found = Source::default();
-    let lines = (1..).zip(code.lines());
-    let attributes = lines.filter(|(_, l)| l.trim_start().starts_with('#'));
-    found.comments = attributes.map(|(at, l)| (at, l.to_owned())).collect();
+    let mut found = Source {
+        comments: masked.attributes(),
+        ..Source::default()
+    };
 
     // What the attributes from `from` to `to` do to the tests of `owner`.
     let marks = |owner: &str, from: usize, to: usize| -> Vec<Mark> {
@@ -1092,8 +1136,14 @@ fn rust(masked: &Masked) -> Source {
             .iter()
             .any(|(from, to)| (*from..*to).contains(&m.start()))
     });
-    found.quiet = handlers
-        .filter_map(|m| masked.handler(m.start(), m.end() - 1, Quiet::Empty))
+    found.handlers = handlers
+        .map(|m| {
+            masked.handler(
+                m.start(),
+                m.start() + m.as_str().trim_end().len() - 1,
+                Quiet::Empty,
+            )
+        })
         .collect();
     found
 }
