@@ -1,8 +1,8 @@
 //! Home subscription with an independent emergency stop. Only the transport can renew a lease.
 //! No terminal input or draw call is required to drive this loop (DESIGN.md §27.6).
 use super::{
-    Diagnosis, EngineLink, ExitChoice, FeedbackUpdate, InputFrame, LinkAccess, LinkError, LivePeek,
-    ProofOpen, Sync, feedback::FeedbackLog,
+    Completions, Diagnosis, EngineLink, ExitChoice, FeedbackUpdate, InputFrame, LinkAccess,
+    LinkError, LivePeek, ProofOpen, Sync, feedback::FeedbackLog,
 };
 use crate::state::StreamId;
 use orch_client::{ClientError, EngineClient};
@@ -47,6 +47,7 @@ enum Command {
     },
     Cancel,
     Query(String, Value, Reply<Value>),
+    Autocomplete(String, Reply<Completions>),
     Peek {
         card: String,
         attempt: String,
@@ -75,6 +76,7 @@ impl Command {
             | Self::ActOnDiagnosis { reply, .. }
             | Self::Confirm { reply, .. } => drop(reply.send(Err(error))),
             Self::Query(_, _, reply) => drop(reply.send(Err(error))),
+            Self::Autocomplete(_, reply) => drop(reply.send(Err(error))),
             Self::Peek { reply, .. } | Self::PollPeek(_, _, reply) => {
                 drop(reply.send(Err(error)));
             }
@@ -512,6 +514,15 @@ impl ForegroundWatch {
         self.request(|reply| Command::Query(name, args, reply))
     }
 
+    /// `EngineLink::autocomplete` for the text on the line.
+    pub fn autocomplete(
+        &self,
+        prefix: &str,
+    ) -> Result<mpsc::Receiver<Result<Completions, LinkError>>, LinkError> {
+        let prefix = prefix.to_owned();
+        self.request(|reply| Command::Autocomplete(prefix, reply))
+    }
+
     /// `EngineLink::peek` with the caller's monotonic clock.
     pub fn peek(
         &self,
@@ -746,6 +757,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                 }
             }
             Command::Query(name, args, reply) => answer(reply, self.query(&name, &args)),
+            Command::Autocomplete(prefix, reply) => answer(reply, self.autocomplete(&prefix)),
             Command::Peek {
                 card,
                 attempt,
