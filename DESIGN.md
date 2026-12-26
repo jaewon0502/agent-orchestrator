@@ -3438,7 +3438,7 @@ v4 `human/render.py`의 `TopView`는 `orch top`·`orch status`용으로 두고, 
 class Urgency(StrEnum): DECIDE_NOW = "decide_now"; FYI = "fyi"
 class TodoKind(StrEnum): ...        # §26.4 표의 값 전부 + 품질 전략 항목(아래 표): lesson_suggest, proof_failed, arena_result,
                                     # one_way_review, hillclimb_decision
-                                    # + 판 고정 뒤, 2026-12-26 설계, 아직 코드가 없다: limit_early(§17.6), proof_trial(§27.8 규칙 17)
+                                    # + 판 고정 뒤, 2026-12-26 설계, 아직 코드가 없다: limit_early(§17.6), proof_trial(§27.8 규칙 17), local_files(§7.2)
                                     # + 판 고정 뒤: offering_off, limits_exhausted, paid_credits(아래). PR #15 C1의 contract/home.py TodoKind는 이것을 가져다 쓴다
                                     # v4의 R2 장소 알림은 옮기지 않는다(R2를 없앤 2026-12-09 격리 결정, §0. r2_place_missing은 2026-12-12에 뺐다)
 
@@ -3490,6 +3490,7 @@ class TodoItem:
     covers: tuple[str, ...] | None = None          # 이 행 하나가 대신하는 카드 id. 같은 이유로 보류된 카드를 한 줄로 묶었을 때만. target이 맨 앞, 50장까지. 판 고정 뒤
     repo_changes: tuple[MessageRef, ...] | None = None   # scope=repo 정지의 resume_scope 행만: 정본 저장소에서 달라진 것(repo_change.* 키를 하나씩). 판 고정 뒤
     route_off: RouteSkip | None = None             # kind=offering_off일 때만: 저절로 꺼진 경로와 이유(route.off.*, route.skip.*). 판 고정 뒤
+    local_files: LocalFiles | None = None          # kind=local_files일 때만: 사람이 볼 파일. 아직 코드가 없다. 판 고정 뒤
     proof_trial: ProofTrial | None = None          # kind=proof_trial일 때만: CANNOT_RUN인 단계와 idle_milestones에 든 마일스톤의 단계. 아직 코드가 없다. 판 고정 뒤
     violations: tuple[Violation, ...] | None = None   # 반영할 수 없는 control_apply 행만: 고칠 곳(violation.control_file), 20개까지. 제목은 모두 센 수를 말한다. 판 고정 뒤
 
@@ -3539,6 +3540,7 @@ class StatusJson:                    # `orch status --json`. 자유 글(DisplayT
 - **정본 저장소가 바뀐 `resume_scope`(`repo_changes`):** 제목은 `todo.resume_scope.repo_changed.title`이고 대상은 저장소 `R…`다. `Enter`는 `resume{scope: "repo", target}`이며 `item_id`와 `expect.item_version`을 꼭 싣는다. 확인을 받는 사이에 저장소가 또 바뀌면 엔진은 `version`을 올리고 `stale`로 답해, 사람이 보지 못한 변경을 기준으로 삼지 않는다.
 - **`arena_result`(`U53`):** 보통은 고른 안과 가져오기 카드로 이미 진행하므로(§27.7) 바꿀 때만 `p`·`x`를 누른다. 두 작성 쪽 판정자가 모두 자기 안을 골라 정하지 못한 경우(§27.14)만 `urgency=decide_now`이고, 사람이 `p`로 고르기 전에는 어느 안도 병합하지 않는다.
 - **`one_way_review`(`U57`, §30 X35):** 언제 뜨는지는 §27.3이고, 펼친 모양은 `TodoItem.one_way`(`OneWayFlag`, §27.3)다. `Enter`·`x`는 중립 1키(사람 전용 확인 아님)다. `Auto`에는 이 항목이 없다(v4 §11.1 그대로).
+- **`local_files`(§7.2, 판 고정 뒤, 아직 코드가 없다):** 목표마다 하나이고 '참고·정리'다. `ASK`·`ABSENT`·`UNLISTED`인 파일이 있거나 `changed`일 때 뜬다. 떨어진 검사가 새 파일의 이름을 부르면 `version`을 올린다. 제목은 `todo.local_files.title{count}`, 도중에 바뀐 것뿐이면 `todo.local_files.changed.title`이다. `Enter`는 질의 `local_files`로 목록을 열고, 그 안에서 `local_files_set`을 보낸다. `x`는 `todo_dismiss`다.
 - **`proof_trial`(§27.8 규칙 17, 판 고정 뒤, 아직 코드가 없다):** 목표마다 하나이고 '참고·정리'다. `Auto`로 출발한 목표와 출발 뒤에 더한 증거에만 뜬다. 제목은 돌 수 없는 증거가 있으면 `todo.proof_trial.cannot_run.title{count}`, 없으면 `todo.proof_trial.idle.title{milestone}`이다. `Enter`는 `proof_trial_run`, `x`는 `todo_dismiss`다. 다시 돌려 걸린 것이 없거나 그 마일스톤의 `ProofBundle`이 생기면 행이 사라진다.
 - **`hillclimb_decision`(`U53`, §30 X36):** M2가 목표치에 못 닿은 채 실험 예산(`HillclimbStop`, §27.7)을 다 쓰면 뜬다.
 - **전제 보고가 붙은 보류(`U54`, §30 X31):** `Enter`와 사람 전용 확인으로 재계획을 받는다(§31 I2. 지휘관은 못 함, v4 §16.3). `replan=None`이면 `Enter`도 3탭 진단을 연다. `Auto`에서는 보류 전에 이 재계획안을 X10의 1회 자동 재계획으로 쓴다(횟수 초기화 없음, `weakens_acceptance`인 안은 빼고 보류, §27.14).
@@ -3619,6 +3621,7 @@ class ActionResponse:
 | `remark_check` | `feedback_id`(F…), `checked: bool` | 새 `feedback` | 아니요 | - (아직 코드가 없다. 판 고정 뒤) |
 | `package_decide` | `request_id`(D…), `decision`(approve, reject) | 새 `package` | 아니요 | - |
 | `skills_confirm` | `skill_ids`, `sha256s`(같은 순서) | 새 `skills` | 아니요(중립. `Enter` 한 번) | - |
+| `local_files_set` | `repo_id`, `paths`, `sha256s`(같은 순서. 넘길 비밀 파일 전부이고, 빼면 답을 거둔다. 빈 목록이면 하나도 넘기지 않음) | 새 `local_files` | 아니요(확인 모달) | - (아직 코드가 없다. 판 고정 뒤) |
 | `lesson_accept` | `lesson_id`(N…) | 새 `lesson` | 아니요 | `goal_id`(교훈 카드가 들어간 `gardening` 목표) |
 | `lesson_dismiss` | `lesson_id` | 새 `lesson` | 아니요 | - |
 | `proof_open` | `artifact_id` | 새 `proof` | 아니요 | `ProofFilePath{path}`(상태 디렉터리 안 파일) |
@@ -3670,6 +3673,7 @@ class ActionResponse:
 - **되돌리기를 바로 거절할 때:** `undo_last_merge`와 `undo_goal`은 사람이 풀 수 있는 이유를 `undo.refused.*`로 답한다(확인할 검사가 없음, 나중 병합과 충돌, 이미 진행 중, 내 저장소의 브랜치 상태, 정본에 있는 다른 목표의 작업이 그 브랜치에 아직 없음). orch의 정본에서 Git이 실패한 것은 사람의 저장소 탓이 아니므로 `prepare.detail.git_error`다. 검사를 돌리고 난 뒤의 결과는 배너로 온다: 떨어진 검사는 `prepare.detail.check_failed`, 전체 정지가 끝냈으면 `checks.full_stop`, 화면 연결이 끊기거나 관리 프로그램이 끝나서 도중에 멈췄으면 `checks.stopped`, 그 사이 정본 `main`이 바뀌었으면 `checks.changed`, 사람 저장소의 착지한 브랜치가 그 사이 되돌림을 받을 수 없게 됐으면 바로 거절할 때와 같은 `undo.refused.*`, 직접 고친 카드나 폴더의 기록이 바뀌었으면 `error.conflict`, 되돌렸지만 착지한 브랜치가 아직 따라오지 못했으면 `undo.landing_behind`. 착지했던 목표를 되돌려 사람 저장소에 되돌림 커밋을 더했으면 `brief.landing.reverted_main`이나 `brief.landing.reverted_branch`다.
 - **되돌리는 이유와 판정 기록(§8.6, 아직 코드가 없다):** `reason`은 되돌리기를 받을지와 확인에 영향을 주지 않는다. `ActionSpec`과 할 일에는 `finding_mark`와 재판정 동작을 싣지 않으므로 orch가 먼저 권하는 일이 없다. 재판정의 진행은 이벤트를 더하지 않고 질의 `judge_record`로 본다. 옛 판 화면이 모르는 이벤트 때문에 스냅숏을 다시 받지 않게 하기 위해서다.
 - **`skills_confirm`:** 흐름은 §24.4다. `sha256s`는 사람이 본 목록의 해시라 그새 바뀐 스킬이 있으면 `STALE`이다.
+- **`local_files_set`(§7.2, 아직 코드가 없다):** 비밀 파일을 이름으로 하나씩 고른 답이다. `state`가 `copy`나 `ask`이고 `secret`인 경로만 받는다. 그 밖의 경로나 패턴은 `bad_request`, 그새 내용이 바뀐 파일이 있으면 `stale`이고 아무것도 바꾸지 않는다. 확인 모달의 제목은 `confirm.local_files_set{count}`이고, 작업자가 이 파일을 읽으면 내용이 그 AI 회사로 간다고 말한다. 답하면 도는 목표의 한 벌도 다시 뜬다. 이미 도는 시도와 검사는 그대로 끝나고, 다음 시도와 검사부터 새 파일을 쓴다. 비밀이 아닌 파일은 고르지 않는다(목록에서 빼려면 `.worktreeinclude`를 고친다). 목록은 읽기 전용 질의 `local_files{repo_id | goal_id}`가 `LocalFiles`로 준다. `repo_id`면 지금 정본 `main`의 목록과 사람 폴더로 새로 읽고, `goal_id`면 그 목표의 한 벌이다.
 - **`remarks_submit`·`remark_check`(완료 화면의 '이 부분 고쳐 줘', 2026-12-26 설계, 아직 코드가 없다):** 의견 하나가 `F…` 하나다. 표(`feedbacks`), 영수증, 계획 호출은 진행 중 피드백(§25.5)과 같고, 끝난 목표에서 받는 것과 새 카드만 더하는 것이 다르다. 브리핑의 `actions`에 `remarks_submit`이 있을 때만 보낼 수 있다. 확정한 설계안이 없는 목표(`card_start`로 만든 카드 한 장짜리 등)와 의견을 이미 계획하고 있는 목표에는 엔진이 넣지 않는다.
   - **받기:** `briefing_id`는 `briefing`이나 `landed`에 있는 목표의 가장 새 완료 브리핑이어야 하고, 아니면 `STALE`이다. 고칠 카드가 이미 도는 목표도 `STALE`이고, 그때 더 할 말은 `feedback_submit`으로 보낸다. 앞에 보낸 의견을 계획하는 중이면 `conflict`다. 의견은 한 번에 10개, 하나에 2,000자까지다(계획 호출 하나에 다 들어가는 크기다). 수나 길이가 넘거나, 글과 `leftover`가 둘 다 비었거나, `leftover`·`again`·`place`가 그 목표의 것이 아니면 `REJECTED`(`bad_request`)이고 하나도 저장하지 않는다.
   - **카드로 만들기:** 계획 호출 하나가 묶음을 함께 읽고, 끝난 카드는 건드리지 않고 새 카드만 M3에 더한다. 코드가 의견마다 답이 꼭 하나인지, 카드마다 맡은 의견이 있는지 보고 §3.2 1~5번을 돌린다. 어긋나면 이유와 함께 다시 시키고, 자동 보정(§25.4)과 같은 횟수 안에 안 되면 그 의견을 `archived`로 둔다. 동작을 바꾸는 카드에는 실패하는 테스트가 먼저 있어야 한다. 기존 테스트의 기대를 바꾸는 일은 `kind=test` 카드가 하고 '요청과 달라진 점'에 남으며, 테스트를 지우거나 건너뛰거나 약하게 하는 카드는 지금 규칙(§27.8 규칙 14)대로 떨어진다.
@@ -3865,6 +3869,7 @@ class Blueprint:
     requirements: tuple[Requirement, ...] | None = None   # 요구사항, 12개까지. 판 고정 뒤
     follows_goal: str | None = None     # goal_followup이 이어 가는 끝난 목표. 만드는 것을 바꾸지 않아 hash에 들지 않는다. 판 고정 뒤
     one_way: tuple[OneWayFlag, ...] | None = None   # 이 설계에서 되돌리기 어려운 선택. None은 검사하지 않음, 빈 목록은 검사했고 없음. 설계에 대한 판단이고 승인하면 바뀌므로 hash에 들지 않는다. 판 고정 뒤
+    local_files: LocalFiles | None = None   # 이 목표에 넘길 로컬 파일(§7.2, §27.9). 이 컴퓨터의 사실이라 hash에 들지 않는다. 아직 코드가 없다. 판 고정 뒤
 
 class PrepareStep(StrEnum): CANONICAL; SEED_TREE; ENVIRONMENT; BASELINE; SEED_COMMIT; FOLDER_LAND
 class StepStatus(StrEnum): PENDING; RUNNING; OK; FAILED; SKIPPED
@@ -4166,6 +4171,24 @@ class LocalEnv:                       # 환경 캐시 항목. 한 번 만들면 
     cache_key: str                    # 아래 '환경 캐시' 규칙의 키
 class DockerEnv: base_image: str; dockerfile_sha256: str; image_tag: str; build: str ("pending" | "building" | "ready" | "failed")   # 대회용 Docker 채점 이미지만(§27.8 규칙 3)
 class EnvPolicy: allow: tuple[str, ...]; deny_patterns: tuple[str, ...]; passthrough: tuple[str, ...]
+                 fixed: tuple[EnvVar, ...] | None = None   # 사람이 이름과 값을 함께 적은 변수(아래 '환경 변수 열기'). 아직 코드가 없다. 판 고정 뒤
+class LocalFileState(StrEnum):        # §7.2 '로컬 파일'. 아래 셋은 아직 코드가 없다
+    COPY = "copy"                     # 넘김(비밀 파일이면 사람이 고른 것)
+    ASK = "ask"                       # 비밀 파일이고 고르지 않았거나 고른 뒤 내용이 바뀜. 넘기지 않음
+    REFUSED = "refused"               # 목록에 있지만 규칙에 걸림. 고를 수 없음
+    ABSENT = "absent"                 # 목록에 그대로 적혔는데 사람 폴더에 없음
+    UNLISTED = "unlisted"             # 목록에 없는데 시작 트리의 코드나 떨어진 검사가 이름을 부름
+class LocalFile:
+    path: str                         # 저장소 상대 POSIX. 고를 때 그대로 되돌려 보냄
+    state: LocalFileState; secret: bool
+    sha256: str | None; bytes: int | None   # 파일이 없으면 None. 내용은 어느 칸에도 싣지 않음
+    reason: MessageRef | None         # COPY 말고는 꼭 있음(local_file.*)
+class LocalFiles:
+    repo_id: str
+    at: float
+    files: tuple[LocalFile, ...]      # ASK, REFUSED, ABSENT, UNLISTED, COPY 순서로 50개까지
+    left_out: int = 0                 # 다 싣지 못한 수
+    changed: bool = False             # 도는 목표의 한 벌을 뜬 뒤 사람 폴더의 파일이 바뀜
 class NetworkPolicy: install_registries: tuple[str, ...]; checks: NetworkNeed
 class GpuPolicy: mps: bool; cuda: bool
 class MockBoundary: name: str; base_url_env: str; fixture_dir: str    # 검사와 구동 증거가 쓰는 유일한 mock 경계(§27.8 규칙 9)
@@ -4185,6 +4208,12 @@ class EnvConfig:
 ```
 
 **규칙:** 패키지 이름은 생태계별 문법만 받고, URL·git·로컬 경로 의존성은 모델이 제안할 수 없다(사람이 편집기로 넣으면 경고와 함께 받음). `SYSTEM` 생태계는 Auto에서도 늘 사람 승인이다. `deny_patterns` 기본값은 `AWS_*`, `AZURE_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `HF_TOKEN`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `SSH_AUTH_SOCK`, `KUBECONFIG`, `DOCKER_AUTH_CONFIG`이고, `passthrough`가 여기에 걸리면 거절한다. v4 참조 구현(`envbuild.py`)이 이미 allowlist라 이것은 사람이 `passthrough`를 열 때의 두 번째 방어다.
+
+**환경 변수 열기(`passthrough`, `fixed`, 2026-12-26 설계, 아직 코드가 없다):** 지금 엔진은 `EnvPolicy`의 세 목록을 비워 두고 읽지 않는다. 비밀이 아닌 변수만 이 길로 열고, 비밀값은 사람이 고른 비밀 파일(§7.2 '로컬 파일')로만 준다.
+- 사람만 연다. 화면 1의 편집기(`v`) TOML에 이름(`passthrough`)이나 이름과 값(`fixed`)을 적는다. 설계안 모델의 출력 스키마에는 이 칸이 없고, 이 칸이 찬 설계안은 `origin=human`일 때만 받는다. `allow`는 §7.2의 기본 목록이고 고치지 않는다.
+- `passthrough`의 값은 관리 프로그램의 환경에서 준비할 때 한 번 읽어 그 목표 내내 쓴다. 무인 상주 관리 프로그램에는 사람 셸의 변수가 없으므로, 값이 없으면 `violation.env_missing`으로 확정을 막고 `fixed`로 적게 한다.
+- 거절은 확정 전 엔진 검사(§25.2)가 한다. `deny_patterns`에 걸리는 이름과 비밀값 모양의 값은 `violation.env_denied`다. orch가 정하는 이름(`PATH`, `HOME`, `TMPDIR`, `PORT`, `GIT_*`, `ORCH_*`, `CLAUDE_*`, 스텁의 `base_url_env`)과 검사 도구를 바꾸는 이름(`PYTEST_*`, `PYTHON*`, `NODE_OPTIONS`, `LD_*`, `DYLD_*`)은 `violation.env_reserved`다. 이런 변수로는 테스트를 빼거나 코드를 끼워 넣을 수 있기 때문이다.
+- 작업자, 코드를 돌리는 검사(기준 SHA와 후보에 같은 값), 구동 증거와 미리 돌리기, M1 미리 보기의 명령이 받는다. 이름과 값은 화면 1에 보이고 저장한 검사 결과의 입력 키에 든다.
 
 **패키지 변경 요청(`PackageRequest`, 부록 A `U40`):** 작업자는 의존성을 직접 바꾸지 않고 `missing_dependency{ecosystem, name, version_spec, change, reason}`로 요청한다. `change`(`add`·`upgrade`·`remove`)가 있어 판 올림과 제거도 같은 길로 가고 사람이 손댈 일이 없다. 엔진이 요청 `D…`를 만들고, Auto 자동 승인과 1키 승인은 §25.5다. 승인되면 새 환경 캐시 항목을 만든다(Docker 없이. 대회용 Docker 채점을 고른 목표는 채점 이미지도 증분 빌드). 설치는 패키지 관리자의 보통 동작 그대로다(설치 스크립트를 빼지 않는다). 할 일 제목은 `change`마다 키가 다르고(추가는 `todo.package_request.title`, 올림·제거는 `todo.package_request.upgrade.title`·`todo.package_request.remove.title`, 자동 설치는 `todo.package_auto_installed.*`의 같은 꼴), 이름과 판 조건은 작업자 글 `package` 하나로 보낸다(§27.12).
 
@@ -4576,6 +4605,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 - **`args`에는 엔진 값만 싣는다:** id, 설정 이름, 수, 수 문자열(§27.2). 경로, 명령, 경로 주소(route), 선택자, 시험 이름, 데이터 필드 이름, 스텁 이름, 작업 줄기 이름, 패키지 이름과 판 조건, 사람의 기본 브랜치 이름, 사람 입력에서 찾은 낱말처럼 사람·모델·작업자가 쓴 글은 `text_args`(`DisplayText`, 실제 출처)로 보낸다. 패키지 할 일의 `package`는 작업자가 준 이름과 판 조건을 생태계 표기로 이은 글 하나다(`pandas>=2`, `leaflet@^1.9`, 판 조건이 없으면 `libomp`. origin=worker). 사람의 기본 브랜치(아무 이름, §25.6)는 `branch`(origin=human)이고, `args`의 브랜치 이름(`ref`·`fallback`·`suggest`)은 엔진이 만든 `orch/<목표>` 브랜치뿐이다. `ActivityLine.stage`와 `Notification.title`의 키에는 `text_args`가 없다. 결과 줄이 가리키는 파일은 `ActivityLine.object`에 싣는다. `PlainMessageRef`를 쓰는 `ActionSpec.label`·`ChoiceOption.label`의 키에도 `text_args`가 없다.
 - **카드가 게이트를 지나는 동안(`stage.*`):** `CardRow.activity.stage`가 검사 진행(`stage.check_progress{done,total}`)과 결과(`stage.checks_passed`, `stage.check_failed`), 판정 진행(`stage.judge_progress`)과 결과(`stage.judge_passed`, `stage.judge_failed`, `stage.judge_error`), 병합 앞 재검사(`stage.merge_recheck`)와 충돌(`stage.merge_conflict`)을 숫자로 말한다. 카드 증거는 있던 `proof.progress`를 쓴다. 마일스톤 증거는 카드가 아니라 `GoalRow.stage`에 `stage.milestone_proof{milestone,done,total}`과 `stage.milestone_proof_done`으로 온다.
 - **목록:** 엔진이 발급한 id 목록은 엔진이 ", "로 이어 str 인자 하나로 보낸다(`receipt.applied`의 `card_ids`). 동작이 쓰는 목록은 같은 이벤트나 뷰의 타입 필드(`affected_cards`)뿐이다. 모델·작업자 글의 목록은 `DisplayText` 하나로 잇는다. 그 밖에는 수를 보낸다.
+- **로컬 파일과 환경 변수의 키(판 고정 뒤, 아직 코드가 없다):** `local_file.not_picked`·`changed`·`absent`·`unlisted`·`not_ignored`(`.gitignore`에도 넣어야 함)·`link`·`dependency`·`protected`·`too_big`·`over_total`·`no_folder`, `local_file.credential`(글 인자 `names`는 변수 이름만), `todo.local_files.title`·`todo.local_files.changed.title`, `confirm.local_files_set`, `action.local_files_set.label`, `view.local_files`, `violation.env_missing`·`env_denied`·`env_reserved`(글 인자 `name`). 파일 내용이나 변수 값은 어느 키의 인자도 아니다.
 - **증거 미리 돌리기의 키(판 고정 뒤, 아직 코드가 없다):** `proof.trial.no_maker`(글 인자 `path`), `proof.trial.skipped.time`·`skipped.kind`·`skipped.outside`, `todo.proof_trial.cannot_run.title`·`todo.proof_trial.idle.title`, `action.proof_trial_run.label`. 도구 없음, 시간 초과, 죽은 명령은 있던 `proof.how.not_run.*`를 쓴다.
 - **시간과 크기는 키가 정한 단위의 수 문자열이다:** `resets_local`("14:00", 그 컴퓨터의 시각), `runtime_min`(분), `runtime_limit_h`(시간), `memory_gb`·`memory_limit_gb`(GB), `usd`(달러). 소수는 한 자리(달러는 두 자리)까지이고 끝의 ".0"은 뺀다. 단위 낱말은 로케일 문구가 쓴다. §26.5의 '서식 지정자 없음'은 그대로다.
 - **키 이름 규칙:** 어떤 키도 다른 키의 점 앞부분이 될 수 없다(`proof.screenshot`가 있으므로 증거 제목은 `proof.title.screenshot`). 로케일 TOML의 점 키는 표로 풀리기 때문이다. 기존 묶음의 뜻은 그대로다: `playbook.<종류>`·`prepare.<단계>`·`setting.<키>`·`proof.<종류>`는 그 값의 이름이고 문장으로 쓰지 않는다. `setting.<키>`는 확인 모달 제목으로 쓸 때도 인자가 없다.
@@ -4598,6 +4628,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 화면 0 입력·역질문 | `Phase0Session`(`playbook_guess`·`waiting` 포함), `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_conflict`(아직 없는 시나리오. 부딪치는 두 요구를 사람의 말 그대로 보이고 해결 방법 셋을 물음. 맡기면 1번을 따른 설계안), `s0_plain_folder`, `s0_no_route_waits`(첫 플레이북 추정과 이유, 계획 경로가 하나도 없어 기다리는 이유와 풀리는 시각, 한도가 풀린 뒤 정해 둔 질문 목록) |
 | 화면 1 | `Blueprint`(`requirements`·`follows_goal` 포함), `Violation`, `FailureMenu`, `blueprint_*`, `countdown` | `s1_web`, `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_auto_hold`(`blueprint_hold`로 카운트다운을 멈추고 사람이 확정), `s1_stale_confirm`, `s1_violations`, `s1_requirements`(끝난 목표를 잇는 목표의 요구사항. 다시 만들어도 남은 요구사항은 id를 지킴. 설계안을 만드는 단계의 시작 시각과 예상 시간, `limits.time_box_min` 90분. 아직 없는 장면: 요구사항 하나를 `blueprint_set`으로 빼고, 다시 만든 판에도 뺀 표시가 남음), `s1_design_failed`(설계안을 만들지 못했을 때의 메뉴 셋) |
 | 화면 1 플레이북 자동 매칭(`U53`) | `PlaybookKind`, `Blueprint.playbook`·`playbook_reason`·`playbook_auto`, `blueprint_set_playbook`, 플레이북별 `VerificationSpec` 기본값 | `s1_playbook_auto`(스택 추적을 붙인 입력에서 `bugfix`를 고름) |
+| 로컬 파일과 환경 변수(§7.2, §27.9) | `Blueprint.local_files`(`LocalFiles`), `TodoItem(local_files)`, `local_files_set`, 질의 `local_files`, `EnvPolicy.fixed`, `Violation` | 아직 없는 시나리오: `s1_local_files`(넘기는 파일 둘, 고르지 않은 `.env.local`, 자격증명이 들어 고를 수 없는 `.env` → 하나 고르고 확인 모달 → 그새 바뀐 파일은 `stale`), `s4_local_file_missing`(떨어진 증거가 목록에 없는 파일 이름을 부름 → 이름과 더하는 방법), `s1_env_refused`(편집기로 적은 `*_TOKEN`과 `PYTEST_ADDOPTS`를 거절) |
 | 화면 2 | `PrepareProgress`, `FailureMenu`, `prepare_progress` | `s2_progress_ok`, `s2_local_fail`, `s2_metric_docker_down` |
 | 화면 3 | `PlanPreview`, `launch_*`, `countdown`, `CardSpecView` | `s3_launch_countdown`, `s3_plan_failed`, `s3_requirement_uncovered`(아직 없는 시나리오. 맡은 카드가 없는 요구사항 때문에 거절된 계획, 화면 1로 돌아가 그것을 뺀 뒤 통과한 계획), `s3_plan_facts`(카드마다 요구사항·난이도·경로·모델·스킬, 폴더를 채우지 않은 이유, 질의 `card_spec`의 글을 고쳐 `base_hash`와 함께 보냄. 옛 해시는 `stale`. 계획 카드의 `notes`, 계획의 `one_way`, 공개 원격), `s3_launch_hold`(`launch_hold`로 카운트다운을 멈추면 계획은 그대로 있고, `launch_now`가 시작) |
 | 화면 3 2안 비교 arena(`U53`) | `ArenaSpec`, `PlanCard.arena`, `AttemptMode.ARENA`, `CardRow.arena_peer`, `arena_started`·`arena_decided`, `ArenaOutcome`, `arena_pick` | `s3_arena` |
