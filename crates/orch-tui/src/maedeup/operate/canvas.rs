@@ -191,7 +191,8 @@ impl Operate {
             return None;
         }
         let pressed = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
-        if pressed && self.take_suggestion(key.code) {
+        // Until this key the letter could be one of the home, and then no suggestion is shown.
+        if pressed && alone.is_none() && self.take_suggestion(key.code) {
             return Some(false);
         }
         match key.code {

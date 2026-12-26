@@ -184,6 +184,45 @@ fn the_first_page_offers_them_in_the_place_of_the_quick_starts() {
     }
 }
 
+/// A lone letter that can still be a key shows no suggestion, so no key writes one out.
+#[test]
+fn a_suggestion_that_is_not_shown_is_not_written_out() {
+    let mut data = scenario("s0_plain_folder");
+    data["queries"]["folder"]["kind"] = json!("git");
+    data["snapshot"]["modes"]["locale"] = json!("en");
+    data["queries"]["autocomplete"] = json!([
+        {"text": "stop everything", "source": "wordtable",
+            "label": {"key": "autocomplete.wordtable", "args": {}, "text_args": {}}}
+    ]);
+    let fill = T::SuggestFill.text(Locale::En);
+    let mut wrote = Vec::new();
+    for key in [KeyCode::Tab, KeyCode::Right] {
+        let mut r = Rig::start(&data, 0.0, OPERATE);
+        types(&mut r, "st");
+        r.until_shown(fill);
+        r.press(KeyCode::Backspace);
+        r.until_shown(fill);
+        r.press(KeyCode::Backspace);
+        types(&mut r, "s");
+        assert_eq!(line(&mut r), "s");
+        assert!(!r.draw().contains(fill));
+        let before = r.screen.cursor().unwrap();
+        r.press(key);
+        r.draw();
+        if r.screen.cursor().unwrap() != before {
+            wrote.push(key);
+            continue;
+        }
+        // It is a letter of the text from here on, and what completes it shows.
+        r.until_shown(fill);
+        r.press(key);
+        assert!(!r.draw().contains(fill));
+        assert_eq!(line(&mut r), "stop everything");
+        assert!(r.none_sent());
+    }
+    assert_eq!(wrote, []);
+}
+
 /// Only the line of a new goal reads commands, so an answer to a worker gets none.
 #[test]
 fn feedback_is_not_completed() {

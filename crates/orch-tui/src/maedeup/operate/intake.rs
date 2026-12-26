@@ -363,12 +363,9 @@ impl Operate {
 
     pub(super) fn choose_folder(&mut self, code: KeyCode, now: Instant) {
         let choice = match code {
-            KeyCode::Char('1') => "git_init",
-            KeyCode::Char('2') => "subdir",
-            KeyCode::Char('3') if self.sent.is_none() => {
-                self.close_compose(now);
-                return self.tell(T::Cancelled);
-            }
+            KeyCode::Char('1') => Some("git_init"),
+            KeyCode::Char('2') => Some("subdir"),
+            KeyCode::Char('3') => None,
             KeyCode::Esc if self.sent.is_none() => {
                 if let Some(compose) = &mut self.compose {
                     compose.choosing = false;
@@ -377,8 +374,15 @@ impl Operate {
             }
             _ => return,
         };
-        if self.ready(now) {
+        self.press(code, 0, now);
+        if !self.ready(now) {
+            return;
+        }
+        if let Some(choice) = choice {
             self.send_goal(choice, now);
+        } else {
+            self.close_compose(now);
+            self.tell(T::Cancelled);
         }
     }
 

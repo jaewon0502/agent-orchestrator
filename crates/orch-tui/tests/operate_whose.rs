@@ -146,6 +146,55 @@ fn the_other_answer_starts_a_new_goal() {
     assert!(starts(&sent, "검색", "git_init"), "{sent:?}");
 }
 
+/// The key that said "a new goal" is no answer to the question about the folder that it opens.
+#[test]
+fn a_second_press_does_not_answer_the_folder_question_before_it_could_be_read() {
+    let after = std::time::Duration::from_millis;
+    // Two goals at work, so `3` is the new goal, and then what cancels.
+    let mut r = home_in("recovery_restart", "plain");
+    say(&mut r, "검색");
+    r.settle();
+    r.key('3');
+    assert!(r.draw().contains(ko(T::PickInit)));
+    r.now += after(100);
+    r.key('3');
+    let shown = r.draw();
+    assert!(
+        shown.contains(ko(T::PickInit)) && shown.contains("검색"),
+        "{shown}"
+    );
+    // Once the question could be read it is an answer.
+    r.settle();
+    r.key('3');
+    assert_eq!(r.screen.notice(), Some(T::Cancelled));
+    assert!(r.none_sent());
+}
+
+/// Many terminals report a held key as one press after another.
+#[test]
+fn a_held_digit_does_not_answer_the_folder_question_either() {
+    let after = std::time::Duration::from_millis;
+    for (name, digit) in [("home_running", '2'), ("recovery_restart", '3')] {
+        let mut r = home_in(name, "plain");
+        say(&mut r, "검색");
+        r.settle();
+        for _ in 0..40 {
+            r.key(digit);
+            r.draw();
+            r.now += after(50);
+        }
+        assert!(r.none_sent(), "{digit}");
+        let shown = r.draw();
+        assert!(
+            shown.contains(ko(T::PickInit)) && shown.contains("검색"),
+            "{digit}\n{shown}"
+        );
+        // Esc goes back to the sentence at once.
+        r.press(KeyCode::Esc);
+        assert!(r.draw().contains("검색") && r.screen.cursor().is_some());
+    }
+}
+
 #[test]
 fn esc_goes_back_to_the_sentence() {
     let mut r = home("home_running");

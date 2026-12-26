@@ -1686,6 +1686,8 @@ impl Operate {
                     let n = c as usize - '1' as usize;
                     let listed = self.dialog.as_ref().map_or(0, |d| d.answers.len());
                     if listed > 1 && n < listed && self.ready(now) {
+                        // Held, it must not answer the question that this answer opens.
+                        self.last_act = Some((key.code, 0, now));
                         self.answer(Some(n), now);
                     }
                 }
