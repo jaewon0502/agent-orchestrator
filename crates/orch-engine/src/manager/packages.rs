@@ -81,21 +81,6 @@ fn agreed_key(row: &PackageRequestRow, asked: &MissingDependency) -> String {
     format!("package_agreed:{}:{}", row.goal_id, described(asked))
 }
 
-/// Remember what a yes to `row` means on `machine`.
-pub(super) fn agree(
-    tx: &Transaction<'_>,
-    row: &PackageRequestRow,
-    machine: &Machine,
-    now: f64,
-) -> std::result::Result<(), StoreError> {
-    let Some(asked) = wanted(row).filter(|w| w.ecosystem == Ecosystem::System) else {
-        return Ok(());
-    };
-    let plan = machine.plan(&asked);
-    let command = plan.by_hand.is_none().then_some(plan.argv);
-    kv_set(tx, &agreed_key(row, &asked), &json!(command), now)
-}
-
 /// Whether a yes in the goal of `row` covers what orch would do for it now. One from before orch
 /// installed packages of the machine, or that said "I did it", lets it run nothing.
 fn agreed(
@@ -223,18 +208,23 @@ fn decide_on(
         if row.state != PENDING {
             return Ok(Decided::Stale);
         }
+        let mut agreed = None;
         if approve && let Some(asked) = wanted(&row).filter(|w| w.ecosystem == Ecosystem::System) {
             // Homebrew can come or go after the row was drawn: "I did it" is no yes to a command
-            // of orch, and the other way round.
-            let means = on_machine(machine, &asked, None);
+            // of orch, and the other way round. The machine is asked once, so that what is kept is
+            // what was compared.
+            let plan = machine.plan(&asked);
+            let command = plan.by_hand.is_none().then(|| plan.argv.clone());
+            agreed = Some((agreed_key(&row, &asked), command));
+            let means = on_machine(plan, None);
             if !shown.is_some_and(|s| s.command == means.command && s.by_hand == means.by_hand) {
                 return Ok(Decided::Stale);
             }
         }
         let to = if approve { APPROVED } else { REJECTED };
         v4::decide_package_request(tx, id, to, HUMAN, now)?;
-        if approve {
-            agree(tx, &row, machine, now)?;
+        if let Some((key, command)) = agreed {
+            kv_set(tx, &key, &json!(command), now)?;
         }
         if !approve && let Some(card) = waiting(tx, &row)? {
             let what = wanted(&row).map_or_else(String::new, |w| described(&w));
@@ -321,7 +311,7 @@ fn shown_on(
             continue;
         };
         let system = if open && asked.ecosystem == Ecosystem::System {
-            Some(on_machine(machine, &asked, failed(conn, &row)?))
+            Some(on_machine(machine.plan(&asked), failed(conn, &row)?))
         } else {
             None
         };
@@ -352,13 +342,8 @@ fn shown_on(
     Ok((pending, installed))
 }
 
-/// What a yes to the package `asked` does on `machine`, and how the last one failed.
-fn on_machine(
-    machine: &Machine,
-    asked: &MissingDependency,
-    failed: Option<system::Failure>,
-) -> SystemPackage {
-    let plan = machine.plan(asked);
+/// What a yes to a package of the machine does by `plan`, and how the last one failed.
+fn on_machine(plan: system::Plan, failed: Option<system::Failure>) -> SystemPackage {
     let line = |key: MessageKey| said(key, []);
     let (failed, text) = failed.map(|f| (f.why, f.said)).unzip();
     SystemPackage {

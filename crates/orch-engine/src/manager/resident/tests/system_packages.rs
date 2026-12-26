@@ -101,8 +101,9 @@ fn a_yes_installs_beside_the_managers_work_and_outlives_a_stop() -> Test {
     assert_eq!(answer.status, ActionStatus::Accepted);
     // The answer was to the row of the computer that runs this test, which may have no brew.
     orch_store::write(&mut resident.conn, |tx| {
-        let rows = orch_store::v4::list_package_requests(tx, None, None)?;
-        packages::agree(tx, &rows[0], &fake.machine, 100.0)
+        let command = fake.machine.plan(&asked("ffmpeg", PackageChange::Add)).argv;
+        let key = "package_agreed:G1:add ffmpeg (system)";
+        kv_set(tx, key, &serde_json::json!(command), 100.0)
     })?;
     // The manager goes on with its steps while brew works.
     step_until(&mut resident, |_, _| Ok(fake.runs("install") == 1))?;
