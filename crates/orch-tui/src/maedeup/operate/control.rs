@@ -19,16 +19,24 @@ fn row<'a>(v: &Side<'a>, id: &str) -> Option<&'a TodoItem> {
     rows.find(|i| i.item_id == id && i.kind == TodoKind::ControlApply)
 }
 
-/// The request for the shown plan. An older engine gives no hash, and without the changes on
-/// the screen there is nothing that the person could have read (§27.4). Files with a problem
+/// The request for the shown plan. An older engine gives no hash, and without all of the changes
+/// on the screen there is nothing that the person could have read (§27.4). Files with a problem
 /// cannot be applied, whatever else the row holds.
 fn confirm(row: &TodoItem) -> Option<P> {
     if !problems(row).is_empty() {
         return None;
     }
-    row.detail.as_ref()?;
+    row.detail.as_ref().filter(|detail| !detail.truncated)?;
     let plan_hash = row.control_apply.as_ref()?.plan_hash.clone();
     Some(P::ControlApply { plan_hash })
+}
+
+/// Whether the engine sent only the first part of the changes, whose hash is the one of them all.
+/// Without a hash there is no plan that the command for the whole text could apply either.
+fn cut(row: &TodoItem) -> bool {
+    problems(row).is_empty()
+        && row.control_apply.is_some()
+        && row.detail.as_ref().is_some_and(|detail| detail.truncated)
 }
 
 /// What the person has to correct before these files can be applied (§27.4).
@@ -58,6 +66,8 @@ pub(super) fn sheet(v: &Side, id: &str) -> Sheet {
                 notice(l, &row.title)
             } else if confirm(row).is_some() {
                 T::ControlWhy.text(l).into()
+            } else if cut(row) {
+                T::ControlCut.text(l).into()
             } else {
                 T::ControlNoPlan.text(l).into()
             };
@@ -81,9 +91,11 @@ pub(super) fn sheet(v: &Side, id: &str) -> Sheet {
 }
 
 pub(super) fn key(v: &Side, id: &str, code: KeyCode) -> Move {
-    let request = row(v, id).and_then(|row| Some(on_row(row, confirm(row)?)));
+    let row = row(v, id);
+    let request = row.and_then(|row| Some(on_row(row, confirm(row)?)));
     Move::Step(match (code, request) {
         (KeyCode::Enter, Some(request)) => Step::Send(request),
+        (KeyCode::Enter, None) if row.is_some_and(cut) => Step::Tell(T::ControlCut),
         _ => Step::Nothing,
     })
 }

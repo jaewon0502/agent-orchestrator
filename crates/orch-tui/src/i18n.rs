@@ -649,6 +649,7 @@ screen_text! {
     ControlFiles = "control.title",
     ControlWhy = "control.why",
     ControlNoPlan = "control.no_plan",
+    ControlCut = "control.cut",
     ControlGone = "control.gone",
     TimeSeconds = "time.seconds",
     PeekTitle = "peek.title",
