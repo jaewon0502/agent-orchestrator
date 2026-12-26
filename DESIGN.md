@@ -3438,7 +3438,7 @@ v4 `human/render.py`의 `TopView`는 `orch top`·`orch status`용으로 두고, 
 class Urgency(StrEnum): DECIDE_NOW = "decide_now"; FYI = "fyi"
 class TodoKind(StrEnum): ...        # §26.4 표의 값 전부 + 품질 전략 항목(아래 표): lesson_suggest, proof_failed, arena_result,
                                     # one_way_review, hillclimb_decision
-                                    # + 판 고정 뒤, 2026-12-26 설계, 아직 코드가 없다: limit_early(§17.6)
+                                    # + 판 고정 뒤, 2026-12-26 설계, 아직 코드가 없다: limit_early(§17.6), proof_trial(§27.8 규칙 17)
                                     # + 판 고정 뒤: offering_off, limits_exhausted, paid_credits(아래). PR #15 C1의 contract/home.py TodoKind는 이것을 가져다 쓴다
                                     # v4의 R2 장소 알림은 옮기지 않는다(R2를 없앤 2026-12-09 격리 결정, §0. r2_place_missing은 2026-12-12에 뺐다)
 
@@ -3490,6 +3490,7 @@ class TodoItem:
     covers: tuple[str, ...] | None = None          # 이 행 하나가 대신하는 카드 id. 같은 이유로 보류된 카드를 한 줄로 묶었을 때만. target이 맨 앞, 50장까지. 판 고정 뒤
     repo_changes: tuple[MessageRef, ...] | None = None   # scope=repo 정지의 resume_scope 행만: 정본 저장소에서 달라진 것(repo_change.* 키를 하나씩). 판 고정 뒤
     route_off: RouteSkip | None = None             # kind=offering_off일 때만: 저절로 꺼진 경로와 이유(route.off.*, route.skip.*). 판 고정 뒤
+    proof_trial: ProofTrial | None = None          # kind=proof_trial일 때만: CANNOT_RUN인 단계와 idle_milestones에 든 마일스톤의 단계. 아직 코드가 없다. 판 고정 뒤
     violations: tuple[Violation, ...] | None = None   # 반영할 수 없는 control_apply 행만: 고칠 곳(violation.control_file), 20개까지. 제목은 모두 센 수를 말한다. 판 고정 뒤
 
 class ProofFailedRef: bundle_id: str; milestone: Milestone   # proof_rerun·proof_fix_card의 bundle_id는 여기서 온다
@@ -3538,6 +3539,7 @@ class StatusJson:                    # `orch status --json`. 자유 글(DisplayT
 - **정본 저장소가 바뀐 `resume_scope`(`repo_changes`):** 제목은 `todo.resume_scope.repo_changed.title`이고 대상은 저장소 `R…`다. `Enter`는 `resume{scope: "repo", target}`이며 `item_id`와 `expect.item_version`을 꼭 싣는다. 확인을 받는 사이에 저장소가 또 바뀌면 엔진은 `version`을 올리고 `stale`로 답해, 사람이 보지 못한 변경을 기준으로 삼지 않는다.
 - **`arena_result`(`U53`):** 보통은 고른 안과 가져오기 카드로 이미 진행하므로(§27.7) 바꿀 때만 `p`·`x`를 누른다. 두 작성 쪽 판정자가 모두 자기 안을 골라 정하지 못한 경우(§27.14)만 `urgency=decide_now`이고, 사람이 `p`로 고르기 전에는 어느 안도 병합하지 않는다.
 - **`one_way_review`(`U57`, §30 X35):** 언제 뜨는지는 §27.3이고, 펼친 모양은 `TodoItem.one_way`(`OneWayFlag`, §27.3)다. `Enter`·`x`는 중립 1키(사람 전용 확인 아님)다. `Auto`에는 이 항목이 없다(v4 §11.1 그대로).
+- **`proof_trial`(§27.8 규칙 17, 판 고정 뒤, 아직 코드가 없다):** 목표마다 하나이고 '참고·정리'다. `Auto`로 출발한 목표와 출발 뒤에 더한 증거에만 뜬다. 제목은 돌 수 없는 증거가 있으면 `todo.proof_trial.cannot_run.title{count}`, 없으면 `todo.proof_trial.idle.title{milestone}`이다. `Enter`는 `proof_trial_run`, `x`는 `todo_dismiss`다. 다시 돌려 걸린 것이 없거나 그 마일스톤의 `ProofBundle`이 생기면 행이 사라진다.
 - **`hillclimb_decision`(`U53`, §30 X36):** M2가 목표치에 못 닿은 채 실험 예산(`HillclimbStop`, §27.7)을 다 쓰면 뜬다.
 - **전제 보고가 붙은 보류(`U54`, §30 X31):** `Enter`와 사람 전용 확인으로 재계획을 받는다(§31 I2. 지휘관은 못 함, v4 §16.3). `replan=None`이면 `Enter`도 3탭 진단을 연다. `Auto`에서는 보류 전에 이 재계획안을 X10의 1회 자동 재계획으로 쓴다(횟수 초기화 없음, `weakens_acceptance`인 안은 빼고 보류, §27.14).
 
@@ -3609,6 +3611,7 @@ class ActionResponse:
 | `blueprint_cancel` | - | 새 `blueprint` | 아니요(확인 모달) | - |
 | `prepare_retry`, `prepare_fix_auto`, `prepare_back_to_blueprint`, `prepare_cancel` | - | 새 `prepare` | 아니요 | - |
 | `launch_now`, `launch_hold`, `launch_seed_only` | - | 새 `launch` | 아니요 | - |
+| `proof_trial_run` | - (`target`이 목표) | 새 `proof` | 아니요 | - (빠진 도구를 설치한 뒤 같은 커밋에서 다시 돌린다. 출발 뒤면 그때의 정본 `main`이다. 이미 도는 중이면 `conflict`. 아직 코드가 없다. 판 고정 뒤) |
 | `blueprint_hold` | `goal_id`(`blueprint_` 액션 가운데 이것만. 아래 예외) | 새 `blueprint` | 아니요 | - (화면 1 `Auto`의 확정 카운트다운을 멈춘다. 멈춤은 `countdown`의 `deadline_at: null`로 보이고, 그 뒤에는 사람이 `blueprint_confirm`을 보내야 확정된다. 이미 멈췄으면 그대로 두고, 이미 확정됐으면 `stale`) |
 | `launch_revise` / `launch_replace_cards` | `text` / `cards_json`, `base_hash?`(질의 `card_spec`의 `hash`. 그새 계획이 바뀌었으면 `stale`. 판 고정 뒤) | 새 `launch` (카드는 v4 `card_add` 접수 경로) | 아니요 | `violations` |
 | `feedback_submit` | `goal_id`, `text` | 새 `feedback` | 아니요 | `Receipt(F…)` |
@@ -3678,6 +3681,7 @@ class ActionResponse:
 - **`blueprint_set_playbook`(`U53`):** 엔진이 플레이북 틀(`playbooks`, §28.3)로 다시 채운 새 판을 만들고(바뀌는 것은 §25.2) `playbook_auto=False`로 둔다. 설명 글은 계획 모델이 다시 쓰므로 `ACCEPTED` 뒤 `phase0_update`로 온다. 매개변수가 `kind`가 아닌 것은 `ActionParams` 태그와 겹치기 때문이다(§27.1).
 - **`lesson_accept`·`lesson_dismiss`(`U50`):** 초안 카드로 그 저장소에 `gardening` 목표를 만든다(출발 전 교훈 목표가 있으면 거기에 더함). 역질문 없이 레포 프로필로 설계안을 만들어 이 `Enter`를 확정으로 치고(`ConfirmInfo.by="human"`) 화면 2·3을 지난다. 카드 규칙은 §25.5이고(보호된 가드레일 설정을 건드리면 `kind=plan`, v4 §9.3대로 최소 standard), 수락 테스트의 나쁜 예는 실패한 시도에서 관리 프로그램이 뽑은 고정 자료다(원전 명령 `/correct`). `lesson_dismiss`는 서명을 `dismissed`로 기억하고, 3번 더 나와야 다시 제안한다.
 - **`proof_open`(`U51`):** 엔진은 `artifact_id`가 DB `proof_artifacts`(§32.1)에 있고, 파일이 상태 디렉터리 `proofs/<goal_id>/` 안의 일반 파일(심볼릭 링크 아님)이며, 스크립트가 돌지 않는 그림 형식(`png`, `jpg`. 영상·HTML·SVG는 안 됨)일 때만 경로를 준다. 글 종류(`cli_transcript`, `http_check`, `dom_check`, `state_chart`의 Mermaid 원문)는 OS 열기 프로그램에 넘기지 않고 `proof_text`로 받아 읽기 전용 겹창에 보인다(§26.11). 로컬이면 TUI가 `open`(macOS)·`xdg-open`(Linux)에 그 경로 하나만 argv로 넘기고(셸 없음), SSH 터미널(`TerminalInfo`, §27.10)이면 경로만 보인다(§31 I5).
+- **`proof_trial_run`과 증거 고치기(§27.8 규칙 17, 아직 코드가 없다):** `proof_trial_run`은 유료 호출이 없는 재실행이고 `target`은 빼지 못한다. 증거의 명령이 틀렸으면 `prepare_back_to_blueprint`로 화면 1에 돌아가 고친다. 이 액션은 `prep_failed`와 `planning`에 더해 `launching`에서도 받고, 만들던 계획은 버린다. 출발 뒤에는 증거를 빼거나 낮추는 것이 규칙 5의 약화라 이 길이 없다.
 - **`proof_rerun`·`proof_fix_card`(`U51`):** rerun은 환경을 고친 뒤 같은 SHA에서 그 묶음을 다시 돌리고, fix_card는 떨어진 증거 단계를 수락 기준으로 삼은 고치기 카드를 Planner Lite로 그 마일스톤에 더한다(§3.2 검사). 결과는 맞는데 증거가 보여 줄 것을 저장하는 단계가 그 마일스톤에 없어서 떨어졌으면, 카드 대신 저장하는 명령(`cli_transcript`)을 처음 떨어진 증거 바로 앞에 넣어 설계안의 새 버전으로 남기고 같은 SHA에서 다시 돌린다. 있던 증거는 빼거나 고치지 않고, 설계안의 확정도 그대로 이어진다. 넣는 명령은 설계안의 증거가 돌리는 프로그램만 부를 수 있다. 셸이나 `python -c`로 데이터를 직접 써 넣는 답은 받지 않는다. 넣은 명령은 준비일 뿐이라 성패를 묻지 않는다(`required=false`). 그래도 같은 증거가 또 떨어져서 다시 고치면, 그 증거 때문에 전에 넣은 명령만 새 명령으로 바꾼다. 넣은 명령의 id는 `<증거 id>-data-<번호>`이고, 넣을 때 `field_origins`의 `contracts.verification.proofs.<id>`에 `AI_AUTO`로 적어 둔다. 바꿀 것은 이 기록으로 가리므로, 사람이 확정한 증거는 선택(`required=false`)이거나 id가 비슷해도 그대로 남는다. 지표 증거(`metric`)는 앞 명령이 남긴 것을 보지 못하므로(§27.8 규칙 9) 명령으로 고치는 답을 받지 않고 카드로만 고친다. 확정한 뒤에 생긴 규칙에 어긋나는 설계안에는 넣지 못하고, 사람에게 같은 항목이 다시 나온다.
 - **`arena_pick`·`arena_drop_graft`(`U53`):** 고른 안이 병합 전이면 다른 안을 보통 병합 게이트(§31 I1)에 올리고, 이미 병합됐으면 `expect.merge_id`로 아직 마지막 병합인지 본 뒤 되돌리고(§25.6 revert 경로) 올린다. 그 위에 다른 병합이 있으면 `STALE`("다음 목표에서 바꾸기")이다. `arena_drop_graft`는 엔진이 더한 가져오기 카드(§27.7)를 뺀다.
 - **`one_way_approve`·`one_way_hold`(`U57`):** approve는 게이트를 지난 그 카드를 병합 대기열에 넣고, hold는 병합하지 않고 `HoldKind.ONE_WAY` 보류로 돌린다(실패로 세지 않음, 그 뒤는 3탭 진단). 풀기(다시 병합 대기열로)는 그 `unhold` 항목의 `Enter`가 보내는 `one_way_approve{card_id}`이고 사람 전용이 아닌 `Enter` 확인 모달(`NEEDS_CONFIRM`, `human_only=false`)이다. 확인은 물어본 때의 시도와 그 표시(`OneWayFlag`)에만 맞는다. 답하기 전에 카드가 다른 시도를 만들었거나, `main`이 움직여 같은 시도의 표시가 달라졌으면 `STALE`이고 아무것도 병합하지 않는다.
@@ -3900,6 +3904,7 @@ class Phase0Session:
     playbook_guess: PlaybookGuess | None = None   # 설계안이 생기기 전까지만. 판 고정 뒤
     waiting: PlanningWait | None = None       # 판 고정 뒤
     running: StageRun | None = None           # 질문·설계안·계획을 만드는 호출이나 준비 단계가 도는 동안만. 무엇이 도는지는 phase와 prepare.steps가 말한다. 판 고정 뒤
+    proof_trial: ProofTrial | None = None     # 증거 미리 돌리기(§27.8 규칙 17). 준비가 끝난 뒤부터 출발까지. 아직 코드가 없다. 판 고정 뒤
 ```
 
 - **설계안을 만들지 못했을 때(`menu="blueprint"`):** `phase`는 `blueprint`이고 `blueprint`는 `None`이다. 동작은 있던 것을 쓴다. 다시 만들기는 `blueprint_revise{text: ""}`(글을 적으면 그 말을 더해 다시 만든다), 직접 쓰기는 `blueprint_export`로 빈 틀(`version=0`)을 받아 `blueprint_replace{base_version: 0}`, 그만두기는 `blueprint_cancel`이다. 이 세 액션은 확정할 설계안이 없으므로 `expect.blueprint` 없이 받는다.
@@ -4019,6 +4024,23 @@ class ProofStep:                     # 실제 구동 증거 한 단계(U51). 관
     transitions: tuple[str, ...] = ()   # 이 단계가 지나는 상태 전이 id("src->dst", §27.7 StateEdge)
     expect: ProofExpect
     required: bool                   # True면 실패가 병합·마일스톤을 막음(규칙 10). 언제 도는지는 §27.7 MilestonePlan.proofs와 카드 참조(규칙 6)
+    try_before: bool | None = None   # False면 작업 전에 미리 돌리지 않음(규칙 17). 바깥에 무엇을 바꾸는 명령에 적음. None은 True와 같음. 아직 코드가 없다. 판 고정 뒤
+
+class TrialResult(StrEnum):          # 시작 커밋에서 미리 돌린 증거 단계의 결과(규칙 17, 아직 코드가 없다). 증거의 통과·실패로 세지 않음
+    FAILS = "fails"                  # 돌았고 기대와 다름. 아직 만들지 않았으므로 정상
+    PASSES = "passes"                # 작업 전에도 기대를 모두 채움
+    CANNOT_RUN = "cannot_run"        # 돌 수 없는 명령. 그대로 두면 마일스톤에서도 못 돌림(규칙 15)
+    SKIPPED = "skipped"              # 일부러 돌리지 않음
+class TrialStep:
+    proof_id: str; milestone: Milestone; required: bool; result: TrialResult
+    reason: MessageRef | None        # CANNOT_RUN과 SKIPPED면 꼭 있음(proof.how.not_run.*, proof.trial.*)
+    command: CommandSpec | None
+    excerpt: DisplayText | None      # CANNOT_RUN일 때 출력의 마지막 줄들. 청소, 1KiB 이하, origin=WORKER
+class ProofTrial:                    # 한 목표의 미리 돌리기. ProofBundle이 아님
+    sha: str; at: float
+    running: bool                    # 도는 중이면 True이고 steps에는 끝난 단계만 있음
+    steps: tuple[TrialStep, ...]
+    idle_milestones: tuple[Milestone, ...]   # 새로 만들 것이 있는데 필수 증거(하나 이상)가 모두 PASSES인 마일스톤
 
 class BasePolarity(StrEnum):         # test·chore 카드가 더하거나 바꾼 테스트가 기준 트리에서 어때야 하나(U55, §30 X34)
     MUST_FAIL = "must_fail"          # 기본: 구현 없이 통과하면 가짜 테스트
@@ -4098,6 +4120,15 @@ class VerificationSpec:
     - 판정자용 사실(FAIL 아님): 보호되지 않은 설정의 임계값·시간 제한·한도 숫자 변경, 꺼진 규칙의 억제 주석.
 15. **못 돌림 ≠ 통과(`U55` 보강):** 필수 검사나 증거가 실제로 돌지 않았으면(도구 없음, 수집 0개, 전부 skip, 결과 전 시간 초과, 러너 중단) 통과가 아니다. 원인의 실패 부류로 간다(환경 탓은 v4 §5의 인프라 실패·보류, 코드 탓은 `task_fail`). 흔들린 필수 증거도 같고, 브리핑에는 "검사 못 돌림"으로 보인다(§27.10).
 16. **규칙 id와 발동 기록(`U50` 보강):** 가드레일 규칙(`GuardrailSpec.rule_id`), 루브릭 항목(규칙 13), orch 작업자·판정자 지시문 틀의 규칙마다 id가 있고, 발동한 id(검사 실패, 루브릭 항목별 판정 지적)는 덧붙이기만 하는 원장 `rule_firings`(§32.1)에 남는다. 최근 30개 목표에서 한 번도 발동하지 않은 id는 완료 브리핑(`Briefing.idle_rules`, §27.10)과 `orch doctor`에 '정리 후보'로만 보이고 자동으로 지우지 않는다. orch 지시문 틀에는 코드에서 읽을 수 없는 것만 적고 IMPORTANT·NEVER 같은 강조를 남발하지 않는다(개인 스킬 상한은 `U42` 그대로).
+17. **증거 미리 돌리기(`ProofTrial`, 2026-12-26 설계, 아직 코드가 없다):** 유료 작업자를 띄우기 전에 증거 단계를 시작 커밋에서 한 번 돌려, 돌 수 없는 명령과 이미 통과하는 증거를 찾는다. 결과는 알림일 뿐이다. 실패로 세지 않고, `ProofBundle`을 만들지 않으며, 뒤의 증거는 규칙 9·10대로 처음부터 돌린다.
+    - **언제, 어디서:** 화면 2의 준비가 끝나면 계획을 만드는 동안 옆에서 돈다(모델 호출 없음). 커밋은 준비가 끝난 정본 `main`이고, 새 프로젝트는 Seed 커밋이다. 환경, 스텁, 포트, 마일스톤마다 새 사본, 메모리 심사는 마일스톤 증거와 같고 한 번만 돌린다. 로컬 파일도 같이 넣되, 사람이 고른 비밀 파일은 넣지 않는다(§7.2). 단계마다 제 시간 제한이 있고 한 목표에 모두 5분이다. 5분이 지나면 도는 단계를 끝내고 남은 것은 `SKIPPED`(`proof.trial.skipped.time`)다. 준비에 실패하면 돌리지 않고, 설계안이 바뀌어 다시 준비하면 앞 결과를 버린다.
+    - **돌 수 없음(`CANNOT_RUN`):** 엔진이 다음 사실로만 정하고 출력 글은 읽지 않는다. ① 실행 파일이 검사의 `PATH`와 환경 캐시에 없거나 실행할 수 없다. 기대한 값이 아닌 종료 코드 126·127도 같다(`proof.how.not_run.tool_missing`). ② 명령이 부르는 저장소 안 실행 파일이나 스크립트가 시작 트리에 없고, 어느 작업 구역의 `owns_paths`와 `skeleton`에도 없고, 넘기는 로컬 파일(§7.2)도 아니다. 어떤 카드도 만들 수 없는 파일이라 돌려 보지 않고 안다(`proof.trial.no_maker`). ③ `cli_transcript`가 제 시간 제한 안에 끝나지 않는다(`proof.how.not_run.timeout`). ④ 신호로 죽는다(`proof.how.not_run.runner_crashed`). 엔진이 끝낸 것은 빼고, `bugfix`에서는 고칠 증상일 수 있어 `FAILS`다.
+    - **정상 실패(`FAILS`):** 그 밖의 어긋남은 모두 기능이 아직 없는 것으로 본다. 다른 종료 코드, 기대한 글이 없음, 없는 모듈이나 하위 명령, 컴파일 실패, 구역 안의 아직 없는 파일, 서버가 `PORT`를 열지 않음, 다른 HTTP 상태가 여기에 든다. 설치되지 않은 패키지 때문에 실패한 것도 가려내지 못하고 여기에 든다.
+    - **이미 통과(`PASSES`):** 지키는 동작이면 맞는 결과다. `gardening`의 증거, 회귀 스윕, 뒤 단계가 볼 것을 남기는 준비 명령이 그렇다. 그 밖의 마일스톤은 필수 증거 가운데 하나는 `PASSES`가 아니어야 한다. 필수 증거가 하나 이상이고 모두 `PASSES`면 일을 하지 않아도 통과하는 증거라 `idle_milestones`에 넣는다(`bugfix`의 M3이면 증상이 재현되지 않은 것이다). 카드가 부르는 증거가 `PASSES`였으면 판정자가 받는 증거 사실(규칙 10)에 그렇게 적는다.
+    - **종류:** `metric`과 `limit_check`는 ①의 실행 파일과 ②만 보고 돌리지 않는다(`proof.trial.skipped.kind`. 기준선은 M1이 잰다). `screenshot`과 `dom_check`는 서버를 띄워 ①~④만 보고 브라우저는 띄우지 않는다. 브라우저 설치도 이 때문에 묻지 않는다.
+    - **바깥에 영향을 주는 명령:** 엔진은 제품 코드가 무엇을 부르는지 모른다. 아는 것은 셋이고, 하나라도 맞으면 돌리지 않는다(`proof.trial.skipped.outside`). ⓐ 그 단계가 `try_before=False`다(설계안 모델이 적거나 사람이 편집기로 적는다). ⓑ 목표에 SE4 사전 허가가 있으면 모든 단계. ⓒ `external_api_mocks`의 `base_url_env` 가운데 시작 트리의 어느 파일에도 이름이 없는 것이 있으면 모든 단계. 코드가 아직 스텁 주소를 읽지 않아 진짜 주소로 갈 수 있기 때문이다. Seed 커밋에는 부를 코드가 없어 ⓒ를 보지 않는다. 나머지는 비운 환경 변수와 스텁(§24.2 2·3번)으로 돈다. 망은 막지 않으므로 설계안에 적히지 않은 호출은 잡지 못하고, 화면에도 영향이 없었다고 적지 않는다.
+    - **알리기:** 결과는 `Phase0Session.proof_trial`(§27.7)로 간다. 필수 증거가 `CANNOT_RUN`이거나 `idle_milestones`가 있으면 '중요한 것만 검토'에서는 카운트다운을 걸지 않고 사람의 `Enter`를 기다린다(있던 `phase0_waiting` 행). `Auto`는 그대로 출발하고 '참고·정리'에 `proof_trial`(§27.4)을 남긴다. 아직 도는 중이면 두 모드 모두 끝난 뒤에 카운트다운을 시작한다. 사람의 `Enter`는 언제나 바로 시작이다.
+    - **나중에 더한 증거:** 출발 뒤 피드백이나 재계획으로 새 `proof_id`가 생기면 그 마일스톤의 단계를 그때의 정본 `main`에서 같은 규칙으로 돌린다. 카드는 이를 기다리지 않고, 걸린 것은 `proof_trial` 항목으로만 알린다. `proof_fix_card`가 넣는 준비 명령은 바로 증거와 함께 돌므로 뺀다.
 
 **플레이북별 값(`U53`):** 마일스톤 틀, 기본 증거 종류, 역할별 red-on-base(실패해야 하나·통과해야 하나)의 뜻은 §27.7 표가 정한다. 엔진(`playbooks`, §28.3)이 그 틀로 `proofs`와 `red_on_base`를 채우고, 사람은 화면 1에서 고칠 수 있다(§25.2).
 
@@ -4545,6 +4576,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 - **`args`에는 엔진 값만 싣는다:** id, 설정 이름, 수, 수 문자열(§27.2). 경로, 명령, 경로 주소(route), 선택자, 시험 이름, 데이터 필드 이름, 스텁 이름, 작업 줄기 이름, 패키지 이름과 판 조건, 사람의 기본 브랜치 이름, 사람 입력에서 찾은 낱말처럼 사람·모델·작업자가 쓴 글은 `text_args`(`DisplayText`, 실제 출처)로 보낸다. 패키지 할 일의 `package`는 작업자가 준 이름과 판 조건을 생태계 표기로 이은 글 하나다(`pandas>=2`, `leaflet@^1.9`, 판 조건이 없으면 `libomp`. origin=worker). 사람의 기본 브랜치(아무 이름, §25.6)는 `branch`(origin=human)이고, `args`의 브랜치 이름(`ref`·`fallback`·`suggest`)은 엔진이 만든 `orch/<목표>` 브랜치뿐이다. `ActivityLine.stage`와 `Notification.title`의 키에는 `text_args`가 없다. 결과 줄이 가리키는 파일은 `ActivityLine.object`에 싣는다. `PlainMessageRef`를 쓰는 `ActionSpec.label`·`ChoiceOption.label`의 키에도 `text_args`가 없다.
 - **카드가 게이트를 지나는 동안(`stage.*`):** `CardRow.activity.stage`가 검사 진행(`stage.check_progress{done,total}`)과 결과(`stage.checks_passed`, `stage.check_failed`), 판정 진행(`stage.judge_progress`)과 결과(`stage.judge_passed`, `stage.judge_failed`, `stage.judge_error`), 병합 앞 재검사(`stage.merge_recheck`)와 충돌(`stage.merge_conflict`)을 숫자로 말한다. 카드 증거는 있던 `proof.progress`를 쓴다. 마일스톤 증거는 카드가 아니라 `GoalRow.stage`에 `stage.milestone_proof{milestone,done,total}`과 `stage.milestone_proof_done`으로 온다.
 - **목록:** 엔진이 발급한 id 목록은 엔진이 ", "로 이어 str 인자 하나로 보낸다(`receipt.applied`의 `card_ids`). 동작이 쓰는 목록은 같은 이벤트나 뷰의 타입 필드(`affected_cards`)뿐이다. 모델·작업자 글의 목록은 `DisplayText` 하나로 잇는다. 그 밖에는 수를 보낸다.
+- **증거 미리 돌리기의 키(판 고정 뒤, 아직 코드가 없다):** `proof.trial.no_maker`(글 인자 `path`), `proof.trial.skipped.time`·`skipped.kind`·`skipped.outside`, `todo.proof_trial.cannot_run.title`·`todo.proof_trial.idle.title`, `action.proof_trial_run.label`. 도구 없음, 시간 초과, 죽은 명령은 있던 `proof.how.not_run.*`를 쓴다.
 - **시간과 크기는 키가 정한 단위의 수 문자열이다:** `resets_local`("14:00", 그 컴퓨터의 시각), `runtime_min`(분), `runtime_limit_h`(시간), `memory_gb`·`memory_limit_gb`(GB), `usd`(달러). 소수는 한 자리(달러는 두 자리)까지이고 끝의 ".0"은 뺀다. 단위 낱말은 로케일 문구가 쓴다. §26.5의 '서식 지정자 없음'은 그대로다.
 - **키 이름 규칙:** 어떤 키도 다른 키의 점 앞부분이 될 수 없다(`proof.screenshot`가 있으므로 증거 제목은 `proof.title.screenshot`). 로케일 TOML의 점 키는 표로 풀리기 때문이다. 기존 묶음의 뜻은 그대로다: `playbook.<종류>`·`prepare.<단계>`·`setting.<키>`·`proof.<종류>`는 그 값의 이름이고 문장으로 쓰지 않는다. `setting.<키>`는 확인 모달 제목으로 쓸 때도 인자가 없다.
 - **TUI가 그리는 글은 문구 키가 아니다.** 상단 배지(§26.1), 중단 목표 복구 배너(`Snapshot.recovery`), 플레이북 칩, 패키지 할 일의 생태계(`TodoItem.package.ecosystem`), 'A안·B안' 줄 머리, §26.5 라벨표, "처음이라 대략"은 TUI가 `Snapshot`의 타입 필드로 그리고 로케일 파일의 TUI 키를 쓴다. 그래서 `badge.*`는 `MessageKey`에 없다.
@@ -4581,6 +4613,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 게이트 약화 감지(3탭 진단, `U55`) | `FailureDiagnosis`, `AttemptBrief.check_stage`(검사 코드 `gate_weakening`·`ratchet_regressed`, 파일·줄 사실) | `s4_gate_weakening` |
 | 전제 재점검(홈, 3탭 진단, `U54`) | `AttemptMode.PREMISE_REVIEW`, `CardRow.attempt_mode`, `premise_review_started`, `PremiseReport`, `PremiseBroken`(`Counterexample`·`weakens_acceptance`), `SpecAmendment`, `FailureDiagnosis.premise_report`, `hold_accept_replan` | `s4_premise_review`, `s4_premise_amendment_weaken`(기준 약화 재계획안이 Auto에서도 자동 적용되지 않고 사람 전용 확인을 기다림) |
 | 구동 증거 실패(`U51`) | `TodoItem(proof_failed)`와 그 `proof`(`ProofFailedRef`), `proof_rerun`·`proof_fix_card`, `ProofArtifact`(`status="fail"`, `flaky`) | `s4_proof_failed`(정본 `main`의 필수 M1 증거 실패 → 미리 보기 대신 '지금 결정 필요' 항목) |
+| 증거 미리 돌리기(§27.8 규칙 17) | `Phase0Session.proof_trial`(`ProofTrial`), `TodoItem(proof_trial)`, `proof_trial_run`, `prepare_back_to_blueprint` | 아직 없는 시나리오: `s3_proof_trial`(도구가 없는 증거와 이미 통과하는 마일스톤 → 카운트다운 없이 기다림 → 도구를 설치하고 다시 돌림 → 정상 실패만 남아 카운트다운 시작), `s4_proof_trial_auto`(`Auto`는 출발하고 '참고·정리'에 남김) |
 | `hillclimb` 예산 소진(`U53`) | `TodoItem(hillclimb_decision)`, `hillclimb_decide`, `HillclimbStop`, `Outcome.NEGATIVE_RESULT` | `s4_hillclimb_decision` |
 | 되돌리기 어려운 변경(`U57`) | `CardRow.one_way`, `OneWayKind`, `OneWayFlag`, `TodoItem(one_way_review)`, `one_way_approve`·`one_way_hold`, `Briefing.one_way` | `s4_one_way_review` |
 | 화면 5, 착지, 되돌리기 | `Briefing`(`requirements`·`judge_notes`·`check_counts`·`change_size` 포함), `OutputBlock`, `landing`, `undo`, `undo_goal` | `s5_web`, `s5_ml`, `s5_requirements`(요구사항별 결과, 병합을 막지 않은 판정 지적, 검사 수와 변경 크기, 옮겨진 브랜치 대신 권한 이름으로 착지, 만든 모델과 판정한 모델의 쌍, 보호 파일 변경과 막은 가짜 시험의 수, 되돌리기 어려운 변경의 승인, 파일마다 카드와 카드 종류. 아직 없는 장면: 결과의 이유, 증거로만 보인 요구사항, 카드는 병합됐지만 증거가 돌지 않아 확인 못 한 요구사항, 사람이 뺀 요구사항), `s5_landing_branch`, `s5_landing_main_refused_dirty`(사람의 기본 브랜치 이름이 `master`. 확인 모달 `confirm.landing.main`이 그 이름을 `branch`로 보임), `s5_undo`, `s5_undo_goal`(브랜치에 착지한 목표 전체를 역순으로 되돌림. 목표는 `running`으로 돌아가고 카드는 모두 실패 횟수 없이 `human_undo` 보류, 착지·M1 미리 보기·안 읽은 브리핑 항목은 지움. 착지 배너는 브랜치 정리 안내 `brief.landing.reverted_branch`로 바뀜), `s5_auto_one_judge`(`main`에 착지할 Auto 목표가, 판정할 다른 모델이 없어 저절로 `orch/<목표>`에 착지하고 배너가 이유를 말함), `s5_undo_reasons`(`main`에 착지한 목표: 저장하지 않은 변경 때문에 바로 거절, orch가 병합하지 않은 커밋이 `main`에 있어 거절, 검사하는 사이 `main`이 바뀌어 그만둠, 화면 연결이 끊겨 검사가 도중에 끝남, 되돌렸지만 사람의 `main`은 아직 못 따라옴, 따라온 뒤의 `brief.landing.reverted_main`) |
