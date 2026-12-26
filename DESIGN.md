@@ -4470,11 +4470,11 @@ class Briefing:
     verify_share: VerifyShare        # U56, §27.3. 이 목표의 검증 몫(목표값, 상한 아님)
     requirements: tuple[RequirementResult, ...] | None = None   # 설계안의 요구사항마다 하나, 같은 순서. 판 고정 뒤
     judge_notes: tuple[JudgeNote, ...] | None = None            # 심한 것부터 20개까지. 판 고정 뒤
-    unrequested: tuple[JudgeNote, ...] | None = None            # 요청하지 않은 변경(§8.2 unrequested), 카드 순서로 20개까지. judge_notes에는 싣지 않는다. 빈 목록은 물었지만 없음, None은 묻지 않은 판정이 섞여 모름. 아직 코드가 없다. 판 고정 뒤
+    unrequested: tuple[JudgeNote, ...] | None = None            # 요청하지 않은 변경(§8.2 unrequested), 카드 순서로 20개까지. judge_notes에는 싣지 않는다. 찾은 것이 있으면 늘 싣는다. 하나도 없을 때만 빈 목록은 모두 물었음, None은 묻지 않은 판정이 섞여 모름. 아직 코드가 없다. 판 고정 뒤
     one_way_left_out: int | None = None                         # one_way는 20개까지. 다 싣지 못했으면 남은 수. None이면 키를 쓰지 않는다. 판 고정 뒤
     leftovers: tuple[Leftover, ...] | None = None               # 작업자가 남긴 말. 늦게 병합된 카드부터 20개까지. 아직 코드가 없다. 판 고정 뒤
     leftovers_left_out: int | None = None                       # 다 싣지 못했으면 남은 수. 판 고정 뒤
-    remarks: tuple[RemarkRow, ...] | None = None                # 고쳐 달라고 한 것(§27.5). 확인하지 않은 것부터 30개까지. 저장한 브리핑이 아니라 질의에 답할 때 feedbacks에서 읽는다. 아직 코드가 없다. 판 고정 뒤
+    remarks: tuple[RemarkRow, ...] | None = None                # 고쳐 달라고 한 것(§27.5). 확인하지 않은 것부터 30개까지. 저장하지 않고 질의에 답할 때 채운다(아래 '답할 때 채우는 칸'). 아직 코드가 없다. 판 고정 뒤
     remarks_left_out: int | None = None                         # 다 싣지 못했으면 남은 수. 판 고정 뒤
 
 class AttemptBrief: attempt_id: str; route: str; model: ModelInfo; outcome: types.Outcome; check_stage: str | None
@@ -4545,7 +4545,8 @@ class JudgeRecord:                   # 질의 judge_record(§8.6). 저장소 하
 - `o`는 그림 종류(`screenshot`)면 `artifact_id`로 `proof_open`(§27.5)을 보내고, TUI는 엔진이 검사해 돌려준 상태 디렉터리 경로 하나를 OS 열기 도구에 넘긴다(SSH면 경로만, §27.11). 글 종류(`cli_transcript`, `http_check`, `dom_check`, `state_chart`의 Mermaid 원문)는 질의 `proof_text{artifact_id}`로 받아 읽기 전용 겹창에 평문으로 그리고 OS 열기 도구에 넘기지 않는다(§26.11, I4). 모델이 준 경로나 명령은 없고 TUI는 브리핑의 명령을 실행하지 않는다(§31 I5). `ProofArtifact.command`는 `CommandSpec`이라 `[c]` 복사를 달고, `excerpt`는 `DisplayText`라 사람이 직접 골라 복사한다(U43).
 - **`trusted_base`(`U51` 보강):** 결과 요약 아래 "이 결과가 기대는 것" 블록이다. 필수 검사나 증거를 못 돌렸으면 "검사 못 돌림"이 붙는다(§27.8 규칙 15).
 - **`amendments`(`U54` 보강):** "요청과 달라진 점"이다. `weaken`은 "기준 약화 — 잠재 버그일 수 있음"으로 먼저 보인다(§27.14).
-- **`unrequested`(요청하지 않은 변경, 2026-12-26 설계, 아직 코드가 없다):** 병합하게 한 판정의 지적에서 싣고, 그 판정이 조건부 수정의 변경분만 보았으면 수정 전 판정의 것을 싣는다. 지적의 종류는 판정 기록에만 있는 엔진 값이라 `JudgeNote`에 칸을 두지 않는다. 옛 판 화면은 `judge_notes`처럼 이 칸도 받지 않으므로 블록이 없을 뿐이다.
+- **`unrequested`(요청하지 않은 변경, 2026-12-26 설계, 아직 코드가 없다):** 병합하게 한 판정의 지적에서 싣고, 그 판정이 조건부 수정의 변경분만 보았으면 수정 전 판정의 것을 싣는다. 지적의 종류는 판정 기록에만 있는 엔진 값이라 `JudgeNote`에 칸을 두지 않는다. 옛 판 화면은 `judge_notes`처럼 이 칸도 받지 않으므로 블록이 없을 뿐이다. 찾은 지적이 하나라도 있으면 묻지 않은 판정이 섞였어도 목록을 싣는다. 사람이 직접 고친 변경은 일부러 묻지 않은 것(§8.2)이라 묻지 않은 판정으로 치지 않는다. 물은 판정이 하나도 없으면 `None`이다.
+- **답할 때 채우는 칸(2026-12-26 설계, 아직 코드가 없다):** 브리핑은 만들 때 한 번 저장되지만 아래는 그 뒤에 바뀐다. 엔진은 저장한 값을 쓰지 않고 질의 `briefing`에 답할 때마다 채운다. `remarks`·`remarks_left_out`(`feedbacks`), `JudgeNote.mark`(`judge_notes`와 `unrequested`의 두 곳, 판정의 표시), `Leftover.feedback_id`(보낸 의견), `actions`의 `remarks_submit`(목표의 가장 새 완료 브리핑이고 지금 §27.5의 조건에 맞을 때만)이다. 그래서 다시 열어도 표시가 남고, 의견을 계획하는 동안에는 `6`이 없으며, 이 설계 전에 저장된 브리핑에서도 의견을 보낼 수 있다.
 - **`leftovers`(작업자가 남긴 말, 2026-12-26 설계, 아직 코드가 없다):** 엔진이 병합된 시도의 끝 기록(`attempts.end_mark`)에서 `remaining`과 `caution`을 읽어 비밀값을 가리고 만든다. 앞뒤 빈칸과 끝의 마침표를 빼면 비었거나 `없음`·`없습니다`·`none`·`n/a`·`-`인 글은 코드의 낱말 목록으로 뺀다. 정형 보고가 없는 시도와 사람이 직접 고친 시도에는 줄이 없다. 화면은 `f`를 누를 때 글이 아니라 `LeftoverRef`만 보내고, 엔진은 그것이 그 목표의 병합된 시도인지 확인한 뒤 저장한 글을 읽는다. 작업자 글은 계획 모델에 사람의 지시가 아니라 '작업자가 한 말' 자료 칸으로 간다(§10의 참고 자료 블록과 같다).
 - **`one_way`(`U57`, §30 X35):** 구동 증거 바로 다음에 보인다(§25.6). 항목마다 엔진 문구 키와 diff 사실로 만든 세 줄(무엇이 바뀌나 · 왜 되돌리기 어렵나 · 되돌리는 법)과, 있으면 판정자의 한 줄(`DisplayText`)이다. '중요한 것만 검토'에서는 이미 1키 확인을 거쳤고, Auto에서는 보통 게이트(§31 I1)로 병합된 것을 여기서 처음 보인다.
 - **`requirements` (2026-12-26 설계, 아직 코드가 없다. 지금은 늘 `None`):** 엔진이 브리핑을 만들 때 모델을 부르지 않고 기록으로 정한다. 요구사항마다 맡은 카드의 `shown_by`(§3.1)를 하나씩 본다.
