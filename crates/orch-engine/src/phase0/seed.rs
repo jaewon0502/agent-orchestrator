@@ -442,6 +442,7 @@ pub fn prepare_seed(
             failed_detail: None,
             log_tail: Vec::new(),
             skipped_detail: not_empty,
+            suites_left_out: None,
         },
     })
 }

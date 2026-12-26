@@ -522,7 +522,11 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         let shows = [T::RowRead, T::RowOpen].map(|does| format!("Enter {}", does.text(l)));
         let looks = enter == T::HomeReview.text(l) || shows.iter().any(|does| does == enter);
         let row = ui.source == Source::Snapshot && !ui.cards_focused();
-        let starts = (row && !looks).then(|| T::CueStarts.fill(l, &[("enter", enter)]));
+        // Without the right to act, Enter only says that it is missing, and the hint says so before.
+        let starts = (row && !looks).then(|| match ui.refused {
+            false => T::CueStarts.fill(l, &[("enter", enter)]),
+            true => T::CueNoRights.text(l).into(),
+        });
         let cue = if data.stopped {
             T::CueStopped.text(l)
         } else if let Some(d) = data.decisions.get(ui.selected) {

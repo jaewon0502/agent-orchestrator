@@ -20,8 +20,9 @@
 //! whose `ux_hello` gave this contract version (`contract_match: true`). A peer of another
 //! version, or one that has not said hello, refuses a word it does not know, so every query
 //! answer, action answer and event it is sent goes through [`trim_for_older`] first. An event that
-//! cannot be made readable is sent as `resync_required` under the same `seq`, and a refusal of an
-//! action keeps its code and is worded `error.refused`.
+//! cannot be made readable is sent as `resync_required` under the same `seq`, a query whose answer
+//! cannot be is `not_found`, on which the client keeps its session, and a refusal of an action keeps
+//! its code and is worded `error.refused`.
 //!
 //! Difference from the reference: a refusal sends its `error.*` key alone, since §27.12 gives
 //! those keys no arguments. A `readonly` or `stop_only` peer still learns the reason and the
@@ -44,8 +45,8 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES, TextOrigin,
-    UxEvent, UxEventBody, trim_for_older,
+    ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES,
+    SCREENS_SHOW_FOLDERS, TextOrigin, UxEvent, UxEventBody, hide_folders, trim_for_older,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -95,6 +96,9 @@ pub struct PeerContext {
     pub reasons: Vec<String>,
     /// The agent CLI or host app behind the level, printable and at most 40 characters.
     pub agent: Option<String>,
+    /// Its `ux_hello` gave this contract version, whose screens show the folders of a design.
+    /// Any other is not sent a design in folders and may not agree to one (DESIGN.md §27.1).
+    pub shows_folders: bool,
 }
 
 impl PeerContext {
@@ -106,6 +110,7 @@ impl PeerContext {
             level: verdict.level,
             reasons: verdict.reasons,
             agent: verdict.agent.as_deref().and_then(safe_name),
+            shows_folders: false,
         }
     }
 
@@ -1049,12 +1054,26 @@ struct Greeted {
 }
 
 impl Greeted {
+    fn shows_folders(self) -> bool {
+        self.current && SCREENS_SHOW_FOLDERS
+    }
+
+    /// Leaves out of `v` what this peer cannot read or does not show. `name` and the answer are
+    /// as for [`trim_for_older`].
+    fn trim(self, name: &str, v: &mut Value) -> bool {
+        if self.current {
+            self.shows_folders() || hide_folders(name, v)
+        } else {
+            trim_for_older(name, v)
+        }
+    }
+
     /// The answer to the query `name` as this peer may read it.
     fn answer(self, name: &str, mut v: Value) -> Result<Value, WireError> {
-        if self.current || trim_for_older(name, &mut v) {
+        if self.trim(name, &mut v) {
             Ok(v)
         } else {
-            Err(internal())
+            Err(WireError::new(ErrorCode::NotFound))
         }
     }
 
@@ -1070,12 +1089,25 @@ impl Greeted {
 
     /// An event as this peer may read it.
     fn event(self, ev: &mut UxEvent) -> &UxEvent {
-        if !self.current {
-            ev.body = older_body(&ev.body).unwrap_or_else(|| UxEventBody::ResyncRequired {
-                reason: "contract_version".to_owned(),
-            });
+        let has_design = matches!(ev.body, UxEventBody::Phase0Update { .. });
+        if !self.current || (has_design && !self.shows_folders()) {
+            ev.body = self
+                .body(&ev.body)
+                .unwrap_or_else(|| UxEventBody::ResyncRequired {
+                    reason: "contract_version".to_owned(),
+                });
         }
         ev
+    }
+
+    /// `body` for this peer, `None` when nothing it can read is left.
+    fn body(self, body: &UxEventBody) -> Option<UxEventBody> {
+        let mut v = serde_json::to_value(body).ok()?;
+        let kind = v.get("kind")?.as_str()?.to_owned();
+        if !self.trim(&kind, &mut v) {
+            return None;
+        }
+        serde_json::from_value(v).ok()
     }
 }
 
@@ -1104,16 +1136,6 @@ fn older_response(resp: ActionResponse) -> serde_json::Result<Value> {
         v["result"] = Value::Null;
     }
     Ok(v)
-}
-
-/// `body` for a peer of another contract version, `None` when nothing it can read is left.
-fn older_body(body: &UxEventBody) -> Option<UxEventBody> {
-    let mut v = serde_json::to_value(body).ok()?;
-    let kind = v.get("kind")?.as_str()?.to_owned();
-    if !trim_for_older(&kind, &mut v) {
-        return None;
-    }
-    serde_json::from_value(v).ok()
 }
 
 fn handle_line(shared: &Shared, line: &[u8], peer: &PeerContext, greeted: &mut Greeted) -> Outcome {
@@ -1231,8 +1253,12 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext, greeted: &mut Gr
                     Err(_) => return Outcome::Line(error_line(id, &bad())),
                 };
             let request_id = action.request_id.clone();
+            let peer = PeerContext {
+                shows_folders: greeted.shows_folders(),
+                ..peer.clone()
+            };
             let result = call(&|| {
-                let mut resp = shared.handler.act(action.clone(), peer)?;
+                let mut resp = shared.handler.act(action.clone(), &peer)?;
                 resp.request_id.clone_from(&request_id);
                 greeted.acted(resp)
             });
@@ -2006,6 +2032,33 @@ mod tests {
         );
         assert_eq!(first_rows(&s, None), (stripped, resync));
         s.stop();
+    }
+
+    #[test]
+    fn a_design_in_folders_makes_a_screen_without_them_read_the_snapshot_again() {
+        let design = include_str!("../../tests/fixtures/design_before_folders.json");
+        let mut design: Value = serde_json::from_str(design).unwrap();
+        let mut sent = |cwd: &str, current| {
+            design["contracts"]["environment"]["packages"][0]["cwd"] = cwd.into();
+            let mut ev: UxEvent = serde_json::from_value(json!({
+                "run_id": "r", "seq": 1, "at": 1.0,
+                "body": {"kind": "phase0_update", "session": {
+                    "goal_id": "G1", "phase": "blueprint", "attachments": [], "questions": [],
+                    "input_text": DisplayText::new("a", TextOrigin::Human),
+                    "folder": {"path_display": "~/a", "kind": "git", "default_branch": null,
+                        "dirty_files": null, "manifests": [], "languages": []},
+                    "approval_mode": "review_important", "blueprint": design, "prepare": null,
+                    "plan": null, "countdown_deadline": null, "failure": null}},
+            }))
+            .unwrap();
+            serde_json::to_value(&Greeted { current }.event(&mut ev).body).unwrap()
+        };
+        let resync = json!({"kind": "resync_required", "reason": "contract_version"});
+        assert_eq!(sent("web", false), resync);
+        assert_eq!(sent("web", true) == resync, !SCREENS_SHOW_FOLDERS);
+        for current in [false, true] {
+            assert_eq!(sent(".", current)["session"]["blueprint"]["version"], 1);
+        }
     }
 
     #[test]

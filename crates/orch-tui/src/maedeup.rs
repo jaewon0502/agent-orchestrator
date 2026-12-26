@@ -156,6 +156,15 @@ pub enum Page {
     Exit,
 }
 
+/// The selected row when the feed was lost.
+struct Lost {
+    row: (String, i64),
+    /// Whether `moved` was set then.
+    moved: bool,
+    /// Whether the home was on the screen since.
+    seen: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Demo,
@@ -222,6 +231,10 @@ pub struct Maedeup {
     writable: bool,
     /// The last reading put another row, or a newer version of it, where the selected one was.
     moved: bool,
+    /// What the loss of the feed took from the home, until it is back.
+    lost: Option<Lost>,
+    /// Whether Enter on the selected row needs a right that the surrounding screen does not have.
+    refused: bool,
     /// The recovery banner that the person closed.
     closed: Option<String>,
     /// ↑ and ↓ select a card and not a row (§26.11 `Tab`).
@@ -270,6 +283,8 @@ impl Maedeup {
             help: Cell::new(0),
             writable: false,
             moved: false,
+            lost: None,
+            refused: false,
             closed: None,
             on_cards: false,
             card: None,
@@ -371,6 +386,13 @@ impl Maedeup {
     /// The item id and version of the selected row, as it is drawn.
     fn selected_row(&self) -> Option<&(String, i64)> {
         self.board.decisions.get(self.selected)?.identity.as_ref()
+    }
+
+    /// The home is on the screen, empty or not.
+    fn see_loss(&mut self) {
+        if let Some(lost) = &mut self.lost {
+            lost.seen = true;
+        }
     }
 
     /// Whether the selected row is no longer the one that was drawn. Asking forgets it.
@@ -495,7 +517,24 @@ impl Maedeup {
         // A new snapshot must receive a fresh set of per-attempt readings.
         // Explicit standalone --agent-pid labels never contain a middle dot.
         self.local.retain(|row| !row.label.contains('·'));
+        if snapshot.is_none()
+            && let Some(row) = self.selected_row()
+        {
+            self.lost = Some(Lost {
+                row: row.clone(),
+                moved: self.moved,
+                seen: false,
+            });
+        }
         self.replace_board(board);
+        if snapshot.is_some()
+            && let Some(lost) = self.lost.take()
+        {
+            // The loss emptied the home. A row that went meanwhile was still the last one read,
+            // and the same row is new only to someone who saw the home without it.
+            let other = self.selected_row() != Some(&lost.row);
+            self.moved = other || if lost.seen { self.moved } else { lost.moved };
+        }
     }
 
     fn replace_board(&mut self, board: Board) {

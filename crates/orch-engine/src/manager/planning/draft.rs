@@ -14,8 +14,8 @@ use orch_contract::{
     LimitPlan, LimitSafety, MessageKey, MessageRef, MetricCheck, MetricScoring, Milestone,
     MilestonePlan, MockBoundary, NetworkNeed, NetworkPolicy, PackageChange, PackageSpec, PlanCard,
     PlanPreview, PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question,
-    QuestionOption, QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin,
-    Toolchain, VerificationSpec, Violation, WorkPlan, WorkZone,
+    QuestionOption, QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TOP_FOLDER,
+    TextOrigin, Toolchain, VerificationSpec, Violation, WorkPlan, WorkZone,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -503,6 +503,7 @@ fn assemble(
                 source: FROM_DESIGN.to_owned(),
                 approved_by: "blueprint_confirm".to_owned(),
                 request_id: None,
+                cwd: TOP_FOLDER.to_owned(),
             };
             if !added(&spec).valid() {
                 return Err(Malformed(
@@ -1111,6 +1112,7 @@ fn verification(
                     skipped: 0,
                 },
                 scope: CheckScope::Full,
+                cwd: TOP_FOLDER.to_owned(),
             }),
         ]
         .into_iter()

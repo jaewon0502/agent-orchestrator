@@ -680,11 +680,13 @@ pub(super) fn routed(
 }
 
 /// The card that keeps a ready card from its turn: one in work or review that shares its
-/// lineage or could write the same paths.
-fn in_the_way<'a>(card: &Card, cards: &'a [Card]) -> Option<&'a str> {
+/// lineage or could write the same paths. A queued card that depends on the ready one does not:
+/// the queue passes over it until that one is done, so each would wait for the other.
+pub(super) fn in_the_way<'a>(card: &Card, cards: &'a [Card]) -> Option<&'a str> {
     cards
         .iter()
         .find(|c| {
+            // The state first: most cards are merged, and the glob test is not cheap.
             c.repo_id == card.repo_id
                 && matches!(
                     c.state,
@@ -695,6 +697,8 @@ fn in_the_way<'a>(card: &Card, cards: &'a [Card]) -> Option<&'a str> {
                         | CardState::Queued
                         | CardState::Merging
                 )
+                && !(c.state == CardState::Queued
+                    && rules::dependencies(c).any(|id| *id == card.id))
                 && (c.lineage_id == card.lineage_id
                     || c.spec.owns_paths.iter().any(|p| {
                         card.spec

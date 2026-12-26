@@ -459,6 +459,7 @@ mod tests {
     use std::os::unix::fs::DirBuilderExt as _;
 
     use super::*;
+    use crate::test_program::install;
 
     struct Machine {
         root: PathBuf,
@@ -492,8 +493,7 @@ mod tests {
             );
             // A new file: the old one may still be running.
             let _ = fs::remove_file(&exe);
-            fs::write(&exe, text).unwrap();
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            install(&exe, &text);
             exe
         }
 
@@ -544,8 +544,7 @@ mod tests {
         let machine = Machine::new();
         assert!(!machine.probe.git_ok());
         let exe = machine.root.join("bin/git");
-        fs::write(&exe, "#!/bin/sh\n/bin/sleep 4\necho 'git version 2.45.0'\n").unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        install(&exe, "#!/bin/sh\n/bin/sleep 4\necho 'git version 2.45.0'\n");
         assert!(machine.probe.git_ok());
     }
 

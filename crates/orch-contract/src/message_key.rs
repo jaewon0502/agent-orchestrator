@@ -1240,6 +1240,12 @@ pub enum MessageKey {
     RouteSkipInfraRest,
     #[serde(rename = "one_way.held")]
     OneWayHeld,
+    #[serde(rename = "prepare.detail.suite_left_out")]
+    PrepareDetailSuiteLeftOut,
+    #[serde(rename = "prepare.detail.suite_no_tool")]
+    PrepareDetailSuiteNoTool,
+    #[serde(rename = "prepare.detail.suite_no_lockfile")]
+    PrepareDetailSuiteNoLockfile,
     #[serde(rename = "stage.repair_planning")]
     StageRepairPlanning,
     #[serde(rename = "place.blocked.memory_growth")]
@@ -1247,7 +1253,7 @@ pub enum MessageKey {
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 614] = [
+    pub const ALL: [MessageKey; 617] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1860,6 +1866,9 @@ impl MessageKey {
         MessageKey::ViolationNoSuccessProof,
         MessageKey::RouteSkipInfraRest,
         MessageKey::OneWayHeld,
+        MessageKey::PrepareDetailSuiteLeftOut,
+        MessageKey::PrepareDetailSuiteNoTool,
+        MessageKey::PrepareDetailSuiteNoLockfile,
         MessageKey::StageRepairPlanning,
         MessageKey::PlaceBlockedMemoryGrowth,
     ];
@@ -2539,6 +2548,9 @@ impl MessageKey {
             MessageKey::ViolationNoSuccessProof => "violation.no_success_proof",
             MessageKey::RouteSkipInfraRest => "route.skip.infra_rest",
             MessageKey::OneWayHeld => "one_way.held",
+            MessageKey::PrepareDetailSuiteLeftOut => "prepare.detail.suite_left_out",
+            MessageKey::PrepareDetailSuiteNoTool => "prepare.detail.suite_no_tool",
+            MessageKey::PrepareDetailSuiteNoLockfile => "prepare.detail.suite_no_lockfile",
             MessageKey::StageRepairPlanning => "stage.repair_planning",
             MessageKey::PlaceBlockedMemoryGrowth => "place.blocked.memory_growth",
         }
@@ -3194,6 +3206,9 @@ impl MessageKey {
             MessageKey::ViolationNoSuccessProof => &["milestone"],
             MessageKey::RouteSkipInfraRest => &[],
             MessageKey::OneWayHeld => &[],
+            MessageKey::PrepareDetailSuiteLeftOut => &[],
+            MessageKey::PrepareDetailSuiteNoTool => &["tool"],
+            MessageKey::PrepareDetailSuiteNoLockfile => &[],
             MessageKey::StageRepairPlanning => &[],
             MessageKey::PlaceBlockedMemoryGrowth => &[],
         }
@@ -3816,6 +3831,9 @@ impl MessageKey {
             MessageKey::ViolationNoSuccessProof => &[],
             MessageKey::RouteSkipInfraRest => &[],
             MessageKey::OneWayHeld => &[],
+            MessageKey::PrepareDetailSuiteLeftOut => &["path"],
+            MessageKey::PrepareDetailSuiteNoTool => &[],
+            MessageKey::PrepareDetailSuiteNoLockfile => &["file"],
             MessageKey::StageRepairPlanning => &[],
             MessageKey::PlaceBlockedMemoryGrowth => &[],
         }

@@ -77,6 +77,10 @@ pub enum UxEventBody {
         status: StepStatus,
         #[serde(deserialize_with = "crate::json::nullable")]
         detail: Option<MessageRef>,
+        /// The whole of `PrepareProgress.suites_left_out`. `None`: as it was. Added after the
+        /// contract was fixed (§27.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suites_left_out: Option<Vec<SuiteLeftOut>>,
     },
     #[serde(rename = "receipt")]
     Receipt {
