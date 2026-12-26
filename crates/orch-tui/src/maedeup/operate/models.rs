@@ -15,7 +15,8 @@ use crate::maedeup::{
 };
 use orch_contract::{
     CardState, Difficulty, GoalModelOverride, GoalPhase, Locale, MessageKey, MessageRef, ModelInfo,
-    ModelPreset, OrchestrationView, PlanPreview, RoleRouteView, SettingKey, SettingsView, Snapshot,
+    ModelPreset, OrchestrationView, PlanPreview, RoleRouteView, Scalar, SettingKey, SettingOption,
+    SettingsView, Snapshot,
 };
 use ratatui::{crossterm::event::KeyCode, text::Line};
 use serde_json::{Value, json};
@@ -245,23 +246,75 @@ pub(super) fn goal_look(goal: &str, draft: &Draft) -> Look {
     Look::Models(args)
 }
 
-/// What the choice comes to, and the routes that the settings pin.
-fn read(v: &Side) -> Option<(OrchestrationView, BTreeMap<String, String>)> {
-    let found = v.json()?;
-    let settings: SettingsView = serde_json::from_value(found["settings"].clone()).ok()?;
-    let mut rows = settings.rows.into_iter();
-    let pins = rows.find(|row| row.key == SettingKey::ParserPins);
-    let view = serde_json::from_value(found["view"].clone()).ok()?;
-    Some((view, pins.map(|row| row.map).unwrap_or_default()))
+/// The answer to [`goal_look`].
+struct Answer {
+    /// What the choice comes to.
+    view: OrchestrationView,
+    /// The routes that the settings pin.
+    pins: BTreeMap<String, String>,
+    /// The companies with a subscription that the control files use.
+    companies: Vec<String>,
 }
 
-/// Whether the company of this route is off for the goal, so that a pin on it does not hold. Then
-/// every route of the role is there with what becomes of it. Under a pin the others are not.
-fn let_go(role: &RoleRouteView, id: &str) -> bool {
-    let skip = |id: &str| role.skipped.iter().find(|s| s.offering_id == id);
-    let all = |id: &String| role.active.contains(id) || skip(id).is_some();
-    skip(id).is_some_and(|s| s.reason.key == MessageKey::RouteSkipTurnedOff)
-        && role.order.iter().all(all)
+fn read(v: &Side) -> Option<Answer> {
+    let found = v.json()?;
+    let settings: SettingsView = serde_json::from_value(found["settings"].clone()).ok()?;
+    let row = |key| settings.rows.iter().find(|row| row.key == key);
+    let options = row(SettingKey::QuotaSaveOrder).map(|row| &row.options);
+    let company = |o: &SettingOption| match &o.value {
+        Scalar::Str(id) => Some(id.clone()),
+        _ => None,
+    };
+    Some(Answer {
+        view: serde_json::from_value(found["view"].clone()).ok()?,
+        pins: row(SettingKey::ParserPins).map_or_else(BTreeMap::new, |row| row.map.clone()),
+        companies: options.into_iter().flatten().filter_map(company).collect(),
+    })
+}
+
+/// The companies of the settings, or the ones `seen` before while a new answer is on its way: the
+/// rows must not move under the next key.
+fn companies(v: &Side, seen: &[String]) -> Vec<String> {
+    read(v).map_or_else(|| seen.to_vec(), |answer| answer.companies)
+}
+
+/// What becomes of a pin of the settings for this goal.
+#[derive(Clone, Copy, PartialEq)]
+enum Pinned {
+    Kept,
+    /// Its company is off for the goal.
+    LetGo,
+    /// The goal takes another route for the role, or the answer does not tell.
+    Unsaid,
+}
+
+/// Under a pin that holds, the engine names the other routes of the role only to say that their
+/// company is off, so none of them can work. A limit or a missing login is named before a company
+/// that is off, so the reason of the pinned route alone does not tell.
+fn pinned(draft: &Draft, role: &RoleRouteView, id: &str) -> Pinned {
+    let models = draft.as_ref();
+    let own = models.and_then(|m| m.role_pins.get(&role.role));
+    if own.is_some_and(|own| own != id) {
+        return Pinned::Unsaid;
+    }
+    if role.active.iter().any(|a| a == id) {
+        return Pinned::Kept;
+    }
+    let Some(skip) = role.skipped.iter().find(|s| s.offering_id == id) else {
+        return Pinned::Unsaid;
+    };
+    let other = !role.active.is_empty();
+    let named = role.active.len() + role.skipped.len();
+    let all_on = |m: &GoalModelOverride| m.enabled_vendors.len() == VENDORS.len();
+    // The engine stores no choice that leaves a role without a route.
+    let company_on = models.is_none_or(all_on) || role.order.len() > 1;
+    let off = skip.reason.key == MessageKey::RouteSkipTurnedOff;
+    match (other, named) {
+        (true, _) => Pinned::LetGo,
+        (_, 1) if company_on => Pinned::Kept,
+        (_, n) if off && n == role.order.len() => Pinned::LetGo,
+        _ => Pinned::Unsaid,
+    }
 }
 
 /// What the person has before changing anything: every company, and nothing pinned.
@@ -340,11 +393,30 @@ fn known(s: &Snapshot) -> Vec<(&String, &ModelInfo)> {
     roles.flat_map(|r| r.active.iter().zip(&r.models)).collect()
 }
 
-fn choices(s: &Snapshot) -> Vec<Choice> {
+/// Whether this company certainly has no route that can work now. A route that cannot work is
+/// named without its company, so this needs every route of every role to be accounted for.
+fn no_route(s: &Snapshot, vendor: &str) -> bool {
+    let roles = &s.orchestration.roles;
+    let told = |r: &RoleRouteView, id: &String| {
+        r.active.contains(id) || r.skipped.iter().any(|s| s.offering_id == *id)
+    };
+    let whole = |r: &RoleRouteView| {
+        r.active.len() == r.models.len() && r.order.iter().all(|id| told(r, id))
+    };
+    !roles.is_empty()
+        && roles.iter().all(whole)
+        && !known(s).iter().any(|(_, m)| m.vendor == vendor)
+}
+
+/// `companies`: those that the settings name. One of them without a route that can work is there
+/// to be turned off too. Where every route can work, one without a route takes no part at all.
+fn choices(s: &Snapshot, companies: &[String]) -> Vec<Choice> {
     let known = known(s);
+    let blocked = s.orchestration.roles.iter().any(|r| !r.skipped.is_empty());
+    let named = |v: &str| blocked && companies.iter().any(|c| c == v);
     let mut all: Vec<Choice> = ModelPreset::ALL.into_iter().map(Choice::Preset).collect();
     let vendors = VENDORS.into_iter();
-    let vendors = vendors.filter(|v| known.iter().any(|(_, m)| m.vendor == *v));
+    let vendors = vendors.filter(|v| named(v) || known.iter().any(|(_, m)| m.vendor == *v));
     all.extend(vendors.map(Choice::Vendor));
     for role in s.orchestration.roles.iter().filter(|r| !r.order.is_empty()) {
         let ids = role.order.iter().map(|id| Some(id.clone()));
@@ -354,8 +426,9 @@ fn choices(s: &Snapshot) -> Vec<Choice> {
     all
 }
 
-pub(super) fn goal_rows(v: &Side) -> Vec<String> {
-    choices(v.s).iter().map(Choice::name).collect()
+pub(super) fn goal_rows(v: &Side, seen: &[String]) -> Vec<String> {
+    let all = choices(v.s, &companies(v, seen));
+    all.iter().map(Choice::name).collect()
 }
 
 /// How many cards of the goal still have work to come.
@@ -372,7 +445,12 @@ fn cards_left(s: &Snapshot, goal: &str) -> usize {
 /// The model each role comes to, and what the person has to know of it before Enter.
 fn outcome(v: &Side, draft: &Draft, lines: &mut Lines) {
     let l = v.l;
-    let Some((view, settings)) = read(v) else {
+    let Some(Answer {
+        view,
+        pins: settings,
+        ..
+    }) = read(v)
+    else {
         return lines.push(v.pending(T::ModelsFailed));
     };
     let role = |name: &str| view.roles.iter().find(|r| r.role == name);
@@ -415,11 +493,20 @@ fn outcome(v: &Side, draft: &Draft, lines: &mut Lines) {
             lines.push(Line::from(span(text, GOLD)));
         }
     }
+    let of = |(name, id): &(&String, &String)| role(name).map(|r| pinned(draft, r, id));
     for (name, id) in &settings {
-        if role(name).is_some_and(|r| let_go(r, id)) {
+        if of(&(name, id)) == Some(Pinned::LetGo) {
             let text = T::SettingsPinLetGo.text(l);
             let text = format!("  ↺ {} · {text} · {}", role_name(l, name), plain(id));
             lines.push(Line::from(span(text, GOLD)));
+        }
+    }
+    let kept = settings.iter().filter(|pin| of(pin) == Some(Pinned::Kept));
+    match kept.count() {
+        0 => {}
+        n => {
+            let text = T::SettingsPinsKept.fill(l, &[("n", &n.to_string())]);
+            lines.push(Line::from(span(format!("  {text}"), MUTED)));
         }
     }
 }
@@ -431,7 +518,7 @@ fn not_now<'a>(s: &'a Snapshot, role: &str, id: &str) -> Option<&'a MessageRef> 
     Some(&skip.reason)
 }
 
-pub(super) fn goal_sheet(v: &Side, goal: &str, draft: &Draft) -> Sheet {
+pub(super) fn goal_sheet(v: &Side, goal: &str, draft: &Draft, seen: &[String]) -> Sheet {
     let (l, s) = (v.l, v.s);
     let title = |text: T| Line::from(span(text.text(l), GEMINI));
     let mut lines = vec![title(match draft {
@@ -445,7 +532,7 @@ pub(super) fn goal_sheet(v: &Side, goal: &str, draft: &Draft) -> Sheet {
 
     let models = draft.clone().unwrap_or_else(plainly);
     let (mut focus, mut part) = (None, None);
-    for (i, choice) in choices(s).iter().enumerate() {
+    for (i, choice) in choices(s, &companies(v, seen)).iter().enumerate() {
         let (of, name, what) = match choice {
             Choice::Preset(preset) => {
                 let (name, what) = match preset {
@@ -457,7 +544,13 @@ pub(super) fn goal_sheet(v: &Side, goal: &str, draft: &Draft) -> Sheet {
                 let text = format!("{} · {}", name.text(l), what.text(l));
                 (T::ModelsPreset.text(l).to_owned(), text, "")
             }
-            Choice::Vendor(id) => (T::ModelsVendors.text(l).into(), vendor(l, id), ""),
+            Choice::Vendor(id) => {
+                let mut name = vendor(l, id);
+                if no_route(s, id) {
+                    name = format!("{name} · {}", word(l, MessageKey::OnboardCheckNoRoute));
+                }
+                (T::ModelsVendors.text(l).into(), name, "")
+            }
             Choice::Pin(role, id) => {
                 let known = known(s);
                 let info = known.iter().find(|(i, _)| Some(*i) == id.as_ref());
@@ -519,8 +612,15 @@ fn last_company(all: &[Choice], draft: &Draft, choice: &Choice) -> bool {
     on(choice) && !all.iter().any(|c| c != choice && on(c))
 }
 
-pub(super) fn goal_key(v: &Side, goal: &str, draft: &Draft, code: KeyCode) -> Move {
-    let all = choices(v.s);
+pub(super) fn goal_key(
+    v: &Side,
+    goal: &str,
+    draft: &Draft,
+    seen: &[String],
+    code: KeyCode,
+) -> Move {
+    let companies = companies(v, seen);
+    let all = choices(v.s, &companies);
     match (code, all.get(v.row), draft) {
         (KeyCode::Char(' '), Some(_), _) if !v.row_shown => Move::Step(Step::ShowRow),
         // The reason stands beside the route.
@@ -535,7 +635,7 @@ pub(super) fn goal_key(v: &Side, goal: &str, draft: &Draft, code: KeyCode) -> Mo
         (KeyCode::Char(' '), Some(choice), _) => {
             let mut models = draft.clone().unwrap_or_else(plainly);
             choice.take(v.s, &mut models);
-            Move::Change(Page::GoalModels(goal.to_owned(), Some(models)))
+            Move::Change(Page::GoalModels(goal.to_owned(), Some(models), companies))
         }
         (KeyCode::Enter, _, None) => Move::Step(Step::Tell(T::ModelsUnchanged)),
         // Nothing goes out before the page shows what it comes to.

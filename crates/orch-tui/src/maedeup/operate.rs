@@ -1463,7 +1463,7 @@ impl Operate {
                 };
                 self.report(text, about.clone());
                 if let Some(over) = self.over.last_mut().filter(|_| here)
-                    && let over::Page::GoalModels(_, draft) = &mut over.page
+                    && let over::Page::GoalModels(_, draft, _) = &mut over.page
                 {
                     // The page goes on with what the engine has.
                     *draft = None;
@@ -2424,7 +2424,7 @@ impl Operate {
                 }
             }
             (phase, Char('w')) if models::open(phase) => {
-                let page = over::Page::GoalModels(s.goal_id.clone(), None);
+                let page = over::Page::GoalModels(s.goal_id.clone(), None, Vec::new());
                 self.open_over(page, now);
             }
             (Phase::Launching, Char(' ')) => {

@@ -46,8 +46,9 @@ pub(super) enum Page {
     PlanModels(String),
     /// The routes that this card can take.
     CardModel(String),
-    /// The models of this goal, and the choice that is not sent yet.
-    GoalModels(String, models::Draft),
+    /// The models of this goal, the choice that is not sent yet, and the companies that the
+    /// settings named when it was made.
+    GoalModels(String, models::Draft, Vec<String>),
 }
 
 /// An open page, and where the person was on the one below it.
@@ -133,7 +134,7 @@ impl Page {
             Self::Events(part) => Some(events::look(part)),
             Self::Ended(ended) => Some(events::log_look(ended)),
             Self::CardModel(card) => Some(models::card_look(card)),
-            Self::GoalModels(goal, draft) => Some(models::goal_look(goal, draft)),
+            Self::GoalModels(goal, draft, _) => Some(models::goal_look(goal, draft)),
             Self::Log | Self::Stop | Self::Makeup | Self::Control(_) | Self::PlanModels(_) => None,
         }
     }
@@ -149,7 +150,7 @@ impl Page {
             Self::Events(_) => events::rows(v),
             Self::PlanModels(goal) => models::plan_rows(v, goal),
             Self::CardModel(_) => models::card_rows(v),
-            Self::GoalModels(..) => models::goal_rows(v),
+            Self::GoalModels(_, _, seen) => models::goal_rows(v, seen),
             _ => Vec::new(),
         }
     }
@@ -183,7 +184,7 @@ impl Page {
             Self::Makeup => Some(makeup::sheet(v)),
             Self::PlanModels(goal) => Some(models::plan_sheet(v, goal)),
             Self::CardModel(card) => Some(models::card_sheet(v, card)),
-            Self::GoalModels(goal, draft) => Some(models::goal_sheet(v, goal, draft)),
+            Self::GoalModels(goal, draft, seen) => Some(models::goal_sheet(v, goal, draft, seen)),
         }
     }
 
@@ -203,7 +204,7 @@ impl Page {
             Self::Makeup => Move::Step(Step::Nothing),
             Self::PlanModels(goal) => models::plan_key(v, goal, code),
             Self::CardModel(card) => models::card_key(v, card, code),
-            Self::GoalModels(goal, draft) => models::goal_key(v, goal, draft, code),
+            Self::GoalModels(goal, draft, seen) => models::goal_key(v, goal, draft, seen, code),
         }
     }
 }

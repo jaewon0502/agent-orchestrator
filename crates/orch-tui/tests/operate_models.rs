@@ -3,7 +3,7 @@
 mod rig;
 
 use crossterm::event::KeyCode;
-use orch_contract::{ActionParams as P, ModelPreset, OrchestrationView};
+use orch_contract::{ActionParams as P, Locale, ModelPreset, OrchestrationView};
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
@@ -337,4 +337,307 @@ fn the_last_company_of_a_goal_stays_on() {
     r.key(' ');
     assert_eq!(r.screen.notice(), Some(T::ModelsLastCompany));
     assert!(picked(&mut r).contains("[x]"), "{}", r.draw());
+}
+
+/// The settings pin these roles from now on.
+fn pin_in_settings(r: &Rig, pins: &Value) {
+    let mut found = scenario("s3_models")["queries"]["settings"].clone();
+    let rows = found["rows"].as_array_mut().unwrap();
+    let row = rows.iter_mut().find(|row| row["key"] == "parser.pins");
+    row.unwrap()["map"] = pins.clone();
+    let mut answers = r.wire.answers.lock().unwrap();
+    answers.insert("settings".into(), found);
+}
+
+/// What the page of a goal says of the pins of the settings that stay.
+fn kept(r: &mut Rig) -> Option<String> {
+    let before = ko(T::SettingsPinsKept).split_once('{').unwrap().0;
+    let shown = r.draw();
+    let line = shown.lines().find(|line| line.contains(before))?;
+    let from = line.find(before).unwrap();
+    Some(line[from..].trim_end_matches([' ', '│']).to_owned())
+}
+
+/// `U14`: how many pins of the settings the goal still goes by. One whose company is off is not
+/// one of them.
+#[test]
+fn the_pins_of_the_settings_that_stay_are_counted() {
+    let of = |n: &str| Some(ko_with(T::SettingsPinsKept, &[("n", n)]));
+    let mut r = plan();
+    pin_in_settings(
+        &r,
+        &json!({"build": "agy-build", "verify": "claude-verify"}),
+    );
+    judged_by(&r, |judges| {
+        judges["active"] = json!(["claude-verify"]);
+        judges["models"].as_array_mut().unwrap().remove(0);
+    });
+    r.key('w');
+    r.until_shown(ko(T::RoleBuild));
+    r.settle();
+    assert_eq!(kept(&mut r), of("2"), "{}", r.draw());
+
+    let off = |judges: &mut Value| {
+        judges["active"] = json!(["agy-verify"]);
+        judges["models"].as_array_mut().unwrap().remove(1);
+        let off = json!({"key": "route.skip.turned_off", "args": {}});
+        judges["skipped"] = json!([{"offering_id": "claude-verify", "reason": off}]);
+    };
+    judged_by(&r, off);
+    go(&mut r, "[x] Anthropic");
+    r.key(' ');
+    r.until_shown(ko(T::SettingsPinLetGo));
+    assert_eq!(kept(&mut r), of("1"), "{}", r.draw());
+    // Nothing is left to say of none.
+    pin_in_settings(&r, &json!({"verify": "claude-verify"}));
+    r.key('r');
+    r.settle();
+    assert!(r.draw().contains(ko(T::SettingsPinLetGo)));
+    assert_eq!(kept(&mut r), None, "{}", r.draw());
+}
+
+/// The engine names a used-up limit before a company that is off. The pin is let go all the same.
+#[test]
+fn a_used_up_pin_whose_company_is_off_is_let_go_and_one_that_waits_stays() {
+    let used_up = |judges: &mut Value| {
+        let why = json!({"key": "route.skip.limit_exhausted", "args": {}});
+        judges["skipped"] = json!([{"offering_id": "claude-verify", "reason": why}]);
+    };
+    let mut r = plan();
+    judged_by(&r, |judges| {
+        judges["active"] = json!([]);
+        judges["models"] = json!([]);
+        used_up(judges);
+    });
+    r.key('w');
+    r.until_shown(ko(T::RoleBuild));
+    r.settle();
+    let one = ko_with(T::SettingsPinsKept, &[("n", "1")]);
+    assert_eq!(kept(&mut r), Some(one), "{}", r.draw());
+    assert!(!r.draw().contains(ko(T::SettingsPinLetGo)));
+
+    judged_by(&r, |judges| {
+        judges["active"] = json!(["agy-verify"]);
+        judges["models"].as_array_mut().unwrap().remove(1);
+        used_up(judges);
+    });
+    go(&mut r, "[x] Anthropic");
+    r.key(' ');
+    r.until_shown(ko(T::SettingsPinLetGo));
+    assert_eq!(kept(&mut r), None, "{}", r.draw());
+}
+
+/// The pick of a goal goes before a pin of the settings (§25.4), which then does not hold for it.
+#[test]
+fn a_role_that_the_goal_pins_itself_is_not_counted() {
+    let mut r = plan();
+    judged_by(&r, |_| {});
+    r.key('w');
+    r.until_shown(ko(T::RoleBuild));
+    r.settle();
+    assert!(kept(&mut r).is_some(), "{}", r.draw());
+    go(&mut r, "agy-verify");
+    r.key(' ');
+    r.settle();
+    assert!(picked(&mut r).contains("● 📌"), "{}", r.draw());
+    assert!(r.draw().contains(ko(T::ModelsThen)));
+    assert_eq!(kept(&mut r), None, "{}", r.draw());
+    assert!(!r.draw().contains(ko(T::SettingsPinLetGo)));
+}
+
+/// Settings that could not be read are not taken for settings without a pin.
+#[test]
+fn settings_that_could_not_be_read_are_said_so() {
+    let mut r = plan();
+    judged_by(&r, |_| {});
+    *r.wire.slow.lock().unwrap() = Some("settings");
+    r.key('w');
+    r.until_shown(ko(T::ModelsFailed));
+    assert_eq!(kept(&mut r), None);
+    *r.wire.slow.lock().unwrap() = None;
+    r.key('r');
+    r.until_shown(ko(T::RoleBuild));
+    assert!(kept(&mut r).is_some(), "{}", r.draw());
+}
+
+#[test]
+fn the_kept_pins_are_whole_in_both_languages_and_at_every_width() {
+    for (code, l) in [("ko", Locale::Ko), ("en", Locale::En)] {
+        let mut data = scenario("s3_models");
+        data["snapshot"]["modes"]["locale"] = code.into();
+        for width in [48, 80, 100, 160] {
+            let mut r = Rig::start(&data, 10.0, OPERATE);
+            r.size = (width, 60);
+            r.settle();
+            judged_by(&r, |_| {});
+            r.key('w');
+            r.settle();
+            let line = T::SettingsPinsKept.text(l).replace("{n}", "1");
+            assert!(r.draw().contains(&line), "{code} {width}:\n{}", r.draw());
+        }
+    }
+}
+
+/// `s3_models` where no route of this company can work now. The engine does not say whose the
+/// routes are that it passes over.
+fn blocked(company: &str) -> Value {
+    let mut data = scenario("s3_models");
+    let roles = &mut data["snapshot"]["orchestration"]["roles"];
+    for role in roles.as_array_mut().unwrap() {
+        let of = |m: &Value| m["vendor"] == company;
+        let models = role["models"].as_array().unwrap().clone();
+        let ids = role["active"].as_array().unwrap().clone();
+        let (gone, left): (Vec<_>, Vec<_>) = ids.into_iter().zip(models).partition(|(_, m)| of(m));
+        let skip = |(id, _)| {
+            let why = json!({"key": "route.skip.limit_exhausted", "args": {}});
+            json!({"offering_id": id, "reason": why})
+        };
+        role["skipped"] = gone.into_iter().map(skip).collect();
+        let (ids, models): (Vec<_>, Vec<_>) = left.into_iter().unzip();
+        role["active"] = ids.into();
+        role["models"] = models.into();
+    }
+    data
+}
+
+fn models_page(data: &Value) -> Rig {
+    let mut r = Rig::start(data, 10.0, OPERATE);
+    r.size = (110, 60);
+    r.settle();
+    judged_by(&r, |_| {});
+    r.key('w');
+    r.until_shown(ko(T::RoleBuild));
+    r.settle();
+    r
+}
+
+const NO_ROUTE: &str = "사용할 수 있는 실행 경로가 없습니다.";
+
+/// The line of this company.
+fn company(r: &mut Rig, name: &str) -> Option<String> {
+    let shown = r.draw();
+    let is = |l: &&str| {
+        [" [x] ", " [ ] "]
+            .iter()
+            .any(|b| l.contains(&format!("{b}{name}")))
+    };
+    shown.lines().find(is).map(str::to_owned)
+}
+
+/// The person may want a goal to do without a company whose limit is used up.
+#[test]
+fn a_company_without_a_route_now_is_there_and_can_be_turned_off() {
+    let mut r = models_page(&blocked("google"));
+    let line = company(&mut r, "Google").unwrap_or_else(|| panic!("{}", r.draw()));
+    assert!(line.contains("[x]") && line.contains(NO_ROUTE), "{line}");
+    assert!(!company(&mut r, "Anthropic").unwrap().contains(NO_ROUTE));
+    // The settings name no route of this one.
+    assert_eq!(company(&mut r, "OpenAI"), None);
+
+    go(&mut r, "[x] Google");
+    r.key(' ');
+    // The rows stay where they are while the new answer is on its way.
+    assert!(picked(&mut r).contains("[ ] Google"), "{}", r.draw());
+    r.settle();
+    assert!(picked(&mut r).contains("[ ] Google"), "{}", r.draw());
+    // The other one is the last that is on.
+    go(&mut r, "[x] Anthropic");
+    r.key(' ');
+    assert_eq!(r.screen.notice(), Some(T::ModelsLastCompany));
+    r.settle();
+    r.enter();
+    r.idle();
+    let P::GoalSetModels { r#override, .. } = r.sent().remove(0).params else {
+        panic!("another request")
+    };
+    assert_eq!(r#override.enabled_vendors, ["anthropic", "openai"]);
+}
+
+#[test]
+fn every_company_is_there_when_none_has_a_route() {
+    let mut data = blocked("google");
+    let without = blocked("anthropic")["snapshot"]["orchestration"]["roles"].clone();
+    let roles = data["snapshot"]["orchestration"]["roles"].as_array_mut();
+    for (role, other) in roles.unwrap().iter_mut().zip(without.as_array().unwrap()) {
+        let more = other["skipped"].as_array().unwrap().clone();
+        role["skipped"].as_array_mut().unwrap().extend(more);
+        role["active"] = json!([]);
+        role["models"] = json!([]);
+    }
+    let mut r = models_page(&data);
+    for name in ["Anthropic", "Google"] {
+        let line = company(&mut r, name).unwrap_or_else(|| panic!("{}", r.draw()));
+        assert!(line.contains(NO_ROUTE), "{line}");
+    }
+    go(&mut r, "[x] Anthropic");
+    r.key(' ');
+    r.settle();
+    go(&mut r, "[x] Google");
+    r.key(' ');
+    assert_eq!(r.screen.notice(), Some(T::ModelsLastCompany));
+}
+
+/// The page says nothing of a company where it cannot know.
+#[test]
+fn a_company_is_not_said_to_have_no_route_where_that_is_not_known() {
+    // Every route can work, so a company that has none takes no part.
+    let mut r = plan();
+    let mut found = scenario("s3_models")["queries"]["settings"].clone();
+    let rows = found["rows"].as_array_mut().unwrap();
+    let row = rows.iter_mut().find(|r| r["key"] == "quota.save_order");
+    let options = row.unwrap()["options"].as_array_mut().unwrap();
+    let mut openai = options[0].clone();
+    openai["value"] = "openai".into();
+    openai["label"]["key"] = "value.vendor.openai".into();
+    options.push(openai);
+    let mut answers = r.wire.answers.lock().unwrap();
+    answers.insert("settings".into(), found);
+    drop(answers);
+    judged_by(&r, |_| {});
+    r.key('w');
+    r.until_shown(ko(T::RoleBuild));
+    r.settle();
+    assert_eq!(company(&mut r, "OpenAI"), None, "{}", r.draw());
+    assert!(!r.draw().contains(NO_ROUTE));
+
+    // A route that is neither ready nor passed over can be of any company.
+    let mut data = blocked("google");
+    data["snapshot"]["orchestration"]["roles"][0]["skipped"] = json!([]);
+    let mut r = models_page(&data);
+    let line = company(&mut r, "Google").unwrap_or_else(|| panic!("{}", r.draw()));
+    assert!(!line.contains(NO_ROUTE), "{line}");
+
+    // Settings that were never read name no company.
+    let mut r = Rig::start(&blocked("google"), 10.0, OPERATE);
+    r.size = (110, 60);
+    r.settle();
+    *r.wire.slow.lock().unwrap() = Some("settings");
+    r.key('w');
+    r.until_shown(ko(T::ModelsFailed));
+    assert!(company(&mut r, "Anthropic").is_some());
+    assert_eq!(company(&mut r, "Google"), None);
+    assert!(!r.draw().contains(NO_ROUTE));
+}
+
+#[test]
+fn a_company_without_a_route_is_whole_in_both_languages_and_at_every_width() {
+    let bare = |text: &str| text.replace([' ', '\n', '│', '┃'], "");
+    for (code, says) in [("ko", NO_ROUTE), ("en", "No run route is available.")] {
+        for width in [48, 80, 100, 160] {
+            let mut data = blocked("google");
+            data["snapshot"]["modes"]["locale"] = code.into();
+            let mut r = Rig::start(&data, 10.0, OPERATE);
+            r.size = (width, 60);
+            r.settle();
+            judged_by(&r, |_| {});
+            r.key('w');
+            r.settle();
+            let shown = bare(&r.draw());
+            assert!(
+                shown.contains(&bare(&format!("[x] Google · {says}"))),
+                "{code} {width}:\n{}",
+                r.draw()
+            );
+        }
+    }
 }
