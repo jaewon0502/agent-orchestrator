@@ -315,3 +315,111 @@ fn the_checks_stay_those_of_the_finish_when_the_goal_lands() {
         }
     }
 }
+
+/// The contract refuses control characters in a folder, but not those that turn the text around
+/// or that nobody sees, and a runner may be any text. Both stay on their line, no such character
+/// is drawn, and beside the command that they belong to the page marks where one is.
+#[test]
+fn the_names_of_a_folder_and_a_runner_cannot_break_the_page() {
+    const FOLDER: &str = "leg\u{202e}acy\u{200b}x";
+    const RUNNER: &str = "je\nst\u{1b}[31m";
+    let drawn = |shown: &str| {
+        let odd = |c: char| {
+            c != '\n' && c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}')
+        };
+        assert!(!shown.contains(odd), "{shown:?}");
+    };
+    for width in WIDTHS {
+        let mut data = parts(Locale::Ko);
+        let contracts = &mut data["snapshot"]["phase0"][0]["blueprint"]["contracts"];
+        contracts["verification"]["checks"][3]["cwd"] = json!(FOLDER);
+        contracts["verification"]["checks"][3]["runner"] = json!(RUNNER);
+        contracts["environment"]["packages"][0]["cwd"] = json!(FOLDER);
+        let mut r = page(&data, width);
+        let shown = r.draw();
+        drawn(&shown);
+        says(&shown, &["제외됨 1 · jest[31m (legacyx)"], width);
+        r.key('s');
+        r.settle();
+        let shown = r.draw();
+        drawn(&shown);
+        let command = r"je ⏎ st\u{1b}[31m (leg\u{202e}acy\u{200b}x) · npx jest";
+        says(&shown, &["react (legacyx), vite", command], width);
+
+        let mut data = still("s5_requirements", Locale::Ko);
+        let mut list = three();
+        list[0]["cwd"] = json!(FOLDER);
+        list[0]["runner"] = json!(RUNNER);
+        data["queries"]["briefing"]["suites_left_out"] = list;
+        let mut r = page(&data, width);
+        let shown = r.draw();
+        drawn(&shown);
+        says(&shown, &["[작업자] legacyx · je st · 다시"], width);
+        r.key('2');
+        r.settle();
+        let shown = r.draw();
+        drawn(&shown);
+        says(&shown, &["[작업자] legacyx · jest[31m"], width);
+    }
+}
+
+/// A suite that ran in the version before and that the person took out since: the check is the
+/// same, and only the list of those that run is shorter.
+#[test]
+fn a_suite_taken_out_since_the_version_before_is_a_change_that_is_not_folded() {
+    for (locale, off) in [
+        (Locale::Ko, "다시 넣기 전까지 제외됨"),
+        (Locale::En, "Left out until you put it back"),
+    ] {
+        for width in WIDTHS {
+            let from = parts(locale);
+            let from = &from["snapshot"]["phase0"][0]["blueprint"]["contracts"]["verification"];
+            let mut data = scenario("s1_stale_confirm");
+            data["snapshot"]["modes"]["locale"] = json!(locale);
+            for version in 0..2 {
+                let session = &mut data["script"][version]["event"]["session"];
+                let spec = &mut session["blueprint"]["contracts"]["verification"];
+                *spec = from.clone();
+                if version == 0 {
+                    let legacy = spec["checks"][3]["check_id"].clone();
+                    spec["full_test"].as_array_mut().unwrap().push(legacy);
+                }
+            }
+            let mut r = Rig::start(&data, 7.0, OPERATE);
+            r.size = (width, 90);
+            r.settle();
+            never(&r.draw(), &[off, "●"], width);
+            r.advance(20.0);
+            r.until_shown("v2");
+            r.settle();
+            let checks = format!(
+                "● {} 3 · vitest (web), go (worker), pytest (tools) · {off} 1 · jest (legacy)",
+                T::Checks.text(locale)
+            );
+            let shown = r.draw();
+            says(&shown, &["v1 → v2 · 1", &checks], width);
+            never(&shown, &["npx jest"], width);
+        }
+    }
+}
+
+/// A past summary is a briefing too.
+#[test]
+fn a_past_summary_names_them_as_well() {
+    for (locale, reasons) in REASONS {
+        for width in WIDTHS {
+            let mut data = scenario("brief_away");
+            data["snapshot"]["modes"]["locale"] = json!(locale);
+            data["queries"]["briefing"]["suites_left_out"] = three();
+            let mut r = Rig::home_at(&data, 1.0, OPERATE);
+            r.size = (width, 90);
+            r.key('b');
+            r.until_shown(T::SummaryAway.text(locale));
+            r.settle();
+            r.enter();
+            r.until_shown(T::Results.text(locale));
+            says(&r.draw(), &reasons, width);
+        }
+    }
+}

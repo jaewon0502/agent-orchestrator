@@ -570,8 +570,8 @@ impl Operate {
         for c in suites(spec).filter(|_| parts) {
             let same = |old: &Blueprint| suites(&old.contracts.verification).any(|o| o == c);
             let mark = new_part(before.map(same));
-            let mut text = format!("    {mark}{} · ", in_folder(&c.runner, &c.cwd));
-            text.push_str(&one_line(&typed(&c.argv)));
+            let name = one_line(&in_folder(&c.runner, &c.cwd));
+            let mut text = format!("    {mark}{name} · {}", one_line(&typed(&c.argv)));
             if !spec.full_test.contains(&c.check_id) {
                 text = format!("{text} · {}", T::SuiteTakenOut.text(l));
             } else {
