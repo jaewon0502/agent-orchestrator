@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::local::{Problem, TAIL, execute};
 use super::worker_status::MissingDependency;
-use crate::dependencies::python_name;
+use crate::dependencies::{self, python_name};
 use crate::loopback::Stubs;
 use crate::stacks::{Stack, Tools, toolchain_env};
 use crate::state::StatePaths;
@@ -725,6 +725,54 @@ pub(super) fn change(
         .filter_map(|((name, now), _)| Some((name.to_owned(), now?)))
         .collect();
     Ok((installer, written.into_iter().collect()))
+}
+
+/// The files of requirements that are installed, and those they take in. A file of constraints
+/// installs nothing.
+fn installed_requirements(folder: &Path) -> Vec<String> {
+    let mut left = vec![
+        "requirements-dev.txt".to_owned(),
+        "requirements.txt".to_owned(),
+    ];
+    let mut found = Vec::new();
+    while let Some(name) = left.pop() {
+        let Some(data) = read_file(&folder.join(&name)).filter(|_| !found.contains(&name)) else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&data).lines() {
+            let line = line.split(" #").next().unwrap_or_default().trim();
+            let named = ["--requirement", "-r"]
+                .iter()
+                .find_map(|n| line.strip_prefix(n))
+                .and_then(|named| beside(&name, named.trim_start_matches([' ', '='])));
+            left.extend(named);
+        }
+        found.push(name);
+    }
+    found
+}
+
+/// What the manifest of the project in `folder` says of the package `name`, `None` when it does not
+/// name it. For pip that is any file of requirements that is installed.
+pub(super) fn entry(folder: &Path, ecosystem: Ecosystem, name: &str) -> Option<String> {
+    let installer = Installer::keeps(ecosystem, folder)?;
+    let manifest = installer.files()[0].to_owned();
+    let files = match installer {
+        Installer::Pip => installed_requirements(folder),
+        _ => vec![manifest],
+    };
+    let said = files.iter().filter_map(|file| {
+        let data = read_file(&folder.join(file))?;
+        // Any name will do for a file of requirements that another one takes in.
+        let kind = match installer {
+            Installer::Pip => installer.lock(),
+            _ => file,
+        };
+        let said = dependencies::entry(kind, &data, name)?;
+        Some(format!("{file}: {said}"))
+    });
+    let said: Vec<String> = said.collect();
+    (!said.is_empty()).then(|| said.join("\n"))
 }
 
 /// The commands that make a change, in order. `uv` and `cargo` keep the versions of the other

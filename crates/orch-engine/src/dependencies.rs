@@ -108,6 +108,73 @@ fn file(path: &str) -> Option<File> {
     }
 }
 
+/// What the manifest `path` with `data` says of the package `name`, a line for each place that names
+/// it. `None` when none does.
+#[must_use]
+pub(crate) fn entry(path: &str, data: &[u8], name: &str) -> Option<String> {
+    let file = file(path)?;
+    let python = python_name(name);
+    let text = |leaf: &str| serde_json::from_str::<String>(leaf).unwrap_or_default();
+    let names = |entry: &String| match file {
+        File::Requirements => python_name(entry) == python,
+        File::Pyproject => {
+            let (at, leaf) = entry.split_once('=').unwrap_or((entry, ""));
+            // These have the name as a key, where the others have it in the text.
+            let keyed = at.starts_with("tool.poetry") || at.starts_with("tool.uv.sources");
+            let mut keys = at.split('/').skip(1);
+            python_name(&text(leaf)) == python || keyed && keys.any(|k| python_name(k) == python)
+        }
+        File::PackageJson => entry.split_once('/').is_some_and(|(_, rest)| {
+            let rest = rest.strip_prefix(name);
+            rest.is_some_and(|rest| rest.starts_with(['/', '=']))
+        }),
+        File::GoMod => {
+            let module = entry.split_whitespace().nth(1).unwrap_or_default();
+            let below = name.strip_prefix(module);
+            !module.is_empty() && below.is_some_and(|b| b.is_empty() || b.starts_with('/'))
+        }
+        File::CargoToml | File::CargoLock | File::Lock => false,
+    };
+    let found: Vec<String> = match file {
+        File::CargoToml => {
+            let doc: toml::Table = String::from_utf8_lossy(data).parse().ok()?;
+            crates(&doc, name)
+        }
+        _ => {
+            let all = entries(file, Some(data)).into_iter();
+            all.filter(|e| names(e)).collect()
+        }
+    };
+    (!found.is_empty()).then(|| found.join("\n"))
+}
+
+/// The dependencies of a `Cargo.toml`, those of a target included, that are the crate `name`. What
+/// a workspace names for its members is none yet.
+fn crates(table: &toml::Table, name: &str) -> Vec<String> {
+    let plain = |name: &str| name.replace('_', "-").to_ascii_lowercase();
+    let mut found = Vec::new();
+    for (at, value) in table {
+        let Some(inner) = value.as_table() else {
+            continue;
+        };
+        if at == "target" {
+            for one in inner.values().filter_map(toml::Value::as_table) {
+                found.extend(crates(one, name).into_iter().map(|e| format!("target/{e}")));
+            }
+        }
+        if !CARGO_TABLES[..3].contains(&at.as_str()) {
+            continue;
+        }
+        for (key, spec) in inner {
+            let renamed = spec.get("package").and_then(toml::Value::as_str);
+            if plain(renamed.unwrap_or(key)) == plain(name) {
+                found.push(format!("{at}/{key}={spec}"));
+            }
+        }
+    }
+    found
+}
+
 /// Whether a file of this name can hold what only the manager changes.
 #[must_use]
 pub fn watched(path: &str) -> bool {
@@ -236,6 +303,15 @@ fn cargo(at: &str, table: &toml::Table, out: &mut BTreeSet<String>) {
     }
 }
 
+/// What a `go.mod` asks for by itself, without what only comes with that.
+pub(crate) fn required(text: &str) -> BTreeSet<String> {
+    let direct = text.lines().filter(|l| !l.contains("// indirect"));
+    let mut found = BTreeSet::new();
+    modules(&direct.collect::<Vec<_>>().join("\n"), &mut found);
+    found.retain(|line| line.starts_with("require "));
+    found
+}
+
 /// The `require`, `replace`, `exclude` and `tool` lines of a `go.mod`.
 fn modules(text: &str, out: &mut BTreeSet<String>) {
     let mut block = None;
@@ -272,6 +348,96 @@ fn modules(text: &str, out: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_is_found_in_every_manifest_that_names_it() {
+        let python = "[project]\ndependencies = [\"Ruff==0.6.9\"]\n\
+                      optional-dependencies.mypy = [\"rich\"]\n[dependency-groups]\n\
+                      dev = [\"import_linter>=2\"]\n[tool.poetry.dependencies]\nattrs = \"^23\"\n";
+        let node = r#"{"dependencies": {"react": "^18"}, "devDependencies": {"@a/b": "1"}}"#;
+        let go = "module a\n\nrequire (\n\tgithub.com/a/b v1.0.0 // indirect\n)\n";
+        let cargo = "[dependencies]\nserde_json = \"1\"\nown = { package = \"rand\", version = \"0.9\" }\n\
+                     log.workspace = true\n[target.'cfg(target_os = \"macos\")'.dependencies]\n\
+                     libc = \"0.2\"\n[workspace.dependencies]\nregex = \"1\"\n";
+        for (path, text, name, found) in [
+            (
+                "requirements.txt",
+                "# ruff\nRuff[x]==1 # why\n",
+                "ruff",
+                Some("Ruff[x]==1"),
+            ),
+            ("requirements.txt", "ruff-lsp\n-r ruff.txt\n", "ruff", None),
+            (
+                "pyproject.toml",
+                python,
+                "ruff",
+                Some("project.dependencies=\"Ruff==0.6.9\""),
+            ),
+            (
+                "pyproject.toml",
+                python,
+                "import-linter",
+                Some("dependency-groups/dev=\"import_linter>=2\""),
+            ),
+            (
+                "pyproject.toml",
+                python,
+                "attrs",
+                Some("tool.poetry.dependencies/attrs=\"^23\""),
+            ),
+            // The name of a group is not that of a package.
+            ("pyproject.toml", python, "mypy", None),
+            (
+                "package.json",
+                node,
+                "react",
+                Some("dependencies/react=\"^18\""),
+            ),
+            (
+                "package.json",
+                node,
+                "@a/b",
+                Some("devDependencies/@a/b=\"1\""),
+            ),
+            ("package.json", node, "reac", None),
+            (
+                "go.mod",
+                go,
+                "github.com/a/b/cmd/x",
+                Some("require github.com/a/b v1.0.0"),
+            ),
+            ("go.mod", go, "github.com/a/bc", None),
+            (
+                "Cargo.toml",
+                cargo,
+                "serde-json",
+                Some("dependencies/serde_json=\"1\""),
+            ),
+            (
+                "Cargo.toml",
+                cargo,
+                "rand",
+                Some("dependencies/own={ package = \"rand\", version = \"0.9\" }"),
+            ),
+            (
+                "Cargo.toml",
+                cargo,
+                "log",
+                Some("dependencies/log={ workspace = true }"),
+            ),
+            (
+                "Cargo.toml",
+                cargo,
+                "libc",
+                Some("target/dependencies/libc=\"0.2\""),
+            ),
+            ("Cargo.toml", cargo, "regex", None),
+            ("Cargo.toml", cargo, "own", None),
+        ] {
+            let said = entry(path, text.as_bytes(), name);
+            assert_eq!(said.as_deref(), found, "{path}: {name}");
+        }
+    }
 
     fn differs(path: &str, old: &str, new: &str) -> bool {
         let there = |text: &str| (!text.is_empty()).then(|| text.as_bytes().to_vec());

@@ -393,3 +393,105 @@ fn what_an_existing_repository_does_wrong_is_counted_once_and_a_missing_tool_is_
     assert_eq!(counts(&room.db)?, [(pair, 2)].into());
     Ok(())
 }
+
+impl Room {
+    /// What `requirements.txt` on canonical main says, which is also what is installed.
+    fn required(&self) -> Test<String> {
+        let git = crate::manager::runtime::registered(&self.paths, &self.db, "R1")?;
+        let tree = git.ls_tree(&main_tree(&git).ok_or("no main")?)?;
+        let entry = tree
+            .get(std::ffi::OsStr::new("requirements.txt"))
+            .ok_or("no requirements.txt")?;
+        let text = git.blob_text(&entry.oid, 4096)?.text;
+        let installed = fs::read_dir(self.paths.cache().join("envs"))?
+            .flatten()
+            .filter(|e| e.path().join("ready").is_file())
+            .any(|e| {
+                let from = e.path().join("project/requirements.txt");
+                fs::read_to_string(from).is_ok_and(|from| from == text)
+            });
+        assert!(installed, "{text}");
+        Ok(text)
+    }
+
+    /// A person writes `text` to `requirements.txt` on canonical main, and accepts that main.
+    fn requires(&mut self, text: &str) -> Test {
+        let canonical = crate::manager::runtime::registered(&self.paths, &self.db, "R1")?;
+        let dir = tempfile::tempdir()?;
+        let to = dir.path().to_str().ok_or("path")?;
+        git(&canonical.path, &["clone", "-q", "-b", "main", ".", to]);
+        fs::write(dir.path().join("requirements.txt"), text)?;
+        git(dir.path(), &["commit", "-q", "-a", "-m", "Mine"]);
+        git(dir.path(), &["push", "-q", "origin", "HEAD:main"]);
+        let main = Some(canonical.rev_parse("refs/heads/main")?);
+        orch_store::write(&mut self.db, |tx| {
+            crate::phase0::seed::remember_main(tx, "R1", &[main], 60.0)
+        })?;
+        Ok(())
+    }
+
+    /// Go back to the design of a prepared goal.
+    fn back(&mut self) -> Test {
+        assert_eq!(self.phase(), GoalPhase::Planning);
+        let (id, now) = (self.goal.clone(), self.clock.now());
+        session::prepare_back_to_blueprint(&mut self.db, &id, now).map_err(|e| format!("{e:?}"))?;
+        Ok(())
+    }
+
+    /// Confirm the design and prepare it.
+    fn prepares(&mut self, script: &Script) -> Test<String> {
+        self.confirm();
+        run_until_settled(self, script);
+        let prepared = self.goal().session;
+        assert_eq!(prepared.phase, GoalPhase::Planning, "{prepared:?}");
+        self.required()
+    }
+}
+
+/// A second preparation takes back what the first one wrote for a rule or a design that is not
+/// so any more, and nothing that a person wrote.
+#[test]
+fn a_second_preparation_brings_the_packages_to_the_design_it_has() -> Test {
+    let Some(machine) = Machine::new() else {
+        return Ok(());
+    };
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    room.python = machine.python();
+    setting(&mut room, "strict")?;
+    let mut drawn: serde_json::Value = serde_json::from_str(&design("Notes"))?;
+    drawn["packages"] = json!([{"name": "rich", "versions": "==13"}, {"name": "attrs"}]);
+    let script = Script::new(&[NO_QUESTIONS, &drawn.to_string()]);
+    run_until_settled(&room, &script);
+    assert_eq!(room.prepares(&script)?, "rich==13\nattrs\nruff\nmypy\n");
+
+    // A rule goes off, and the person asks for another version and one package less.
+    room.back()?;
+    let off = switch(&mut room, "py.mypy.strict", false);
+    assert_eq!(off, ActionStatus::Done);
+    let (version, toml, markdown) = room.exported(None)?;
+    let edited = toml.replace("==13", "==14");
+    let edited = edited.replace("[[packages]]\nname = \"attrs\"\n", "");
+    let done = room.replaced(version, &edited, &markdown);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}\n{edited}");
+    assert_eq!(room.prepares(&script)?, "ruff\nrich==14\n");
+
+    // The same design again changes nothing.
+    room.back()?;
+    assert_eq!(room.prepares(&script)?, "ruff\nrich==14\n");
+
+    // What the person wrote stays, whether its rule and its package are in the design or not.
+    room.requires("Ruff==0.6.9\nrich==12\nattrs==1\nmypy\n")?;
+    room.back()?;
+    let kept = "Ruff==0.6.9\nrich==12\nattrs==1\nmypy\n";
+    assert_eq!(room.prepares(&script)?, kept);
+    room.back()?;
+    let rules: Vec<_> = on(&room.goal().blueprint.ok_or("no design")?)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for rule in &rules {
+        assert_eq!(switch(&mut room, rule, false), ActionStatus::Done);
+    }
+    assert_eq!(room.prepares(&script)?, kept);
+    Ok(())
+}

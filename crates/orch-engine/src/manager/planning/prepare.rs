@@ -22,6 +22,7 @@ use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
 use serde_json::json;
 
+use super::packages::{self, Settled, Wrote};
 use super::{Context, Goal, draft, refused, stacks};
 use crate::estimate;
 use crate::guardrails;
@@ -106,6 +107,8 @@ struct Ended {
     /// What the baseline check printed last.
     log: Vec<String>,
     guards: Counted,
+    /// The packages it wrote into the manifest.
+    wrote: Vec<Wrote>,
 }
 
 /// What the guardrails of an existing repository find on its main.
@@ -124,10 +127,20 @@ struct Wanted {
     packages: Vec<MissingDependency>,
     /// The first goal of a repository chooses its test runner.
     first: bool,
+    /// What the preparation before wrote for this goal.
+    wrote: Vec<Wrote>,
+    /// The packages in the designs of other goals.
+    others: Vec<MissingDependency>,
 }
 
 impl Wanted {
-    fn of(stack: Stack, bp: &Blueprint, first: bool) -> Self {
+    fn of(
+        stack: Stack,
+        bp: &Blueprint,
+        first: bool,
+        wrote: Vec<Wrote>,
+        others: Vec<MissingDependency>,
+    ) -> Self {
         let packages = &bp.contracts.environment.packages;
         Self {
             stack,
@@ -137,22 +150,21 @@ impl Wanted {
                 .map(draft::added)
                 .collect(),
             first,
+            wrote,
+            others,
         }
     }
 
-    /// The packages to add to the project in `folder`.
-    fn missing(&self, folder: &Path) -> Vec<MissingDependency> {
-        let mut missing = self.packages.clone();
-        if self.first && self.stack.lacks_runner(folder) {
-            missing.push(MissingDependency {
-                ecosystem: self.stack.ecosystem(),
-                name: self.stack.runner().to_owned(),
-                version_spec: None,
-                change: PackageChange::Add,
-                reason: String::new(),
-            });
-        }
-        missing
+    /// The test runner, when the project in `folder` has none and this goal is to choose it. It
+    /// stays whatever a later design says.
+    fn runner(&self, folder: &Path) -> Option<MissingDependency> {
+        (self.first && self.stack.lacks_runner(folder)).then(|| MissingDependency {
+            ecosystem: self.stack.ecosystem(),
+            name: self.stack.runner().to_owned(),
+            version_spec: None,
+            change: PackageChange::Add,
+            reason: String::new(),
+        })
     }
 }
 
@@ -189,10 +201,17 @@ impl Job {
         let spec = &self.blueprint.contracts.verification;
         let mut log = Vec::new();
         let mut guards = Counted::default();
+        let mut wrote = Vec::new();
         let result = prepare_seed(
             &request,
             self.now,
-            |dir| self.environment(dir),
+            |dir| {
+                let done = self.environment(dir)?;
+                Ok(done.map(|(files, of)| {
+                    wrote = of;
+                    files
+                }))
+            },
             |dir| {
                 let project = Cache::of(&self.paths).project(dir);
                 project.attach(dir)?;
@@ -213,6 +232,7 @@ impl Job {
             result,
             log,
             guards,
+            wrote,
         }
     }
 
@@ -264,8 +284,8 @@ impl Job {
 
     /// The packages of the project in `dir`, a checkout of its own, and those the design adds
     /// to them. What is not there yet is installed (§24.2). The dependency files that changed
-    /// come back, or `None` for a project without packages.
-    fn environment(&self, dir: &Path) -> SeedResult<Option<Files>> {
+    /// come back with what is in them for the design, or `None` for a project without packages.
+    fn environment(&self, dir: &Path) -> SeedResult<Option<(Files, Vec<Wrote>)>> {
         let stack = self.wanted.stack;
         let manager = |ecosystem: Ecosystem| {
             Installer::keeps(ecosystem, dir).map_or(stack.runner(), Installer::name)
@@ -276,8 +296,15 @@ impl Job {
             found.retain(|r| r.installer() != Installer::Uv || self.tools.find("uv").is_some());
             found
         };
-        let missing = self.wanted.missing(dir);
-        if missing.is_empty() && recipes().is_empty() {
+        let Wanted {
+            packages,
+            wrote,
+            others,
+            ..
+        } = &self.wanted;
+        let runner = self.wanted.runner(dir);
+        let nothing = packages.is_empty() && wrote.is_empty() && runner.is_none();
+        if nothing && recipes().is_empty() {
             return Ok(None);
         }
         let Ok(local) = runtime::runner(&self.paths, &self.python, None, Vec::new()) else {
@@ -300,12 +327,15 @@ impl Job {
         };
         // A person asked for this preparation.
         Cache::of(&self.paths).forget_failures();
-        let mut files = BTreeMap::new();
-        for asked in missing {
-            let (_, written) = local
-                .change(&asked, dir, &stopped)
-                .map_err(|why| failed(manager(asked.ecosystem), why))?;
-            files.extend(written);
+        let mut change = |asked: &MissingDependency| {
+            let done = local.change(asked, dir, &stopped);
+            done.map(|(_, written)| written)
+                .map_err(|why| failed(manager(asked.ecosystem), why))
+        };
+        let Settled { mut files, wrote } =
+            packages::settle(dir, packages, wrote, others, &mut change)?;
+        if let Some(runner) = runner.filter(|_| stack.lacks_runner(dir)) {
+            files.extend(change(&runner)?);
         }
         for recipe in recipes() {
             // Another language of the project does without: no check needs its packages.
@@ -318,7 +348,7 @@ impl Job {
         if stopped() {
             return Err(SeedError::Stopped);
         }
-        Ok(Some(files.into_iter().collect()))
+        Ok(Some((files.into_iter().collect(), wrote)))
     }
 }
 
@@ -353,7 +383,13 @@ impl Preparation {
             paths: cx.paths.clone(),
             python: cx.python.to_owned(),
             tools: cx.tools.clone(),
-            wanted: Wanted::of(stack, bp, first),
+            wanted: Wanted::of(
+                stack,
+                bp,
+                first,
+                packages::wrote(conn, &s.goal_id)?,
+                packages::of_others(conn, cx.repo, &s.goal_id)?,
+            ),
             repo,
             blueprint: bp.clone(),
             folder: s.folder.clone(),
@@ -445,6 +481,7 @@ impl Preparation {
             result,
             log,
             guards,
+            wrote,
         } = self
             .thread
             .join()
@@ -476,6 +513,7 @@ impl Preparation {
                         let full = codec::criterion_value(&self.stack.full_test());
                         kv_set(tx, &key, &full, now)?;
                     }
+                    kv_set(tx, &packages::key(&self.goal_id), &json!(wrote), now)?;
                     crate::loopback::keep_mocks(tx, &self.repo_id, &self.mocks, now)
                 })?;
                 estimate::record(conn, PREPARE, None, None, took, now);

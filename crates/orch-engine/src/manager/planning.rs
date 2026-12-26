@@ -10,6 +10,7 @@ mod brief;
 mod cause;
 mod draft;
 mod feedback;
+mod packages;
 mod prepare;
 mod prompt;
 mod replan;
