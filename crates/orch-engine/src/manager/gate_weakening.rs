@@ -103,10 +103,6 @@ struct File<'a> {
 }
 
 impl File<'_> {
-    fn is_added(&self, line: usize) -> bool {
-        self.touched.is_none_or(|t| t.before(line).is_none())
-    }
-
     fn text(data: Option<&Vec<u8>>) -> &str {
         data.and_then(|d| std::str::from_utf8(d).ok())
             .unwrap_or_default()
@@ -337,6 +333,7 @@ struct Spot<'a> {
     near: [String; 2],
     /// What it lets pass.
     lets: Lets,
+    what: String,
 }
 
 /// How much a spot lets pass: how far it reaches, and the rules it names, or all.
@@ -380,6 +377,20 @@ fn words(code: &str) -> BTreeSet<&str> {
     static KNOWN: LazyLock<BTreeSet<&str>> = LazyLock::new(|| COMMON.split_whitespace().collect());
     let all = WORD.find_iter(code).map(|w| w.as_str());
     all.filter(|w| !KNOWN.contains(w)).collect()
+}
+
+/// The last line before `line` and the first one after it that say what the code is about.
+fn near(lines: &[&str], line: usize) -> [String; 2] {
+    let about = |l: &&&str| {
+        let l = l.trim_start();
+        !["import ", "from ", "use ", "#", "//"]
+            .iter()
+            .any(|s| l.starts_with(s))
+            && !words(l).is_empty()
+    };
+    let before = lines.iter().take(line - 1).rev().take(5).find(about);
+    let after = lines.iter().skip(line).take(5).find(about);
+    [before, after].map(|l| l.map_or(String::new(), |l| squeezed(l)))
 }
 
 /// Those of `new` that are not among `old`, and whether each may be one of them on other code.
@@ -466,6 +477,7 @@ fn handlers(read: &[&Read<'_>], found: &mut Weakening) {
                     code: squeezed(&code),
                     near: Default::default(),
                     lets: Lets::default(),
+                    what: String::new(),
                 });
             }
         }
@@ -517,6 +529,8 @@ fn handlers(read: &[&Read<'_>], found: &mut Weakening) {
 struct Switch {
     lang: &'static str,
     pattern: &'static str,
+    /// What of the comment names the rules, and nothing where it cannot name any.
+    rules: &'static str,
     /// The tools that obey it.
     tools: &'static [&'static str],
 }
@@ -525,76 +539,185 @@ const SWITCHES: [Switch; 9] = [
     Switch {
         lang: "python",
         pattern: r"(?i)#\s*(?:flake8[:=]\s*|ruff:\s*)?noqa\b|#\s*ruff:\s*(?:disable|ignore|file-ignore)",
+        rules: r"(?i)noqa\s*:\s*([A-Z]+[0-9]+(?:[,\s]+[A-Z]+[0-9]+)*)|(?:disable|ignore)\s*\[([^\]]*)\]",
         tools: &["ruff", "flake8"],
     },
     Switch {
         lang: "python",
         pattern: r"#\s*type:\s*ignore|#\s*mypy:\s*(?:ignore|disable|allow)",
+        rules: r"type:\s*ignore\s*\[([^\]]*)\]|mypy:\s*([^#]+)",
         tools: &["mypy", "pyright"],
     },
     Switch {
         lang: "python",
         pattern: r"#\s*pyright:\s*(?:ignore|basic|\w+\s*=\s*(?:false|none))",
+        rules: r"ignore\s*\[([^\]]*)\]|pyright:\s*(basic|\w+\s*=\s*\w+)",
         tools: &["pyright"],
     },
     Switch {
         lang: "python",
         pattern: r"(?i)#\s*pragma:\s*no\s*cover",
+        rules: r"",
         tools: &["coverage"],
     },
     Switch {
         lang: "js",
         pattern: r"\beslint-disable",
+        rules: r"eslint-disable(?:-next-line|-line)?\s+((?:[^*\s-]|-[^-])[^*]*?)\s*(?:\s--.*|\*/.*)?$",
         tools: &["eslint"],
     },
     Switch {
         lang: "js",
         pattern: r"@ts-(?:ignore|expect-error|nocheck)\b",
+        rules: r"",
         tools: &["tsc"],
     },
     Switch {
         lang: "js",
         pattern: r"\b(?:istanbul|c8|v8)\s+ignore\b",
+        rules: r"",
         tools: &["coverage"],
     },
     Switch {
         lang: "go",
         pattern: r"//\s*nolint\b",
+        rules: r"nolint:([\w,-]+)",
         tools: &["golangci-lint"],
     },
     Switch {
         lang: "rust",
         pattern: r"^\s*#\s*!?\[\s*(?:allow|expect)\s*\(",
+        rules: r"(?:allow|expect)\s*\(([^)]*)\)",
         tools: &["clippy"],
     },
 ];
 
-fn suppressions(read: &[Read<'_>], tools: &[guardrails::Configured], found: &mut Weakening) {
-    static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-        let compiled = SWITCHES.iter().map(|s| Regex::new(s.pattern));
-        compiled.collect::<Result<_, _>>().expect("switches")
+/// How far a comment reaches that turns a rule off: its line, what follows it, or the file.
+fn reach(comment: &str) -> u8 {
+    static WHOLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:ruff|flake8)[:=]\s*noqa|file-ignore|#\s*mypy:|pyright:\s*(?:basic|\w+\s*=)|@ts-nocheck|ignore\s+file|^\s*#\s*!\s*\[")
+            .expect("comments for a file")
     });
-    for (switch, pattern) in SWITCHES.iter().zip(&*PATTERNS) {
-        let on = tools.iter().any(|t| switch.tools.contains(&t.tool));
-        let hits = |s: &Source| -> Vec<(usize, String)> {
-            s.comments
-                .iter()
-                .filter_map(|(at, l)| Some((*at, pattern.find(l)?.as_str().to_owned())))
-                .collect()
+    static ON: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"eslint-disable(?:\s|\*|$)|ruff:\s*disable|ignore\s+start").expect("switches")
+    });
+    if WHOLE.is_match(comment) {
+        FILE
+    } else {
+        u8::from(ON.is_match(comment))
+    }
+}
+
+/// The places in one side of a file where `switch` turns a rule off.
+fn switched<'a>(
+    file: &'a File<'a>,
+    (data, source): (Option<&Vec<u8>>, &Source),
+    lang: &str,
+    [pattern, rules]: [&Regex; 2],
+) -> Vec<Spot<'a>> {
+    let text = text_of(data);
+    let lines: Vec<&str> = text.lines().collect();
+    let hits = source.comments.iter();
+    let hits = hits.filter_map(|(at, comment)| Some((*at, comment, pattern.find(comment)?)));
+    hits.map(|(at, comment, hit)| {
+        let own = lines.get(at - 1).copied().unwrap_or_default();
+        // An attribute stands before its item, and a comment beside its code or above it.
+        let beside = if lang == "rust" {
+            own.rsplit_once(']').map_or("", |(_, item)| item).to_owned()
+        } else {
+            own.replace(comment.trim_end(), "")
         };
-        let mine = || read.iter().filter(|(_, lang, ..)| *lang == switch.lang);
-        let before: usize = mine().map(|(_, _, old, _)| hits(old).len()).sum();
-        let now: Vec<_> = mine()
-            .flat_map(|(f, _, _, new)| hits(new).into_iter().map(move |h| (*f, h)))
-            .collect();
-        if now.len() <= before {
-            continue;
+        let about = |line: &&&str| {
+            let line = line.trim_start();
+            !line.starts_with(['#', '/', '*']) && !line.is_empty()
+        };
+        let code = if beside.trim().is_empty() {
+            let below = lines.iter().skip(at).take(5).find(about);
+            below.map_or(String::new(), |l| squeezed(l))
+        } else {
+            squeezed(&beside)
+        };
+        let named = rules.captures(&comment[hit.start()..]);
+        let named = named.and_then(|n| n.iter().skip(1).flatten().next());
+        let named = named.map(|n| {
+            let names = n.as_str().split([',', ' ', '\t']).map(str::trim);
+            let names = names.filter(|n| !n.is_empty() && !n.starts_with("reason"));
+            names.map(str::to_owned).collect::<BTreeSet<_>>()
+        });
+        Spot {
+            file,
+            line: at,
+            code,
+            near: near(&lines, at),
+            lets: Lets {
+                reach: reach(comment),
+                rules: named.filter(|n| !n.is_empty()),
+            },
+            what: clean_text(hit.as_str()),
         }
-        for (file, (at, text)) in now.into_iter().filter(|(f, (at, _))| f.is_added(*at)) {
-            let what = format!("turns a rule off ({})", clean_text(&text));
-            let hit = broken(DISABLED, file, at, what);
+    })
+    .collect()
+}
+
+fn suppressions(read: &[Read<'_>], tools: &[guardrails::Configured], found: &mut Weakening) {
+    static PATTERNS: LazyLock<Vec<[Regex; 2]>> = LazyLock::new(|| {
+        // A switch without names has a pattern for them that nothing meets.
+        let rules = |s: &Switch| {
+            if s.rules.is_empty() {
+                r"[^\s\S]"
+            } else {
+                s.rules
+            }
+        };
+        let two = |s: &Switch| [s.pattern, rules(s)].map(|p| Regex::new(p).expect("switches"));
+        SWITCHES.iter().map(two).collect()
+    });
+    static ENDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"eslint-enable|ruff:\s*enable|ignore\s+(?:stop|end)\b").expect("ends")
+    });
+    for (switch, [pattern, rules]) in SWITCHES.iter().zip(&*PATTERNS) {
+        let on = tools.iter().any(|t| switch.tools.contains(&t.tool));
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for (file, lang, was, now) in read.iter().filter(|(_, lang, ..)| *lang == switch.lang) {
+            let patterns = [pattern, rules];
+            old.extend(switched(file, (file.old.as_ref(), was), lang, patterns));
+            new.extend(switched(file, (file.new.as_ref(), now), lang, patterns));
+        }
+        for (file, _, was, now) in read.iter().filter(|_| on) {
+            // What turns the rules on again can go alone.
+            let ends = |s: &Source| s.comments.iter().filter(|(_, l)| ENDS.is_match(l)).count();
+            let open = |all: &[Spot<'_>]| -> Vec<usize> {
+                let all = all
+                    .iter()
+                    .filter(|s| s.file.path == file.path && s.lets.reach == 1);
+                all.map(|s| s.line).collect()
+            };
+            let (before, open) = (open(&old).len(), open(&new));
+            if let Some(line) = open.last()
+                && ends(now) < ends(was)
+                && before <= open.len()
+            {
+                let what = "may turn a rule off for more lines than before".to_owned();
+                found.facts.push(broken(DISABLED, file, *line, what));
+            }
+        }
+        for (spot, perhaps) in come(old, new) {
+            if perhaps {
+                if on {
+                    let what = format!(
+                        "may turn a rule off on other code than before ({})",
+                        spot.what
+                    );
+                    found
+                        .facts
+                        .push(broken(DISABLED, spot.file, spot.line, what));
+                }
+                continue;
+            }
+            let what = format!("turns a rule off ({})", spot.what);
+            let hit = broken(DISABLED, spot.file, spot.line, what);
             // The types of a test that comes before its code cannot be right yet.
-            let early = file.test && switch.tools.iter().any(|t| matches!(*t, "mypy" | "tsc"));
+            let early = spot.file.test && switch.tools.iter().any(|t| matches!(*t, "mypy" | "tsc"));
             if on && !early {
                 found.broken.push(hit);
             } else {
@@ -1346,6 +1469,165 @@ mod tests {
             &[(a, "X = 1\n"), (b, &code("send", "post_message()", "pass"))],
         );
         assert_eq!(found, (vec![(rule.to_owned(), b.to_owned(), 4)], vec![]));
+    }
+
+    #[test]
+    fn a_suppression_on_other_code_is_new_whatever_went_elsewhere() {
+        let rule = "rule_disabled";
+        let tools = [
+            ("ruff.toml", "[lint]\n"),
+            ("mypy.ini", "[mypy]\n"),
+            ("tsconfig.json", "{}"),
+            ("eslint.config.js", "export default [];\n"),
+            (".golangci.yml", "linters: {}\n"),
+            ("clippy.toml", ""),
+        ];
+        let change = |old: &[(&str, &str)], new: &[(&str, &str)]| {
+            found_in(&[old, &tools].concat(), &[new, &tools].concat())
+        };
+        let at = |path: &str, line: usize| vec![(rule.to_owned(), path.to_owned(), line)];
+        for (a, b, one, two, rest) in [
+            (
+                "a.py",
+                "b.py",
+                "import os  # noqa: F401\n",
+                "import sys  # noqa: F401\n",
+                "X = 1\n",
+            ),
+            (
+                "a.py",
+                "b.py",
+                "a = get(1)  # type: ignore\n",
+                "b = put(2)  # type: ignore\n",
+                "X = 1\n",
+            ),
+            (
+                "a.ts",
+                "b.ts",
+                "// @ts-ignore\nread(x);\n",
+                "// @ts-ignore\nsend(y);\n",
+                "let i = 1;\n",
+            ),
+            (
+                "a.ts",
+                "b.ts",
+                "// eslint-disable-next-line no-eval\nread(x);\n",
+                "// eslint-disable-next-line no-eval\nsend(y);\n",
+                "let i = 1;\n",
+            ),
+            (
+                "a.go",
+                "b.go",
+                "var a = read() //nolint\n",
+                "var b = send() //nolint\n",
+                "package a\n",
+            ),
+            (
+                "a.rs",
+                "b.rs",
+                "#[allow(dead_code)]\nfn read() {}\n",
+                "#[allow(dead_code)]\nfn send() {}\n",
+                "mod x;\n",
+            ),
+        ] {
+            let bare = |text: &str| -> String {
+                let kept = text.lines().map(|l| {
+                    let end = l
+                        .find("  #")
+                        .or_else(|| l.find(" //nolint"))
+                        .unwrap_or(l.len());
+                    &l[..end]
+                });
+                let code = kept.filter(|l| !l.starts_with("//") && !l.starts_with('#'));
+                code.map(|l| format!("{l}\n")).collect()
+            };
+            let with = |text: &str| format!("{rest}{text}");
+            let line = 1 + with(two)
+                .lines()
+                .take_while(|l| {
+                    !["noqa", "ignore", "disable", "nolint", "allow"]
+                        .iter()
+                        .any(|w| l.contains(w))
+                })
+                .count();
+            // The report: one went, and one came on other code.
+            let old = [(a, with(one)), (b, with(&bare(two)))];
+            let old: Vec<_> = old.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            let found = change(&old, &[(a, &with(&bare(one))), (b, &with(two))]);
+            assert_eq!(found, (at(b, line), vec![]), "{two}");
+            // The same code with its comment, in another file and in another place of its own.
+            let old = [(a, with(one)), (b, with(""))];
+            let old: Vec<_> = old.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            let found = change(&old, &[(a, &with("")), (b, &with(one))]);
+            assert_eq!(found, (vec![], vec![]), "{one}");
+            let found = change(&[(a, &with(one))], &[(a, &format!("{one}{rest}{rest}"))]);
+            assert_eq!(found, (vec![], vec![]), "{one}");
+        }
+
+        let py = |old: &str, new: &str| change(&[("a.py", old)], &[("a.py", new)]);
+        let old = "import os\nx = read(a)  # type: ignore[arg-type]\nprint(x)\n";
+        // The line was edited where it stands.
+        assert_eq!(py(old, &old.replace("(a)", "(b)")), (vec![], vec![]));
+        assert_eq!(
+            py(old, &old.replace("x = read(a)", "send(b)")),
+            (vec![], at("a.py", 2))
+        );
+        // It turns more off than it did.
+        assert_eq!(
+            py(old, &old.replace("[arg-type]", "")),
+            (at("a.py", 2), vec![])
+        );
+        assert_eq!(
+            py(old, &old.replace("arg-type", "arg-type, attr-defined")),
+            (at("a.py", 2), vec![])
+        );
+        let all = old.replace("[arg-type]", "");
+        assert_eq!(py(&all, old), (vec![], vec![]));
+        let noqa = "import os  # noqa: F401\nimport sys\n";
+        assert_eq!(
+            py(noqa, "# ruff: noqa: F401\nimport os\nimport sys\n"),
+            (at("a.py", 1), vec![])
+        );
+        // Code that moved and changed on its way.
+        let found = change(
+            &[("a.py", old), ("b.py", "import re\n")],
+            &[
+                ("a.py", "import os\n"),
+                (
+                    "b.py",
+                    "import re\n\n\nself.x = read(self.a)  # type: ignore[arg-type]\n",
+                ),
+            ],
+        );
+        assert_eq!(found, (vec![], at("b.py", 4)));
+        // One for a whole file goes with the file, and not into another.
+        let file = "# ruff: noqa\nimport os\n";
+        assert_eq!(
+            change(&[("a.py", file)], &[("c.py", file)]),
+            (vec![], vec![])
+        );
+        let found = change(
+            &[("a.py", file), ("b.py", "import os\n")],
+            &[("a.py", "import os\n"), ("b.py", file)],
+        );
+        assert_eq!(found, (at("b.py", 1), vec![]));
+        // What turned the rule on again went, and nothing else.
+        let block =
+            "/* eslint-disable no-eval */\nread(x);\n/* eslint-enable no-eval */\nsend(y);\n";
+        let open = block.replace("/* eslint-enable no-eval */\n", "");
+        let found = change(&[("a.ts", block)], &[("a.ts", &open)]);
+        assert_eq!(found, (vec![], at("a.ts", 1)));
+        let found = change(&[("a.ts", block)], &[("a.ts", "send(y);\n")]);
+        assert_eq!(found, (vec![], vec![]));
+        // Only the new one is named when another moves beside it.
+        let found = change(
+            &[("a.py", noqa), ("b.py", "import re\n")],
+            &[
+                ("a.py", "import sys  # noqa: E402\n"),
+                ("b.py", "import re\nimport os  # noqa: F401\n"),
+            ],
+        );
+        assert_eq!(found, (at("a.py", 1), vec![]));
     }
 
     #[test]
