@@ -9,10 +9,10 @@ use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
     GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
-    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Snapshot,
-    TextOrigin, TodoItem, TodoKind, ids::Kind,
+    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Scalar, Snapshot,
+    TargetRef, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // §27.2: sanitize again at the screen boundary, including identifiers and model fields.
 pub(super) fn plain(value: &str) -> String {
@@ -44,7 +44,11 @@ pub(super) fn marked(value: &str) -> String {
 // Expand only catalog placeholders. Untrusted text remains a labelled, single-line
 // value even when it contains another placeholder or terminal controls.
 pub(super) fn notice(locale: Locale, message: &MessageRef) -> String {
-    let Some(parts) = i18n::message(locale, message) else {
+    let message = MessageRef {
+        args: worded(locale, &message.args),
+        ..message.clone()
+    };
+    let Some(parts) = i18n::message(locale, &message) else {
         return message.key.as_str().to_owned();
     };
     let mut out = String::new();
@@ -64,6 +68,22 @@ pub(super) fn notice(locale: Locale, message: &MessageRef) -> String {
         }
     }
     out
+}
+
+/// The arguments of a message, with words for the checks and the kinds of finding, which the
+/// engine names by its own ids (§26.5).
+pub(super) fn worded(l: Locale, args: &BTreeMap<String, Scalar>) -> BTreeMap<String, Scalar> {
+    let mut args = args.clone();
+    for (name, value) in &mut args {
+        if let Scalar::Str(id) = value {
+            match name.as_str() {
+                "check_id" => *id = check(l, id),
+                "finding" => *id = finding(l, id),
+                _ => {}
+            }
+        }
+    }
+    args
 }
 
 /// The text of a key without arguments.
@@ -95,9 +115,68 @@ pub(super) fn check(l: Locale, id: &str) -> String {
         "red_check" => T::FailsFirst,
         "acceptance" => T::PinnedTests,
         "full_test" => T::WholeTest,
+        "proof" => T::Proofs,
+        "recheck" => T::CheckRecheck,
+        "pin" => T::CheckPin,
         _ => return id.to_owned(),
     };
     name.text(l).to_owned()
+}
+
+/// What a judge's finding is about.
+fn finding(l: Locale, kind: &str) -> String {
+    let name = match kind {
+        "spec" => T::FindingSpec,
+        "edge_case" => T::FindingEdgeCase,
+        "regression" => T::FindingRegression,
+        "security" => T::FindingSecurity,
+        "test_manipulation" => T::FindingTests,
+        "secret" => T::FindingSecret,
+        "symptom_patch" => T::FindingSymptom,
+        _ => return kind.to_owned(),
+    };
+    name.text(l).to_owned()
+}
+
+pub(super) fn vendor(l: Locale, id: &str) -> String {
+    let key = match id {
+        "anthropic" => MessageKey::ValueVendorAnthropic,
+        "google" => MessageKey::ValueVendorGoogle,
+        "openai" => MessageKey::ValueVendorOpenai,
+        _ => return plain(id),
+    };
+    word(l, key)
+}
+
+/// A route in words: its CLI, its model and how hard it works. The alias of a model is the
+/// person's own name, except for the two that orch ships. The part that says which login or
+/// key pays stands only where another route of `among` would read the same.
+pub(super) fn route(l: Locale, id: &str, among: &[&str]) -> String {
+    let parts = |id: &str| <[String; 4]>::try_from(id.split('.').map(plain).collect::<Vec<_>>());
+    let Ok([cli, account, alias, effort]) = parts(id) else {
+        return plain(id);
+    };
+    let mut others = among.iter().filter_map(|other| parts(other).ok());
+    let twin = others.any(|[c, a, m, e]| a != account && [&c, &m, &e] == [&cli, &alias, &effort]);
+    let model = match alias.as_str() {
+        "default" => T::RouteDefault.text(l),
+        "alt_tier" => T::RouteAltTier.text(l),
+        own => own,
+    };
+    let account = if twin {
+        format!("{account} · ")
+    } else {
+        String::new()
+    };
+    format!("{cli} · {account}{model} · {effort}")
+}
+
+/// A route by its name and its id, where the person matches it to `routes.toml`.
+pub(super) fn route_and_id(l: Locale, id: &str) -> String {
+    match (route(l, id, &[]), plain(id)) {
+        (name, id) if name == id => id,
+        (name, id) => format!("{name} ({id})"),
+    }
 }
 
 pub(super) fn proof_kind(l: Locale, kind: ProofKind) -> String {
@@ -167,6 +246,23 @@ fn passed_over<'a>(item: &TodoItem, snapshot: &'a Snapshot) -> &'a [RouteSkip] {
         .map_or(&[], |wait| &wait.skipped)
 }
 
+/// One target of a stop, in words.
+pub(super) fn stopped(s: &Snapshot, scope: &str, target: &str) -> String {
+    let l = s.modes.locale;
+    let (text, name) = match scope {
+        "vendor" => (T::StopVendor, vendor(l, target)),
+        "offering" => {
+            let routes = s.engine.stops.iter().filter(|s| s.scope == "offering");
+            let routes: Vec<_> = routes.flat_map(|s| &s.targets).map(|t| &**t).collect();
+            (T::StopRoute, route(l, target, &routes))
+        }
+        "repo" => (T::StopRepo, plain(target)),
+        "card" => return plain(target),
+        _ => return format!("{} {}", plain(scope), plain(target)),
+    };
+    text.fill(l, &[("name", &name)])
+}
+
 /// What a stop covers that has no card of its own on the row. The id of the row has only its
 /// target; the stops of the engine have the scope too.
 fn stopped_part(item: &TodoItem, snapshot: &Snapshot) -> String {
@@ -174,12 +270,10 @@ fn stopped_part(item: &TodoItem, snapshot: &Snapshot) -> String {
     let target = id.split_once(':').map_or(id.as_str(), |(_, target)| target);
     let mut stops = snapshot.engine.stops.iter();
     let stop = stops.find(|s| s.targets.iter().any(|t| t == target));
-    let text = match stop.map(|s| s.scope.as_str()) {
-        Some("vendor") => T::StopVendor,
-        Some("offering") => T::StopRoute,
-        _ => return plain(target),
-    };
-    text.fill(snapshot.modes.locale, &[("name", &plain(target))])
+    stop.map_or_else(
+        || plain(target),
+        |stop| stopped(snapshot, &stop.scope, target),
+    )
 }
 
 pub(super) fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
@@ -199,6 +293,11 @@ pub(super) fn files_left_out(flag: &orch_contract::OneWayFlag) -> String {
     more.map_or_else(String::new, |n| format!(" · … +{n}"))
 }
 
+/// A person knows no briefing and no repository by its id.
+fn names_nothing(target: &TargetRef) -> bool {
+    matches!(target.kind, Kind::Briefing | Kind::Repo)
+}
+
 fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     use TodoKind::*;
     let l = snapshot.modes.locale;
@@ -206,7 +305,10 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     let kind = match item.kind {
         ResumeAll => T::KindResumeAll.text(l),
         ResumePause => T::KindResumePause.text(l),
-        ResumeScope => T::KindResumeScope.text(l),
+        // The other title says that the repository changed outside orch.
+        ResumeScope if item.title.key == MessageKey::TodoResumeScopeTitle => {
+            T::KindResumeScope.text(l)
+        }
         Unhold => T::KindUnhold.text(l),
         PackageRequest => match item.package.as_ref().map(|request| request.change) {
             Some(PackageChange::Add) => T::KindPackageAdd.text(l),
@@ -225,11 +327,13 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         PlanFailed => T::KindPlan.text(l),
         Se4Approval | Se4Unknown => T::KindOutside.text(l),
         CredentialMissing if lost_login(item).is_none() => T::KindNoRoute.text(l),
-        CredentialMissing | TokenAge | AgyLogin | OfferingToken => T::KindAccount.text(l),
+        CredentialMissing | AgyLogin | OfferingToken => T::KindAccount.text(l),
         NoCrossVerifier => T::KindNoCross.text(l),
         BaselineBlocked => T::KindBaseline.text(l),
-        CliStopped => T::KindCli.text(l),
-        ControlApply => T::KindControl.text(l),
+        // The other title counts the places to correct: there is nothing to confirm yet.
+        ControlApply if item.title.key != MessageKey::TodoControlApplyRefusedTitle => {
+            T::KindControl.text(l)
+        }
         DecisionConfirm => T::KindConfirm.text(l),
         ArenaResult => T::KindArena.text(l),
         LandingPending => T::KindLanding.text(l),
@@ -256,11 +360,11 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         title.push_str(&format!(" · {}", plain(&text.text)));
     }
     let name = match (&item.target, item.kind) {
+        (Some(target), _) if names_nothing(target) => String::new(),
         (Some(target), _) => plain(&target.id),
-        // The title says it all.
-        (None, ResumeAll | ResumePause) => String::new(),
         (None, ResumeScope) => stopped_part(item, snapshot),
-        (None, _) => plain(&item.item_id),
+        // The title says it all.
+        (None, _) => String::new(),
     };
     let subject = affected_card(item).map_or_else(|| name.clone(), plain);
     let mut detail = name;
@@ -277,9 +381,18 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         }
         detail.push_str(&plain(&text.text));
     }
-    for skip in passed_over(item, snapshot) {
-        let why = notice(snapshot.modes.locale, &skip.reason);
-        detail.push_str(&format!(" · {}: {why}", plain(&skip.offering_id)));
+    if let Some(off) = &item.route_off {
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(&notice(l, &off.reason));
+    }
+    let passed = passed_over(item, snapshot);
+    let routes: Vec<_> = passed.iter().map(|skip| &*skip.offering_id).collect();
+    for skip in passed {
+        let why = notice(l, &skip.reason);
+        let route = route(l, &skip.offering_id, &routes);
+        detail.push_str(&format!(" · {route}: {why}"));
     }
     let mut fields = vec![];
     for flag in &item.one_way {
@@ -732,7 +845,7 @@ fn group_blockers(
                 _ => {}
             }
             blockers[row].push_str(&format!(" · {reason}"));
-        } else if let Some(target) = &item.target {
+        } else if let Some(target) = item.target.as_ref().filter(|t| !names_nothing(t)) {
             blockers.push(format!("{} · {reason}", plain(&target.id)));
         } else if item.kind == TodoKind::ResumeScope {
             blockers.push(format!("{} · {reason}", decision.subject));
@@ -868,7 +981,6 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
     let goals = goal_order(snapshot);
     let mut board = Board {
         run_id: Some(snapshot.run_id.clone()),
-        project: plain(goals.first().map_or(&snapshot.run_id, |g| &g.repo_id)),
         status: status.into(),
         stopped,
         merged: snapshot.counters.merged_today,
@@ -904,7 +1016,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
         limits: snapshot
             .limits
             .iter()
-            .map(|l| limit(snapshot.modes.locale, l, snapshot.at))
+            .map(|row| limit(l, &snapshot.limits, row, snapshot.at))
             .collect(),
         banners: banners(snapshot),
         facts: Some(Facts::new(snapshot)),
@@ -1055,7 +1167,7 @@ pub(super) fn left(l: Locale, eta: &EtaEstimate) -> Option<String> {
 }
 
 /// A missing value is named as missing. An old observation keeps its age beside it.
-fn limit(l: Locale, row: &LimitRow, now: f64) -> (String, String) {
+fn limit(l: Locale, rows: &[LimitRow], row: &LimitRow, now: f64) -> (String, String) {
     let percent = |used: f64| format!("{used:.0}");
     let used = match (row.knowledge, row.used_pct) {
         (QuotaKnowledge::Exact, Some(used)) => T::UsedExact.fill(l, &[("n", &percent(used))]),
@@ -1067,7 +1179,7 @@ fn limit(l: Locale, row: &LimitRow, now: f64) -> (String, String) {
     let window = row
         .window
         .as_deref()
-        .map_or_else(|| T::WindowUnknown.text(l).into(), plain);
+        .map_or_else(|| T::WindowUnknown.text(l).into(), |w| facts::window(l, w));
     let resets = match row.resets_at {
         Some(at) if at > now => T::ResetsIn.fill(l, &[("time", &duration(l, at - now))]),
         Some(_) => T::ResetPast.text(l).into(),
@@ -1078,7 +1190,7 @@ fn limit(l: Locale, row: &LimitRow, now: f64) -> (String, String) {
         None => T::NeverSeen.text(l).into(),
     };
     (
-        format!("{} · {}", plain(&row.vendor), plain(&row.account)),
+        facts::account(rows, row),
         format!("{window} · {used} · {resets} · {seen}"),
     )
 }
@@ -1094,7 +1206,12 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
     let mut rows: Vec<_> = snapshot.places.iter().collect();
     rows.sort_by_key(|p| p.blocked_reason.is_none());
     for p in rows {
-        let name = plain(&p.place);
+        let local = p.kind == "local";
+        let name = if local {
+            T::PlaceHere.text(l).to_owned()
+        } else {
+            plain(&p.place)
+        };
         let blocked = p.blocked_reason.as_ref();
         if let Some(reason) = blocked
             && seen.insert((p.place.as_str(), reason.key))
@@ -1122,6 +1239,7 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
             resources.insert(&p.place, board.resources.len());
             board.resources.push(Resource {
                 name,
+                local,
                 used_gib: None,
                 note,
                 normal,
@@ -1221,16 +1339,18 @@ mod tests {
             (
                 Locale::Ko,
                 "쓸 수 있는 AI가 없어 기다리는 중",
-                "G1 · claude-plan: 사용 한도 소진 · agy-plan: 로그인 필요",
+                "G1 · claude · 기본 모델 · high: 사용 한도 소진 · agy-plan: 로그인 필요",
             ),
             (
                 Locale::En,
                 "Waiting for an available AI",
-                "G1 · claude-plan: Usage limit reached · agy-plan: Sign-in required",
+                "G1 · claude · main model · high: Usage limit reached · agy-plan: Sign-in required",
             ),
         ] {
             let mut snapshot = mock.state().clone();
             snapshot.modes.locale = locale;
+            let wait = snapshot.phase0[0].waiting.as_mut().unwrap();
+            wait.skipped[0].offering_id = "claude.claude_plan.default.high".into();
             let item = &snapshot.todo.decide_now[0];
             let row = decision(item, &snapshot);
             assert_eq!((row.title.as_str(), row.detail.as_str()), (title, detail));
@@ -1257,7 +1377,8 @@ mod tests {
         let board = project(&snapshot);
         let ids = board.goals.iter().map(|g| &g.title[..2]);
         assert_eq!(ids.collect::<Vec<_>>(), ["G4", "G2", "G3", "G1"]);
-        assert_eq!(board.project, "R-G4");
+        // The id of a repository is no name of a project.
+        assert_eq!(board.project, "");
     }
 
     /// The row has no action of its own (§23.1), so its page says how to get a route.
@@ -1649,7 +1770,7 @@ mod tests {
             board
                 .blockers
                 .iter()
-                .any(|row| row.starts_with("local · 메모리 부족"))
+                .any(|row| row.starts_with("이 컴퓨터 · 메모리 부족"))
         );
     }
 
@@ -1706,7 +1827,7 @@ mod tests {
             args: Default::default(),
             text_args: Default::default(),
         });
-        let says = "local · 메모리 부족 · 다른 프로그램을 닫으면 도움이 됨";
+        let says = "이 컴퓨터 · 메모리 부족 · 다른 프로그램을 닫으면 도움이 됨";
         assert_eq!(blockers([admission; 3], &mut snap), [says]);
         // Also where a number of workers would help, the page about the memory is the one to open.
         let place = &mut snap.places[0];
@@ -1720,8 +1841,14 @@ mod tests {
         let mock = MockEngine::load("home_stopped").unwrap();
         let mut snap = mock.state().clone();
         for (scope, target, name) in [
-            ("vendor", "google", "회사 google"),
+            ("vendor", "google", "회사 Google"),
             ("offering", "claude-plan", "실행 경로 claude-plan"),
+            (
+                "offering",
+                "claude.claude_plan.default.high",
+                "실행 경로 claude · 기본 모델 · high",
+            ),
+            ("repo", "R1", "저장소 R1"),
             ("card", "C00077", "C00077"),
         ] {
             let item = &mut snap.todo.decide_now[0];
@@ -1743,6 +1870,157 @@ mod tests {
             let row = decision(item, mock.state());
             assert_eq!((&*row.detail, &*row.subject), ("", title));
         }
+    }
+
+    #[test]
+    fn a_route_reads_as_its_cli_its_model_and_its_effort() {
+        let plan = "claude.claude_plan.default.high";
+        let key = "claude.anthropic_api.default.high";
+        let other = "claude.claude_plan.alt_tier.high";
+        for (id, among, shown) in [
+            (plan, &[plan, other][..], "claude · 기본 모델 · high"),
+            (other, &[plan, other], "claude · 보조 모델 · high"),
+            // Only what pays for them tells these two apart.
+            (
+                plan,
+                &[plan, key],
+                "claude · claude_plan · 기본 모델 · high",
+            ),
+            (
+                key,
+                &[plan, key],
+                "claude · anthropic_api · 기본 모델 · high",
+            ),
+            // An alias that the person made is the person's word.
+            (
+                "codex.codex_chatgpt.writer.high",
+                &[],
+                "codex · writer · high",
+            ),
+            ("claude-plan", &[plan], "claude-plan"),
+            ("a.b.c.d.e", &[], "a.b.c.d.e"),
+        ] {
+            assert_eq!(route(Locale::Ko, id, among), shown);
+        }
+        let named = format!("claude · main model · high ({plan})");
+        assert_eq!(route_and_id(Locale::En, plan), named);
+        assert_eq!(route_and_id(Locale::En, "claude-plan"), "claude-plan");
+    }
+
+    #[test]
+    fn a_message_names_a_check_and_a_finding_in_words() {
+        let said = |key, args: &[(&str, Scalar)]| {
+            let args = args
+                .iter()
+                .map(|(name, value)| ((*name).into(), value.clone()));
+            let message = MessageRef {
+                key,
+                args: args.collect(),
+                text_args: Default::default(),
+            };
+            notice(Locale::Ko, &message)
+        };
+        for (id, name) in [
+            ("nonexec", T::ChangedFiles.text(Locale::Ko)),
+            ("red_check", T::FailsFirst.text(Locale::Ko)),
+            ("proof", T::Proofs.text(Locale::Ko)),
+            ("recheck", T::CheckRecheck.text(Locale::Ko)),
+            ("pin", T::CheckPin.text(Locale::Ko)),
+            // A check of the person's own plan keeps its name.
+            ("smoke", "smoke"),
+        ] {
+            let id = ("check_id", Scalar::Str(id.into()));
+            assert_eq!(
+                said(MessageKey::PrepareDetailCheckFailed, &[id]),
+                format!("검사에 실패했어요: {name}")
+            );
+        }
+        // The kinds that a judge can give (`FINDING_KINDS` of the engine), and a new one.
+        for (kind, name) in [
+            ("spec", T::FindingSpec.text(Locale::Ko)),
+            ("edge_case", T::FindingEdgeCase.text(Locale::Ko)),
+            ("regression", T::FindingRegression.text(Locale::Ko)),
+            ("security", T::FindingSecurity.text(Locale::Ko)),
+            ("test_manipulation", T::FindingTests.text(Locale::Ko)),
+            ("secret", T::FindingSecret.text(Locale::Ko)),
+            ("symptom_patch", T::FindingSymptom.text(Locale::Ko)),
+            ("other_kind", "other_kind"),
+        ] {
+            let args = [
+                ("finding", Scalar::Str(kind.into())),
+                ("times", Scalar::Int(2)),
+            ];
+            assert_eq!(
+                said(MessageKey::DiagnosisSameGateVerdict, &args),
+                format!("판정에서 같은 지적 2회 · {name}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_shows_no_id_that_only_the_engine_knows() {
+        let plain_message = |key| MessageRef {
+            key,
+            args: Default::default(),
+            text_args: Default::default(),
+        };
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snap = mock.state().clone();
+        let mut row = snap.todo.fyi[0].clone();
+        (row.kind, row.item_id) = (TodoKind::SkillsConfirm, "skills_confirm:scan".into());
+        row.target = None;
+        let shown = decision(&row, &snap);
+        assert_eq!((&*shown.detail, &shown.subject), ("", &shown.title));
+        // A route that went off says why. Its title has the route.
+        (row.kind, row.item_id) = (TodoKind::OfferingOff, "offering_off:claude-build".into());
+        row.route_off = Some(RouteSkip {
+            offering_id: "claude-build".into(),
+            reason: plain_message(MessageKey::RouteSkipLoginNeeded),
+        });
+        assert_eq!(decision(&row, &snap).detail, "로그인 필요");
+        row.route_off = None;
+        for (kind, id) in [(Kind::Briefing, "B1"), (Kind::Repo, "R1")] {
+            row.target = Some(TargetRef {
+                kind,
+                id: id.into(),
+            });
+            assert_eq!(decision(&row, &snap).detail, "");
+            snap.todo.decide_now = vec![row.clone()];
+            let blockers = project(&snap).blockers;
+            assert!(blockers.iter().all(|b| !b.contains(id)), "{blockers:?}");
+        }
+        // The goal is on the screen by its id.
+        row.target = Some(TargetRef {
+            kind: Kind::Goal,
+            id: "G3".into(),
+        });
+        assert_eq!(decision(&row, &snap).detail, "G3");
+    }
+
+    #[test]
+    fn a_row_that_names_no_target_says_in_its_title_what_it_is_about() {
+        let mock = MockEngine::load("home_notices").unwrap();
+        let snap = mock.state();
+        let row = |kind| snap.todo.decide_now.iter().find(|row| row.kind == kind);
+        let mut row = row(TodoKind::CliStopped).unwrap().clone();
+        let shown = decision(&row, snap);
+        let title = "agy 실행 중단";
+        assert_eq!((&*shown.title, &*shown.subject), (title, title));
+        (row.kind, row.item_id) = (TodoKind::TokenAge, "token_age:claude-setup-token".into());
+        row.title = MessageRef {
+            key: MessageKey::TodoTokenAgeTitle,
+            args: Default::default(),
+            text_args: Default::default(),
+        };
+        let title = "Claude 로그인 유지용 토큰 만료일 확인 필요";
+        assert_eq!(decision(&row, snap).title, title);
+        // The target of this one is a repository, whose id alone says nothing.
+        let mock = MockEngine::load("home_repo_changed").unwrap();
+        let board = project(mock.state());
+        let title = "orch 밖에서 바뀐 저장소 R1 확인";
+        assert_eq!(board.decisions[0].title, title);
+        let blockers = &board.blockers;
+        assert!(blockers[0].starts_with(title), "{blockers:?}");
     }
 
     #[test]

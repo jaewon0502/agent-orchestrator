@@ -134,9 +134,9 @@ fn a_limit_is_shown_as_it_was_reported_or_as_unknown() {
     ]);
     let (_, all) = pages(&data["snapshot"]);
     for shown in [
-        "one5h·사용62%·2시간5분뒤초기화·5분전확인",
-        "two5h·사용70%이상·초기화시각지남·1일1시간전확인",
-        "three5h·사용량모름·초기화시각모름·확인한적없음",
+        "Claude(one)5시간·사용62%·2시간5분뒤초기화·5분전확인",
+        "Claude(two)5시간·사용70%이상·초기화시각지남·1일1시간전확인",
+        "Claude(three)5시간·사용량모름·초기화시각모름·확인한적없음",
     ] {
         assert!(all.contains(shown), "{shown}\n{all}");
     }
