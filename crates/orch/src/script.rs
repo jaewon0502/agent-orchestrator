@@ -16,6 +16,7 @@ use orch_contract::{
     TodoItem, TodoKind,
 };
 use orch_engine::manager::install;
+use orch_engine::uxview::peek::valid_raw_log_page;
 use serde_json::{Value, json};
 
 use crate::entry::{agreed, worded};
@@ -295,7 +296,8 @@ fn clock(at: f64) -> String {
     format!("{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
 }
 
-/// `orch log attempt <id>`: every page the manager still has.
+/// `orch log attempt <id>`: every page the manager still has. Nothing is printed when one is not
+/// the page of this attempt that was asked for, as the screens do (§27.10).
 fn log(attempt: &str) -> Reply {
     let mut out = String::new();
     let mut page = 0;
@@ -304,7 +306,12 @@ fn log(attempt: &str) -> Reply {
         let log: Result<RawLogPage, _> =
             orch_client::state_root().and_then(|root| orch_client::query(&root, "raw_log", &args));
         let log = match log {
-            Ok(log) => log,
+            Ok(log)
+                if log.attempt_id == attempt && log.page == page && valid_raw_log_page(&log) =>
+            {
+                log
+            }
+            Ok(_) => return unread(&ClientError::Protocol("another log page".into())),
             Err(ClientError::UnknownQuery(_)) => {
                 let args = [("attempt", attempt)];
                 return Reply::err(1, line(locale(), Msg::LogGone, &args));

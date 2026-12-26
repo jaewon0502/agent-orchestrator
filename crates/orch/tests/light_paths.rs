@@ -1117,6 +1117,38 @@ fn the_log_of_an_attempt_is_printed_whole_or_not_at_all() {
     );
 }
 
+/// §27.10: a page of another attempt, another page and a line that no worker wrote are no part of
+/// the log that was asked for.
+#[test]
+fn a_log_with_something_else_in_it_is_not_printed() {
+    let engine = json!([{"text": "state", "origin": "engine", "tainted": false,
+        "truncated": false}]);
+    for (at, field, wrong) in [
+        (0, "attempt_id", json!("A8")),
+        (1, "attempt_id", json!("A8")),
+        (1, "page", json!(0)),
+        (1, "pages", json!(1)),
+        (1, "lines", engine),
+    ] {
+        let root = Root::new();
+        let asked = format!("{field} of page {at}");
+        answering(&root, "operate", move |request| {
+            let page = &request["args"]["page"];
+            let mut log = json!({"attempt_id": "A7", "page": page, "pages": 2, "lines": [
+                {"text": format!("line {page}"), "origin": "worker", "tainted": true,
+                    "truncated": false}]});
+            if page == at {
+                log[field] = wrong.clone();
+            }
+            log
+        });
+        let out = root.command(&["log", "attempt", "A7"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{asked}");
+        assert_eq!(said(out.stdout), "", "{asked}");
+        assert_eq!(said(out.stderr), ko("read_at_terminal", &[]) + "\n");
+    }
+}
+
 /// The first word of a command makes no sentence: its other forms, and the commands of §19.3
 /// that are not there yet, are mistakes.
 #[test]
