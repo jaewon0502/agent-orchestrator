@@ -1847,6 +1847,7 @@ mod tests {
         snap.orchestration.roles[0]
             .skipped
             .push(orch_contract::RouteSkip {
+                vendor: None,
                 offering_id: "claude-build".into(),
                 reason: MessageRef {
                     key: MessageKey::RouteSkipLimitExhausted,

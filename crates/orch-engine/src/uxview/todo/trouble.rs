@@ -144,6 +144,7 @@ fn off_row(route: &Off) -> Option<TodoItem> {
         item.actions = vec![turn_on(&[id])];
     }
     item.route_off = Some(RouteSkip {
+        vendor: None,
         offering_id: id.to_owned(),
         reason: message(why, &[], Vec::new()),
     });

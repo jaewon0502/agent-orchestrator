@@ -241,6 +241,7 @@ pub fn route_skip() -> RouteSkip {
     RouteSkip {
         offering_id: "s".to_owned(),
         reason: message_ref(),
+        vendor: Some("s".to_owned()),
     }
 }
 
@@ -2706,7 +2707,7 @@ pub fn check_every_type() {
     super::checks::check_struct::<PlaceRow>(&place_row(), &["free_disk_gib"]);
     super::checks::check_enum::<ModelConfidence>(&ModelConfidence::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<ModelInfo>(&model_info(), &[]);
-    super::checks::check_struct::<RouteSkip>(&route_skip(), &[]);
+    super::checks::check_struct::<RouteSkip>(&route_skip(), &["vendor"]);
     super::checks::check_struct::<RoleRouteView>(&role_route_view(), &[]);
     super::checks::check_enum::<CommanderState>(&CommanderState::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<CommanderView>(&commander_view(), &[]);

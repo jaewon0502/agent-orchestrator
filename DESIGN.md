@@ -3379,6 +3379,7 @@ class ModelInfo:                       # 화면 표시 전용. 동작에 쓰지 
     mismatch: bool                     # requested와 served가 다름
 
 class RouteSkip: offering_id: str; reason: MessageRef            # 한도 소진, 꺼짐, 로그인 필요
+                 vendor: str | None = None      # 그 경로 모델의 회사. OrchestrationView에만 싣는다. 모든 경로가 막힌 회사는 models에 없어서다. 판 고정 뒤
 class RoleRouteView:
     role: str                          # plan test build verify chore command command_idle intent
     order: tuple[str, ...]             # routes.toml 순서(offering id)
