@@ -997,6 +997,11 @@ impl Operate {
         self.painted.set(self.frame.is_some());
     }
 
+    /// Whether the open page leaves room for the home beside it in a window of this width.
+    pub(super) fn beside_home(&self, width: u16) -> bool {
+        self.follows() && !self.goal_page && width >= BESIDE
+    }
+
     fn draw_goal(&self, r: Rect, b: &mut Buffer) {
         let l = self.locale();
         background(r, b);
@@ -1024,7 +1029,7 @@ impl Operate {
             return;
         };
         let foot = self.foot(l, page.keys, r, b);
-        let r = if self.follows() && !self.goal_page && r.width >= BESIDE {
+        let r = if self.beside_home(r.width) {
             let left = r.width / 2;
             let home = area(r, 0, 0, left, r.height - foot);
             self.home.draw_behind(home, b);

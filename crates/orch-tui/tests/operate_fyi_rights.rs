@@ -4,7 +4,7 @@
 mod rig;
 
 use orch_contract::Locale;
-use orch_tui::i18n::ScreenText as T;
+use orch_tui::{i18n::ScreenText as T, interaction::terminal::CopyRoute};
 use rig::*;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering::SeqCst;
@@ -109,4 +109,36 @@ fn the_hint_follows_the_right() {
     r.until_shown(ko(T::CueNoRights));
     assert!(!r.draw().contains(starts), "{}", r.draw());
     assert!(r.none_sent());
+}
+
+/// Enter on these rows copies a command, which needs no right to act.
+#[test]
+fn a_row_whose_enter_copies_is_not_said_to_need_a_right() {
+    for kind in ["state_root_instructions", "baseline_blocked"] {
+        for level in [OPERATE, STOP_ONLY, READ_ONLY] {
+            let mut data = paused(Locale::Ko);
+            let row = &mut data["snapshot"]["todo"]["decide_now"][0];
+            row["item_id"] = json!(format!("{kind}:all"));
+            row["kind"] = json!(kind);
+            row["title"]["key"] = json!(format!("todo.{kind}.title"));
+            row["actions"][0]["action"] = Value::Null;
+            row["actions"][0]["label"]["key"] = json!("copy.git_switch");
+            row["actions"][0]["copy"] = json!({"argv": ["git", "status"], "cwd": ".", "env": [],
+                "timeout_s": 60, "display": "git status"});
+            let mut r = Rig::home_at(&data, 0.0, level);
+            r.screen.set_copier(|_| CopyRoute::Osc52);
+            r.size = (160, 50);
+            r.settle();
+            let shown = r.draw();
+            let starts = ko(T::CueStarts).split('{').next().unwrap();
+            assert!(
+                !shown.contains(ko(T::CueNoRights)),
+                "{kind} {level}\n{shown}"
+            );
+            assert!(shown.contains(starts), "{kind} {level}\n{shown}");
+            r.enter();
+            assert_eq!(r.screen.notice(), Some(T::Copied), "{kind} {level}");
+            assert!(r.none_sent());
+        }
+    }
 }

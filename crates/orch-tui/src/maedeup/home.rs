@@ -523,9 +523,9 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         let looks = enter == T::HomeReview.text(l) || shows.iter().any(|does| does == enter);
         let row = ui.source == Source::Snapshot && !ui.cards_focused();
         // Without the right to act, Enter only says that it is missing, and the hint says so before.
-        let starts = (row && !looks).then(|| match ui.writable {
-            true => T::CueStarts.fill(l, &[("enter", enter)]),
-            false => T::CueNoRights.text(l).into(),
+        let starts = (row && !looks).then(|| match ui.refused {
+            false => T::CueStarts.fill(l, &[("enter", enter)]),
+            true => T::CueNoRights.text(l).into(),
         });
         let cue = if data.stopped {
             T::CueStopped.text(l)

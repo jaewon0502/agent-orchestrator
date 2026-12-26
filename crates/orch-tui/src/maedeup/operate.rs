@@ -924,6 +924,7 @@ impl Operate {
         self.home.set_writable(writable);
         self.home
             .set_keys(self.row_keys(), self.card_keys(), self.quick_keys());
+        self.home.refused = self.enter_refused();
         self.follow_settings();
         self.follow_alone(now);
         self.keep_canvas(now);
