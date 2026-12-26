@@ -123,6 +123,16 @@ fn a_skip_under_another_name_is_found() {
     let mut cases = Vec::new();
     for (import, mark, says) in [
         ("from pytest import mark as m\n", "    @m.skip\n", Breaks(5)),
+        (
+            "from pytest import mark as m\n",
+            "    @m.xfail\n",
+            Breaks(5),
+        ),
+        (
+            "from pytest import mark as m\n",
+            "    @m.skipif(no_git(), reason='x')\n",
+            Breaks(5),
+        ),
         ("import pytest as pt\n", "    @pt.mark.skip\n", Breaks(5)),
         (
             "import pytest as pt\n",
