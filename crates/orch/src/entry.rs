@@ -485,9 +485,10 @@ impl Place {
     ) -> Result<Vec<Reply>, Reply> {
         let install = |e: InstallError| failed(self, &e);
         // A `git init` above this folder since the question makes it part of another one.
+        let changed = |now: &Path| refuse(Msg::OpenChanged, &[("folder", &shown(now))]);
         let now = self.meant()?;
         if now != meant {
-            return Err(refuse(Msg::OpenChanged, &[("folder", &shown(&now))]));
+            return Err(changed(&now));
         }
         let first = first.filter(|found| !found.harnesses().is_empty());
         // A manager that runs without a route shows new control files as a change to confirm.
@@ -544,8 +545,10 @@ impl Place {
         {
             return Err(note);
         }
-        let repo =
-            install::register(&self.paths, &self.cwd, &self.guard(), now()).map_err(install)?;
+        // The Python and the copies above took their time, in which the folder can change too.
+        let repo = install::register_shown(&self.paths, &self.cwd, meant, &self.guard(), now())
+            .map_err(install)?
+            .map_err(|now| changed(&now))?;
         self.spawn(&repo, &python)?;
         Ok(notes)
     }

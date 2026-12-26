@@ -818,6 +818,41 @@ fn a_folder_that_became_another_after_the_question_is_not_registered() {
     assert!(home.untouched());
 }
 
+/// The same while orch looks for the Python after the yes, which takes its time.
+#[test]
+fn a_folder_that_became_another_after_the_yes_is_not_registered() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    fs::create_dir_all(home.0.join("work/sub/.venv/bin")).unwrap();
+    let ran = home.0.join("ran");
+    script(
+        &home.0.join("work/sub/.venv/bin/python"),
+        &format!(
+            "#!/bin/sh\n: > '{ran}/looks'\nwhile [ ! -e '{ran}/goes-on' ]; do sleep 0.05; done\n\
+             exec '{work}/.venv/bin/python' \"$@\"\n",
+            ran = ran.display(),
+            work = home.0.join("work").display(),
+        ),
+    );
+    let mut orch = home.types_at(&home.plain(), "work/sub", &[]);
+    orch.shows(&format!("{}\r", home.0.join("work/sub").display()));
+    orch.types("\r");
+    orch.until("the look for a Python", |_| ran.join("looks").exists());
+    home.repository();
+    fs::write(ran.join("goes-on"), "").unwrap();
+    orch.shows(&about(
+        "open_changed",
+        home.0.join("work").to_str().unwrap(),
+    ));
+    assert_eq!(orch.ends().0, 1);
+    assert!(!home.state().join("manager.log").exists());
+    let db = orch_store::open_read_only(StatePaths::new(home.state()).db()).unwrap();
+    let repos = "SELECT COUNT(*) FROM repos";
+    let repos: i64 = db.query_row(repos, [], |row| row.get(0)).unwrap();
+    assert_eq!(repos, 0);
+}
+
 /// §23.1: without a git it can use, orch cannot tell what a repository is.
 #[test]
 fn an_old_git_is_named_and_not_the_folder() {
