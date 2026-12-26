@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use toml::value::Datetime;
 
 use crate::cards::path_problem;
@@ -20,7 +20,7 @@ const MAX_BYTES: u64 = 32 * 1024;
 const DAY_S: i64 = 86_400;
 
 /// One record.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
     /// The four digits its file name starts with.
     pub number: String,

@@ -4903,7 +4903,8 @@ struct AllPass;
 impl crate::manager::ports::Worker for ToldWorker<'_> {
     fn run(&mut self, job: Work<'_>) -> WorkResult {
         let mut told = self.0.borrow_mut();
-        told.worker.push(crate::manager::prompt::render(&job, &[]));
+        told.worker
+            .push(crate::manager::prompt::render(&job, &[], None));
         WorkResult::Succeeded {
             tree: told.tree.clone(),
             served_model: None,
@@ -5211,7 +5212,8 @@ struct Changing<'a>(&'a std::cell::RefCell<Told>, Vec<String>);
 impl crate::manager::ports::Worker for Changing<'_> {
     fn run(&mut self, job: Work<'_>) -> WorkResult {
         let mut told = self.0.borrow_mut();
-        told.worker.push(crate::manager::prompt::render(&job, &[]));
+        told.worker
+            .push(crate::manager::prompt::render(&job, &[], None));
         WorkResult::Succeeded {
             tree: self.1[(told.worker.len() - 1) % self.1.len()].clone(),
             served_model: None,
