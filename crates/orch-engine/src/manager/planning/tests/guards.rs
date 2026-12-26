@@ -121,6 +121,37 @@ fn a_new_python_project_shows_its_rules_and_a_person_turns_single_ones_off() -> 
     Ok(())
 }
 
+/// A package the project needs for itself is not the tool of a rule, though it may be the same.
+#[test]
+fn a_tool_that_a_person_adds_as_a_package_stays_without_its_rule() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    setting(&mut room, "strict")?;
+    run_until_settled(&room, &Script::new(&[NO_QUESTIONS, &design("Notes")]));
+    let off = switch(&mut room, "py.mypy.strict", false);
+    assert_eq!(off, ActionStatus::Done);
+    let (version, toml, markdown) = room.exported(None)?;
+    // The tools of the rules are not among the packages that a person chooses.
+    assert!(!toml.contains("name = \"ruff\""), "{toml}");
+    let added = toml.replace("packages = []", "packages = [{ name = \"mypy\" }]");
+    let done = room.replaced(version, &added, &markdown);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!(installs(&bp), ["mypy", "ruff"]);
+    for on in [true, false] {
+        let done = switch(&mut room, "py.mypy.strict", on);
+        assert_eq!(done, ActionStatus::Done);
+        let bp = room.goal().blueprint.ok_or("no design")?;
+        assert_eq!(installs(&bp), ["mypy", "ruff"], "{on}");
+    }
+    let (version, toml, markdown) = room.exported(None)?;
+    assert!(toml.contains("name = \"mypy\""), "{toml}");
+    let done = room.replaced(version, &toml, &markdown);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!(installs(&bp), ["mypy", "ruff"]);
+    Ok(())
+}
+
 /// A rule that is on again is checked again, and a choice on a page that is out of date changes
 /// nothing.
 #[test]

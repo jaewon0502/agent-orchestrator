@@ -404,11 +404,11 @@ fn warns(strength: Guardrails, kind: GuardrailKind) -> Option<Milestone> {
 }
 
 /// Give a design these rules, with the checks and the packages that go with them in the place of
-/// those of the rules it had.
+/// those of the rules it had. A package that the design names for itself stays as it is, and is
+/// the tool of its rules too.
 pub fn set(bp: &mut Blueprint, rules: Vec<GuardrailSpec>) {
-    let before = packages(&bp.guardrails);
     let named = &mut bp.contracts.environment.packages;
-    named.retain(|p| !before.contains(p));
+    named.retain(|p| !is_tool(p));
     for package in packages(&rules) {
         let same = |p: &PackageSpec| {
             (p.ecosystem, &p.cwd) == (package.ecosystem, &package.cwd)
@@ -581,6 +581,16 @@ fn packages_of(bp: &Blueprint) -> BTreeMap<String, String> {
     found
 }
 
+/// `PackageSpec.approved_by` of the tool of a rule. What a design names for itself has the
+/// person's yes to the design.
+const BY_RULE: &str = "auto_rule";
+
+/// Whether `package` is in a design only as the tool of its rules.
+#[must_use]
+pub fn is_tool(package: &PackageSpec) -> bool {
+    package.source == "blueprint" && package.approved_by == BY_RULE
+}
+
 /// The tools of the rules that are on, as packages of the project: the checks and the workers
 /// then have the same (§27.9).
 #[must_use]
@@ -597,7 +607,7 @@ pub fn packages(rules: &[GuardrailSpec]) -> Vec<PackageSpec> {
             name: tool.to_owned(),
             version_spec: None,
             source: "blueprint".to_owned(),
-            approved_by: "blueprint_confirm".to_owned(),
+            approved_by: BY_RULE.to_owned(),
             request_id: None,
             cwd: TOP_FOLDER.to_owned(),
         })
@@ -1340,6 +1350,19 @@ mod tests {
                 ("mypy[faster-cache]", None),
             ]
         );
+    }
+
+    #[test]
+    fn a_package_somebody_named_stays_when_the_rules_of_the_tool_go() {
+        let mut bp = designed();
+        bp.contracts.environment.packages = vec![asked("mypy", None)];
+        set(&mut bp, seeded(Stack::Pytest, Guardrails::Strict, false));
+        assert_eq!(named(&bp), [("mypy", None), ("ruff", None)]);
+        for on in [false, true, false] {
+            assert!(switch(&mut bp, "py.mypy.strict", on));
+            assert_eq!(named(&bp)[0], ("mypy", None), "{on}");
+            assert_eq!(named(&bp).len(), 2, "{on}");
+        }
     }
 
     #[test]

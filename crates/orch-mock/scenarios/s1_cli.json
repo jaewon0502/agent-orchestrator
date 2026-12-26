@@ -314,7 +314,7 @@
                     "name": "ruff",
                     "version_spec": null,
                     "source": "blueprint",
-                    "approved_by": "blueprint_confirm",
+                    "approved_by": "auto_rule",
                     "request_id": null
                   },
                   {
@@ -322,7 +322,7 @@
                     "name": "mypy",
                     "version_spec": null,
                     "source": "blueprint",
-                    "approved_by": "blueprint_confirm",
+                    "approved_by": "auto_rule",
                     "request_id": null
                   }
                 ],
@@ -720,7 +720,7 @@
                       "name": "ruff",
                       "version_spec": null,
                       "source": "blueprint",
-                      "approved_by": "blueprint_confirm",
+                      "approved_by": "auto_rule",
                       "request_id": null
                     },
                     {
@@ -728,7 +728,7 @@
                       "name": "mypy",
                       "version_spec": null,
                       "source": "blueprint",
-                      "approved_by": "blueprint_confirm",
+                      "approved_by": "auto_rule",
                       "request_id": null
                     }
                   ],

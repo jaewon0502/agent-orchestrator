@@ -788,7 +788,8 @@ pub(super) fn export(bp: &Blueprint) -> Result<(String, String), Malformed> {
             })
             .collect(),
         packages: (environment.packages.iter())
-            .filter(|p| p.source == FROM_DESIGN)
+            // The tools come with the rules: read back, they would be the person's own.
+            .filter(|p| p.source == FROM_DESIGN && !guardrails::is_tool(p))
             .map(|p| PackageDraft {
                 name: p.name.clone(),
                 versions: p.version_spec.clone(),
