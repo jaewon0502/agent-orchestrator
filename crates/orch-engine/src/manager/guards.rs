@@ -44,7 +44,8 @@ pub(super) fn is_stage(stage: &str) -> bool {
 /// What a check that let the change pass still has to say.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Noted {
-    /// What may weaken a gate, and what a rule only warns of so far.
+    /// What may weaken a gate, what is wrong in the tests a card may not change, and what a rule
+    /// only warns of so far.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facts: Vec<Broken>,
     /// The checks that did not run, each with the tool that was not there.
@@ -212,7 +213,8 @@ impl Guards {
         Ok(Guarded::Passed(noted))
     }
 
-    /// Whether what `check` found ends the change. What a rule only warns of so far is told.
+    /// Whether what `check` found ends the change. What a card may not change, its pinned tests,
+    /// is told and never held against it, and so is what a rule only warns of so far.
     fn held(
         &self,
         look: &Look<'_>,
@@ -221,11 +223,22 @@ impl Guards {
         found: &[Hit],
         noted: &mut Noted,
     ) -> std::result::Result<Option<Guarded>, CanonicalError> {
+        let pinned = |hit: &Hit| {
+            job.pin
+                .is_some_and(|pin| protected::matches_any(&hit.path, &pin.paths, true))
+        };
+        let (tests, mine): (Vec<Hit>, Vec<Hit>) = found.iter().cloned().partition(pinned);
+        let mut of_tests = broken(check, &tests);
+        for b in &mut of_tests {
+            b.what
+                .push_str(" (in an acceptance test this card may not change)");
+        }
+        noted.tell(check, of_tests);
         if check.warn_until.is_some_and(|until| self.milestone < until) {
-            noted.tell(check, broken(check, found));
+            noted.tell(check, broken(check, &mine));
             return Ok(None);
         }
-        if let Some(ended) = self.compared(look, job, check, found, noted)? {
+        if let Some(ended) = self.compared(look, job, check, &mine, noted)? {
             return Ok(Some(ended));
         }
         let now = counted(&check.tool, found);
@@ -696,6 +709,35 @@ mod tests {
         };
         assert!(planned.is_ok());
         assert!(ratchet(CardKind::Chore, &[], trees).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_build_card_is_not_blamed_for_its_pinned_tests_and_its_judge_hears_of_them() {
+        let settings = ("ruff.toml", "F401");
+        let test = ("tests/test_app.py", "app.find()  # E501\n");
+        // The tool finds it only once the module is there.
+        let code = ("app.py", "E501 = 1\n");
+        let base = [settings, test];
+        let after = [settings, test, code];
+        let worse = [settings, test, code, ("b.py", "x = 1  # E501\n")];
+        let known = [("ruff E501", "tests/test_app.py", 1)];
+        for ratchet in [true, false] {
+            let build = |known: &[_], after: &[_]| {
+                let tests = Some("tests/**");
+                judged(CardKind::Build, known, [&base, after], ratchet, tests)
+            };
+            let Some(passed) = build(&[], &after) else {
+                return;
+            };
+            let told = passed.unwrap().lines();
+            assert!(told.contains("tests/test_app.py:1 ruff E501"), "{told}");
+            // Its own code is held as before, and only that is named.
+            let broken = build(&[], &worse).unwrap().unwrap_err();
+            let paths: Vec<_> = broken.iter().map(|b| b.path.as_str()).collect();
+            assert_eq!(paths, ["b.py"]);
+            // What is still there does not lower the baseline.
+            assert_eq!(build(&known, &after).unwrap().unwrap().sunk, []);
+        }
     }
 
     #[test]

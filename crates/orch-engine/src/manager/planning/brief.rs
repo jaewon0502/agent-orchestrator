@@ -143,7 +143,9 @@ fn design(bp: &Blueprint, max: usize) -> Vec<String> {
     commands.dedup();
     if !commands.is_empty() {
         let text = format!(
-            "{}. A comment or a setting that turns a rule off fails too.",
+            "{}. A comment or a setting that turns a rule off fails too. What was there before a \
+             change, and what is in an acceptance test the card may not change, is not held \
+             against it.",
             commands.join("; ")
         );
         lines.push(item("Checked before the tests with", &text, max));
