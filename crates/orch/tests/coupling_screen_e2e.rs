@@ -582,17 +582,18 @@ fn press_until(
         if said_no || (since.elapsed() >= unseen && words(&page) == from) {
             thread::sleep(read);
             let page = at.page();
-            if !done(&page) {
-                if refused(&page) || words(&page) == from {
-                    at.types(key);
-                    since = Instant::now();
-                    from = words(&page);
-                } else if said_no && !has(&page, "ui.operate.sending") {
-                    // The line that said no went, and with it something else on the page. From
-                    // here on this is the page that a lost key leaves as it is.
-                    since = Instant::now();
-                    from = words(&page);
-                }
+            if done(&page) {
+                return Ok(page);
+            }
+            if refused(&page) || words(&page) == from {
+                at.types(key);
+                since = Instant::now();
+                from = words(&page);
+            } else if said_no && !has(&page, "ui.operate.sending") {
+                // The line that said no went, and with it something else on the page. From
+                // here on this is the page that a lost key leaves as it is.
+                since = Instant::now();
+                from = words(&page);
             }
         }
         thread::sleep(Duration::from_millis(50).min(read));
@@ -650,6 +651,8 @@ fn a_key_is_pressed_again_only_on_a_page_that_did_not_take_it() {
     // The page moved on between the look that called the key lost and the next press.
     assert_eq!(pressed(&[(asks, 2), (&sending, 3), (END, 1)]), 1);
     assert_eq!(pressed(&[(asks, 9)]), 2);
+    // That second look finds the page done, and no later one is needed.
+    assert_eq!(pressed(&[(asks, 2), (END, 1), (asks, 9)]), 1);
     // The same after a line that said no.
     let loading = text("ui.operate.loading");
     assert_eq!(
