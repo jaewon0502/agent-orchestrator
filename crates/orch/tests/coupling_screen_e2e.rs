@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 
 const ORCH: &str = env!("CARGO_BIN_EXE_orch");
 const WAIT: Duration = Duration::from_secs(45);
+/// A page takes no key before it stood for 750 ms, and no two Enters within that time.
+const READ: Duration = Duration::from_millis(1100);
+/// A key that changed nothing on the page for this long was lost.
+const UNSEEN: Duration = Duration::from_secs(5);
 const COLS: usize = 120;
 const ROWS: usize = 60;
 
@@ -286,6 +290,10 @@ fn drawn(bytes: &[u8]) -> String {
             c => {
                 let wide = matches!(c, '\u{1100}'..='\u{115f}' | '\u{2e80}'..='\u{a4cf}'
                     | '\u{ac00}'..='\u{d7a3}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ff60}');
+                // A wide letter of which one half is written over leaves a blank for the other.
+                if x > 0 && x < COLS && cells[y][x].is_none() {
+                    cells[y][x - 1] = Some(' ');
+                }
                 if x < COLS {
                     cells[y][x] = Some(c);
                 }
@@ -293,6 +301,9 @@ fn drawn(bytes: &[u8]) -> String {
                     cells[y][x + 1] = None;
                 }
                 x += 1 + usize::from(wide);
+                if x < COLS && cells[y][x].is_none() {
+                    cells[y][x] = Some(' ');
+                }
             }
         }
     }
@@ -306,6 +317,15 @@ fn page(cells: &[Vec<Option<char>>]) -> String {
         .map(|r| line(r).trim_end().to_owned())
         .collect();
     lines.join("\n")
+}
+
+#[test]
+fn half_a_wide_letter_does_not_stay() {
+    // The page of the folder came over the line that said it was looked up.
+    let over = "\u{1b}[1;2H다\u{1b}[1;1H더\u{1b}[1;4H·";
+    assert_eq!(drawn(over.as_bytes()).lines().next(), Some("더 ·"));
+    let under = "\u{1b}[1;1H다.\u{1b}[1;2H·";
+    assert_eq!(drawn(under.as_bytes()).lines().next(), Some(" ·."));
 }
 
 /// Written by a shell: a file this process held open for writing could still be open in a child
@@ -577,35 +597,67 @@ impl Screen<'_> {
     /// Press a key once the page stood long enough to act on it (a page takes keys after
     /// 750 ms, so that a key meant for the last page does nothing on the next).
     fn press(&mut self, key: &str) {
-        thread::sleep(Duration::from_millis(1100));
+        thread::sleep(READ);
         self.types(key);
     }
 
-    /// Press a key until the text of `next` stands on the screen. A key that came while the
-    /// page changed, or before the screen reached the manager, is refused with a line that
-    /// says so, and a person then presses it again.
+    /// Press a key until the text of `next` stands on the screen.
     #[track_caller]
     fn goes(&mut self, key: &str, next: &str) -> String {
-        self.press(key);
+        self.presses(key, next, |page| has(page, next))
+    }
+
+    /// Press Enter until the text of `on`, which stands on the page, is gone from it.
+    #[track_caller]
+    fn enters(&mut self, on: &str) -> String {
+        self.shows(on);
+        self.presses("\r", &format!("end of {on}"), |page| !has(page, on))
+    }
+
+    /// Press a key until the page is `done`. A key that came while the page changed, or before
+    /// the screen reached the manager, is refused with a line that says so, and a person then
+    /// presses it again. One that came while the page looked something up is refused as well, but
+    /// that line goes with the end of the lookup, at times before it was ever drawn. The person
+    /// then sees the page as it was, and presses the key again too.
+    #[track_caller]
+    fn presses(&mut self, key: &str, what: &str, done: impl Fn(&str) -> bool) -> String {
+        const REFUSED: [&str; 7] = [
+            "ui.operate.result.changed",
+            "ui.operate.offline",
+            "ui.operate.loading",
+            "ui.operate.result.late",
+            // A key pressed again before its input line opened counts as text.
+            "ui.operate.result.typed_ahead",
+            // Only a part of the row stood on the page.
+            "ui.operate.result.row_hidden",
+            "ui.operate.result.row_unread",
+        ];
+        let words = |page: &str| -> String { page.chars().filter(|c| c.is_alphabetic()).collect() };
         let deadline = Instant::now() + WAIT;
+        thread::sleep(READ);
+        let mut from = words(&self.page());
+        self.types(key);
+        let mut pressed = Instant::now();
         loop {
             let page = self.page();
-            if has(&page, next) {
+            if done(&page) {
                 return page;
             }
             if Instant::now() >= deadline {
-                self.fails(next, &page);
+                self.fails(what, &page);
             }
-            let refused = [
-                "ui.operate.result.changed",
-                "ui.operate.offline",
-                "ui.operate.loading",
-                "ui.operate.result.late",
-                // A key pressed again before its input line opened counts as text.
-                "ui.operate.result.typed_ahead",
-            ];
-            if refused.iter().any(|key| has(&page, key)) {
-                self.press(key);
+            let refused = REFUSED.iter().any(|key| has(&page, key));
+            // Whatever takes a key says so on the page, at least that it is being sent.
+            let lost = pressed.elapsed() >= UNSEEN && words(&page) == from;
+            if refused || lost {
+                thread::sleep(READ);
+                let page = self.page();
+                // The key can have worked meanwhile, and the next page is not meant.
+                if !done(&page) {
+                    from = words(&page);
+                    self.types(key);
+                    pressed = Instant::now();
+                }
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -803,6 +855,17 @@ impl Home {
         orch.opens();
         orch.goes("/", "ui.operate.new.ask");
         orch.types(asked);
+        // Enter starts nothing before the folder was looked up, and looks again if that failed.
+        let folder = |page: &str| {
+            let kinds = ["ui.operate.folder.git", "ui.operate.folder.empty"];
+            kinds.iter().any(|kind| has(page, kind))
+        };
+        let page = orch.until("the sentence and its folder", |page| {
+            page.contains(asked) && (folder(page) || has(page, "ui.operate.load_failed"))
+        });
+        if !folder(&page) {
+            orch.presses("\r", "the folder", folder);
+        }
         orch.goes("\r", "Where do notes live?");
         orch.goes("1", "ui.operate.answered");
         orch.goes("\r", "Keep short notes");
@@ -922,7 +985,7 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     home.mark("fails-tests");
     orch.goes("4", "ui.operate.finish.pick.undo");
     orch.goes("2", "ui.operate.keys.dialog");
-    orch.press("\r");
+    orch.enters("ui.operate.keys.dialog");
     let waits = [
         "ui.operate.keys.dialog",
         "ui.operate.sending",
@@ -937,7 +1000,7 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     home.mark("hold-tests");
     orch.goes("4", "ui.operate.finish.pick.undo");
     orch.goes("2", "ui.operate.keys.dialog");
-    orch.press("\r");
+    orch.enters("ui.operate.keys.dialog");
     let held = home.0.join("ran/held-tests");
     orch.until("the tests of the undo", |_| held.exists());
     let since = Instant::now();
@@ -993,8 +1056,7 @@ fn a_persons_pause_stays(before: bool) {
     home.called("build");
     let by_person = |s: &serde_json::Value| s["engine"]["paused_reason"] == "human";
     if before {
-        orch.press("p");
-        home.until("the pause", by_person);
+        orch.presses("p", "the pause", |_| by_person(&home.status()));
     }
     orch.leaves("2", "leave_still_paused");
     assert!(by_person(&home.status()));
@@ -1008,7 +1070,7 @@ fn a_persons_pause_stays(before: bool) {
     orch.opens();
     orch.goes("g", "ui.operate.paused");
     assert!(by_person(&home.status()));
-    orch.press("p");
+    orch.presses("p", "the end of the pause", |_| !by_person(&home.status()));
     orch.briefed();
     assert_eq!(home.calls(), CALLS);
 }
@@ -1160,7 +1222,7 @@ fn a_card_held_after_three_strikes_goes_on_with_a_hint() {
     orch.goes("1", "ui.operate.ask.hint");
     orch.types("mind the empty note");
     orch.goes("\r", "ui.operate.keys.dialog");
-    orch.press("\r");
+    orch.enters("ui.operate.keys.dialog");
     orch.briefed();
     assert!(home.prompt("add-test").contains("mind the empty note"));
     // An unchanged change was not judged again, and one hint was enough.
@@ -1188,7 +1250,7 @@ fn a_card_with_a_broken_premise_is_planned_again_once_the_person_takes_the_plan(
     assert!(home.prompt("replan").contains("One file holds every note"));
 
     orch.goes("\r", "ui.operate.keys.dialog");
-    orch.press("\r");
+    orch.enters("ui.operate.keys.dialog");
     orch.briefed();
     let trouble = ["build", "judge", "build", "review", "replan", "again"];
     assert_eq!(home.calls()[5..11], trouble);
@@ -1220,7 +1282,7 @@ fn a_cancelled_goal_makes_no_card() {
     orch.goes("\u{1b}", "ui.operate.keys.blueprint");
     assert_eq!(home.status()["goals"][0]["phase"], "blueprint");
     orch.goes("c", "ui.operate.keys.dialog");
-    orch.press("\r");
+    orch.enters("ui.operate.keys.dialog");
     home.until("the cancelling", |s| s["goals"][0]["phase"] == "cancelled");
     orch.leaves_unasked();
     assert_eq!(home.calls(), ["questions", "design"]);
@@ -1260,7 +1322,7 @@ fn a_blocked_card_is_held_alone_and_goes_on_once_a_person_says_so() {
     orch.goes("1", "ui.operate.ask.hint");
     orch.types("the key is there now");
     orch.goes("\r", "ui.operate.keys.dialog");
-    orch.press("\r");
+    orch.enters("ui.operate.keys.dialog");
     orch.briefed();
     assert!(home.prompt("build").contains("the key is there now"));
     assert_eq!(
@@ -1294,7 +1356,7 @@ fn a_change_that_is_hard_to_undo_waits_for_the_person_before_its_merge() {
     orch.goes("x", "ui.operate.run.hold.one_way");
     assert_eq!(home.calls().len(), 7, "nothing goes on without it");
     orch.goes("\r", "ui.operate.keys.dialog");
-    orch.press("\r");
+    orch.enters("ui.operate.keys.dialog");
     orch.briefed();
     let page = orch.page();
     for told in [
@@ -1376,10 +1438,16 @@ fn a_card_that_an_older_version_left_in_the_queue_is_asked_about_before_it_merge
     assert_eq!(main(), before, "nothing merges before the answer");
     let merged = |s: &serde_json::Value| s["goals"][0]["cards_merged"].as_i64().unwrap();
     let had = merged(&home.status());
-    orch.goes("g", "one_way.destructive_data.why");
-    // The page takes no answer before it could be read.
-    thread::sleep(Duration::from_millis(900));
-    orch.press("\r");
+    // The goal's page opens by itself if the question was there before the screen, and `g` would
+    // then open its menu.
+    let goal = "ui.operate.run.cards_now";
+    let page = orch.until("a page with the question", |p| {
+        has(p, goal) || has(p, "ui.operate.keys.open")
+    });
+    if !has(&page, goal) {
+        orch.goes("g", goal);
+    }
+    orch.enters("one_way.destructive_data.why");
     home.until("the merge", |s| merged(s) > had);
     assert_ne!(main(), before);
 }
@@ -1401,7 +1469,7 @@ fn a_hard_to_undo_change_put_aside_is_fixed_by_hand_and_asked_about_as_it_is_now
     fs::write(Path::new(folder.trim()).join("src/notes/add.py"), own).unwrap();
     let asks = |p: &str| has(p, "ui.operate.keys.dialog");
     orch.picks("action.hold_workspace_done.label", asks);
-    orch.press("\r");
+    orch.enters("ui.operate.keys.dialog");
     home.until("the end of the hold", |s| s["goals"][0]["held"] == 0);
     orch.until("the end of the checks", |p| has(p, "one_way.waiting"));
     // The mark stayed with a card while the hold's row was gone.
@@ -1433,7 +1501,7 @@ fn a_persons_own_fix_that_fails_says_why_and_is_taken_once_it_passes() {
     let asks = |p: &str| has(p, "ui.operate.keys.dialog");
     home.mark("fails-tests");
     orch.picks("action.hold_workspace_done.label", asks);
-    orch.press("\r");
+    orch.enters("ui.operate.keys.dialog");
     let waits = [
         "ui.operate.keys.dialog",
         "ui.operate.sending",
@@ -1447,7 +1515,7 @@ fn a_persons_own_fix_that_fails_says_why_and_is_taken_once_it_passes() {
     home.unmark("fails-tests");
     orch.goes("\r", "action.hold_workspace_done.label");
     orch.picks("action.hold_workspace_done.label", asks);
-    orch.press("\r");
+    orch.enters("ui.operate.keys.dialog");
     home.until("the end of the hold", |s| s["goals"][0]["held"] == 0);
     orch.until("a row without the reason", |p| !p.contains("manual_fix#"));
 }
@@ -1494,16 +1562,16 @@ fn a_design_that_breaks_a_rule_is_made_again_as_the_person_says() {
         include_str!("../../orch-tui/locales/ko.toml"),
         "ui.operate.violations",
     );
-    orch.press("\r");
-    orch.until("the refusal", |page| page.matches(&title).count() == 2);
+    orch.presses("\r", "the refusal", |page| {
+        page.matches(&title).count() == 2
+    });
     assert_eq!(home.status()["goals"][0]["phase"], "blueprint");
     // The engine had the planner try once more by itself before it asked the person.
     assert_eq!(home.calls(), ["questions", "design", "design"]);
 
     orch.goes("e", "ui.operate.ask.revise");
     orch.types("one zone is enough");
-    orch.press("\r");
-    orch.until("the second design", |page| {
+    orch.presses("\r", "the second design", |page| {
         page.contains(" v2 ") && !has(page, "violation.zones_overlap")
     });
     assert!(home.prompt("design").contains("one zone is enough"));
