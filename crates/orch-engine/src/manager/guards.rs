@@ -33,7 +33,7 @@ const KINDS: [GuardrailKind; 4] = [
     GuardrailKind::ImportBoundary,
 ];
 
-/// How many findings of a rule that only warns are kept.
+/// How many findings are kept that are only told.
 const WARNED: usize = 4;
 
 /// Whether `stage` is one of these checks.
@@ -56,6 +56,20 @@ pub struct Noted {
 }
 
 impl Noted {
+    /// Keep a few of what `check` found and does not hold against the change, and how many there
+    /// are in all.
+    fn tell(&mut self, check: &GuardrailCheck, mut found: Vec<Broken>) {
+        let all = found.len();
+        found.truncate(WARNED);
+        if let Some(first) = found.first().filter(|_| all > WARNED).cloned() {
+            found.push(Broken {
+                what: format!("and more: {} found {all} in all", check.tool),
+                ..first
+            });
+        }
+        self.facts.append(&mut found);
+    }
+
     /// For the judge, in the lines of the check summary.
     fn lines(&self) -> String {
         let mut out = String::new();
@@ -189,16 +203,7 @@ impl Guards {
                     }
                     Err(_) => return Ok(Guarded::Undecided),
                 };
-                // What a rule only warned of was let on main, and is not the next card's doing.
-                let holds_now = check
-                    .warn_until
-                    .is_some_and(|until| self.milestone >= until);
-                let ended = if self.ratchet || holds_now {
-                    self.compared(&look, job, check, &found, &mut noted)?
-                } else {
-                    self.clean(check, &found, &mut noted)
-                };
-                if let Some(ended) = ended {
+                if let Some(ended) = self.held(&look, job, check, &found, &mut noted)? {
                     return Ok(ended);
                 }
             }
@@ -207,37 +212,35 @@ impl Guards {
         Ok(Guarded::Passed(noted))
     }
 
-    /// A project that started clean stays so. A rule that only warns so far is told.
-    fn clean(&self, check: &GuardrailCheck, found: &[Hit], noted: &mut Noted) -> Option<Guarded> {
-        let mut broken = broken(check, found);
-        if broken.is_empty() {
-            return None;
-        }
+    /// Whether what `check` found ends the change. What a rule only warns of so far is told.
+    fn held(
+        &self,
+        look: &Look<'_>,
+        job: &Check<'_>,
+        check: &GuardrailCheck,
+        found: &[Hit],
+        noted: &mut Noted,
+    ) -> std::result::Result<Option<Guarded>, CanonicalError> {
         if check.warn_until.is_some_and(|until| self.milestone < until) {
-            let all = broken.len();
-            broken.truncate(WARNED);
-            if let Some(first) = broken.first().filter(|_| all > WARNED).cloned() {
-                broken.push(Broken {
-                    what: format!("and more: {} found {all} in all", check.tool),
-                    ..first
-                });
-            }
-            noted.facts.append(&mut broken);
-            return None;
+            noted.tell(check, broken(check, found));
+            return Ok(None);
         }
-        let why = format!(
-            "{} found {}: {}. Run `{}`",
-            check.tool,
-            broken.len(),
-            listed(&broken),
-            check.command.display
-        );
-        let stage = check.guardrail_kind.as_str();
-        Some(Guarded::Broken(stage, why, broken.len(), broken))
+        if let Some(ended) = self.compared(look, job, check, found, noted)? {
+            return Ok(Some(ended));
+        }
+        let now = counted(&check.tool, found);
+        let own = format!("{} ", check.tool);
+        for ((rule, path), was) in &self.baseline {
+            let n = now.get(&(rule.clone(), path.clone())).copied().unwrap_or(0);
+            if rule.starts_with(&own) && n < *was {
+                noted.sunk.push((rule.clone(), path.clone(), n));
+            }
+        }
+        Ok(None)
     }
 
-    /// No rule may be broken more often in a file than the baseline says, or than before the card
-    /// where there is none.
+    /// No rule may be broken more often in a file than before the card, or than the baseline says
+    /// where the project did not start clean. In one that did, all that the card adds is named.
     fn compared(
         &self,
         look: &Look<'_>,
@@ -246,8 +249,8 @@ impl Guards {
         found: &[Hit],
         noted: &mut Noted,
     ) -> std::result::Result<Option<Guarded>, CanonicalError> {
-        let broken = match self.grown(look, job, check, found)? {
-            Ok(broken) => broken,
+        let grown = match self.grown(look, job, check, found)? {
+            Ok(grown) => grown,
             // The change repaired what kept the tool from an answer.
             Err(Problem::Failed) => {
                 let what = format!(
@@ -263,34 +266,31 @@ impl Guards {
                     what,
                     ..Broken::default()
                 }));
-                Vec::new()
+                return Ok(None);
             }
             Err(_) => return Ok(Some(Guarded::Undecided)),
         };
-        if !broken.is_empty() {
-            let (stage, count) = if self.ratchet {
-                (RATCHET, broken.len())
-            } else {
-                let more = broken.iter().filter_map(|b| b.counts);
-                let more = more.map(|(before, now)| now - before);
-                (check.guardrail_kind.as_str(), more.sum())
-            };
+        if grown.is_empty() {
+            return Ok(None);
+        }
+        let run = &check.command.display;
+        if self.ratchet {
             let why = format!(
-                "more findings than before the change ({stage}): {}. Run `{}`",
-                listed(&broken),
-                check.command.display
+                "more findings than before the change ({RATCHET}): {}. Run `{run}`",
+                listed(&grown)
             );
-            return Ok(Some(Guarded::Broken(stage, why, count, broken)));
+            return Ok(Some(Guarded::Broken(RATCHET, why, grown.len(), grown)));
         }
-        let now = counted(&check.tool, found);
-        let mine = format!("{} ", check.tool);
-        for ((rule, path), was) in &self.baseline {
-            let n = now.get(&(rule.clone(), path.clone())).copied().unwrap_or(0);
-            if rule.starts_with(&mine) && n < *was {
-                noted.sunk.push((rule.clone(), path.clone(), n));
-            }
-        }
-        Ok(None)
+        let more = grown.iter().filter_map(|b| b.counts);
+        let more = more.map(|(before, now)| now - before).sum();
+        let places = places(check, found, grown);
+        let why = format!(
+            "{} found {more} more than before the change: {}. Run `{run}`",
+            check.tool,
+            listed(&places)
+        );
+        let stage = check.guardrail_kind.as_str();
+        Ok(Some(Guarded::Broken(stage, why, more, places)))
     }
 
     /// Where the rules of `check` are broken more often than the baseline says. What was on main
@@ -304,16 +304,19 @@ impl Guards {
     ) -> std::result::Result<std::result::Result<Vec<Broken>, Problem>, CanonicalError> {
         let rule = |h: &Hit| guardrails::rule_of(&check.rules, &check.tool, &h.code);
         // The first place of each kind of finding in each file, with its rule.
-        let mut first: BTreeMap<(String, String), (&String, usize)> = BTreeMap::new();
+        let mut first: BTreeMap<(String, String), (&String, &Hit)> = BTreeMap::new();
         for h in found {
             if let Some(rule) = rule(h) {
-                first
-                    .entry(pair_of(&check.tool, h))
-                    .or_insert((rule, h.line));
+                first.entry(pair_of(&check.tool, h)).or_insert((rule, h));
             }
         }
         let now = counted(&check.tool, found);
-        let before = |pair: &(String, String)| self.baseline.get(pair).copied().unwrap_or(0);
+        // The baseline of the repository may be that of a later goal, which found it as it was.
+        let baseline = self.ratchet.then_some(&self.baseline);
+        let before = |pair: &(String, String)| {
+            let counted = baseline.and_then(|b| b.get(pair));
+            counted.copied().unwrap_or(0)
+        };
         let mut grown: Vec<_> = now
             .iter()
             .filter_map(|(pair, n)| Some((pair, *n, *first.get(pair)?)))
@@ -356,12 +359,12 @@ impl Guards {
             }
         });
         let count = |n: i64| usize::try_from(n).unwrap_or(0);
-        let broken = grown.into_iter().map(|(pair, n, (rule, line))| Broken {
+        let broken = grown.into_iter().map(|(pair, n, (rule, first))| Broken {
             rule: rule.clone(),
             path: pair.1.clone(),
-            line,
+            line: first.line,
             what: pair.0.clone(),
-            layers: None,
+            layers: first.layers.clone(),
             counts: Some((count(was(pair)), count(n))),
         });
         Ok(Ok(broken.collect()))
@@ -432,6 +435,23 @@ pub(super) fn broken(check: &GuardrailCheck, found: &[Hit]) -> Vec<Broken> {
         .collect()
 }
 
+/// The places of what has `grown`, in the order the tool names them: each of them where the file
+/// had none before, and otherwise the first, since nothing says which are new.
+fn places(check: &GuardrailCheck, found: &[Hit], grown: Vec<Broken>) -> Vec<Broken> {
+    let pair = |b: Broken| ((b.what.clone(), b.path.clone()), b);
+    let mut grown: BTreeMap<_, _> = grown.into_iter().map(pair).collect();
+    let mut all = Vec::new();
+    for hit in found {
+        let pair = pair_of(&check.tool, hit);
+        match grown.get(&pair).map(|b| b.counts) {
+            Some(Some((0, _))) => all.extend(broken(check, std::slice::from_ref(hit))),
+            Some(_) => all.extend(grown.remove(&pair)),
+            None => {}
+        }
+    }
+    all
+}
+
 fn pair_of(tool: &str, hit: &Hit) -> (String, String) {
     (format!("{tool} {}", hit.code), hit.path.clone())
 }
@@ -498,11 +518,13 @@ mod tests {
     use crate::model::{CardSpec, CardState};
     use crate::test_program::install;
 
-    /// Finds the codes that `ruff.toml` names, where a line has one in a comment. It gives no
-    /// answer where there is a `clash.py`.
+    /// Finds the codes that a file of settings or `app.py` names, where a line has one in a
+    /// comment. It gives no answer where there is a `clash.py`.
     const LINTER: &str = "import json, pathlib, re, sys\n\
         if pathlib.Path('clash.py').exists(): sys.exit(2)\n\
-        on = pathlib.Path('ruff.toml').read_text()\n\
+        reads = [p for p in pathlib.Path('.').rglob('*') if p.suffix in ('.toml', '.json')]\n\
+        reads += pathlib.Path('.').glob('app.py')\n\
+        on = ' '.join(p.read_text() for p in reads)\n\
         found = [{'code': c, 'filename': str(p.resolve()), 'location': {'row': n}}\n    \
         for p in sorted(pathlib.Path('.').rglob('*.py'))\n    \
         for n, line in enumerate(p.read_text().splitlines(), 1)\n    \
@@ -526,11 +548,26 @@ mod tests {
         }
     }
 
+    /// The files of the tree before a change, and of the one after it.
+    type Trees<'a> = [&'a [(&'a str, &'a str)]; 2];
+
     /// What the ratchet says of a card of `kind` that turns `base` into `after`.
     fn ratchet(
         kind: CardKind,
         baseline: &[(&str, &str, i64)],
-        [base, after]: [&[(&str, &str)]; 2],
+        trees: Trees<'_>,
+    ) -> Option<std::result::Result<Noted, Vec<Broken>>> {
+        judged(kind, baseline, trees, true, None)
+    }
+
+    /// The same with the glob of the tests the card has to pass, and without the ratchet for a
+    /// project that started clean.
+    fn judged(
+        kind: CardKind,
+        baseline: &[(&str, &str, i64)],
+        [base, after]: Trees<'_>,
+        ratchet: bool,
+        tests: Option<&str>,
     ) -> Option<std::result::Result<Noted, Vec<Broken>>> {
         let python = test_python::python()?;
         let dir = tempfile::tempdir().unwrap();
@@ -550,7 +587,9 @@ mod tests {
         let tree = |files: &[(&str, &str)]| {
             let dir = tempfile::tempdir().unwrap();
             for (name, text) in files {
-                std::fs::write(dir.path().join(name), text).unwrap();
+                let file = dir.path().join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, text).unwrap();
             }
             git.collect_tree(dir.path(), &CollectOpts::default())
                 .unwrap()
@@ -560,14 +599,22 @@ mod tests {
         let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Checking);
         let baseline = baseline.iter();
         let guards = Guards {
-            checks: vec![check(GuardrailKind::Lint)],
-            ratchet: true,
+            checks: vec![check(GuardrailKind::Typecheck)],
+            ratchet,
             baseline: baseline
                 .map(|(rule, path, n)| (((*rule).to_owned(), (*path).to_owned()), *n))
                 .collect(),
             milestone: Milestone::M1,
             tools: BTreeMap::new(),
         };
+        let pin = tests.map(|glob| crate::acceptance::Pin {
+            card_id: "C00002".to_owned(),
+            git_ref: String::new(),
+            commit: String::new(),
+            tree: base.clone(),
+            paths: vec![glob.to_owned()],
+            file_hashes: BTreeMap::new(),
+        });
         let job = Check {
             git: &git,
             card: &card,
@@ -575,7 +622,7 @@ mod tests {
             base_tree: &base,
             red_base_tree: None,
             on_base: BasePolarity::MustFail,
-            pin: None,
+            pin: pin.as_ref(),
             from_tree: &base,
             tree: &after,
             recheck: false,
@@ -589,7 +636,7 @@ mod tests {
         Some(match guards.run(&local, &job, &|| {}).unwrap() {
             Guarded::Passed(noted) => Ok(noted),
             Guarded::Broken(stage, _, _, broken) => {
-                assert_eq!(stage, RATCHET);
+                assert_eq!(stage, if ratchet { RATCHET } else { "typecheck" });
                 Err(broken)
             }
             Guarded::Undecided => panic!("the tool gave no answer"),
@@ -652,6 +699,30 @@ mod tests {
     }
 
     #[test]
+    fn a_new_project_fails_for_what_a_card_adds_and_not_for_what_was_there() {
+        let settings = ("ruff.toml", "F401");
+        let there = ("tools.py", "import os  # F401\n");
+        let base = [settings, there];
+        let says = |after: &[_]| judged(CardKind::Chore, &[], [&base, after], false, None);
+        let Some(same) = says(&[settings, there, ("a.py", "x = 1\n")]) else {
+            return;
+        };
+        assert!(same.is_ok());
+        let two = "import re  # F401\nimport io  # F401\n";
+        let broken = says(&[settings, there, ("a.py", two)]);
+        let broken = broken.unwrap().unwrap_err();
+        let places: Vec<_> = broken.iter().map(|b| (b.path.as_str(), b.line)).collect();
+        assert_eq!(places, [("a.py", 1), ("a.py", 2)]);
+        let worse = [
+            settings,
+            ("tools.py", "import os  # F401\nimport re  # F401\n"),
+        ];
+        let broken = says(&worse).unwrap().unwrap_err();
+        assert_eq!(broken.len(), 1);
+        assert_eq!(broken[0].counts, Some((1, 2)));
+    }
+
+    #[test]
     fn a_rule_that_only_warns_keeps_a_few_places_and_the_whole_number() {
         let hits: Vec<_> = (1..=9)
             .map(|line| Hit {
@@ -663,15 +734,8 @@ mod tests {
             .collect();
         let mut warns = check(GuardrailKind::Typecheck);
         warns.warn_until = Some(Milestone::M2);
-        let guards = Guards {
-            checks: vec![],
-            ratchet: false,
-            baseline: Counts::new(),
-            milestone: Milestone::M1,
-            tools: BTreeMap::new(),
-        };
         let mut noted = Noted::default();
-        assert!(guards.clean(&warns, &hits, &mut noted).is_none());
+        noted.tell(&warns, broken(&warns, &hits));
         assert_eq!(noted.facts.len(), WARNED + 1);
         assert!(noted.lines().contains("found 9 in all"));
     }

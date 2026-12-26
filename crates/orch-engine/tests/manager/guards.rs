@@ -278,7 +278,10 @@ fn what_the_first_milestone_left_is_not_the_doing_of_a_later_card() {
     let check = told(&f);
     assert_eq!(check["stage"], "lint", "{check}");
     let detail = check["detail"].as_str().unwrap();
-    assert!(detail.contains("ui.py:1 ruff B006 0 "), "{detail}");
+    assert!(
+        detail.contains("ui.py:1 ruff B006; ui.py:2 ruff B006"),
+        "{detail}"
+    );
     assert!(!detail.contains("store.py"), "{detail}");
     let line = said(&f);
     assert_eq!(line.key, MessageKey::DiagnosisCheckGuardrailLint);
@@ -377,4 +380,23 @@ fn what_was_on_main_before_the_card_is_not_its_doing() {
     let same = "import os  # F401\nimport re  # F401\nx = 1\n";
     assert_eq!(change(&f, &python, "app.py", same), Turn::Judging);
     assert_eq!(baseline(&f), [("app.py".to_owned(), 1)]);
+}
+
+/// A later goal took in what a person committed, and the older one runs again after an undo.
+#[test]
+fn a_card_of_a_new_project_is_not_blamed_for_what_a_person_brought_to_main() {
+    let Some(m) = Machine::new(true) else { return };
+    let mut f = repository(&[("tools.py", ONCE), ("app.py", "x = 1\n")]);
+    design(&mut f, seeded(Guardrails::Strict));
+    let python = m.python();
+    assert_eq!(change(&f, &python, "app.py", TWICE), Turn::Retry);
+    let check = told(&f);
+    assert_eq!(check["stage"], "unused", "{check}");
+    let detail = check["detail"].as_str().unwrap();
+    for place in ["app.py:1 ruff F401", "app.py:2 ruff F401"] {
+        assert!(detail.contains(place), "{detail}");
+    }
+    assert!(!detail.contains("tools.py"), "{detail}");
+    assert_eq!(said(&f).args["count"], orch_contract::Scalar::Int(2));
+    assert_eq!(change(&f, &python, "app.py", "x = 2\n"), Turn::Judging);
 }
