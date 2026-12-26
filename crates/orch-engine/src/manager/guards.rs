@@ -188,9 +188,11 @@ impl Guards {
                         continue;
                     }
                     // A tool that gives an answer for the tree before the change was ended by
-                    // the change.
+                    // the change. In a project that brought its own tools a plan card may take
+                    // one away.
                     Err(Problem::Failed | Problem::TimedOut | Problem::Killed(_))
-                        if look.at(&base_of(job)?, check).is_ok() =>
+                        if look.at(&base_of(job)?, check).is_ok()
+                            || !self.ratchet && look.at(job.from_tree, check).is_ok() =>
                     {
                         let why = format!(
                             "{} ended without an answer on this change; run `{}`",
@@ -262,7 +264,7 @@ impl Guards {
         found: &[Hit],
         noted: &mut Noted,
     ) -> std::result::Result<Option<Guarded>, CanonicalError> {
-        let grown = match self.grown(look, job, check, found)? {
+        let grown = match self.grown(look, job, check, found, noted)? {
             Ok(grown) => grown,
             // The change repaired what kept the tool from an answer.
             Err(Problem::Failed) => {
@@ -307,13 +309,15 @@ impl Guards {
     }
 
     /// Where the rules of `check` are broken more often than the baseline says. What was on main
-    /// before the card, by a person's own commit or an undo, is not its doing.
+    /// before the card, by a person's own commit or an undo, is not its doing. What may come from
+    /// its settings alone is told.
     fn grown(
         &self,
         look: &Look<'_>,
         job: &Check<'_>,
         check: &GuardrailCheck,
         found: &[Hit],
+        noted: &mut Noted,
     ) -> std::result::Result<std::result::Result<Vec<Broken>, Problem>, CanonicalError> {
         let rule = |h: &Hit| guardrails::rule_of(&check.rules, &check.tool, &h.code);
         // The first place of each kind of finding in each file, with its rule.
@@ -338,7 +342,7 @@ impl Guards {
         if grown.is_empty() {
             return Ok(Ok(Vec::new()));
         }
-        let there = match start(look, job, check)? {
+        let (there, with_settings) = match start(look, job, check)? {
             Ok(there) => there,
             Err(problem) => return Ok(Err(problem)),
         };
@@ -347,8 +351,10 @@ impl Guards {
         let changes = job.git.changes::<&str>(job.from_tree, job.tree, &[])?;
         let mut moved: BTreeMap<&str, i64> = BTreeMap::new();
         let mut new = BTreeSet::new();
+        let mut touched = BTreeSet::new();
         for change in &changes {
             let path = glob_text(&change.path).into_owned();
+            touched.insert(path.clone());
             if change.old_blob.is_none() {
                 new.insert(path);
             } else if change.new_blob.is_none() {
@@ -379,11 +385,21 @@ impl Guards {
             layers: first.layers.clone(),
             counts: Some((count(was(pair)), count(n))),
         });
-        Ok(Ok(broken.collect()))
+        let (held, mut unsure): (Vec<_>, Vec<_>) =
+            broken.partition(|b| with_settings || touched.contains(&b.path));
+        for b in &mut unsure {
+            b.what.push_str(
+                " (in a file this change leaves as it is, so its new settings may be all that \
+                 finds it)",
+            );
+        }
+        noted.tell(check, unsure);
+        Ok(Ok(held))
     }
 }
 
-type Started = std::result::Result<Counts, Problem>;
+/// What was counted, and whether that was with the settings of the card.
+type Started = std::result::Result<(Counts, bool), Problem>;
 
 /// What the tool of `check` counted before the card.
 fn start(
@@ -398,6 +414,8 @@ fn start(
     };
     let mut there = match at(&base) {
         Ok(there) => there,
+        // The settings may need what only comes with them, such as a package of a new layer.
+        Err(Problem::Failed) => return Ok(at(job.from_tree).map(|there| (there, false))),
         Err(problem) => return Ok(Err(problem)),
     };
     // Settings can be code that is checked itself, such as `eslint.config.js`. What the card wrote
@@ -414,7 +432,7 @@ fn start(
         let before = before.into_iter();
         there.extend(before.filter(|((_, path), _)| taken.contains(path.as_str())));
     }
-    Ok(Ok(there))
+    Ok(Ok((there, true)))
 }
 
 /// The tree a card is held against: with the settings of a plan card, which may change them.
@@ -593,12 +611,14 @@ mod tests {
     use crate::test_program::install;
 
     /// Finds the codes that a file of settings or `app.py` names, where a line has one in a
-    /// comment. It gives no answer where there is a `clash.py`.
+    /// comment. It gives no answer where there is a `clash.py`, or where a file is not there that
+    /// the settings need.
     const LINTER: &str = "import json, pathlib, re, sys\n\
         if pathlib.Path('clash.py').exists(): sys.exit(2)\n\
         reads = [p for p in pathlib.Path('.').rglob('*') if p.suffix in ('.toml', '.json')]\n\
         reads += pathlib.Path('.').glob('app.py')\n\
         on = ' '.join(p.read_text() for p in reads)\n\
+        if any(not pathlib.Path(n).exists() for n in re.findall('needs=([a-z.]+)', on)): sys.exit(2)\n\
         found = [{'code': c, 'filename': str(p.resolve()), 'location': {'row': n}}\n    \
         for p in sorted(pathlib.Path('.').rglob('*.*')) if p.suffix in ('.py', '.js')\n    \
         for n, line in enumerate(p.read_text().splitlines(), 1)\n    \
@@ -835,6 +855,39 @@ mod tests {
             let new = ("conftest.py", "x = 1  # E501\ny = 1\n");
             assert!(plan(&[settings, old], &[tighter, new]).unwrap().is_ok());
         }
+    }
+
+    #[test]
+    fn a_plan_card_whose_settings_need_its_own_code_is_held_to_that_code() {
+        let settings = ("ruff.toml", "F401");
+        let needs = ("ruff.toml", "F401 E501 needs=svc.py");
+        let old = ("ui.py", "x = 1  # E501\n");
+        let base = [settings, old];
+        for ratchet in [true, false] {
+            let plan = |after: &[_]| judged(CardKind::Plan, &[], [&base, after], ratchet, None);
+            let Some(crossed) = plan(&[needs, old, ("svc.py", "import ui  # F401\n")]) else {
+                return;
+            };
+            let crossed = crossed.unwrap_err();
+            let paths: Vec<_> = crossed.iter().map(|b| b.path.as_str()).collect();
+            assert_eq!(paths, ["svc.py"]);
+            // Whether the settings or the new code are the reason elsewhere, the judge weighs.
+            let clean = plan(&[needs, old, ("svc.py", "y = 1\n")]).unwrap().unwrap();
+            let told = clean.lines();
+            assert!(told.contains("ui.py:1 ruff E501"), "{told}");
+            assert!(
+                told.contains("a file this change leaves as it is"),
+                "{told}"
+            );
+        }
+        // Settings that end the tool on the card's own tree are its doing in a new project. In
+        // another one the judge hears that the check did not run.
+        let broken = |ratchet| {
+            let trees: Trees<'_> = [&base, &[needs, old]];
+            judged(CardKind::Plan, &[], trees, ratchet, None).unwrap()
+        };
+        assert_eq!(broken(false), Err(Vec::new()));
+        assert_eq!(broken(true).unwrap().not_run.len(), 1);
     }
 
     #[test]
