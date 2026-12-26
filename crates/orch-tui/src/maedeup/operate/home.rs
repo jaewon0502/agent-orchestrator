@@ -6,7 +6,7 @@ use super::{
 use crate::link::ForegroundFrame;
 use crate::maedeup::mapping::decide_order;
 use orch_contract::{
-    EngineState, GoalPhase, GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind,
+    EngineState, GoalPhase, GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
@@ -166,7 +166,9 @@ impl Operate {
             return Some(Act::Over(page));
         }
         if let Some(step) = step {
-            return Some(Act::Run(step));
+            // A note can be read where its key may not be used.
+            let reads = !writable && row.urgency == Urgency::Fyi;
+            return Some(if reads { Act::Read } else { Act::Run(step) });
         }
         let looks = || {
             let mut specs = row.actions.iter();

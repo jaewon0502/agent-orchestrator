@@ -2082,7 +2082,7 @@ impl Operate {
         };
         let named = match &params {
             P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
-                Some(mapping::plain(offering_id))
+                Some(mapping::route_and_id(self.locale(), offering_id))
             }
             // Only the release of a hold is asked about, and another row may be selected by then.
             P::OneWayApprove { .. } => self.snapshot().and_then(|s| {
@@ -2090,6 +2090,18 @@ impl Operate {
                 let row = rows.find(|row| Some(&row.item_id) == item_id.as_ref())?;
                 Some(mapping::notice(s.modes.locale, &row.title))
             }),
+            // The question speaks of the hold alone.
+            P::HoldAcceptReplan { .. } => {
+                let rows = self.snapshot().map(|s| &s.todo.decide_now);
+                let mut rows = rows.into_iter().flatten();
+                let row = rows.find(|row| Some(&row.item_id) == item_id.as_ref());
+                let row = row.and_then(|row| row.premise_report.as_ref());
+                let seen = shown
+                    .as_ref()
+                    .and_then(|d| d.report().premise_report.as_ref());
+                let weakens = seen.or(row).is_some_and(|report| report.weakens_acceptance);
+                weakens.then(|| T::Weakens.text(self.locale()).to_owned())
+            }
             _ => None,
         };
         let request = ActionRequest::new(request_id(), params, item_id, target, expect);
