@@ -19,7 +19,7 @@ use super::gate_weakening::{Broken, files_of, listed};
 use super::local::{Answer, Hit, Local, Problem};
 use super::planning::{confirmed, milestone_of};
 use super::ports::Check;
-use crate::gitops::{Canonical, CanonicalError, glob_text};
+use crate::gitops::{Canonical, CanonicalError, Run, glob_text};
 use crate::guardrails;
 use crate::model::{Card, CardKind};
 use crate::protected;
@@ -669,10 +669,13 @@ fn measured(
     let plan = job.card.spec.kind == CardKind::Plan;
     let mut tree = base.to_owned();
     let mut there = at(&tree);
+    // The same tree with nothing in the files that came with the card.
+    let mut hollow = None;
     if plan && there == Err(Problem::Failed) && !files.new.is_empty() {
         let new: Vec<_> = files.new.iter().collect();
         tree = job.git.overlay(&tree, job.tree, &new)?;
         there = at(&tree);
+        hollow = Some(emptied(job.git, base, &tree)?);
     }
     let mut there = match there {
         Ok(there) => there,
@@ -690,6 +693,36 @@ fn measured(
     there.retain(|(_, path), _| !laid.contains(path));
     let steers = |path: &String| guardrails::steers(&check.tool, path);
     let mut unsure: BTreeSet<String> = laid.iter().filter(|p| steers(p)).cloned().collect();
+    // Nor what those files bring about in others, which is not there while they are empty.
+    let mut without_new = |mut there: Counts, hollow: Option<String>| {
+        let Some(hollow) = hollow else {
+            return Ok(there);
+        };
+        let (alone, known) = match at(&hollow) {
+            Ok(alone) => (alone, true),
+            // The settings need what is in them, so nothing says which of the two it comes from.
+            Err(Problem::Failed) => match at(job.from_tree) {
+                Ok(before) => (before, false),
+                Err(Problem::Failed) => (Counts::new(), false),
+                Err(problem) => return Err(problem),
+            },
+            Err(problem) => return Err(problem),
+        };
+        for (pair, n) in &mut there {
+            let left = alone.get(pair).copied().unwrap_or(0);
+            if left < *n {
+                *n = left;
+                if !known {
+                    unsure.insert(pair.1.clone());
+                }
+            }
+        }
+        Ok(there)
+    };
+    let mut there = match without_new(there, hollow.clone()) {
+        Ok(there) => there,
+        Err(problem) => return Ok(Err(problem)),
+    };
     // Their code as it was, where that matters: something new is in it, or may have come from it.
     let moves = asked.iter().any(|path| files.new.contains(*path));
     let wanted = laid.into_iter().filter(|path| {
@@ -701,7 +734,10 @@ fn measured(
         there.extend(from.into_iter().filter(|((_, p), _)| paths.contains(p)));
     };
     if !code.is_empty() {
-        match at(&job.git.overlay(&tree, job.from_tree, &code)?) {
+        let as_it_was = |tree: &str| job.git.overlay(tree, job.from_tree, &code);
+        let hollow = hollow.as_deref().map(as_it_was).transpose()?;
+        let before = at(&as_it_was(&tree)?);
+        match before.and_then(|before| without_new(before, hollow)) {
             Ok(before) => take(before, &code),
             Err(Problem::Failed) => {
                 unsure.extend(code.iter().cloned());
@@ -719,6 +755,24 @@ fn measured(
         }
     }
     Ok(Ok((there, Some(unsure))))
+}
+
+/// `tree` with nothing in the files that `base` does not have.
+fn emptied(git: &Canonical, base: &str, tree: &str) -> std::result::Result<String, CanonicalError> {
+    let input = Run {
+        input: Some(b""),
+        ..Run::default()
+    };
+    let blob = git.run(&["hash-object", "-w", "--stdin"], input)?;
+    let blob = String::from_utf8_lossy(&blob.stdout).trim().to_owned();
+    let known = git.ls_tree(base)?;
+    let mut entries = git.ls_tree(tree)?;
+    for (path, entry) in &mut entries {
+        if entry.mode.starts_with("100") && !known.contains_key(path) {
+            entry.oid.clone_from(&blob);
+        }
+    }
+    git.write_tree(&entries)
 }
 
 /// The tree a card is held against: with the settings of a plan card, which may change them.
@@ -1035,7 +1089,7 @@ mod tests {
     use orch_contract::{BasePolarity, CommandSpec};
 
     use super::*;
-    use crate::gitops::{CollectOpts, Git, GitOptions, Run};
+    use crate::gitops::{CollectOpts, Git, GitOptions};
     use crate::manager::local::test_python;
     use crate::model::{CardSpec, CardState};
     use crate::test_program::install;
@@ -1564,6 +1618,10 @@ mod tests {
         let taken = "{\"extends\": \"conf/base.json\", \"include\": [\"a.ts\"],\n\
                      \"on\": \"TS2322\", \"resolution\": \"bundler\"}";
         let ts_new = "a(); // TS2322\n";
+        let more = ("ruff.toml", "F401 needs=app.py");
+        let reads = ("ruff.toml", "F401 has=app.py:READY");
+        let brings = ("app.py", "E501 = 1\n");
+        let brings_ready = ("app.py", "READY = E501 = 1\n");
         let vite = "vite.config.js";
         let eslint = "eslint.config.js";
 
@@ -1798,6 +1856,43 @@ mod tests {
                 vec![loose, (vite, p_old)],
                 vec![needs, svc, (vite, p_noted)],
                 End::Passes,
+            ),
+            // What such a file brings about in an old one is of the card.
+            (
+                "a new file finds more, untouched",
+                "ruff",
+                vec![loose, ("a.py", p_old)],
+                vec![more, brings, ("a.py", p_old)],
+                fails("a.py"),
+            ),
+            (
+                "a new file finds more, old in a setting",
+                "ruff",
+                vec![loose, (vite, p_old)],
+                vec![more, brings, (vite, p_noted)],
+                fails(vite),
+            ),
+            (
+                "a new file finds nothing more",
+                "ruff",
+                vec![loose, ("a.py", p_unused)],
+                vec![more, ("app.py", "x = 1\n"), ("a.py", p_unused)],
+                End::Passes,
+            ),
+            // The settings need what is in the new file, so it is one or the other.
+            (
+                "needs what is in a new file, untouched",
+                "ruff",
+                vec![loose, ("a.py", p_old)],
+                vec![reads, brings_ready, ("a.py", p_old)],
+                tells("a.py"),
+            ),
+            (
+                "needs what is in a new file, new",
+                "ruff",
+                vec![loose, ("a.py", p_old)],
+                vec![reads, brings_ready, ("a.py", p_worse)],
+                fails("a.py"),
             ),
             // Options that do not fit each other keep the tool from everything.
             (
