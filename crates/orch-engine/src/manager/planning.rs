@@ -1122,8 +1122,9 @@ fn take_questions(
                 let why = bad.err().unwrap_or(draft::Malformed("invalid questions"));
                 return note(conn, &s.goal_id, state, malformed(&why), now);
             }
-            // A goal can be designed without questions (§25.1).
-            orch_store::write(conn, |tx| {
+            // A goal can be designed without questions (§25.1). It moves on in the same step: a
+            // manager that ends in between would ask again, and could get some.
+            return orch_store::write(conn, |tx| {
                 super::engine::event(
                     tx,
                     "goal_state",
@@ -1131,9 +1132,12 @@ fn take_questions(
                     &[("goal", &s.goal_id), ("repo", cx.repo)],
                     json!({"state": s.phase.as_str(), "reason": "no usable questions"}),
                     now,
-                )
-            })?;
-            Vec::new()
+                )?;
+                drive::mark_unasked(tx, &s.goal_id, now)?;
+                session::questions_in(tx, &s.goal_id, Vec::new(), now)?;
+                drive::clear(tx, &s.goal_id)
+            })
+            .map_err(|e| refused(session::map_store_err(e)));
         }
     };
     session::set_questions(conn, &s.goal_id, questions, now).map_err(refused)?;

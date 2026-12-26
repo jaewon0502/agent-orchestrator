@@ -1531,6 +1531,16 @@ pub fn decide_package_request(
     Ok(n > 0)
 }
 
+/// Put a request to the person again: what they approved could not be done.
+pub fn reopen_package_request(tx: &Transaction<'_>, id: &str, now: f64) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE package_requests SET state = 'pending', decided_by = NULL, updated_at = ? \
+         WHERE id = ?",
+        params![now, id],
+    )?;
+    Ok(())
+}
+
 /// List package requests filtered optionally by state and/or card.
 pub fn list_package_requests(
     conn: &Connection,

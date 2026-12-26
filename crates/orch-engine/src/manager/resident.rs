@@ -3202,6 +3202,7 @@ pub(super) mod tests {
 
     mod draft_pr;
     mod slow_checks;
+    mod system_packages;
 
     pub(in crate::manager) type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 

@@ -339,6 +339,10 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         let why = notice(snapshot.modes.locale, &skip.reason);
         detail.push_str(&format!(" · {}: {why}", plain(&skip.offering_id)));
     }
+    let system = item.package.as_ref().and_then(|p| p.system.as_ref());
+    if let Some(failed) = system.and_then(|s| s.failed.as_ref()) {
+        detail.push_str(&format!(" · {}", notice(l, failed)));
+    }
     let mut fields = vec![];
     for flag in &item.one_way {
         fields.push((
@@ -367,6 +371,9 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
                 plain(package.version_spec.as_deref().unwrap_or(""))
             ),
         ));
+        if let Some(command) = package.system.as_ref().and_then(|s| s.command.as_ref()) {
+            fields.push((T::FieldCommand.text(l), plain(command)));
+        }
         fields.push((T::FieldReason.text(l), plain(&package.reason.text)));
     }
     if let Some(card) =

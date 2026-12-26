@@ -195,8 +195,16 @@ impl Guards {
                     .is_some_and(|until| self.milestone >= until);
                 let ended = if self.ratchet || holds_now {
                     self.compared(&look, job, check, &found, &mut noted)?
-                } else {
+                } else if check.warn_until.is_some() {
                     self.clean(check, &found, &mut noted)
+                } else {
+                    // A package that the manager added or raised can find more in what is there.
+                    let own = match self.grown(&look, job, check, &found)? {
+                        Ok(grown) => of(&check.tool, &found, &grown),
+                        Err(Problem::Failed) => found,
+                        Err(_) => return Ok(Guarded::Undecided),
+                    };
+                    self.clean(check, &own, &mut noted)
                 };
                 if let Some(ended) = ended {
                     return Ok(ended);
@@ -434,6 +442,16 @@ pub(super) fn broken(check: &GuardrailCheck, found: &[Hit]) -> Vec<Broken> {
 
 fn pair_of(tool: &str, hit: &Hit) -> (String, String) {
     (format!("{tool} {}", hit.code), hit.path.clone())
+}
+
+/// The findings that are among the `grown` ones.
+fn of(tool: &str, found: &[Hit], grown: &[Broken]) -> Vec<Hit> {
+    let mut own = found.to_vec();
+    own.retain(|hit| {
+        let (what, path) = pair_of(tool, hit);
+        grown.iter().any(|b| b.what == what && b.path == path)
+    });
+    own
 }
 
 /// How often the tool finds each thing in each file.

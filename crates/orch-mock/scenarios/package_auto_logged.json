@@ -1,7 +1,7 @@
 {
-  "about": "Package requests in Auto: pandas>=2 from PyPI (public registry, not denied, inside the blueprint's ecosystem) is installed without asking and logged as one package_auto_installed line in fyi (approved by auto_rule), its card C00013 going waiting_env then ready. A system package (libomp for LightGBM on C00015) still needs the person's one-key approval in decide-now even in Auto, with no confirm modal (DESIGN.md §25.5 package request step 3, §26.4 package_auto_installed, §27.9 SYSTEM rule).",
+  "about": "Package requests in Auto: pandas>=2 from PyPI (public registry, not denied, inside the blueprint's ecosystem) is installed without asking and logged as one package_auto_installed line in fyi (approved by auto_rule), its card C00013 going waiting_env then ready. A system package (libomp for LightGBM on C00015) still asks y or n in decide-now even in Auto, with no confirm modal, and its row shows the command that orch runs after a yes. The first yes ends in an error: the row comes back with what brew said, and a second yes installs it (DESIGN.md §25.5 package request steps 3 and 4, §26.4 package_auto_installed, §27.9 SystemPackage).",
   "snapshot": {
-    "contract_version": "2.0",
+    "contract_version": "current",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -922,7 +922,7 @@
           "actions": [
             {
               "action": "package_decide",
-              "key": "enter",
+              "key": "y",
               "label": {
                 "key": "action.package_decide.label",
                 "args": {}
@@ -940,7 +940,7 @@
                     {
                       "value": "approve",
                       "label": {
-                        "key": "value.package.approve",
+                        "key": "value.package.install",
                         "args": {}
                       }
                     }
@@ -950,7 +950,7 @@
             },
             {
               "action": "package_decide",
-              "key": "x",
+              "key": "n",
               "label": {
                 "key": "action.package_decide.label",
                 "args": {}
@@ -995,7 +995,13 @@
               "truncated": false
             },
             "state": "pending",
-            "decided_by": null
+            "decided_by": null,
+            "system": {
+              "command": "brew install --formula homebrew/core/libomp",
+              "by_hand": null,
+              "failed": null,
+              "said": null
+            }
           }
         }
       }
@@ -1184,6 +1190,171 @@
     }
   ],
   "responses": [
+    {
+      "match": {
+        "action": "package_decide",
+        "item_id": "package_request:D8",
+        "params": {
+          "request_id": "D8",
+          "decision": "approve"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "todo_removed",
+          "item_id": "package_request:D8"
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "merged_today": 1,
+            "running": 0,
+            "judging": 0,
+            "merge_queue": 0,
+            "held": 0,
+            "waiting_human": 0
+          }
+        },
+        {
+          "kind": "todo_upsert",
+          "item": {
+            "item_id": "package_request:D8",
+            "version": 2,
+            "kind": "package_request",
+            "urgency": "decide_now",
+            "level": "warn",
+            "target": {
+              "kind": "D",
+              "id": "D8"
+            },
+            "title": {
+              "key": "todo.package_request.title",
+              "args": {
+                "card_id": "C00015"
+              },
+              "text_args": {
+                "package": {
+                  "text": "libomp",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
+            },
+            "detail": null,
+            "created_at": 1765400012.0,
+            "actions": [
+              {
+                "action": "package_decide",
+                "key": "y",
+                "label": {
+                  "key": "action.package_decide.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": false,
+                "destructive": false,
+                "params": [
+                  {
+                    "name": "decision",
+                    "type": "choice",
+                    "required": true,
+                    "max_len": null,
+                    "choices": [
+                      {
+                        "value": "approve",
+                        "label": {
+                          "key": "value.package.install",
+                          "args": {}
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "action": "package_decide",
+                "key": "n",
+                "label": {
+                  "key": "action.package_decide.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": false,
+                "destructive": false,
+                "params": [
+                  {
+                    "name": "decision",
+                    "type": "choice",
+                    "required": true,
+                    "max_len": null,
+                    "choices": [
+                      {
+                        "value": "reject",
+                        "label": {
+                          "key": "value.package.reject",
+                          "args": {}
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "premise_report": null,
+            "one_way": [],
+            "package": {
+              "request_id": "D8",
+              "goal_id": "G1",
+              "card_id": "C00015",
+              "attempt_id": "A00035",
+              "ecosystem": "system",
+              "name": "libomp",
+              "version_spec": null,
+              "change": "add",
+              "reason": {
+                "text": "n-gram 특징에 LightGBM을 쓰려면 OpenMP 런타임(libomp)이 필요함",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "state": "pending",
+              "decided_by": null,
+              "system": {
+                "command": "brew install --formula homebrew/core/libomp",
+                "by_hand": null,
+                "failed": {
+                  "key": "package.failed.error",
+                  "args": {},
+                  "text_args": {}
+                },
+                "said": {
+                  "text": "Error: Failed to download resource \"libomp\"\ncurl: (6) Could not resolve host: ghcr.io",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "merged_today": 1,
+            "running": 0,
+            "judging": 0,
+            "merge_queue": 0,
+            "held": 0,
+            "waiting_human": 1
+          }
+        }
+      ]
+    },
     {
       "match": {
         "action": "package_decide",

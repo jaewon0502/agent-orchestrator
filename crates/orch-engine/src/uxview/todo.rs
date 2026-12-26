@@ -411,7 +411,25 @@ fn package_row(asked: &Shown, waits: bool) -> TodoItem {
             ConfirmNeed::None,
         )
     };
-    let (kind, level, actions) = if waits {
+    let (kind, level, actions) = if let Some(system) = &request.system {
+        let yes = match system.by_hand {
+            None => MessageKey::ValuePackageInstall,
+            Some(_) => MessageKey::ValuePackageRan,
+        };
+        let mut actions = vec![
+            answer("y", "approve", yes),
+            answer("n", "reject", MessageKey::ValuePackageReject),
+        ];
+        if let (Some(line), Some(_)) = (&system.command, &system.by_hand) {
+            // No word of it has a space or a quote.
+            let argv = line.split(' ').map(str::to_owned).collect();
+            actions.push(ActionSpec {
+                key: "c".to_owned(),
+                ..copy_command(argv, ".")
+            });
+        }
+        (TodoKind::PackageRequest, Level::Warn, actions)
+    } else if waits {
         let actions = vec![
             answer("enter", "approve", MessageKey::ValuePackageApprove),
             answer("x", "reject", MessageKey::ValuePackageReject),

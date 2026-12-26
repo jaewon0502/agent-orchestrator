@@ -467,6 +467,7 @@ fn with_stalls(
     };
     let mut banners = super::briefing::unread_banners(&snap_briefings.unread);
     banners.extend(crate::feedback::waiting_banners(conn)?);
+    banners.extend(crate::phase0::drive::unasked_banners(conn, &phase0)?);
     Ok(Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
         run_id: facts.run_id.clone(),

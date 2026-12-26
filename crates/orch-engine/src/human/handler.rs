@@ -46,8 +46,8 @@ use orch_contract::{
     DetectReport, DisplayText, DockerDetect, DoctorReport, EventPage, FolderInfo, FolderKind,
     JudgeDiversity, LandingTarget, LeaseState, Locale, LoginState, MessageKey, MessageRef,
     Milestone, PersonalSkill, PlanPreview, PromoteStep, RoleRouteView, RouteOption, RunMode,
-    Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, TodoItem, TodoKind, UxEvent,
-    UxEventBody, Violation,
+    Scalar, SettingChange, SettingsView, SystemPackage, TargetRef, TextOrigin, TodoItem, TodoKind,
+    UxEvent, UxEventBody, Violation,
 };
 use orch_store::Connection;
 use orch_store::read::{EventFilter, LEVELS};
@@ -1640,6 +1640,14 @@ impl Board {
         Ok(Some(plain))
     }
 
+    /// What the row of a package request last said of the machine.
+    fn shown_system(&self, request_id: &str) -> Option<SystemPackage> {
+        let feed = lock(&self.feed);
+        let rows = &feed.as_ref()?.snapshot().todo.decide_now;
+        let mut asked = rows.iter().filter_map(|i| i.package.as_ref());
+        asked.find(|p| p.request_id == request_id)?.system.clone()
+    }
+
     fn phase0_action(
         &self,
         conn: &mut Connection,
@@ -1749,7 +1757,11 @@ impl Board {
             ActionParams::PackageDecide {
                 request_id,
                 decision,
-            } => Some(package_decide_action(conn, req, request_id, decision, now)),
+            } => {
+                let shown = self.shown_system(request_id);
+                let answer = (request_id.as_str(), decision.as_str(), shown.as_ref());
+                Some(package_decide_action(conn, req, answer, now))
+            }
             ActionParams::LaunchNow {} => {
                 Some(phase0_launch_action(conn, req, LaunchMode::Now, now))
             }
@@ -5160,8 +5172,7 @@ fn failed_proof_action(
 fn package_decide_action(
     conn: &mut Connection,
     req: &ActionRequest,
-    request_id: &str,
-    decision: &str,
+    (request_id, decision, shown): (&str, &str, Option<&SystemPackage>),
     now: f64,
 ) -> Result<ActionResponse, ()> {
     let approve = match decision {
@@ -5180,7 +5191,7 @@ fn package_decide_action(
         return Ok(bad_request_response(req));
     }
     Ok(
-        match packages::decide(conn, request_id, approve, now).map_err(drop)? {
+        match packages::decide(conn, request_id, approve, shown, now).map_err(drop)? {
             Decided::Done if approve => ActionResponse {
                 // The installation comes now.
                 status: ActionStatus::Accepted,

@@ -216,6 +216,29 @@ fn a_new_project_stays_clean_and_its_judge_hears_what_held_it() {
     );
 }
 
+/// A package that the manager adds or raises comes to main without these checks, and with it a
+/// tool can find more in code that no card touched.
+#[test]
+fn a_new_project_blames_a_card_only_for_what_it_adds() {
+    let Some(m) = Machine::new(true) else { return };
+    let unused = "import os  # F401\n";
+    let mut f = repository(&[("app.py", "x = 1\n"), ("other.py", unused)]);
+    design(&mut f, seeded(Guardrails::Strict));
+    let python = m.python();
+    assert_eq!(change(&f, &python, "app.py", "x = 2\n"), Turn::Judging);
+
+    let mut f = repository(&[("app.py", "x = 1\n"), ("other.py", unused)]);
+    design(&mut f, seeded(Guardrails::Strict));
+    assert_eq!(change(&f, &python, "app.py", unused), Turn::Retry);
+    let check = told(&f);
+    assert_eq!(check["stage"], "unused");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("app.py:1 ruff F401") && !detail.contains("other.py"),
+        "{detail}"
+    );
+}
+
 /// Keeps the summary it was given and never answers.
 struct Hears(String);
 

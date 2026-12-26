@@ -617,42 +617,50 @@ pub fn set_questions(
     if !now.is_finite() || !valid_questions(&questions) {
         return Err(SessionError::Invalid("invalid questions"));
     }
-    let next_phase = if questions.is_empty() {
-        "blueprint"
-    } else {
-        "questioning"
-    };
     let q_values: Vec<Value> = questions
         .iter()
         .map(serde_json::to_value)
         .collect::<Result<_, _>>()
         .map_err(|_| SessionError::Invalid("failed to serialize questions"))?;
 
-    orch_store::write(conn, |tx| {
-        let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
-            return Err(StoreError::NotFound {
-                what: "goal",
-                key: goal_id.to_owned(),
-            });
-        };
-        if meta.phase != "intake" {
-            return Err(StoreError::Invalid("wrong_phase"));
-        }
-        let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
-            return Err(StoreError::NotFound {
-                what: "phase0_session",
-                key: goal_id.to_owned(),
-            });
-        };
-        row.questions = q_values;
-        row.updated_at = now;
-        v4::upsert_phase0_session(tx, &row)?;
-        v4::set_goal_phase(tx, goal_id, next_phase, now)?;
-        Ok(())
-    })
-    .map_err(map_store_err)?;
+    orch_store::write(conn, |tx| questions_in(tx, goal_id, q_values, now))
+        .map_err(map_store_err)?;
 
     load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)
+}
+
+/// [`set_questions`] beside other changes, for `questions` that were checked.
+pub(crate) fn questions_in(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    questions: Vec<Value>,
+    now: f64,
+) -> Result<(), StoreError> {
+    let next_phase = if questions.is_empty() {
+        "blueprint"
+    } else {
+        "questioning"
+    };
+    let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
+        return Err(StoreError::NotFound {
+            what: "goal",
+            key: goal_id.to_owned(),
+        });
+    };
+    if meta.phase != "intake" {
+        return Err(StoreError::Invalid("wrong_phase"));
+    }
+    let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
+        return Err(StoreError::NotFound {
+            what: "phase0_session",
+            key: goal_id.to_owned(),
+        });
+    };
+    row.questions = questions;
+    row.updated_at = now;
+    v4::upsert_phase0_session(tx, &row)?;
+    v4::set_goal_phase(tx, goal_id, next_phase, now)?;
+    Ok(())
 }
 
 /// Record a human answer to one question during `questioning` (`ActionParams::Phase0Answer`).
@@ -1694,7 +1702,7 @@ fn default_effects() -> Vec<String> {
         .collect()
 }
 
-pub(super) fn map_store_err(err: StoreError) -> SessionError {
+pub(crate) fn map_store_err(err: StoreError) -> SessionError {
     match err {
         StoreError::NotFound { .. } => SessionError::NotFound,
         StoreError::Invalid("wrong_phase") => SessionError::WrongPhase,

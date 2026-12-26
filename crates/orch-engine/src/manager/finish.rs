@@ -445,7 +445,7 @@ fn on_main(branch: &str) -> MessageRef {
     }
 }
 
-pub(super) fn said<const N: usize>(key: MessageKey, args: [(&str, Scalar); N]) -> MessageRef {
+pub(crate) fn said<const N: usize>(key: MessageKey, args: [(&str, Scalar); N]) -> MessageRef {
     MessageRef {
         key,
         args: args.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),

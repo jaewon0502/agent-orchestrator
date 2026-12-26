@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use orch_contract::{
-    ActionKind, ActionSpec, Blueprint, BlueprintRef, FailureMenu, GoalPhase, MessageKey,
-    MessageRef, ParamSpec, PlainMessageRef, PlanningWait, RouteSkip,
+    ActionKind, ActionSpec, Banner, Blueprint, BlueprintRef, FailureMenu, GoalPhase, MessageKey,
+    MessageRef, ParamSpec, Phase0Session, PlainMessageRef, PlanningWait, RouteSkip, Scalar,
 };
 use orch_store::v4;
 use orch_store::write::kv_set;
@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::blueprint::{BlueprintError, load_blueprint};
 use super::session::{self, SessionError};
 use crate::clean::strip_controls;
+use crate::manager::finish::said;
 use crate::redact::redact;
 
 /// How long screens 1 and 3 count down before the engine goes on (§24.3, §25.4).
@@ -272,6 +273,41 @@ pub(crate) fn mark_revised(
         kv_set(tx, &key, &version.into(), now)?;
     }
     Ok(())
+}
+
+fn unasked_key(goal_id: &str) -> String {
+    format!("goal:{goal_id}:no_questions")
+}
+
+/// Remember that the model gave no questions that can be used, so orch decides by itself (§25.1).
+pub(crate) fn mark_unasked(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    kv_set(tx, &unasked_key(goal_id), &true.into(), now)
+}
+
+/// The banner that tells the person so, for each of the goals in `sessions` it is true of.
+pub(crate) fn unasked_banners(
+    conn: &Connection,
+    sessions: &[Phase0Session],
+) -> Result<Vec<Banner>, StoreError> {
+    let mut banners = Vec::new();
+    for goal_id in sessions.iter().map(|s| &s.goal_id) {
+        if read::kv_get(conn, &unasked_key(goal_id))?.is_some() {
+            banners.push(Banner {
+                banner_id: format!("no_questions:{goal_id}"),
+                kind: "info".to_owned(),
+                message: said(
+                    MessageKey::Phase0NoQuestions,
+                    [("goal_id", Scalar::Str(goal_id.clone()))],
+                ),
+                expires_at: None,
+            });
+        }
+    }
+    Ok(banners)
 }
 
 /// Why the goal waits for an account in `phase`, if it does.

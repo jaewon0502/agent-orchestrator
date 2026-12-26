@@ -27,7 +27,7 @@ const BUILDER: &str = "1";
 /// the copy a command runs in. They come last, as with an editable installation.
 const OWN_CODE: &str =
     "import os, sys; sys.path += filter(os.path.isdir, [os.path.abspath('src')])\n";
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+pub(super) const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long a failed installation is not tried again.
 const FAILED_REST: Duration = Duration::from_secs(10 * 60);
 const MANIFEST_MAX: u64 = 32 * 1024 * 1024;
@@ -653,7 +653,7 @@ fn log(dir: &Path) -> Vec<String> {
     tail(&fs::read(dir.join("install.log")).unwrap_or_default())
 }
 
-fn tail(text: &[u8]) -> Vec<String> {
+pub(super) fn tail(text: &[u8]) -> Vec<String> {
     let text = crate::redact::redact(&String::from_utf8_lossy(text)).to_string();
     let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let from = lines.len().saturating_sub(8);
@@ -813,7 +813,7 @@ fn requirements(text: &str, asked: &MissingDependency) -> String {
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
-fn command(program: &Path, cwd: &Path) -> Command {
+pub(super) fn command(program: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(cwd).env_clear().stdin(Stdio::null());
     cmd.process_group(0).envs(toolchain_env());

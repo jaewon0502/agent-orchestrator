@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use orch_contract::{
-    ApprovalMode, ConfirmInfo, Ecosystem, OneWayFlag, OneWayKind, PackageChange, PackageRequest,
-    TextOrigin,
+    ApprovalMode, ConfirmInfo, DisplayText, Ecosystem, MessageKey, OneWayFlag, OneWayKind,
+    PackageChange, PackageRequest, SystemPackage, TextOrigin,
 };
 use orch_store::v4::{self, PackageRequestRow};
 use orch_store::write::kv_set;
@@ -21,11 +21,13 @@ use serde_json::{Value, json};
 
 use super::codec::card_from_row;
 use super::engine::{Error, LOCK, Result, key, state};
-use super::envcache::{Cache, Failure, Recipe, Written, requirement_names};
+use super::envcache::{Cache, Failure, INSTALL_TIMEOUT, Recipe, Written, requirement_names};
+use super::finish::said;
 use super::holds::hold;
 use super::integrity;
 use super::ports::Clock;
 use super::seed::WAITED;
+use super::system::{self, Machine, Seen};
 use super::worker_status::{MISSING_DEPENDENCY, MissingDependency};
 use crate::gitops::{Canonical, CanonicalError, FILE_MODE, LockError, Run, TreeEntry};
 use crate::hold_actions::hint_kv_key;
@@ -66,6 +68,43 @@ fn wanted(row: &PackageRequestRow) -> Option<MissingDependency> {
 /// none was needed.
 fn done_key(id: &str) -> String {
     format!("package:{id}")
+}
+
+/// How the last yes to a package of the machine failed in a goal: [`system::Failure`].
+fn failed_key(row: &PackageRequestRow, asked: &MissingDependency) -> String {
+    format!("package_failed:{}:{}", row.goal_id, described(asked))
+}
+
+/// The command that the last yes to a package of the machine let orch run in a goal, null when
+/// the yes said that the person did it.
+fn agreed_key(row: &PackageRequestRow, asked: &MissingDependency) -> String {
+    format!("package_agreed:{}:{}", row.goal_id, described(asked))
+}
+
+/// Whether a yes in the goal of `row` covers what orch would do for it now. One from before orch
+/// installed packages of the machine, or that said "I did it", lets it run nothing.
+fn agreed(
+    conn: &Connection,
+    row: &PackageRequestRow,
+    machine: &Machine,
+) -> std::result::Result<bool, StoreError> {
+    let Some(asked) = wanted(row).filter(|w| w.ecosystem == Ecosystem::System) else {
+        return Ok(true);
+    };
+    let plan = machine.plan(&asked);
+    let command = read::kv_get(conn, &agreed_key(row, &asked))?;
+    Ok(plan.by_hand.is_some() || command == Some(json!(plan.argv)))
+}
+
+fn failed(
+    conn: &Connection,
+    row: &PackageRequestRow,
+) -> std::result::Result<Option<system::Failure>, StoreError> {
+    let Some(asked) = wanted(row) else {
+        return Ok(None);
+    };
+    let kept = read::kv_get(conn, &failed_key(row, &asked))?;
+    Ok(kept.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 fn done(conn: &Connection, id: &str) -> std::result::Result<bool, StoreError> {
@@ -138,11 +177,24 @@ pub(crate) enum Decided {
 }
 
 /// Take a person's answer to a request (`package_decide`). A refused card goes on without the
-/// change.
+/// change. `shown` is what the row told the person about a package of the machine.
 pub(crate) fn decide(
     conn: &mut Connection,
     id: &str,
     approve: bool,
+    shown: Option<&SystemPackage>,
+    now: f64,
+) -> std::result::Result<Decided, StoreError> {
+    decide_on(conn, &Machine::default(), id, approve, shown, now)
+}
+
+/// [`decide`], where `machine` says what a yes to a package of the machine does.
+fn decide_on(
+    conn: &mut Connection,
+    machine: &Machine,
+    id: &str,
+    approve: bool,
+    shown: Option<&SystemPackage>,
     now: f64,
 ) -> std::result::Result<Decided, StoreError> {
     if orch_store::user_version(conn)? < 4 {
@@ -156,8 +208,24 @@ pub(crate) fn decide(
         if row.state != PENDING {
             return Ok(Decided::Stale);
         }
+        let mut agreed = None;
+        if approve && let Some(asked) = wanted(&row).filter(|w| w.ecosystem == Ecosystem::System) {
+            // Homebrew can come or go after the row was drawn: "I did it" is no yes to a command
+            // of orch, and the other way round. The machine is asked once, so that what is kept is
+            // what was compared.
+            let plan = machine.plan(&asked);
+            let command = plan.by_hand.is_none().then(|| plan.argv.clone());
+            agreed = Some((agreed_key(&row, &asked), command));
+            let means = on_machine(plan, None);
+            if !shown.is_some_and(|s| s.command == means.command && s.by_hand == means.by_hand) {
+                return Ok(Decided::Stale);
+            }
+        }
         let to = if approve { APPROVED } else { REJECTED };
         v4::decide_package_request(tx, id, to, HUMAN, now)?;
+        if let Some((key, command)) = agreed {
+            kv_set(tx, &key, &json!(command), now)?;
+        }
         if !approve && let Some(card) = waiting(tx, &row)? {
             let what = wanted(&row).map_or_else(String::new, |w| described(&w));
             let text = format!("Do the work without this package change: {what}.");
@@ -222,6 +290,14 @@ pub(crate) struct Shown {
 pub(crate) fn shown(
     conn: &Connection,
 ) -> std::result::Result<(Vec<Shown>, Vec<Shown>), StoreError> {
+    shown_on(conn, &Machine::default())
+}
+
+/// [`shown`], where `machine` says what a yes to a package of the machine does.
+fn shown_on(
+    conn: &Connection,
+    machine: &Machine,
+) -> std::result::Result<(Vec<Shown>, Vec<Shown>), StoreError> {
     let (mut pending, mut installed) = (Vec::new(), Vec::new());
     if orch_store::user_version(conn)? < 4 {
         return Ok((pending, installed));
@@ -233,6 +309,11 @@ pub(crate) fn shown(
             && read::get_goal(conn, &row.goal_id)?.is_some_and(|g| g.state == "active");
         let Some(asked) = wanted(&row).filter(|_| open || ruled) else {
             continue;
+        };
+        let system = if open && asked.ecosystem == Ecosystem::System {
+            Some(on_machine(machine.plan(&asked), failed(conn, &row)?))
+        } else {
+            None
         };
         let item = Shown {
             spec: asked.spec(),
@@ -246,9 +327,10 @@ pub(crate) fn shown(
                 name: row.name,
                 version_spec: row.version_spec,
                 change: asked.change,
-                reason: orch_contract::DisplayText::new(row.reason, TextOrigin::Worker),
+                reason: DisplayText::new(row.reason, TextOrigin::Worker),
                 state: row.state,
                 decided_by: row.decided_by,
+                system,
             },
         };
         if open {
@@ -260,13 +342,35 @@ pub(crate) fn shown(
     Ok((pending, installed))
 }
 
+/// What a yes to a package of the machine does by `plan`, and how the last one failed.
+fn on_machine(plan: system::Plan, failed: Option<system::Failure>) -> SystemPackage {
+    let line = |key: MessageKey| said(key, []);
+    let (failed, text) = failed.map(|f| (f.why, f.said)).unzip();
+    SystemPackage {
+        command: (!plan.argv.is_empty()).then(|| crate::pasted::join(&plan.argv)),
+        by_hand: plan.by_hand.map(line),
+        failed: failed.map(line),
+        said: text
+            .filter(|text| !text.is_empty())
+            .map(|text| DisplayText::new(text, TextOrigin::Worker)),
+    }
+}
+
+/// How the work on a request ended.
+enum End {
+    /// The files that say what the project needs now, from the commit they were changed in.
+    Files(String, Written),
+    /// The end of the log: the packages cannot be installed.
+    Failed(Vec<String>),
+    /// What became of a package of the machine.
+    System(std::result::Result<Seen, system::Failure>),
+}
+
 struct Task {
     row: PackageRequestRow,
-    /// The commit whose files were changed.
-    from: String,
     cancel: Arc<AtomicBool>,
-    /// The end of the log when the packages cannot be installed, nothing when it was stopped.
-    thread: JoinHandle<Option<std::result::Result<Written, Vec<String>>>>,
+    /// Nothing when it was stopped.
+    thread: JoinHandle<Option<End>>,
 }
 
 /// A finished change that is not on `main` yet.
@@ -283,6 +387,7 @@ pub(super) struct Packages {
     ready: Option<Ready>,
     /// The requests the rule of Auto left to the person.
     asked: BTreeSet<String>,
+    pub(super) machine: Machine,
 }
 
 pub(super) struct Context<'a> {
@@ -306,8 +411,8 @@ struct Job {
 
 impl Job {
     /// Change the dependency files in a copy of the project, and install what they say now.
-    fn run(&self) -> Option<std::result::Result<Written, Vec<String>>> {
-        let none = || Some(Err(Vec::new()));
+    fn run(self) -> Option<End> {
+        let none = || Some(End::Failed(Vec::new()));
         let Ok(tmp) = tempfile::tempdir() else {
             return none();
         };
@@ -337,7 +442,13 @@ impl Job {
                     }),
                 }
             });
-        (!stopped()).then(|| result.map_err(|failure| failure.log))
+        if stopped() {
+            return None;
+        }
+        Some(match result {
+            Ok(files) => End::Files(self.from, files),
+            Err(failure) => End::Failed(failure.log),
+        })
     }
 }
 
@@ -362,34 +473,51 @@ impl Packages {
         }
     }
 
-    /// Take the result of a finished installation. One that was stopped is made again.
+    /// Take the result of a finished installation. One that was stopped is made again, unless
+    /// nobody waits for it any more.
     pub(super) fn collect(&mut self, conn: &mut Connection, clock: &dyn Clock) -> Result<bool> {
         let Some(task) = self.task.take_if(|t| t.thread.is_finished()) else {
+            if let Some(task) = &self.task
+                && waiting(conn, &task.row)?.is_none()
+            {
+                self.cancel();
+            }
             return Ok(false);
         };
         let result = task
             .thread
             .join()
             .map_err(|_| Error::Invalid("the package thread failed"))?;
-        match result {
-            Some(Ok(files)) => {
+        let now = clock.now();
+        match (result, waiting(conn, &task.row)?) {
+            (Some(End::Files(from, files)), _) => {
                 self.ready = Some(Ready {
                     row: task.row,
-                    from: task.from,
+                    from,
                     files,
                 });
             }
-            Some(Err(log)) => {
-                if let Some(card) = waiting(conn, &task.row)? {
-                    let facts = json!({"package": task.row.id, "install_log": log});
-                    let why = format!("blocked: {MISSING_DEPENDENCY}");
-                    let now = clock.now();
-                    orch_store::write(conn, |tx| {
-                        hold(tx, &card, HoldKind::Blocked, &why, None, Some(&facts), now)
-                    })?;
-                }
+            (Some(End::Failed(log)), Some(card)) => {
+                let facts = json!({"package": task.row.id, "install_log": log});
+                let why = format!("blocked: {MISSING_DEPENDENCY}");
+                orch_store::write(conn, |tx| {
+                    hold(tx, &card, HoldKind::Blocked, &why, None, Some(&facts), now)
+                })?;
             }
-            None => {}
+            (Some(End::System(Ok(seen))), Some(card)) => {
+                let how = match seen {
+                    Seen::Here(version) => format!("done, this machine has version {version}"),
+                    Seen::Gone => "done, this machine no longer has it".to_owned(),
+                    Seen::Unknown => {
+                        "the person said yes, the manager could not check the result".to_owned()
+                    }
+                };
+                finish(conn, &task.row, &card, None, &[], &how, now)?;
+            }
+            (Some(End::System(Err(failure))), Some(_)) => {
+                ask_again(conn, &task.row, system::Failure { at: now, ..failure })?;
+            }
+            _ => {}
         }
         Ok(true)
     }
@@ -414,7 +542,9 @@ impl Packages {
             if waiting(conn, row)?.is_none_or(|c| c.repo_id != cx.repo) {
                 continue;
             }
-            let by = if approved_before(&rows, row) {
+            let since = failed(conn, row)?.map_or(f64::MIN, |f| f.at);
+            let before = approved_before(&rows, row, since);
+            let by = if before && agreed(conn, row, &self.machine)? {
                 HUMAN
             } else if self.asked.contains(&row.id) {
                 continue;
@@ -430,34 +560,43 @@ impl Packages {
             changed = true;
         }
         for row in v4::list_package_requests(conn, Some(APPROVED), None)? {
-            let Some(card) = waiting(conn, &row)?.filter(|c| c.repo_id == cx.repo) else {
+            if waiting(conn, &row)?.is_none_or(|c| c.repo_id != cx.repo) {
                 continue;
-            };
+            }
             let Some(asked) = wanted(&row) else {
                 continue;
             };
-            if asked.ecosystem == Ecosystem::System {
-                // The person installs it: the manager is no administrator of the machine.
-                finish(conn, &row, &card, None, &[], now)?;
-                return Ok(true);
+            if !agreed(conn, &row, &self.machine)? {
+                orch_store::write(conn, |tx| v4::reopen_package_request(tx, &row.id, now))?;
+                changed = true;
+                continue;
             }
-            let from = cx.git.rev_parse(MAIN_REF)?;
             let cancel = Arc::new(AtomicBool::new(false));
-            let job = Job {
-                git: Arc::clone(cx.git),
-                paths: cx.paths.clone(),
-                python: cx.python.to_owned(),
-                from: from.clone(),
-                asked,
-                cancel: Arc::clone(&cancel),
+            let stop = Arc::clone(&cancel);
+            let thread = std::thread::Builder::new().name("orch-packages".to_owned());
+            let thread = if asked.ecosystem == Ecosystem::System {
+                let job = system::Job {
+                    machine: self.machine.clone(),
+                    paths: cx.paths.clone(),
+                    asked,
+                    cancel: stop,
+                    timeout: INSTALL_TIMEOUT,
+                };
+                thread.spawn(move || job.run().map(End::System))
+            } else {
+                let job = Job {
+                    git: Arc::clone(cx.git),
+                    paths: cx.paths.clone(),
+                    python: cx.python.to_owned(),
+                    from: cx.git.rev_parse(MAIN_REF)?,
+                    asked,
+                    cancel: stop,
+                };
+                thread.spawn(move || job.run())
             };
-            let thread = std::thread::Builder::new()
-                .name("orch-packages".to_owned())
-                .spawn(move || job.run())
-                .map_err(|_| Error::Invalid("cannot start the package thread"))?;
+            let thread = thread.map_err(|_| Error::Invalid("cannot start the package thread"))?;
             self.task = Some(Task {
                 row,
-                from,
                 cancel,
                 thread,
             });
@@ -467,11 +606,36 @@ impl Packages {
     }
 }
 
-/// Whether the person's last answer about the package of `row` in its goal approved the same
-/// change, for another card. They are not asked again.
-fn approved_before(rows: &[PackageRequestRow], row: &PackageRequestRow) -> bool {
+/// Put the request for a package of the machine to the person again, with why it is not there,
+/// and those that their yes had approved with it.
+fn ask_again(
+    conn: &mut Connection,
+    row: &PackageRequestRow,
+    failure: system::Failure,
+) -> Result<()> {
+    let Some(asked) = wanted(row) else {
+        return Ok(());
+    };
+    let kept = serde_json::to_value(&failure).map_err(|_| Error::Invalid("cannot keep why"))?;
+    orch_store::write(conn, |tx| {
+        for other in v4::list_package_requests(tx, Some(APPROVED), None)? {
+            let same = other.goal_id == row.goal_id
+                && wanted(&other).is_some_and(|w| described(&w) == described(&asked));
+            if same && !done(tx, &other.id)? {
+                v4::reopen_package_request(tx, &other.id, failure.at)?;
+            }
+        }
+        kv_set(tx, &failed_key(row, &asked), &kept, failure.at)
+    })?;
+    Ok(())
+}
+
+/// Whether the person's last answer after `since` about the package of `row` in its goal
+/// approved the same change, for another card. They are not asked again.
+fn approved_before(rows: &[PackageRequestRow], row: &PackageRequestRow, since: f64) -> bool {
     let answers = rows.iter().filter(|r| {
         r.decided_by.as_deref() == Some(HUMAN)
+            && r.updated_at > since
             && r.goal_id == row.goal_id
             && r.ecosystem == row.ecosystem
             && r.name.eq_ignore_ascii_case(&row.name)
@@ -592,8 +756,13 @@ fn settle(conn: &mut Connection, cx: &Context<'_>, ready: &Ready) -> Result<bool
         return Ok(true);
     };
     let now = cx.clock.now();
+    let how = if row.change == PackageChange::Remove.as_str() {
+        "done, the project no longer has it"
+    } else {
+        "done, the project has it now"
+    };
     if files.is_empty() {
-        finish(conn, row, &card, None, &[], now)?;
+        finish(conn, row, &card, None, &[], how, now)?;
         return Ok(true);
     }
     if cx.undoing || !work::get_committing(conn, Some(cx.repo))?.is_empty() {
@@ -648,7 +817,7 @@ fn settle(conn: &mut Connection, cx: &Context<'_>, ready: &Ready) -> Result<bool
         return Ok(false);
     }
     let files: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
-    finish(conn, row, &card, Some(&commit), &files, now)?;
+    finish(conn, row, &card, Some(&commit), &files, how, now)?;
     Ok(true)
 }
 
@@ -692,27 +861,21 @@ pub(crate) fn added(
     Ok((!approvals.is_empty()).then_some(flag))
 }
 
-/// The card goes on. A crash before this, but after the commit, makes the change again, which
-/// then changes no file.
+/// The card goes on, and its worker is told `how` the request ended. A crash before this, but
+/// after the commit, makes the change again, which then changes no file.
 fn finish(
     conn: &mut Connection,
     row: &PackageRequestRow,
     card: &Card,
     commit: Option<&str>,
     files: &[&str],
+    how: &str,
     now: f64,
 ) -> Result<()> {
     let handoff = read::kv_get(conn, &key(card, "handoff"))?
         .filter(Value::is_object)
         .zip(wanted(row))
         .map(|(mut handoff, asked)| {
-            let how = if asked.ecosystem == Ecosystem::System {
-                "approved, and installed on this machine by the person"
-            } else if asked.change == PackageChange::Remove {
-                "done, the project no longer has it"
-            } else {
-                "done, the project has it now"
-            };
             handoff["package_request"] = json!(format!("{}: {how}", described(&asked)));
             handoff
         });
@@ -742,6 +905,7 @@ mod tests {
     use crate::manager::previews::tests::{blueprint, shows};
     use crate::manager::resident::tests::{StepClock, Test, card, commit_main, registered};
     use crate::manager::runtime;
+    use crate::manager::system::tests::{Fake, asked};
     use crate::phase0::blueprint::save_blueprint;
 
     /// A goal with a card whose worker, A00001, is blocked.
@@ -922,9 +1086,18 @@ mod tests {
         assert!(!room.tick()?);
 
         room.leave("C00002", &[("work.py", "x = 1\n")])?;
-        assert_eq!(decide(&mut room.db, "D2", false, 11.0)?, Decided::NotFound);
-        assert_eq!(decide(&mut room.db, "D1", false, 11.0)?, Decided::Done);
-        assert_eq!(decide(&mut room.db, "D1", true, 12.0)?, Decided::Stale);
+        assert_eq!(
+            decide(&mut room.db, "D2", false, None, 11.0)?,
+            Decided::NotFound
+        );
+        assert_eq!(
+            decide(&mut room.db, "D1", false, None, 11.0)?,
+            Decided::Done
+        );
+        assert_eq!(
+            decide(&mut room.db, "D1", true, None, 12.0)?,
+            Decided::Stale
+        );
         assert_eq!(room.state()?, "ready");
         room.add_to_main("other.py", "y = 1\n")?;
         assert_eq!(room.next("C00002")?.ok_or("the work")?.len(), 3);
@@ -949,7 +1122,7 @@ mod tests {
     fn an_approved_change_is_committed_and_the_work_goes_on_on_top_of_it() -> Test {
         let mut room = Room::new(Path::new("/nowhere"))?;
         assert!(room.ask(&pandas())?);
-        assert_eq!(decide(&mut room.db, "D1", true, 11.0)?, Decided::Done);
+        assert_eq!(decide(&mut room.db, "D1", true, None, 11.0)?, Decided::Done);
         assert_eq!(room.state()?, WAITING);
         let main = room.git.rev_parse(MAIN_REF)?;
         // What the attempt left: its own file, and its own idea of the requirements.
@@ -1024,7 +1197,7 @@ mod tests {
         }
         // Another card merged while the person thought about it.
         room.add_to_main("other.py", "y = 1\n")?;
-        decide(&mut room.db, "D1", true, 11.0)?;
+        decide(&mut room.db, "D1", true, None, 11.0)?;
         room.installed(0, &[("requirements.txt", "attrs\npandas>=2\n")])?;
         assert!(room.tick()?);
         let all = ["other.py", "requirements.txt", "two.py"];
@@ -1032,7 +1205,7 @@ mod tests {
 
         // The package is there already: the other card asked for it too, or the manager
         // stopped right after the commit.
-        decide(&mut room.db, "D2", true, 12.0)?;
+        decide(&mut room.db, "D2", true, None, 12.0)?;
         room.installed(1, &[])?;
         assert!(room.tick()?);
         let all = ["other.py", "requirements.txt", "three.py"];
@@ -1069,14 +1242,14 @@ mod tests {
             Ok(rows.map(|r| (r.state, r.decided_by)).collect())
         };
         assert!(!room.tick()?);
-        decide(&mut room.db, "D1", true, 11.0)?;
+        decide(&mut room.db, "D1", true, None, 11.0)?;
         assert!(room.tick()?);
         let answered = (APPROVED.to_owned(), Some("human".to_owned()));
         let open = (PENDING.to_owned(), None);
         assert_eq!(states(&room)?, [answered.clone(), answered, open.clone()]);
 
         // A refusal is about one card, and the last answer about a package counts.
-        decide(&mut room.db, "D3", false, 12.0)?;
+        decide(&mut room.db, "D3", false, None, 12.0)?;
         assert!(room.ask_for("C00005", &pandas())?);
         room.tick()?;
         assert_eq!(states(&room)?[3], open);
@@ -1101,7 +1274,7 @@ mod tests {
             Ok(())
         };
         assert!(room.ask(&pandas())?);
-        decide(&mut room.db, "D1", true, 11.0)?;
+        decide(&mut room.db, "D1", true, None, 11.0)?;
         run(&mut room)?;
         let hold = read::card_hold(&room.db, "C00002")?.ok_or("hold")?;
         let log = hold.facts.ok_or("facts")?["install_log"][0].clone();
@@ -1271,7 +1444,7 @@ mod tests {
             ..pandas()
         };
         assert!(room.ask(&react)?);
-        decide(&mut room.db, "D1", true, 11.0)?;
+        decide(&mut room.db, "D1", true, None, 11.0)?;
         assert!(room.tick()?);
         assert!(room.packages.busy());
         let end = Instant::now() + Duration::from_secs(60);
@@ -1289,19 +1462,276 @@ mod tests {
         assert!(room.ask(&react)?);
         assert_eq!((room.state()?.as_str(), room.rows()?.len()), (WAITING, 1));
 
-        // A package of the machine is the person's to install.
+        Ok(())
+    }
+
+    /// The room on the machine of `fake`, with a card that waits for ffmpeg.
+    fn on(fake: &Fake) -> Test<Room> {
+        let mut room = Room::new(Path::new("/nowhere"))?;
+        room.packages.machine = fake.machine.clone();
         orch_store::write(&mut room.db, |tx| {
-            tx.execute("DELETE FROM package_requests", [])?;
+            kv_set(tx, "card:C00002:handoff", &json!({"attempt": 1}), 9.0)
+        })?;
+        assert!(room.ask(&asked("ffmpeg", PackageChange::Add))?);
+        Ok(room)
+    }
+
+    impl Room {
+        /// The person says yes to `id` at `at`, and the work on it ends.
+        fn yes(&mut self, id: &str, at: f64) -> Test {
+            let machine = &self.packages.machine;
+            let (pending, _) = shown_on(&self.db, machine)?;
+            let row = pending.into_iter().find(|p| p.request.request_id == id);
+            let shown = row.and_then(|p| p.request.system);
+            assert_eq!(
+                decide_on(&mut self.db, machine, id, true, shown.as_ref(), at)?,
+                Decided::Done
+            );
+            self.clock.0.set(at + 1.0);
+            self.finish()
+        }
+
+        fn finish(&mut self) -> Test {
+            assert!(self.tick()?);
+            let end = Instant::now() + Duration::from_secs(60);
+            while self.packages.busy() && Instant::now() < end {
+                self.tick()?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+
+        /// What the row of the first request that waits says of the machine.
+        fn asks(&self) -> Test<SystemPackage> {
+            let (pending, _) = shown_on(&self.db, &self.packages.machine)?;
+            let first = pending.into_iter().next().ok_or("nothing waits")?;
+            Ok(first.request.system.ok_or("no command")?)
+        }
+
+        fn told(&self) -> Test<Value> {
+            let handoff = read::kv_get(&self.db, "card:C00002:handoff")?;
+            Ok(handoff.ok_or("handoff")?["package_request"].clone())
+        }
+    }
+
+    #[test]
+    fn a_yes_installs_a_package_of_the_machine_once_for_every_card_that_asks() -> Test {
+        let fake = Fake::mac();
+        let mut room = on(&fake)?;
+        let asks = room.asks()?;
+        let line = "brew install --formula homebrew/core/ffmpeg";
+        assert_eq!(asks.command.as_deref(), Some(line));
+        assert_eq!((asks.by_hand, asks.failed, asks.said), (None, None, None));
+        // Nothing happens before the answer, in Auto either.
+        orch_store::write(&mut room.db, |tx| {
+            tx.execute("UPDATE goals SET approval_mode = 'auto'", [])?;
             Ok(())
         })?;
-        let system = MissingDependency {
-            ecosystem: Ecosystem::System,
-            ..pandas()
+        assert!(!room.tick()? && fake.runs("") == 0);
+
+        room.yes("D1", 11.0)?;
+        assert_eq!((room.state()?.as_str(), fake.runs("install")), ("ready", 1));
+        assert_eq!(
+            room.told()?,
+            "add ffmpeg (system): done, this machine has version 7.1"
+        );
+        assert_eq!(added(&room.db, Some("G1"), 0.0, 0.0)?, None, "no commit");
+
+        card(&mut room.db, "C00003", "running", 3.0)?;
+        assert!(room.ask_for("C00003", &asked("ffmpeg", PackageChange::Add))?);
+        room.finish()?;
+        assert_eq!(room.rows()?[1].state, APPROVED);
+        assert_eq!(fake.runs("install"), 1, "it is there");
+        assert_eq!(
+            read::get_card(&room.db, "C00003")?.ok_or("card")?.state,
+            "ready"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_installation_that_failed_is_told_and_asked_again() -> Test {
+        let fake = Fake::mac();
+        fake.put("broken", "");
+        let mut room = on(&fake)?;
+        card(&mut room.db, "C00003", "running", 3.0)?;
+        assert!(room.ask_for("C00003", &asked("ffmpeg", PackageChange::Add))?);
+        room.yes("D1", 11.0)?;
+        // Neither card is held, and no earlier yes counts for either any more.
+        assert_eq!((room.state()?.as_str(), fake.runs("install")), (WAITING, 1));
+        for row in room.rows()? {
+            assert_eq!((row.state.as_str(), row.decided_by), (PENDING, None));
+        }
+        assert!(!room.tick()?);
+        let asks = room.asks()?;
+        let why = asks.failed.ok_or("no reason")?;
+        assert_eq!(why.key, MessageKey::PackageFailedError);
+        assert!(asks.said.ok_or("no words")?.text.contains("no route"));
+
+        // A new yes serves both.
+        std::fs::remove_file(fake.root.path().join("broken"))?;
+        room.yes("D1", 20.0)?;
+        assert_eq!((room.state()?.as_str(), fake.runs("install")), ("ready", 2));
+        assert!(shown_on(&room.db, &fake.machine)?.0.is_empty());
+
+        // The last one was a no.
+        fake.put("broken", "");
+        std::fs::remove_file(fake.root.path().join("has"))?;
+        card(&mut room.db, "C00004", "running", 4.0)?;
+        assert!(room.ask_for("C00004", &asked("ffmpeg", PackageChange::Add))?);
+        room.clock.0.set(30.0);
+        room.finish()?;
+        assert_eq!(room.rows()?[2].state, PENDING);
+        assert_eq!(
+            decide(&mut room.db, "D3", false, None, 31.0)?,
+            Decided::Done
+        );
+        assert!(!room.tick()?);
+        assert_eq!(fake.runs("install"), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn what_the_person_ran_is_looked_for_before_the_worker_hears_of_it() -> Test {
+        let fake = Fake::mac();
+        let mut room = on(&fake)?;
+        let pinned = MissingDependency {
+            version_spec: Some("8".to_owned()),
+            ..asked("ffmpeg", PackageChange::Upgrade)
         };
-        assert!(room.ask(&system)?);
-        decide(&mut room.db, "D1", true, 12.0)?;
-        assert!(room.tick()?);
+        assert_eq!(
+            decide(&mut room.db, "D1", false, None, 10.0)?,
+            Decided::Done
+        );
+        assert!(room.ask(&pinned)?);
+        let why = |asks: Option<orch_contract::MessageRef>| asks.map(|m| m.key);
+        let asks = room.asks()?;
+        assert_eq!(why(asks.by_hand), Some(MessageKey::PackageByHandVersion));
+        room.yes("D2", 11.0)?;
+        assert_eq!(room.state()?, WAITING);
+        let asks = room.asks()?;
+        assert_eq!(why(asks.failed), Some(MessageKey::PackageFailedNotFound));
+        assert!(room.told()?.is_null());
+
+        fake.put("has", "7.9");
+        room.yes("D2", 20.0)?;
+        // The version is the one it saw, not the one that was asked for.
+        assert_eq!(
+            room.told()?,
+            "upgrade ffmpeg@8 (system): done, this machine has version 7.9"
+        );
+        assert_eq!(fake.runs("upgrade") + fake.runs("install"), 0);
+
+        // Without a tool to ask, the word of the person is passed on as that.
+        let bare = Fake::new("macos", false, &[]);
+        let mut room = on(&bare)?;
+        room.yes("D1", 11.0)?;
         assert_eq!(room.state()?, "ready");
+        assert_eq!(
+            room.told()?,
+            "add ffmpeg (system): the person said yes, the manager could not check the result"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_yes_to_what_the_machine_no_longer_needs_is_asked_again() -> Test {
+        let (bare, fake) = (Fake::new("macos", false, &[]), Fake::mac());
+        // Homebrew comes, or goes, between the row and the answer.
+        for (before, after) in [(&bare, &fake), (&fake, &bare)] {
+            let mut room = on(before)?;
+            let shown = room.asks()?;
+            room.packages.machine = after.machine.clone();
+            let machine = &after.machine;
+            for shown in [Some(&shown), None] {
+                let said = decide_on(&mut room.db, machine, "D1", true, shown, 11.0)?;
+                assert_eq!(said, Decided::Stale);
+            }
+            assert!(!room.tick()?);
+            assert_eq!(room.rows()?[0].state, PENDING);
+            assert_eq!(fake.runs(""), 0);
+            assert_ne!(room.asks()?.by_hand, shown.by_hand);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_yes_that_was_not_to_the_command_of_orch_lets_it_run_nothing() -> Test {
+        // The one of a version whose orch left the installation to the person, done or not.
+        for done in [false, true] {
+            let fake = Fake::mac();
+            let mut room = on(&fake)?;
+            orch_store::write(&mut room.db, |tx| {
+                v4::decide_package_request(tx, "D1", APPROVED, HUMAN, 10.0)?;
+                if done {
+                    kv_set(tx, &done_key("D1"), &json!({"commit": null}), 10.0)?;
+                    tx.execute("UPDATE cards SET state = 'ready' WHERE id = 'C00002'", [])?;
+                }
+                Ok(())
+            })?;
+            card(&mut room.db, "C00003", "running", 3.0)?;
+            assert!(room.ask_for("C00003", &asked("ffmpeg", PackageChange::Add))?);
+            for _ in 0..3 {
+                room.tick()?;
+            }
+            assert_eq!(fake.runs(""), 0);
+            assert_eq!(room.rows()?[1].state, PENDING);
+            assert_eq!(room.rows()?[0].state == APPROVED, done);
+            room.yes("D2", 20.0)?;
+            assert_eq!(fake.runs("install"), 1);
+        }
+
+        // "I did it", while there was no Homebrew.
+        let bare = Fake::new("macos", false, &[]);
+        let mut room = on(&bare)?;
+        room.yes("D1", 11.0)?;
+        assert_eq!(room.state()?, "ready");
+        let fake = Fake::mac();
+        room.packages.machine = fake.machine.clone();
+        card(&mut room.db, "C00003", "running", 3.0)?;
+        assert!(room.ask_for("C00003", &asked("ffmpeg", PackageChange::Add))?);
+        assert!(!room.tick()?);
+        assert_eq!(
+            (room.rows()?[1].state.as_str(), fake.runs("")),
+            (PENDING, 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_goal_stops_the_installation_and_a_restart_makes_it_again() -> Test {
+        let fake = Fake::mac();
+        fake.put("slow", "");
+        let mut room = on(&fake)?;
+        let busy = |room: &mut Room, installs: usize| -> Test {
+            let end = Instant::now() + Duration::from_secs(60);
+            while fake.runs("install") < installs {
+                assert!(Instant::now() < end);
+                room.tick()?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        };
+        let shown = room.asks()?;
+        decide_on(&mut room.db, &fake.machine, "D1", true, Some(&shown), 11.0)?;
+        busy(&mut room, 1)?;
+        // The manager ends in the middle, and the next one goes on with the same answer.
+        room.packages = Packages::default();
+        room.packages.machine = fake.machine.clone();
+        assert!(!fake.has("has"));
+        busy(&mut room, 2)?;
+
+        orch_store::write(&mut room.db, |tx| {
+            tx.execute("UPDATE goals SET state = 'cancelled' WHERE id = 'G1'", [])?;
+            Ok(())
+        })?;
+        let end = Instant::now() + Duration::from_secs(30);
+        while room.packages.busy() {
+            assert!(Instant::now() < end, "it goes on for nobody");
+            room.tick()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!room.tick()? && !fake.has("has"));
         Ok(())
     }
 }

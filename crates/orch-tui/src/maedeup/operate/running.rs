@@ -25,7 +25,8 @@ use orch_contract::{
     CardSize, CardState, CauseAsk, CauseAskState, ChoiceOption, DisplayText, EngineState, Expect,
     FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey, MessageRef, Milestone,
     Outcome, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle, ProofFailedRef, RouteOption,
-    RunMode, Scalar, SizeRaise, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
+    RunMode, Scalar, SizeRaise, Snapshot, SystemPackage, TextOrigin, TodoItem, TodoKind, Urgency,
+    ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -88,7 +89,9 @@ pub(super) static PAGE: Module = Module {
     key: |v, code| match key(v, code) {
         Step::Nothing => Step::Nothing,
         _ if !v.row_shown && by_row(v, code) => Step::ShowRow,
-        Step::Send(_) if !v.row_read && code == KeyCode::Enter => Step::ReadOn,
+        Step::Send(_) if !v.row_read && matches!(code, KeyCode::Enter | KeyCode::Char('y')) => {
+            Step::ReadOn
+        }
         step => step,
     },
     write,
@@ -447,12 +450,16 @@ fn unread(item: &TodoItem) -> bool {
     item.kind == TodoKind::OneWayReview && item.one_way.is_empty()
 }
 
-/// Whether Enter on this row lets a change or a package in, so all of the row has to be read.
+/// Whether Enter or `y` on this row lets a change or a package in, so all of the row has to be
+/// read.
 pub(super) fn lets_in(item: &TodoItem) -> bool {
     use ActionKind::{HoldAcceptReplan, OneWayApprove, PackageDecide};
-    let enter = item.actions.iter().find(|a| a.key == "enter");
+    let mut yes = item
+        .actions
+        .iter()
+        .filter(|a| a.key == "enter" || a.key == "y");
     // A new plan too: only the row says that it asks for less, the question does not.
-    enter.is_some_and(|a| {
+    yes.any(|a| {
         matches!(
             a.action,
             Some(HoldAcceptReplan | OneWayApprove | PackageDecide)
@@ -1194,6 +1201,9 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                     let from = ecosystem_label(l, package.ecosystem);
                     out.push(Line::from(span(format!("  {from}"), TEXT)));
                     block(l, &package.reason, out);
+                    if let Some(system) = &package.system {
+                        on_machine(l, system, out);
+                    }
                 }
                 if let Some(report) = &row.premise_report {
                     premise(l, report, out);
@@ -1215,6 +1225,27 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
         focus = Some((first, out.len()));
     }
     focus.or(cards(v, out))
+}
+
+/// What a yes to a package of the machine does, and why the last one did not do it (§25.5).
+fn on_machine(l: Locale, system: &SystemPackage, out: &mut Lines) {
+    let mut say = |text: String, color| out.push(Line::from(span(format!("  {text}"), color)));
+    if let Some(failed) = &system.failed {
+        say(notice(l, failed), RED);
+    }
+    if let Some(why) = &system.by_hand {
+        say(notice(l, why), GOLD);
+    }
+    if let Some(command) = &system.command {
+        let runs = match system.by_hand {
+            None => T::SystemOrch,
+            Some(_) => T::SystemYou,
+        };
+        say(runs.fill(l, &[("command", &plain(command))]), WHITE);
+    }
+    if let Some(said) = &system.said {
+        block(l, said, out);
+    }
 }
 
 /// Why the engine as a whole does not go on. Only a cause it names is a cause.
