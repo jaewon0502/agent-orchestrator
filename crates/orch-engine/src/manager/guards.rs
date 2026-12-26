@@ -338,14 +338,13 @@ impl Guards {
         if grown.is_empty() {
             return Ok(Ok(Vec::new()));
         }
-        let base = base_of(job)?;
-        let there = match look.at(&base, check) {
-            Ok(there) => counted(&check.tool, &there),
+        let there = match start(look, job, check)? {
+            Ok(there) => there,
             Err(problem) => return Ok(Err(problem)),
         };
         let was = |pair: &(String, String)| before(pair).max(there.get(pair).copied().unwrap_or(0));
         // A file that moved takes what is wrong in it along.
-        let changes = job.git.changes::<&str>(&base, job.tree, &[])?;
+        let changes = job.git.changes::<&str>(job.from_tree, job.tree, &[])?;
         let mut moved: BTreeMap<&str, i64> = BTreeMap::new();
         let mut new = BTreeSet::new();
         for change in &changes {
@@ -384,6 +383,40 @@ impl Guards {
     }
 }
 
+type Started = std::result::Result<Counts, Problem>;
+
+/// What the tool of `check` counted before the card.
+fn start(
+    look: &Look<'_>,
+    job: &Check<'_>,
+    check: &GuardrailCheck,
+) -> std::result::Result<Started, CanonicalError> {
+    let base = base_of(job)?;
+    let at = |tree: &str| {
+        look.at(tree, check)
+            .map(|found| counted(&check.tool, &found))
+    };
+    let mut there = match at(&base) {
+        Ok(there) => there,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    // Settings can be code that is checked itself, such as `eslint.config.js`. What the card wrote
+    // there was not there before it.
+    let taken = job.git.changes::<&str>(job.from_tree, &base, &[])?;
+    let taken: BTreeSet<_> = taken.iter().map(|c| glob_text(&c.path)).collect();
+    if there.keys().any(|(_, path)| taken.contains(path.as_str())) {
+        let before = match at(job.from_tree) {
+            Ok(before) => before,
+            Err(Problem::Failed) => Counts::new(),
+            Err(problem) => return Ok(Err(problem)),
+        };
+        there.retain(|(_, path), _| !taken.contains(path.as_str()));
+        let before = before.into_iter();
+        there.extend(before.filter(|((_, path), _)| taken.contains(path.as_str())));
+    }
+    Ok(Ok(there))
+}
+
 /// The tree a card is held against: with the settings of a plan card, which may change them.
 fn base_of(job: &Check<'_>) -> std::result::Result<String, CanonicalError> {
     if job.card.spec.kind != CardKind::Plan {
@@ -391,6 +424,8 @@ fn base_of(job: &Check<'_>) -> std::result::Result<String, CanonicalError> {
     }
     let mut settings: Vec<String> = protected::TEST_CONFIG_GLOBS
         .iter()
+        // Code that a test run loads, which no guardrail takes its settings from.
+        .filter(|glob| !glob.ends_with(".py"))
         .chain(&SETTINGS)
         .map(|glob| (*glob).to_owned())
         .collect();
@@ -565,7 +600,7 @@ mod tests {
         reads += pathlib.Path('.').glob('app.py')\n\
         on = ' '.join(p.read_text() for p in reads)\n\
         found = [{'code': c, 'filename': str(p.resolve()), 'location': {'row': n}}\n    \
-        for p in sorted(pathlib.Path('.').rglob('*.py'))\n    \
+        for p in sorted(pathlib.Path('.').rglob('*.*')) if p.suffix in ('.py', '.js')\n    \
         for n, line in enumerate(p.read_text().splitlines(), 1)\n    \
         for c in re.findall('# ([A-Z]+[0-9]+)', line) if c in on]\n\
         print(json.dumps(found))\nsys.exit(bool(found))\n";
@@ -772,6 +807,33 @@ mod tests {
             let more = [&after[..], &[("b.py", "y = 1  # E501\n")]].concat();
             let added = ratchet(CardKind::Plan, &[], [&base, &more]).unwrap();
             assert_eq!(added.unwrap_err()[0].path, "b.py", "{path}");
+        }
+    }
+
+    #[test]
+    fn a_plan_card_is_held_to_the_code_in_the_files_that_only_it_may_change() {
+        let settings = ("ruff.toml", "F401");
+        let tighter = ("ruff.toml", "F401 E501");
+        let unused = "import os  # F401\n";
+        for ratchet in [true, false] {
+            let plan =
+                |base: &[_], after: &[_]| judged(CardKind::Plan, &[], [base, after], ratchet, None);
+            for path in ["tests/conftest.py", "sitecustomize.py", "eslint.config.js"] {
+                let Some(added) = plan(&[settings], &[settings, (path, unused)]) else {
+                    return;
+                };
+                let added = added.expect_err(path);
+                assert_eq!(added[0].path, path);
+                assert_eq!(added[0].counts.unwrap_or((0, 1)), (0, 1));
+                // What was in it before is not new.
+                let more = "import os  # F401\nx = 1\n";
+                let same = plan(&[settings, (path, unused)], &[settings, (path, more)]);
+                assert!(same.unwrap().is_ok(), "{path}");
+            }
+            // Nor is what only a tighter setting finds in a file that is no setting of a tool.
+            let old = ("conftest.py", "x = 1  # E501\n");
+            let new = ("conftest.py", "x = 1  # E501\ny = 1\n");
+            assert!(plan(&[settings, old], &[tighter, new]).unwrap().is_ok());
         }
     }
 
