@@ -13,6 +13,7 @@ use super::engine::Result;
 use super::ports::Work;
 use super::scope::Scope;
 use super::{applied, rules, stall};
+use crate::decisions::Decision;
 use crate::gitops::Canonical;
 use crate::model::{Card, CardState, DoneCriterion, kind_str};
 use crate::router::{self, Offering};
@@ -91,6 +92,7 @@ pub(super) struct Inputs {
     pub mocks: Vec<MockBoundary>,
     pub handoff: Option<Value>,
     pub skills: String,
+    pub decisions: Vec<Decision>,
     pub review: Vec<Value>,
     pub test_after_build: bool,
     pub on_base: BasePolarity,
@@ -114,6 +116,7 @@ impl Inputs {
             mocks: &self.mocks,
             handoff: self.handoff.as_ref(),
             skills: &self.skills,
+            decisions: &self.decisions,
             review: &self.review,
             test_after_build: self.test_after_build,
             on_base: self.on_base,

@@ -291,6 +291,9 @@ pub fn ko(why: &Why) -> String {
             "owns_paths '{g}'는 보호 파일({})입니다. plan 카드만 바꿀 수 있습니다",
             reason_ko(reason)
         ),
+        Why::ForbiddenByDecision(numbers) => {
+            format!("결정 {numbers}이(가) 이 카드의 owns_paths를 모두 막습니다")
+        }
         Why::HijackFile(g) => format!(
             "owns_paths '{g}'는 임포트 가로채기 파일(.pth, 바이트코드, 네이티브 모듈, \
              패키지 메타데이터 등)입니다. 다른 이름을 쓰거나 plan 카드로 바꾸세요"
