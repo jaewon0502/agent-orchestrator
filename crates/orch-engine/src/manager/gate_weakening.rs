@@ -321,7 +321,9 @@ fn weaker(old: &Test, new: &Test) -> Option<(&'static str, bool)> {
     if new.asserts < old.asserts {
         return Some(("asserts less", true));
     }
-    if new.exact < old.exact {
+    let less = new.says_less(old);
+    let fewer = |new: usize, was: usize| new < was.saturating_sub(old.none);
+    if fewer(new.exact, old.exact) || fewer(new.partial, old.partial) || less == Some(true) {
         return Some(("asserts less exactly", true));
     }
     // Each comparison of the old one needs one in the new that is at least as close. Those that
@@ -334,7 +336,8 @@ fn weaker(old: &Test, new: &Test) -> Option<(&'static str, bool)> {
     let (old, new) = (sorted(old), sorted(new));
     let gone = old.len().saturating_sub(new.len());
     let wider = old[gone..].iter().zip(&new).find(|(old, new)| new > old);
-    wider.map(|(_, new)| ("lets a larger difference pass", new.is_finite()))
+    let wider = wider.map(|(_, new)| ("lets a larger difference pass", new.is_finite()));
+    wider.or_else(|| less.map(|sure| ("may assert less exactly", sure)))
 }
 
 /// A comment, or an attribute in Rust, that turns a rule off where it stands.
@@ -1034,5 +1037,280 @@ mod tests {
         );
         let plan = look(CardKind::Plan, &old, &new);
         assert_eq!((plan.broken, plan.facts), (vec![], found.broken));
+    }
+
+    /// What a change of several files breaks, and what its judge is told: the rule, the file and
+    /// the line of each.
+    type Places = Vec<(String, String, usize)>;
+    fn found_in(old: &[(&str, &str)], new: &[(&str, &str)]) -> (Places, Places) {
+        let found = look(CardKind::Chore, old, new);
+        let place = |b: Broken| (b.rule.replace("gate_weakening.", ""), b.path, b.line);
+        let places = |all: Vec<Broken>| all.into_iter().map(place).collect();
+        (places(found.broken), places(found.facts))
+    }
+
+    /// The change of one file breaks `rule` at the line, tells it at the line, or says nothing.
+    #[derive(Debug)]
+    enum Says {
+        Breaks(usize),
+        Tells(usize),
+        Nothing,
+    }
+    use Says::{Breaks, Nothing, Tells};
+
+    fn says(rule: &str, path: &str, old: &str, new: &str, says: &Says) {
+        assert_ne!(old, new);
+        let before: Vec<_> = (!old.is_empty())
+            .then_some((path, old))
+            .into_iter()
+            .collect();
+        let at = |line: &usize| vec![(rule.to_owned(), path.to_owned(), *line)];
+        let want = match says {
+            Breaks(line) => (at(line), vec![]),
+            Tells(line) => (vec![], at(line)),
+            Nothing => (vec![], vec![]),
+        };
+        assert_eq!(found_in(&before, &[(path, new)]), want, "{path}:\n{new}");
+    }
+
+    #[test]
+    fn a_check_that_says_less_of_the_same_thing_is_found() {
+        let rule = "assert_weakened";
+        let js = |text: &str| format!("it('a', () => {{\n  {text}\n}});\n");
+        let value = "expect(value).toEqual({id: 1});";
+        for (old, new, want) in [
+            // The report: an object may have more fields now.
+            (value, "expect(value).toMatchObject({id: 1});", Breaks(1)),
+            (
+                value,
+                "expect(value).toMatchObject({id: 1}); expect(size).toBe(1);",
+                Breaks(1),
+            ),
+            (
+                value,
+                "expect(value).toEqual(expect.objectContaining({id: 1}));",
+                Breaks(1),
+            ),
+            (
+                value,
+                "expect(value).toEqual({id: expect.any(Number)});",
+                Tells(1),
+            ),
+            (value, "expect(value).toEqual({id: 2});", Nothing),
+            (value, "expect(value).toStrictEqual({id: 1});", Nothing),
+            ("expect(value).toMatchObject({id: 1});", value, Nothing),
+            (
+                "expect(value).toMatchObject({id: 1});",
+                "expect(value).toBeDefined();",
+                Breaks(1),
+            ),
+            ("expect(value).toStrictEqual({id: 1});", value, Breaks(1)),
+            (
+                "expect(value).toBe(other);",
+                "expect(value).toEqual(other);",
+                Tells(1),
+            ),
+            (
+                "expect(value).toBe('a');",
+                "expect(value).toEqual('a');",
+                Nothing,
+            ),
+            (
+                "expect(value).toBe(1);",
+                "expect(value).not.toBe(2);",
+                Breaks(1),
+            ),
+            (
+                "expect(value).toBe(null);",
+                "expect(value).toBeNull();",
+                Nothing,
+            ),
+            // The work may make something of what was nothing.
+            (
+                "expect(value).toBeNull();",
+                "expect(value).toBeDefined();",
+                Tells(1),
+            ),
+            (
+                "expect(value).toBe(1);",
+                "expect.soft(value).toBe(1);",
+                Nothing,
+            ),
+            (
+                "expect(go).toThrow('no key');",
+                "expect(go).toThrow();",
+                Breaks(1),
+            ),
+            (
+                "expect(go).toHaveBeenCalledTimes(1);",
+                "expect(go).toHaveBeenCalled();",
+                Breaks(1),
+            ),
+            (
+                "expect(go).toHaveBeenCalledWith(1);",
+                "expect(go).toHaveBeenCalledExactlyOnceWith(1);",
+                Nothing,
+            ),
+            (
+                "expect(go).toHaveBeenCalledWith(1);",
+                "expect(go).toHaveBeenCalled();",
+                Breaks(1),
+            ),
+            (
+                "expect(value).toHaveProperty('id', 1);",
+                "expect(value).toHaveProperty('id');",
+                Breaks(1),
+            ),
+            (
+                "assert.deepStrictEqual(value, {id: 1});",
+                "assert.deepEqual(value, {id: 1});",
+                Tells(1),
+            ),
+            (
+                "assert.deepStrictEqual(value, {id: 1});",
+                "assert.partialDeepStrictEqual(value, {id: 1});",
+                Breaks(1),
+            ),
+            // Finer checks beside it may say what the whole one did.
+            (
+                value,
+                "expect(value).toMatchObject({name: 'x'}); expect(value.id).toBe(1);",
+                Tells(1),
+            ),
+        ] {
+            says(rule, "src/a.test.ts", &js(old), &js(new), &want);
+        }
+
+        let py = |text: &str| format!("def test_a():\n    {text}\n    assert b() == 2\n");
+        let raises = |what: &str| format!("with pytest.raises({what}):\n        go()");
+        let named = raises("KeyError, match='no key'");
+        for (old, new, want) in [
+            (
+                "self.assertEqual(a(), [1, 2])",
+                "self.assertCountEqual(a(), [1, 2])",
+                Breaks(1),
+            ),
+            (
+                "self.assertIs(a(), None)",
+                "self.assertIsNone(a())",
+                Nothing,
+            ),
+            (
+                "self.assertIsNone(a())",
+                "self.assertIsNotNone(a())",
+                Nothing,
+            ),
+            (
+                "go.assert_called_once_with(1)",
+                "go.assert_called_with(1)",
+                Breaks(1),
+            ),
+            (
+                "go.assert_called_with(1)",
+                "go.assert_called_once_with(1)",
+                Nothing,
+            ),
+            (
+                "go.assert_called_once_with(1)",
+                "go.assert_any_call(1)",
+                Breaks(1),
+            ),
+            ("go.assert_called_once()", "go.assert_called()", Breaks(1)),
+            (
+                "go.assert_awaited_once_with(1)",
+                "go.assert_awaited()",
+                Breaks(1),
+            ),
+            (&*named, &*raises("KeyError"), Breaks(1)),
+            (&*raises("KeyError"), &*raises("Exception"), Breaks(1)),
+            (&*named, &*raises("NoKey"), Tells(1)),
+            (&*raises("KeyError"), &*raises("NoKey"), Nothing),
+            (
+                "self.assertRaisesRegex(KeyError, 'no key', go)",
+                "self.assertRaises(KeyError, go)",
+                Breaks(1),
+            ),
+            (
+                "assert a() == [1, 2]",
+                "assert set(a()) == set([1, 2])",
+                Tells(1),
+            ),
+            ("assert a() == [1, 2]", "assert len(a()) == 2", Tells(1)),
+            ("assert a() == [1, 2]", "assert a() == [1, 3]", Nothing),
+        ] {
+            says(rule, "tests/test_a.py", &py(old), &py(new), &want);
+        }
+
+        let go = |text: &str| format!("package a\n\nfunc TestA(t *testing.T) {{\n\t{text}\n}}\n");
+        let deep = "if !reflect.DeepEqual(got, want) {\n\t\tt.Fatal(got)\n\t}";
+        for (old, new, want) in [
+            (
+                "assert.ErrorIs(t, err, ErrKey)",
+                "assert.Error(t, err)",
+                Breaks(3),
+            ),
+            (
+                "assert.EqualError(t, err, \"no key\")",
+                "assert.Error(t, err)",
+                Breaks(3),
+            ),
+            (
+                "assert.Equal(t, want, got)",
+                "assert.ElementsMatch(t, want, got)",
+                Breaks(3),
+            ),
+            (
+                "assert.Equal(t, want, got)",
+                "assert.EqualValues(t, want, got)",
+                Tells(3),
+            ),
+            (
+                "assert.Equal(t, want, got)",
+                "assert.InDelta(t, want, got, 0.1)",
+                Breaks(3),
+            ),
+            (
+                "assert.InDelta(t, 1, got, 0.1)",
+                "assert.InDelta(t, 1, got, 0.5)",
+                Breaks(3),
+            ),
+            (
+                "assert.InDelta(t, 1, got, 0.5)",
+                "assert.InDelta(t, 1, got, 0.1)",
+                Nothing,
+            ),
+            (deep, "if len(got) < 1 {\n\t\tt.Fatal(got)\n\t}", Breaks(3)),
+            (
+                deep,
+                "if diff := cmp.Diff(want, got); diff != \"\" {\n\t\tt.Fatal(diff)\n\t}",
+                Nothing,
+            ),
+        ] {
+            says(rule, "a_test.go", &go(old), &go(new), &want);
+        }
+
+        let rust = |attr: &str, text: &str| format!("#[test]\n{attr}\nfn a() {{\n    {text}\n}}\n");
+        let panics = "#[should_panic(expected = \"no key\")]";
+        says(
+            rule,
+            "tests/a.rs",
+            &rust(panics, "go();"),
+            &rust("#[should_panic]", "go();"),
+            &Breaks(3),
+        );
+        says(
+            rule,
+            "tests/a.rs",
+            &rust("#[should_panic]", "go();"),
+            &rust(panics, "go();"),
+            &Nothing,
+        );
+        says(
+            rule,
+            "tests/a.rs",
+            &rust(panics, "go();"),
+            &rust("", "assert_eq!(go(), Err(NoKey));"),
+            &Nothing,
+        );
     }
 }

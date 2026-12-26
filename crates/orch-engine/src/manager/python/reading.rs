@@ -2,15 +2,21 @@
 //! rule 14).
 
 use std::collections::HashSet;
+use std::ops::Range;
 
+use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{BoolOp, CmpOp, Decorator, ExceptHandler, Expr, ExprCall, Number, Stmt};
+use ruff_python_ast::{
+    BoolOp, CmpOp, Decorator, ExceptHandler, Expr, ExprCall, Number, Stmt, UnaryOp,
+};
 use ruff_text_size::{Ranged, TextSize};
 
 use super::functions::collect;
 use super::{encoding, on_big_stack, source};
-use crate::manager::code_text::{Mark, Source, Test, half_of_digit, line};
+use crate::manager::code_text::{
+    ANYTHING, Check, Mark, Source, Test, half_of_digit, line, squeezed,
+};
 
 pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
     on_big_stack(|| {
@@ -45,6 +51,7 @@ pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
         for (name, code) in functions.iter().filter(|(name, _)| is_test(name)) {
             let mut look = Look {
                 helpers: Some(&helpers),
+                text: &text,
                 ..Look::default()
             };
             look.visit_stmt(code);
@@ -84,14 +91,42 @@ fn dotted(e: &Expr) -> String {
     }
 }
 
-fn always_true(e: &Expr) -> bool {
+/// Whether the expression is always true or always false.
+fn constant(e: &Expr) -> Option<bool> {
     match e {
-        Expr::BooleanLiteral(b) => b.value,
-        Expr::NumberLiteral(n) => !matches!(&n.value, Number::Int(i) if *i == 0),
-        Expr::StringLiteral(s) => !s.value.is_empty(),
-        Expr::BoolOp(b) if b.op == BoolOp::Or => b.values.iter().any(always_true),
-        _ => false,
+        Expr::BooleanLiteral(b) => Some(b.value),
+        Expr::NoneLiteral(_) => Some(false),
+        Expr::NumberLiteral(n) => Some(!matches!(&n.value, Number::Int(i) if *i == 0)),
+        Expr::StringLiteral(s) => Some(!s.value.is_empty()),
+        Expr::UnaryOp(u) if u.op == UnaryOp::Not => constant(&u.operand).map(|b| !b),
+        Expr::BoolOp(b) => {
+            // The value that settles it, whatever the others are.
+            let settles = b.op == BoolOp::Or;
+            let mut values = b.values.iter().map(constant);
+            if values.clone().any(|v| v == Some(settles)) {
+                Some(settles)
+            } else {
+                values.all(|v| v.is_some()).then_some(!settles)
+            }
+        }
+        Expr::Compare(c) if c.operands.iter().all(Expr::is_literal_expr) => {
+            let same = |a: &Expr, b: &Expr| ComparableExpr::from(a) == ComparableExpr::from(b);
+            match (&*c.ops, &*c.operands) {
+                ([CmpOp::Eq], [a, b]) => Some(same(a, b)),
+                ([CmpOp::NotEq], [a, b]) => Some(!same(a, b)),
+                _ => None,
+            }
+        }
+        _ => None,
     }
+}
+
+/// The argument of the call that is named `name`, and otherwise the one at `at`.
+fn argument<'a>(call: &'a ExprCall, name: &str, at: usize) -> Option<&'a Expr> {
+    let keywords = &call.arguments.keywords;
+    let named = |arg: Option<&str>| arg == Some(name);
+    let keyword = keywords.iter().find(|k| named(k.arg.as_deref()));
+    keyword.map_or_else(|| call.arguments.args.get(at), |k| Some(&k.value))
 }
 
 fn float(e: &Expr) -> Option<f64> {
@@ -145,10 +180,18 @@ fn tolerance(name: &str, call: &ExprCall) -> Option<f64> {
     Some(if widest > ROUNDING { widest } else { 0.0 })
 }
 
+/// Whether a method of this name lets more than one value pass.
+fn is_loose(name: &str) -> bool {
+    ["Not", "lmost", "CountEqual"]
+        .iter()
+        .any(|l| name.contains(l))
+}
+
 /// Counts what one test asserts.
 #[derive(Default)]
 struct Look<'a> {
     helpers: Option<&'a HashSet<&'a str>>,
+    text: &'a str,
     test: Test,
 }
 
@@ -157,7 +200,7 @@ impl Look<'_> {
     fn assert(&mut self, e: &Expr) {
         match e {
             Expr::BoolOp(b) if b.op == BoolOp::And => b.values.iter().for_each(|v| self.assert(v)),
-            _ if always_true(e) => {}
+            _ if constant(e) == Some(true) => {}
             Expr::Compare(c) => {
                 let n = c
                     .operands
@@ -172,6 +215,9 @@ impl Look<'_> {
                 self.test.asserts += n;
                 if c.ops.iter().all(|op| matches!(op, CmpOp::Eq | CmpOp::Is)) {
                     self.exact(n, &c.operands);
+                    if let [on, to] = &*c.operands {
+                        self.same(on, to);
+                    }
                 }
             }
             _ => self.test.asserts += 1,
@@ -186,8 +232,100 @@ impl Look<'_> {
         }
         let near = look.test.within.iter().filter(|t| **t > 0.0).count();
         self.test.exact += n;
+        self.test.partial += n;
         let same = std::iter::repeat_n(0.0, n.saturating_sub(near));
         self.test.within.extend(same);
+    }
+
+    fn said(&self, e: &impl Ranged) -> String {
+        squeezed(
+            self.text
+                .get(Range::<usize>::from(e.range()))
+                .unwrap_or_default(),
+        )
+    }
+
+    fn check(&mut self, on: String, how: &str, to: Vec<String>, rank: u8, doubt: bool) {
+        self.test.checks.push(Check {
+            on,
+            how: how.to_owned(),
+            to,
+            rank,
+            doubt,
+        });
+    }
+
+    /// `on == to`, and `len(on) == n` or `set(on) == set(to)`, which look at a part of it. The
+    /// second may be all there is to say of a set.
+    fn same(&mut self, on: &Expr, to: &Expr) {
+        const PARTS: [&str; 6] = ["set", "frozenset", "sorted", "len", "Counter", "type"];
+        let (on, to) = if on.is_literal_expr() {
+            (to, on)
+        } else {
+            (on, to)
+        };
+        let part = |e: &Expr| -> Option<(String, String)> {
+            let Expr::Call(c) = e else { return None };
+            let name = dotted(&c.func);
+            let name = PARTS.iter().find(|p| name.rsplit('.').next() == Some(p))?;
+            Some(((*name).to_owned(), self.said(c.arguments.args.first()?)))
+        };
+        match part(on) {
+            Some((how, on)) => {
+                let to = part(to).map_or_else(|| self.said(to), |(_, inner)| inner);
+                self.check(on, &how, vec![to], 2, true);
+            }
+            None => self.check(self.said(on), "==", vec![self.said(to)], 3, false),
+        }
+    }
+
+    /// What the methods of `unittest` and of its mocks ask for, and `raises`.
+    fn method(&mut self, name: &str, call: &ExprCall) {
+        let args = &call.arguments;
+        let mut said: Vec<String> = args.args.iter().map(|a| self.said(a)).collect();
+        let two = said.len() >= 2;
+        if matches!(name, "raises" | "assertRaises" | "assertRaisesRegex") {
+            let Some(class) = args.args.first() else {
+                return;
+            };
+            let what = match name {
+                "assertRaisesRegex" => argument(call, "expected_regex", 1),
+                "raises" => argument(call, "match", usize::MAX),
+                _ => None,
+            };
+            let to: Vec<_> = what.map(|m| self.said(m)).into_iter().collect();
+            let any = any_error(Some(class));
+            let rank = 1 + 2 * u8::from(!any) + u8::from(!to.is_empty());
+            let how = if rank == 1 { ANYTHING } else { &said[0] };
+            self.check("raises".to_owned(), how, to, rank, false);
+        } else if let Some(mock) = name.strip_prefix("assert_") {
+            let Expr::Attribute(of) = &*call.func else {
+                return;
+            };
+            said.extend(args.keywords.iter().map(|k| self.said(k)));
+            let (how, once, rank) = match mock {
+                "called_once_with" => ("called with", true, 3),
+                "awaited_once_with" => ("awaited with", true, 3),
+                "called_with" => ("called with", false, 2),
+                "awaited_with" => ("awaited with", false, 2),
+                "called_once" => ("called", true, 2),
+                "awaited_once" => ("awaited", true, 2),
+                "called" => ("called", false, 1),
+                "awaited" => ("awaited", false, 1),
+                _ => return,
+            };
+            said.extend(once.then(|| "once".to_owned()));
+            self.check(self.said(&*of.value), how, said, rank, false);
+        } else if two && name.starts_with("assert") && name.ends_with("Equal") {
+            said.truncate(2);
+            let to = said.split_off(1);
+            if name == "assertCountEqual" {
+                self.test.partial += 1;
+                self.check(said.remove(0), "in any order", to, 2, false);
+            } else if !is_loose(name) {
+                self.check(said.remove(0), "==", to, 3, false);
+            }
+        }
     }
 
     fn call(&mut self, call: &ExprCall) {
@@ -195,16 +333,26 @@ impl Look<'_> {
         let last = name.rsplit('.').next().unwrap_or_default();
         if last.starts_with("assert") {
             self.test.asserts += 1;
-            let exact = ["Equal", "equal", "Is", "called_once_with", "called_with"];
-            let loose = last.contains("Not") || last.contains("lmost");
-            if !loose && exact.iter().any(|e| last.ends_with(e)) {
+            let exact = [
+                "Equal",
+                "equal",
+                "Is",
+                "IsNone",
+                "called_once_with",
+                "called_with",
+                "awaited_once_with",
+                "awaited_with",
+            ];
+            if !is_loose(last) && exact.iter().any(|e| last.ends_with(e)) {
                 self.exact(1, &call.arguments.args);
+                self.test.none += usize::from(last == "assertIsNone");
             }
         } else if matches!(last, "raises" | "warns" | "fail") {
             self.test.asserts += 1;
         } else if self.helpers.is_some_and(|h| h.contains(last)) || last == "parametrize" {
             self.test.indirect = true;
         }
+        self.method(last, call);
         // One of `approx` that allows no more than rounding is as good as the value itself.
         let allows = tolerance(last, call).filter(|t| last != "approx" || *t > 0.0);
         self.test.within.extend(allows);
@@ -276,7 +424,11 @@ impl Marks<'_> {
                 Expr::Call(c) if last != "skip" => c.arguments.args.first(),
                 _ => None,
             };
-            self.mark(last, e.start(), condition.is_some_and(|c| !always_true(c)));
+            self.mark(
+                last,
+                e.start(),
+                condition.is_some_and(|c| constant(c) != Some(true)),
+            );
         }
     }
 }
@@ -360,7 +512,8 @@ impl<'a> Visitor<'a> for Marks<'_> {
         let last = name.rsplit_once("mark.").map_or("", |(_, last)| last);
         if matches!(last, "skip" | "skipif" | "xfail") {
             let condition = call.and_then(|c| c.arguments.args.first());
-            let conditional = last != "skip" && condition.is_some_and(|c| !always_true(c));
+            let conditional =
+                last != "skip" && condition.is_some_and(|c| constant(c) != Some(true));
             self.mark(last, expr.start(), conditional);
             return;
         }
