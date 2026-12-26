@@ -3727,12 +3727,14 @@ class QuestionTopic(StrEnum): DIRECTION; CONSTRAINT; SUCCESS_CRITERIA; SCOPE; DA
 class QuestionOption: n: int; text: DisplayText; recommended: bool          # n은 1~3
 class AnswerChoice(StrEnum): OPT1 = "1"; OPT2 = "2"; OPT3 = "3"; FREE = "free"; AI_DECIDE = "ai_decide"
 class Answer: choice: AnswerChoice; free_text: DisplayText | None = None   # FREE일 때만, origin=HUMAN
+class QuestionConflict: first: DisplayText; second: DisplayText            # 함께 만족할 수 없는 두 요구. 사람의 문장이나 붙인 파일에서 그대로 옮긴 글(origin=HUMAN), 300자까지. 아직 코드가 없다
 class Question:
     question_id: str                          # "q1"~"q3"
     topic: QuestionTopic
     prompt: DisplayText                       # origin=MODEL
     options: tuple[QuestionOption, ...]       # 정확히 3개, options[0].recommended만 True
     answer: Answer | None
+    conflict: QuestionConflict | None = None  # 이 질문이 부딪치는 요구를 묻는 것일 때만. 판 고정 뒤(아직 코드가 없다)
 
 class FolderKind(StrEnum): EMPTY; GIT; PLAIN; REFUSED
 class FolderInfo:
@@ -3882,6 +3884,11 @@ class Phase0Session:
 - **설계안을 만들지 못했을 때(`menu="blueprint"`):** `phase`는 `blueprint`이고 `blueprint`는 `None`이다. 동작은 있던 것을 쓴다. 다시 만들기는 `blueprint_revise{text: ""}`(글을 적으면 그 말을 더해 다시 만든다), 직접 쓰기는 `blueprint_export`로 빈 틀(`version=0`)을 받아 `blueprint_replace{base_version: 0}`, 그만두기는 `blueprint_cancel`이다. 이 세 액션은 확정할 설계안이 없으므로 `expect.blueprint` 없이 받는다.
 - **아직 나오지 않은 설계안(코드로 강제):** 다시 만들기를 부탁한 뒤 새 판이 나올 때까지, 그리고 그 판을 만들지 못한 뒤에는 화면에 이전 판이나 엔진의 빈 틀이 남아 있어도 `blueprint_confirm`을 `conflict`로 거절한다. 다시 만들거나, 사람이 직접 쓴 판을 넣거나, 그만두면 풀린다. 예외는 사람의 저장소를 읽지 못해 모델을 부르지 않은 새 목표다. 이때는 엔진의 빈 틀을 확정할 수 있고, 준비 단계가 어디서 막혔는지 보인다.
 - **계획 모델을 기다릴 때(`waiting`):** 목표의 단계는 그대로이고 `phase0_waiting` 행의 제목이 `todo.phase0_waiting.no_route.title`로 바뀐다. 계정마다 건너뛴 이유(`waiting.skipped`)는 그 행에 함께 보인다. 경로가 돌아오면 엔진이 스스로 이어 가고 이 칸을 비운다. 질문을 만들지 못해 정해 둔 질문 목록을 쓰면 배너 `phase0.fixed_questions`를 한 번 보인다.
+- **부딪치는 요구를 묻는 질문(`Question.conflict`, 2026-12-26 설계, 아직 코드가 없다):** 같은 질문 호출이 사람의 문장과 붙인 파일에서 함께 만족할 수 없는 두 가지를 찾으면 그것을 맨 먼저 묻는다. 호출을 더하지 않고 질문 수 한도(§24.3)도 그대로다. 질문은 무엇과 무엇이 왜 부딪치는지 말하고, 선지 셋은 서로 다른 해결 방법이다.
+  - **코드 검사:** `conflict`의 두 글이 목표 문장이나 붙인 파일에 그대로 있고(빈칸과 줄바꿈의 차이는 보지 않는다) 서로 달라야 한다. 맞지 않으면 `conflict`만 버리고 보통 질문으로 두며, 이 때문에 모델을 다시 부르지 않는다. 선지 셋의 글이 모두 다르지 않으면 다른 모양 오류처럼 한 번 다시 부른다. 엔진은 `conflict`가 있는 질문을 앞으로 옮긴 다음 질문 수 한도로 자른다.
+  - **답이 없을 때:** 맡기거나(`ai_decide`) 답하지 않고 넘기면 1번 선지의 글을 고른 답으로 설계안 호출에 넘기고, 기록에는 `ai_decide`로 남긴다. `Auto`도 다른 역질문처럼 답을 기다리고, 시간이 지났다고 넘어가지 않는다.
+  - **묻지 못한 것:** 한도 밖에 남은 것은 AI가 정하고, 무엇을 따르지 않았는지 설계안 글에 적는다. 요구사항 목록(`Requirement`)에는 고른 쪽만 담는다. 질문 단계가 끝난 뒤의 수정 요청, 피드백, 완료 화면의 의견에서 생긴 것은 이 질문으로 묻지 않는다.
+  - **코드가 모르는 것:** 두 요구가 정말 함께 될 수 없는지, 선지가 그것을 정말 푸는지는 코드가 알 수 없다. 남은 요구를 AI가 어떻게 적었는지도 지시일 뿐이다.
 - **요구사항(`Requirement`):** 설계안을 만들 때 사람의 말에서 뽑고, 사람이 화면 1에서 고칠 수 있다(`blueprint_revise`·`blueprint_replace`). 계획은 요구사항마다 덮는 카드(`PlanCard.requirement_ids`)를 적어야 하고, 완료 브리핑의 `requirements`(§27.10)가 하나씩 결과를 답한다. `requirements`가 없는 옛 설계안의 `hash`는 그대로다.
   - **지금:** 엔진은 이 칸들을 저장하고 읽기만 하고, 값은 늘 `None`이다. 아래는 2026-12-26 설계이고 아직 코드가 없다. 첫 단계는 목록과 계획 거절(§3.2 3번), 둘째 단계는 완료 브리핑의 답(§27.10)이다.
   - **번호:** 모델은 요구사항마다 이전 판의 번호나 빈 번호를 낸다. 이전 판에 없는 번호와 겹친 번호는 모양 오류다. 빈 번호에는 엔진이 그 목표의 모든 판에서 쓴 가장 큰 번호 다음을 붙이고, 지운 번호는 다시 쓰지 않는다. 편집기에서 번호 없이 더한 것도 같다. 번호는 목표 안에서만 쓰므로 이어 가는 목표(`follows_goal`)는 `R1`부터 다시 센다.
@@ -4480,7 +4487,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 통합 점검 `doctor`(`U5`) | `DoctorReport`, `DoctorFinding`, `CliDetect`, `LimitRow`, `PersonalSkill` | `doctor_report` |
 | 사람 전용 확인 모달(`Enter`) | `NEEDS_CONFIRM` 응답, `ConfirmChallenge`(`human_only=true`), `confirm` | `confirm_modal_human_only` |
 | 손으로 고친 제어 파일 반영 | `TodoItem(control_apply)`와 그 `control_apply`(`ControlApplyRef`), `control_apply{plan_hash}`, `NEEDS_CONFIRM`(`human_only`), `rejected`(`conflict`) | `control_apply_review`(확인 뒤 파일이 바뀌어 `conflict` → 새 내용·새 해시로 다시 확인 → 반영), `control_apply_old_engine`(이전 계약 판: 칸 없는 행, 보내지 않음), `control_apply_refused`(반영할 수 없는 파일: 동작 없이 `violations`만, 고치면 보통 행으로) |
-| 화면 0 입력·역질문 | `Phase0Session`(`playbook_guess`·`waiting` 포함), `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder`, `s0_no_route_waits`(첫 플레이북 추정과 이유, 계획 경로가 하나도 없어 기다리는 이유와 풀리는 시각, 한도가 풀린 뒤 정해 둔 질문 목록) |
+| 화면 0 입력·역질문 | `Phase0Session`(`playbook_guess`·`waiting` 포함), `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_conflict`(아직 없는 시나리오. 부딪치는 두 요구를 사람의 말 그대로 보이고 해결 방법 셋을 물음. 맡기면 1번을 따른 설계안), `s0_plain_folder`, `s0_no_route_waits`(첫 플레이북 추정과 이유, 계획 경로가 하나도 없어 기다리는 이유와 풀리는 시각, 한도가 풀린 뒤 정해 둔 질문 목록) |
 | 화면 1 | `Blueprint`(`requirements`·`follows_goal` 포함), `Violation`, `FailureMenu`, `blueprint_*`, `countdown` | `s1_web`, `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_auto_hold`(`blueprint_hold`로 카운트다운을 멈추고 사람이 확정), `s1_stale_confirm`, `s1_violations`, `s1_requirements`(끝난 목표를 잇는 목표의 요구사항. 다시 만들어도 남은 요구사항은 id를 지킴. 설계안을 만드는 단계의 시작 시각과 예상 시간, `limits.time_box_min` 90분. 아직 없는 장면: 요구사항 하나를 `blueprint_set`으로 빼고, 다시 만든 판에도 뺀 표시가 남음), `s1_design_failed`(설계안을 만들지 못했을 때의 메뉴 셋) |
 | 화면 1 플레이북 자동 매칭(`U53`) | `PlaybookKind`, `Blueprint.playbook`·`playbook_reason`·`playbook_auto`, `blueprint_set_playbook`, 플레이북별 `VerificationSpec` 기본값 | `s1_playbook_auto`(스택 추적을 붙인 입력에서 `bugfix`를 고름) |
 | 화면 2 | `PrepareProgress`, `FailureMenu`, `prepare_progress` | `s2_progress_ok`, `s2_local_fail`, `s2_metric_docker_down` |
