@@ -3,6 +3,9 @@
 //! human socket, and the manager's own peer check (DESIGN.md §2.1) decides
 //! what each caller may do.
 
+#[path = "../src/test_program.rs"]
+mod test_program;
+
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -199,12 +202,10 @@ impl Install {
     /// (a copied shell would not run on macOS, which kills a moved system binary).
     fn agent_cli(&self) -> PathBuf {
         let claude = self.0.join("bin/claude");
-        fs::write(
+        test_program::install(
             &claude,
             "#!/usr/bin/env python3\nimport subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:]))\n",
-        )
-        .unwrap();
-        fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         claude
     }
 }

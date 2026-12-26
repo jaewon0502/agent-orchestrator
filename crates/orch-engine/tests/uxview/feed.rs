@@ -770,7 +770,7 @@ fn a_card_that_goes_again_says_what_its_last_check_failed() {
     );
     state(&db, "C00001", "ready");
     step(&db, &mut feed, NOW + 1.0);
-    let failed = MessageKey::DiagnosisSameGateCheck;
+    let failed = MessageKey::PrepareDetailCheckFailed;
     let gate = Scalar::Str("acceptance".to_owned());
     assert_eq!(result(&feed).1, failed);
     assert_eq!(result(&feed).2, gate);

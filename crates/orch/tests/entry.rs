@@ -2,6 +2,9 @@
 //! first Enter, then the manager starts in a session of its own and the screen opens, and a
 //! sentence becomes a goal. Every CLI here is a script and every folder is temporary.
 
+#[path = "../src/test_program.rs"]
+mod test_program;
+
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::Write as _;
@@ -191,8 +194,7 @@ impl Typed<'_> {
 }
 
 fn script(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::install(path, text);
 }
 
 /// `probe` with the JUnit report the checks ask a pytest for first.

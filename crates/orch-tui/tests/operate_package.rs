@@ -94,3 +94,18 @@ fn without_rights_nobody_answers_a_package_request() {
     assert_eq!(r.screen.notice(), Some(T::NoRights));
     assert!(r.none_sent());
 }
+
+/// orch installs no system package, so a yes before the person did it says something untrue.
+#[test]
+fn a_system_package_is_to_be_installed_before_the_yes() {
+    let data = scenario("package_request_review").to_string();
+    let asked = "\"ecosystem\":\"pypi\"";
+    assert!(data.contains(asked));
+    for (from, says) in [("system", true), ("pypi", false)] {
+        let data = data.replace(asked, &format!("\"ecosystem\":\"{from}\""));
+        let mut r = Rig::start(&serde_json::from_str(&data).unwrap(), 10.0, OPERATE);
+        r.size = (120, 50);
+        let shown = r.draw();
+        assert_eq!(shown.contains(ko(T::PackageBySelf)), says, "{shown}");
+    }
+}

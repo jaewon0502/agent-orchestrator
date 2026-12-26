@@ -4,9 +4,9 @@ use super::{
     stop,
 };
 use crate::link::ForegroundFrame;
-use crate::maedeup::mapping::decide_order;
+use crate::maedeup::{Page as HomePage, Source, mapping::decide_order};
 use orch_contract::{
-    EngineState, GoalPhase, GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind,
+    EngineState, GoalPhase, GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
@@ -166,7 +166,9 @@ impl Operate {
             return Some(Act::Over(page));
         }
         if let Some(step) = step {
-            return Some(Act::Run(step));
+            // A note can be read where its key may not be used.
+            let reads = !writable && row.urgency == Urgency::Fyi;
+            return Some(if reads { Act::Read } else { Act::Run(step) });
         }
         let looks = || {
             let mut specs = row.actions.iter();
@@ -223,15 +225,48 @@ impl Operate {
         true
     }
 
-    /// Notice when the feed of the home put another row under the selection.
+    /// Whether the rows of the home are on the screen: no page, menu or line hides them. In a wide
+    /// window they stand beside the work of a card.
+    fn rows_shown(&self) -> bool {
+        self.home.page() == HomePage::Home
+            && !self.goal_page
+            && self.compose.is_none()
+            && self.palette.is_none()
+            && (self.over.is_empty() || self.beside_home(self.size.get().0))
+    }
+
+    /// Notice when the feed of the home put another row under the selection. Out of sight nobody
+    /// can read it, so the time counts from when the home is on the screen again.
     pub(super) fn see_rows(&mut self, now: Instant) {
-        if self.home.take_moved() {
+        let shown = self.rows_shown();
+        if shown {
+            self.home.see_loss();
+        }
+        // What the home shows first has not changed for anyone.
+        let first = !self.home_seen;
+        self.home_seen |= shown && self.home.source == Source::Snapshot;
+        if (shown || first) && self.home.take_moved() {
             self.row_since = Some(now);
         }
     }
 
+    /// Whether the selection became another one too short ago for a key to be meant for it.
+    fn row_is_new(&mut self, now: Instant) -> bool {
+        self.see_rows(now);
+        self.row_since
+            .is_some_and(|at| now.saturating_duration_since(at) < SETTLE)
+    }
+
     /// Run a key of the selected row. `false` leaves the key to the home itself.
     pub(super) fn act_on_home(&mut self, code: KeyCode, now: Instant) -> bool {
+        use KeyCode::{Down, PageDown, PageUp, Tab, Up};
+        let fell = self.home.cards_focused() && !self.home.on_cards;
+        if fell && matches!(code, Up | Down | PageUp | PageDown | Tab) {
+            // Without a row the person can only choose a card here, so the next Enter is meant
+            // for it. With rows left, `Tab` leads back to one that may be new. A row that went
+            // without being drawn yet still counts: `see_rows` notes it afterwards.
+            self.row_since = None;
+        }
         let Some(name) = running::key_name(code).filter(|n| ROW_KEYS.contains(&n.as_str())) else {
             return false;
         };
@@ -244,6 +279,11 @@ impl Operate {
         }
         if self.home.cards_focused() {
             if name == "enter" {
+                // The keys fell to the cards when the last row went. Enter was meant for it.
+                if fell && self.row_is_new(now) {
+                    self.tell(T::Changed);
+                    return true;
+                }
                 self.press(code, 0, now);
                 match self.act_of_card() {
                     Ok(act) => return self.run_act(act, code, now),
@@ -257,11 +297,7 @@ impl Operate {
             return false;
         }
         // The key was meant for the row that was drawn before.
-        self.see_rows(now);
-        if self
-            .row_since
-            .is_some_and(|at| now.saturating_duration_since(at) < SETTLE)
-        {
+        if self.row_is_new(now) {
             self.tell(T::Changed);
             return true;
         }
@@ -385,6 +421,15 @@ impl Operate {
         }
         keys.push(T::HomeFind);
         keys.into_iter().map(|key| key.text(l)).collect()
+    }
+
+    /// Whether Enter on the selected row is refused here: it asks the engine for something. What
+    /// it copies or opens needs no right.
+    pub(super) fn enter_refused(&self) -> bool {
+        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
+        let row = self.snapshot().zip(self.home_row());
+        let act = row.and_then(|(s, row)| self.act_of(s, row, "enter"));
+        !writable && matches!(act, Some(Act::Run(Step::Send(_))))
     }
 
     /// The keys of the selected row, for the home to draw. Only what a press here does.

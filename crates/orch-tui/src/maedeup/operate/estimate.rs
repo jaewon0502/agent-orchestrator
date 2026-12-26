@@ -2,7 +2,8 @@
 //! Only what the engine measured is shown as a time. The rest is named as not known.
 use super::T;
 use crate::maedeup::{
-    mapping::{left, minutes, notice, plain},
+    facts::{account, window},
+    mapping::{left, minutes, notice},
     theme::{GOLD, TEXT},
 };
 use orch_contract::{
@@ -58,8 +59,8 @@ fn safety(l: Locale, safety: LimitSafety) -> (&'static str, Color) {
 pub(super) fn limits(l: Locale, rows: &[LimitRow]) -> String {
     let used = rows.iter().map(|row| {
         let name = match &row.window {
-            Some(window) => format!("{} {}", plain(&row.vendor), plain(window)),
-            None => plain(&row.vendor),
+            Some(name) => format!("{} {}", account(rows, row), window(l, name)),
+            None => account(rows, row),
         };
         match (row.knowledge, row.used_pct) {
             (QuotaKnowledge::Exact, Some(used)) => format!("{name} {used:.0}%"),

@@ -131,7 +131,7 @@ fn a_host_that_is_not_known_to_be_fine_is_named_beside_the_workers() {
 fn a_second_host_without_a_reading_is_not_hidden_by_a_normal_one() {
     let mut s = running();
     let mut other = s.places[0].clone();
-    other.place = "build".into();
+    (other.place, other.kind) = ("build".into(), "ssh_vm".into());
     other.free_gib = None;
     other.pressure = None;
     s.places.push(other);

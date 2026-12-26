@@ -75,6 +75,16 @@ fn the_page_names_every_place_to_correct_and_sends_nothing() {
     assert!(r.none_sent());
 }
 
+/// Nothing can be confirmed before the files are corrected, and the home does not ask for it.
+#[test]
+fn the_home_says_what_to_correct_before_the_page_is_open() {
+    let mut r = Rig::home(&scenario("control_apply_refused"));
+    r.size = (110, 40);
+    let shown = r.draw();
+    assert!(squash(&shown).contains(&squash(TITLE)), "{shown}");
+    assert!(!shown.contains(ko(T::KindControl)), "{shown}");
+}
+
 #[test]
 fn corrected_files_take_the_place_of_the_problems() {
     let mut r = opened(&scenario("control_apply_refused"), (100, 50));
