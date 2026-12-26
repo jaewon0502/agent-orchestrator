@@ -35,6 +35,7 @@ use orch_store::{Connection, StoreError, read, v4, work};
 use serde_json::json;
 
 use super::blind::{Snapshot, refusal};
+use super::chosen::Chosen;
 use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::draft_pr;
 use super::engine::{Error, Result, offering_available};
@@ -425,12 +426,9 @@ impl Planning {
             | WorkerFailure::ModelLimit(..)
             | WorkerFailure::BillingBlocked
             | WorkerFailure::ModelUnavailable => {
-                let workers = applied::routes(conn, "plan")
-                    .map(|c| c.workers)
-                    .unwrap_or_default();
-                orch_store::write(conn, |tx| {
-                    failure.apply_route(tx, used, workers.iter(), now)
-                })?;
+                // All of them: the goal can have a route that a pin of the settings leaves out.
+                let all = applied::routes(conn, "plan").map_or_else(|_| Vec::new(), |c| c.all);
+                orch_store::write(conn, |tx| failure.apply_route(tx, used, all.iter(), now))?;
             }
             WorkerFailure::Transient | WorkerFailure::NotStarted => {}
             // As for a verifier: the failure may repeat, but says nothing about the workers
@@ -680,7 +678,7 @@ impl Planning {
                 )
             }
         };
-        let offering = match self.route(conn, now)? {
+        let offering = match self.route(conn, &s.goal_id, now)? {
             Ok(offering) => offering,
             Err(wait) => {
                 let again = (wait.until).map_or(now + RETRY_S, |at| at.min(now + RETRY_S));
@@ -743,10 +741,12 @@ impl Planning {
         Ok(true)
     }
 
-    /// The first route free for a planning call, or why there is none and when one comes back.
+    /// The first route free for a planning call of `goal`, or why there is none and when one
+    /// comes back.
     fn route(
         &self,
         conn: &Connection,
+        goal: &str,
         now: f64,
     ) -> Result<std::result::Result<Offering, RouteWait>> {
         let wait = |gap, until, skipped| RouteWait {
@@ -755,7 +755,7 @@ impl Planning {
             until,
             since: now,
         };
-        let Ok(config) = applied::routes(conn, "plan") else {
+        let Ok(config) = applied::routes_with(conn, "plan", &Chosen::of_goal(conn, goal)?) else {
             return Ok(Err(wait(RouteGap::NoRoute, None, Vec::new())));
         };
         let stops = read::active_stops(conn)?;

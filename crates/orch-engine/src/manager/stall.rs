@@ -16,7 +16,7 @@ use super::codec::{card_from_row, enum_text};
 use super::judging::single::{self, Judged};
 use super::{applied, backpressure, claim, engine, oneway, premise, rules};
 use crate::mergeq;
-use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
+use crate::model::{Card, CardKind, CardState, HoldKind};
 use crate::router;
 
 /// The `kv` key under which the manager keeps why it last could not start a ready card, when
@@ -476,7 +476,7 @@ impl World<'_> {
     /// The judge's own choice of verifier (judging.rs, `review`), asked without judging: one
     /// that is on, not set aside and not the model that built the card.
     fn judging(&self, card: &Card, retry: &work::CardRetry) -> Result<Option<Stall>, StoreError> {
-        let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) else {
+        let Ok(config) = applied::routes_of(self.conn, card) else {
             return Ok(None);
         };
         let Some(attempt) = read::list_attempts_for_card(self.conn, &card.id)?.pop() else {
@@ -545,25 +545,23 @@ impl World<'_> {
         cards: &[Card],
         retry: &work::CardRetry,
     ) -> Result<Option<Stall>, StoreError> {
-        if let Ok(mut config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
+        if let Ok(mut config) = applied::routes_of(self.conn, card) {
             if !config.mac_enabled {
                 return Ok(Some(Stall::MacOff));
             }
             let build = card.spec.kind == CardKind::Build;
             premise::add_reviewers(self.conn, card, &mut config)?;
-            match claim::pinned(self.conn, card)? {
-                Some(id) => config.workers.retain(|o| o.id == id),
-                None => {
-                    let off = &self.unavailable;
-                    applied::keep_shares(
-                        self.conn,
-                        Some(&card.goal_id),
-                        &mut config.workers,
-                        &config.quota,
-                        off,
-                        self.now,
-                    )?;
-                }
+            // The pick of a card is the one route it has.
+            if claim::pinned(self.conn, card)?.is_none() {
+                let off = &self.unavailable;
+                applied::keep_shares(
+                    self.conn,
+                    Some(&card.goal_id),
+                    &mut config.workers,
+                    &config.quota,
+                    off,
+                    self.now,
+                )?;
             }
             let judged = routed(
                 self.conn,

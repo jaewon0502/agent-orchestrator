@@ -14,7 +14,7 @@ use super::ports::Work;
 use super::scope::Scope;
 use super::{applied, rules, stall};
 use crate::gitops::Canonical;
-use crate::model::{Card, CardState, DoneCriterion, kind_str};
+use crate::model::{Card, CardState, DoneCriterion};
 use crate::router::{self, Offering};
 
 /// A committed attempt. The supervisor keeps its own reference until it
@@ -144,7 +144,7 @@ pub(super) fn release(conn: &mut Connection, cards: &[Card], now: f64) -> Result
         if card.state != CardState::Ready || !rules::deps_ready(card, cards) {
             continue;
         }
-        let config = applied::routes(conn, kind_str(card.spec.kind))?;
+        let config = applied::routes_of(conn, card)?;
         let pinned = pinned(conn, card)?.is_some();
         let retry = work::get_card_retry(conn, &card.id)?.unwrap_or_default();
         let routed = |off, at| -> Result<bool> {
@@ -186,7 +186,7 @@ pub(super) fn choose_workers(
     card: &Card,
     config: &mut applied::Config,
     now: f64,
-) -> Result<()> {
+) -> std::result::Result<(), StoreError> {
     if pinned(conn, card)?.is_some() {
         return Ok(());
     }

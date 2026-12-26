@@ -70,6 +70,7 @@ const ACTED: &[&str] = &[
     "s2_metric_docker_down",
     "s3_arena",
     "s3_launch_hold",
+    "s3_models",
     "s3_plan_facts",
     "s3_plan_failed",
     "s4_ask_ai_explain",
@@ -9091,6 +9092,9 @@ mod message_refs {
         "arena.split",
         "arena.skipped.*",
         "one_way.waiting",
+        // Why the model a person picked for the card cannot take it (§25.4).
+        "route.skip.*",
+        "route.off.model_gone",
     ];
 
     /// `FailureDiagnosis.summary`: last check, last verdict or premise report, diff size (§25.5).
@@ -9166,6 +9170,9 @@ mod message_refs {
                 "prepare.detail.check_failed",
                 "prepare.detail.git_error",
                 "undo.refused.*",
+                // Why a model cannot be chosen (§27.5).
+                "disabled.*",
+                "route.skip.*",
             ],
         ),
         field(
@@ -12170,6 +12177,48 @@ mod final_contract {
         assert_eq!(send("now", spec.hash), ActionStatus::Accepted);
         let title = &mock.state().phase0[0].plan.as_ref().unwrap().cards[2].title;
         assert_eq!(title.text, "마감일이 가까운 것부터 정렬");
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s3_models_offers_the_routes_of_a_card_and_takes_a_choice_that_leaves_a_judge() {
+        let mut mock = play("s3_models");
+        let plan = mock.state().phase0[0].plan.clone().unwrap();
+        assert!(plan.cards.iter().all(|c| c.card_id.is_some()));
+        let card = plan.cards.iter().find(|c| c.slug == "add-due").unwrap();
+        let id = card.card_id.clone().unwrap();
+        let view = mock
+            .query("orchestration", &json!({ "card_id": id }))
+            .unwrap();
+        let view: OrchestrationView = serde_json::from_value(view).unwrap();
+        let [role] = &view.roles[..] else {
+            panic!("the role of the card alone")
+        };
+        assert_eq!(role.active.first(), card.route.as_ref());
+        assert_eq!(role.active.len() + role.skipped.len(), role.order.len());
+        let params = ActionParams::CardSetModel {
+            card_id: id,
+            offering_id: role.active[1].clone(),
+        };
+        assert_eq!(act(&mut mock, "card", params).status, ActionStatus::Done);
+        let plan = mock.state().phase0[0].plan.clone().unwrap();
+        let card = plan.cards.iter().find(|c| c.slug == "add-due").unwrap();
+        assert_eq!(card.route.as_ref(), Some(&role.active[1]));
+        let models = |i: usize| {
+            let path = orch_mock::scenario_dir().join("s3_models.json");
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let models = v["responses"][i]["match"]["params"]["override"].clone();
+            ActionParams::GoalSetModels {
+                goal_id: "G1".into(),
+                r#override: serde_json::from_value(models).unwrap(),
+            }
+        };
+        let refused = act(&mut mock, "alone", models(1));
+        assert_eq!(
+            refused.error.unwrap().message.key,
+            MessageKey::DisabledSingleJudge
+        );
+        assert_eq!(act(&mut mock, "best", models(2)).status, ActionStatus::Done);
         all_used(&mock);
     }
 

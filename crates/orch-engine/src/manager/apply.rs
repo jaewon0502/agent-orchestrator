@@ -100,12 +100,11 @@ pub fn applied_config(conn: &Connection) -> Option<crate::policy::control::Contr
     super::applied::control_of(conn).map(std::sync::Arc::unwrap_or_clone)
 }
 
-/// The routes the scheduler picks from for a card of `kind`, in the policy's order: the ones a
-/// person may pin the card to. `None` before the first apply, or when that snapshot cannot be
-/// read.
+/// The routes of the role of a card of `kind`, in the policy's order: the ones a person may pin
+/// the card to, which goes before a pin of the settings. `None` before the first apply, or when
+/// that snapshot cannot be read.
 pub(crate) fn card_routes(conn: &Connection, kind: &str) -> Option<Vec<Offering>> {
-    super::applied::control_of(conn)?;
-    Some(super::applied::routes(conn, kind).map_or_else(|_| Vec::new(), |c| c.workers))
+    super::applied::control_of(conn).map(|c| c.role(kind).to_vec())
 }
 
 /// The `policy.toml` settings of the last applied snapshot, which the screens show (§32.2):

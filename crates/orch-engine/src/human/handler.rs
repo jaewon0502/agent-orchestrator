@@ -54,6 +54,7 @@ use orch_store::read::{EventFilter, LEVELS};
 use serde_json::{Map, Value};
 
 mod accepted;
+mod models;
 
 use self::accepted::{Job, Refusal, Task, refuse_undo};
 use super::confirm::{Admit, Ask, ConfirmGate, Known, request_hash};
@@ -70,7 +71,6 @@ use crate::hold_actions::{
 };
 use crate::manager::apply::ApplyFailure;
 use crate::manager::cancel;
-use crate::manager::draft_pr;
 use crate::manager::finish::{self, End, Start};
 use crate::manager::install::{follow_branch, move_into};
 use crate::manager::landing::{
@@ -80,12 +80,15 @@ use crate::manager::landing::{
 use crate::manager::nonexec;
 use crate::manager::oneway::{self, Answered};
 use crate::manager::packages::{self, Decided};
+use crate::manager::ports::Clock as _;
+use crate::manager::runtime::WallClock;
 use crate::manager::stall::Stall;
 use crate::manager::undo::{
     LandingBlockReason, RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan,
     UndoLastOutcome, UndoLastPlan, load_configured_undo_checks, plan_undo_goal,
     plan_undo_last_merge, prepare_undo_goal, prepare_undo_last_merge,
 };
+use crate::manager::{chosen, draft_pr};
 use crate::model::parse_kind;
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
@@ -1364,7 +1367,7 @@ impl Board {
 
     /// Whether this manager runs `params`: control actions (`stop`, `pause`, `resume`,
     /// `recovery_resume`, `exit_choice`), Phase 0 Screen 0–3 actions, `landing_apply`,
-    /// `goal_accept_single_judge`, `goal_cancel`, `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
+    /// `goal_accept_single_judge`, `card_set_model`, `goal_set_models`, `goal_cancel`, `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
     /// `cli_recheck`, `cred_connect`, `offering_enable`, `offering_disable`, and `control_apply` or
     /// `settings_*` with a control folder.
     fn runs(&self, params: &ActionParams) -> bool {
@@ -1424,6 +1427,8 @@ impl Board {
             | ActionParams::CliRecheck { .. }
             | ActionParams::CredConnect { .. }
             | ActionParams::GoalAcceptSingleJudge { .. }
+            | ActionParams::CardSetModel { .. }
+            | ActionParams::GoalSetModels { .. }
             | ActionParams::OfferingEnable { .. }
             | ActionParams::OfferingDisable { .. } => true,
             ActionParams::Se4Decide { .. } => publishes(params).is_some(),
@@ -1492,6 +1497,20 @@ impl Board {
             return self
                 .single_judge_action(conn, req, goal_id, now)
                 .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::CardSetModel {
+            card_id,
+            offering_id,
+        } = &req.params
+        {
+            return models::set_card(conn, req, card_id, offering_id, now).map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::GoalSetModels {
+            goal_id,
+            r#override,
+        } = &req.params
+        {
+            return models::set_goal(conn, req, goal_id, r#override, now).map(|r| (r, Vec::new()));
         }
         if let ActionParams::GoalCancel { goal_id } = &req.params {
             return self
@@ -2727,6 +2746,10 @@ impl Board {
                     .is_some_and(|routes| routes.iter().all(|o| o.id != *offering_id));
                 if stopped || other_role {
                     return Ok(Some(bad_request_response(req)));
+                }
+                if models::unjudged(conn, card_id, offering_id)? {
+                    let why = message(MessageKey::DisabledSingleJudge);
+                    return Ok(Some(refused_for(req, ErrorCode::Conflict, why)));
                 }
             }
             ActionParams::HoldEditCard {
@@ -6158,14 +6181,16 @@ impl Handler for EngineHandler {
                 serde_json::to_value(report).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             "orchestration" => {
-                if !args.is_empty() {
-                    return Err(WireError::new(ErrorCode::BadRequest));
-                }
-                let view = &feed
+                let mut view = feed
                     .as_ref()
                     .ok_or_else(|| WireError::new(ErrorCode::Busy))?
                     .snapshot()
-                    .orchestration;
+                    .orchestration
+                    .clone();
+                drop(feed);
+                if !args.is_empty() {
+                    view = models::query(&self.read_only()?, args, view)?;
+                }
                 serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             "peek" => {
@@ -6258,11 +6283,13 @@ impl Handler for EngineHandler {
                 let Some(plan_val) = row.plan else {
                     return Err(WireError::new(ErrorCode::NotFound));
                 };
-                let plan: PlanPreview = serde_json::from_value(plan_val)
+                let mut plan: PlanPreview = serde_json::from_value(plan_val)
                     .map_err(|_| WireError::new(ErrorCode::NotFound))?;
                 if plan.review_rounds < 0 {
                     return Err(WireError::new(ErrorCode::NotFound));
                 }
+                chosen::of_plan(&ro, goal_id, &mut plan, WallClock.now())
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
                 serde_json::to_value(plan).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             "card_spec" => {

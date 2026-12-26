@@ -18,7 +18,8 @@ use orch_store::{Connection, StoreError, notices, v4, work};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::orchestration::{Routes, build_orchestration_view};
+use super::orchestration::{Routes, build_orchestration_view, picks};
+use super::settings::message;
 use super::todo::{self, HoldRow, Inputs};
 use super::{
     EngineFacts, TodoVersions, cut, day_start, diagnosis, shown, stage, verify_share_actual,
@@ -28,10 +29,11 @@ use crate::control::PAUSE_KV_KEY;
 use crate::estimate::{self, GoesOn};
 use crate::hold_actions::{premise_report, shared_cause, workspace_refusal};
 use crate::human::wire::MAX_MESSAGE_BYTES;
+use crate::manager::chosen;
 use crate::manager::codec::enum_text;
 use crate::manager::stall::{self, Stall, Stalled};
 use crate::manager::{draft_pr, oneway, previews};
-use crate::model::{GoalState, parse_kind};
+use crate::model::{GoalState, kind_str, parse_kind};
 use crate::pystr::py_prefix;
 use crate::redact::redact;
 
@@ -978,6 +980,9 @@ pub(super) fn explained_since(
         goal.eta = left.remove(&goal.goal_id);
     }
     for session in &mut snap.phase0 {
+        if let Some(plan) = &mut session.plan {
+            chosen::of_plan(conn, &session.goal_id, plan, now)?;
+        }
         let run = facts
             .underway
             .steps
@@ -990,10 +995,18 @@ pub(super) fn explained_since(
             });
         }
     }
+    let picks = picks(conn, &routes, now)?;
     for card in &mut snap.cards {
         let Some(stalled) = stalls.get(&card.card_id) else {
             continue;
         };
+        let pick = picks.get(&card.card_id);
+        let route = pick.and_then(|p| p.route.as_ref());
+        if let Some(route) = route.filter(|_| card.state != CardState::Judging) {
+            let kind = kind_str(card.kind);
+            card.model = Some(routes.model(kind, route, &HashMap::new()));
+            card.route = Some(route.clone());
+        }
         card.stall = stalled.why.reason();
         if let Stall::Retry { until } = stalled.why {
             card.retry_at = Some(until);
@@ -1014,6 +1027,10 @@ pub(super) fn explained_since(
             (Some(step), _) => Some(step),
             (None, Stall::Next | Stall::WaitingEnv) => stage::step(conn, card, &facts.underway)?,
             (None, Stall::OneWayReview) => Some(stage::asked()),
+            (None, Stall::NoRoute) => {
+                let why = pick.and_then(|p| p.why);
+                why.map(|(verb, why)| (verb, message(why, &[])))
+            }
             _ => None,
         };
         let verb = match (&stalled.why, &step) {

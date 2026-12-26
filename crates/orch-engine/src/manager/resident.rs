@@ -42,7 +42,7 @@ use crate::human::handler::{Board, Desk, Ticket};
 use crate::human::server::{
     HumanServer, PeerCheck, Refusal, ServerOptions, Stopper, live_peer_check,
 };
-use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
+use crate::model::{Card, CardKind, CardState, HoldKind};
 use crate::peercheck::{HumanCheck, PeerLevel};
 use crate::phase0::folder::FolderGuard;
 use crate::router::Offering;
@@ -2469,7 +2469,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             let attempt = read::list_attempts_for_card(&self.conn, &card.id)?
                 .pop()
                 .ok_or(Error::Invalid("missing saved worker attempt"))?;
-            let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            let config = applied::routes_of(&self.conn, card)?;
             self.places.follow(&config);
             let peak = review_peak(&previous, card.spec.kind, &config);
             if !self.running.is_empty() && !self.review_fits(&card.id, peak)? {
@@ -2532,9 +2532,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                 && read::get_card(&self.conn, &card.id)?.is_some_and(|r| r.state == "judging");
             self.note_card_block(&card.id, refused.then_some("admission"))?;
             self.clear_step_errors(card)?;
-            // Applied from the socket during this turn: the next step goes on with the new
-            // policy, without the wait an unchanged turn gets.
-            if !runtime::policy_current(&self.conn, &config.snapshot) {
+            // Applied or chosen from the socket during this turn: the next step goes on with
+            // the new policy or models, without the wait an unchanged turn gets.
+            if !runtime::config_current(&self.conn, card, &config)? {
                 return Ok(Reviewed::Progress);
             }
             if turn != previous && turn != Turn::Idle {
@@ -2829,7 +2829,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             {
                 continue;
             }
-            let mut config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            let mut config = applied::routes_of(&self.conn, card)?;
             super::premise::add_reviewers(&self.conn, card, &mut config)?;
             // The policy's memory mode and number of workers reach the shed controller even
             // while this card waits: the next step's measurement uses them.
@@ -2900,9 +2900,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                     self.note_dispatch_block(None)?;
                     return Ok(false);
                 }
-                // Applied while the preflight or the baseline ran: nothing starts with the
-                // policy read before, and the next step checks again with the new one.
-                let current = runtime::policy_current(&self.conn, &config.snapshot);
+                // Applied or chosen while the preflight or the baseline ran: nothing starts
+                // with what was read before, and the next step checks again with the new.
+                let current = runtime::config_current(&self.conn, card, &config)?;
                 // A baseline that just ran was the repository's own code, which may have
                 // changed the repository since the check above. Check it again whether or not
                 // a card may start, so that the queue stops before more work runs on it. Under

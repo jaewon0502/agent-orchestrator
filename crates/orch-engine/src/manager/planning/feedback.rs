@@ -19,6 +19,7 @@ use crate::events::Level;
 use crate::feedback::{self, TransitionOutcome};
 use crate::hold_actions::{asked_change, tests_of};
 use crate::intake::{self, IntakeInput, IntakeResult};
+use crate::manager::chosen::difficulty;
 use crate::manager::codec::{goal_from_row, spec_to_value};
 use crate::model::{Card, CardKind, CardSpec};
 use crate::phase0::drive::{self, Drive, Step};
@@ -450,8 +451,13 @@ fn revise(
     let playbook = v4::get_goal_v4_meta(tx, goal_id)?.and_then(|m| m.playbook);
     for a in &added.cards {
         tx.execute(
-            "UPDATE cards SET milestone = ?1, playbook = ?2 WHERE id = ?3",
-            (&a.card.spec.milestone, &playbook, &a.card.id),
+            "UPDATE cards SET milestone = ?1, playbook = ?2, difficulty = ?3 WHERE id = ?4",
+            (
+                &a.card.spec.milestone,
+                &playbook,
+                difficulty(a.card.spec.size_planned).as_str(),
+                &a.card.id,
+            ),
         )?;
         stored.push((a.card.spec.slug.clone(), a.card.id.clone()));
     }
@@ -502,9 +508,15 @@ fn rewrite(tx: &Transaction<'_>, card: &Card, now: f64) -> std::result::Result<(
     let old = read::get_card(tx, &card.id)?.ok_or(StoreError::Invalid("missing card"))?;
     let spec = spec_to_value(&card.spec);
     tx.execute(
-        "UPDATE cards SET spec = ?1, state = 'waiting', milestone = ?2, updated_at = ?3 \
-         WHERE id = ?4",
-        (spec.to_string(), &card.spec.milestone, now, &card.id),
+        "UPDATE cards SET spec = ?1, state = 'waiting', milestone = ?2, updated_at = ?3, \
+         difficulty = ?4 WHERE id = ?5",
+        (
+            spec.to_string(),
+            &card.spec.milestone,
+            now,
+            difficulty(card.spec.size_planned).as_str(),
+            &card.id,
+        ),
     )?;
     tx.execute("DELETE FROM card_deps WHERE card_id = ?1", [&card.id])?;
     for on in &card.spec.depends_on {

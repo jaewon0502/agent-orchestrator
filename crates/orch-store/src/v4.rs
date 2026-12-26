@@ -189,6 +189,27 @@ pub fn set_goal_phase(
     Ok(n > 0)
 }
 
+/// The models a person chose for the goal (`goal_set_models`), as they were stored.
+pub fn goal_models(conn: &Connection, goal_id: &str) -> Result<Option<Value>, StoreError> {
+    let sql = "SELECT model_override_json FROM goals WHERE id = ?";
+    let stored: Option<Option<String>> = conn.query_row(sql, [goal_id], |r| r.get(0)).optional()?;
+    from_opt_json(stored.flatten(), "goals", "model_override_json", goal_id)
+}
+
+/// Keep the models a person chose for the goal, instead of the ones chosen before.
+pub fn set_goal_models(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    models: &Value,
+    now: f64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE goals SET model_override_json = ?, updated_at = ? WHERE id = ?",
+        params![to_json_text(models)?, now, goal_id],
+    )?;
+    Ok(())
+}
+
 /// The goals that a person lets one model write and judge (DESIGN.md §23.1): when and who.
 /// Empty before schema 5.
 pub fn single_judges(conn: &Connection) -> Result<HashMap<String, (f64, String)>, StoreError> {

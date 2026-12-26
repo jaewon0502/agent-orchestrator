@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use orch_contract::{
     Banner, DisplayText, FolderKind, JudgeDiversity, LandingStateKind, LandingTarget, MessageKey,
-    MessageRef, Scalar, TextOrigin, UxEventBody,
+    MessageRef, RunMode, Scalar, TextOrigin, UxEventBody,
 };
 use orch_store::work::RepoRow;
 use orch_store::write::kv_set;
@@ -336,6 +336,7 @@ pub(super) fn land_alone(
     now: f64,
 ) -> Result<Vec<UxEventBody>, StoreError> {
     let mut events = Vec::new();
+    let one_model = v4::single_judges(conn)?;
     for (goal_id, mut target) in waiting_in_auto(conn, repo)? {
         let Some(start) = Start::of(conn, &goal_id, guard)? else {
             continue;
@@ -344,8 +345,10 @@ pub(super) fn land_alone(
             let ids = [("goal", goal_id.as_str()), ("repo", repo)];
             event(tx, "goal_state", Level::Warn, &ids, log, now)
         };
+        // As by hand, a goal that one model was let write and judge stays off `main`.
         let alone = target == LandingTarget::Main
-            && !applied::control_of(conn).is_some_and(|c| judged_by_another(&c));
+            && (one_model.contains_key(&goal_id)
+                || !applied::control_of(conn).is_some_and(|c| judged_by_another(&c)));
         if alone {
             target = LandingTarget::Branch;
             let log = json!({"state": "done", "landing": "branch", "reason": "one_judge_model"});
@@ -410,7 +413,13 @@ fn waiting_in_auto(
         };
         Ok((r.get(0)?, target))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut goals: Vec<(String, LandingTarget)> = rows.collect::<Result<_, _>>()?;
+    if super::apply::applied_policy(conn).is_some_and(|p| p.run.mode == RunMode::Unattended) {
+        // With nobody there, what one model was let write and judge stays with the person.
+        let one_model = v4::single_judges(conn)?;
+        goals.retain(|(id, _)| !one_model.contains_key(id));
+    }
+    Ok(goals)
 }
 
 /// The one banner about where the goal is in the person's repository.
@@ -680,6 +689,41 @@ mod tests {
             let mut rows = todo.decide_now.iter().chain(&todo.fyi);
             assert!(rows.any(|row| row.item_id == "landing_pending:G3"));
             assert!(matches!(to_branch(&mut conn, &repos).1, End::Landed));
+        }
+    }
+
+    /// The settings can have another judge while one model wrote and judged this goal (§27.5).
+    #[test]
+    fn auto_keeps_a_goal_that_one_model_judged_off_main_and_waits_when_nobody_is_there() {
+        use super::super::apply;
+
+        for mode in ["foreground", "unattended"] {
+            let repos = Repos::new("main");
+            let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+            let (_dir, mut conn) = finished(&repos);
+            in_mode(&conn, "auto", "main");
+            let folder = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+            let policy = format!("[run]\nmode = '{mode}'\n");
+            std::fs::write(folder.path().join("policy.toml"), policy).unwrap();
+            let plan = apply::plan(&conn, folder.path()).unwrap();
+            apply::apply(&mut conn, folder.path(), &plan.hash, 1.0).unwrap();
+            assert!(judged_by_another(&applied::control_of(&conn).unwrap()));
+            orch_store::write(&mut conn, |tx| {
+                v4::accept_single_judge(tx, "G3", "human", 3.0)
+            })
+            .unwrap();
+            if mode == "unattended" {
+                assert!(!waits_in_auto(&conn, "R1").unwrap());
+                let events = land_alone(&mut conn, "R1", &repos.guard, 5.0).unwrap();
+                assert!(events.is_empty() && landings(&conn).is_empty());
+                continue;
+            }
+            let events = land_alone(&mut conn, "R1", &repos.guard, 5.0).unwrap();
+            let told = last_told(&events).key;
+            assert_eq!(told, MessageKey::BriefLandingFallbackOneJudge);
+            assert_eq!(landings(&conn), [row("branch", "orch/G3", "landed")]);
+            assert_eq!(git(&repos.source, &["rev-parse", "orch/G3"]), sha);
+            assert_ne!(git(&repos.source, &["rev-parse", "main"]), sha);
         }
     }
 

@@ -30,6 +30,7 @@ use crate::uxview::card_spec;
 
 mod feedback;
 mod guards;
+mod models;
 
 const QUESTIONS: &str = r#"{"questions":[{"topic":"scope","prompt":"Where do notes live?","options":["A file","A database","Memory"]}]}"#;
 const NO_QUESTIONS: &str = r#"{"questions":[]}"#;

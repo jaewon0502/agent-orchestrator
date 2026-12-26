@@ -7175,3 +7175,314 @@ fn a_pause_from_a_lost_screen_is_not_the_persons() {
     write_control(&mut f, |tx| orch_engine::control::pause(tx, Fixed.now()));
     assert_eq!(reason(&f, CARD, Fixed.now()), "person:paused");
 }
+
+/// `goal_set_models` of G1 with these companies and pins.
+fn goal_models(id: &str, vendors: &str, pins: &str) -> String {
+    let params = format!(
+        r#""goal_id":"G1","override":{{"preset":"balanced","enabled_vendors":{vendors},"allow_api":false,"allow_free_tier":false,"role_pins":{pins},"auto_adjusted":[],"downgraded_same_vendor":false}}"#
+    );
+    act_params(id, "goal_set_models", "null", &params)
+}
+
+fn card_model(id: &str, route: &str) -> String {
+    let params = format!(r#""card_id":"{CARD}","offering_id":"{route}""#);
+    act_params(id, "card_set_model", "null", &params)
+}
+
+/// §25.2 `w`, §25.4 `Space`: what a person picks on the screen is where the next worker starts,
+/// after a restart too. A pick of the card goes before one of the goal, and that before a pin of
+/// the settings.
+#[test]
+fn the_next_worker_starts_with_the_model_the_person_picked() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let both = r#"["openai","anthropic"]"#;
+    let pin = |route: &str| format!(r#"{{"chore":"{route}"}}"#);
+    let cases = [
+        (vec![card_model("r-1", SECOND)], "", SECOND),
+        (vec![goal_models("r-1", both, &pin(SECOND))], WRITER, SECOND),
+        (
+            vec![
+                goal_models("r-1", both, &pin(SECOND)),
+                card_model("r-2", WRITER),
+            ],
+            SECOND,
+            WRITER,
+        ),
+    ];
+    for (picks, settings, want) in cases {
+        let f = Registered::new();
+        if !settings.is_empty() {
+            let pins = format!("[parser.pins]\nchore = '{settings}'\n");
+            super::apply_policy(&f.conn, &pins, 2);
+        }
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut measure = available;
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        resident.serve_humans(operate()).unwrap();
+        for line in picks {
+            let done = answer_while_waiting(&mut resident, &f.paths.human_socket(), line);
+            assert_eq!(done["result"]["status"], "done", "{done}");
+        }
+        drop(resident);
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        resident.step(&mut judge).unwrap();
+        assert_eq!(pool.starts.borrow()[0].work().offering.id, want);
+        resident.request_stop();
+        pool.finish(0, blocked());
+        resident.step(&mut judge).unwrap();
+    }
+}
+
+/// A picked model that cannot work now keeps its card, and the card's line says why.
+#[test]
+fn a_card_waits_for_the_model_picked_for_it_and_its_line_says_why() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let off = |reason: &str| {
+        format!(
+            "UPDATE offerings SET disabled = 1, disabled_reason = '{reason}' WHERE id = '{SECOND}'"
+        )
+    };
+    let used_up = "INSERT INTO limit_state (limit_owner, window_name, exhausted_until, updated_at) \
+                   VALUES ('openai:subscription', '', 9e12, 1.0)";
+    let gone = format!("UPDATE cards SET pinned_offering = 'gone' WHERE id = '{CARD}'");
+    let refused = format!(
+        "INSERT INTO card_retry (card_id, blocked_vendors, avoid, not_before, judge_excluded, \
+         updated_at) VALUES ('{CARD}', '[\"openai\"]', '[]', 0, '{{}}', 1.0)"
+    );
+    for (happens, why) in [
+        (off("by hand"), "route.skip.turned_off"),
+        (off("worker login required"), "route.skip.login_needed"),
+        (used_up.to_owned(), "route.skip.limit_exhausted"),
+        (gone, "route.off.model_gone"),
+        // Refused by that company before the pick could be judged by it.
+        (refused, "route.off.content_refused"),
+    ] {
+        let f = Registered::new();
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut measure = available;
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        resident.serve_humans(operate()).unwrap();
+        let socket = f.paths.human_socket();
+        let done = answer_while_waiting(&mut resident, &socket, card_model("r-1", SECOND));
+        assert_eq!(done["result"]["status"], "done", "{done}");
+        f.conn.execute_batch(&happens).unwrap();
+        resident.step(&mut judge).unwrap();
+        assert!(pool.starts.borrow().is_empty(), "{why}");
+        let line = answer_while_waiting(&mut resident, &socket, SNAPSHOT.to_owned());
+        let cards = line["result"]["cards"].as_array().unwrap();
+        let card = cards.iter().find(|c| c["card_id"] == CARD).unwrap();
+        assert_eq!(card["activity"]["stage"]["key"], why, "{card}");
+        assert_eq!(card["stall"]["reason"], "no_route");
+        let route = if why.ends_with("model_gone") {
+            "gone"
+        } else {
+            SECOND
+        };
+        assert_eq!(card["route"], route);
+    }
+}
+
+/// The same for the models of a goal: its judge, and a worker held back for the person's share.
+#[test]
+fn a_card_whose_goal_picked_a_model_out_of_limits_says_so() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    let critic = "claude.claude_plan.critic.none";
+    let pins = format!(r#"{{"chore":"{WRITER}","verify":"{critic}"}}"#);
+    let line = goal_models("r-1", r#"["openai","anthropic"]"#, &pins);
+    let done = answer_while_waiting(&mut resident, &socket, line);
+    assert_eq!(done["result"]["status"], "done", "{done}");
+    resident.step(&mut judge).unwrap();
+    f.conn
+        .execute_batch(
+            "INSERT INTO limit_state (limit_owner, window_name, exhausted_until, updated_at)
+             VALUES ('anthropic:subscription', '', 9e12, 1.0);
+             INSERT INTO quota_observations
+                 (account, window_name, used_frac, resets_at, observed_at, source)
+             VALUES ('openai:subscription', 'seven_day', 0.95, 9e12, 1.0, 'passive')",
+        )
+        .unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "judging");
+    let mut line_of = |id: &str| {
+        resident.step(&mut judge).unwrap();
+        let line = answer_while_waiting(&mut resident, &socket, SNAPSHOT.to_owned());
+        let mut cards = line["result"]["cards"].as_array().unwrap().iter();
+        let card = cards.find(|c| c["card_id"] == id).unwrap();
+        assert_eq!(card["stall"]["reason"], "no_route", "{card}");
+        card["activity"]["stage"]["key"].clone()
+    };
+    assert_eq!(line_of(CARD), "route.skip.limit_exhausted");
+    // The next card, once this one is out of its way.
+    f.conn
+        .execute("UPDATE cards SET state = 'merged' WHERE id = ?1", [CARD])
+        .unwrap();
+    assert_eq!(line_of(SIBLING), "route.skip.own_share_reserved");
+}
+
+/// A choice answered while the environment is probed: the worker does not start with the routes
+/// read before it.
+#[test]
+fn a_model_picked_while_the_dispatch_probes_the_environment_is_the_one_that_starts() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (wrapper, slow, started) = slow_python(dir.path(), &python);
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &wrapper, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    fs::write(&slow, "").unwrap();
+    let pins = format!(r#"{{"chore":"{SECOND}"}}"#);
+    let line = goal_models("r-1", r#"["openai","anthropic"]"#, &pins);
+    let person = ask_when_started(f.paths.human_socket(), started, slow, line);
+    resident.step(&mut judge).unwrap();
+    let ended = person.join();
+    assert_released(dir.path());
+    let (done, _) = ended.unwrap();
+    assert_eq!(done["result"]["status"], "done", "{done}");
+    assert!(pool.starts.borrow().is_empty());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow()[0].work().offering.id, SECOND);
+    resident.request_stop();
+    pool.finish(0, blocked());
+    resident.step(&mut judge).unwrap();
+}
+
+/// The same for the judge, while the checks of the card run.
+#[test]
+fn a_judge_picked_while_a_check_runs_is_the_one_that_judges() {
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_slow.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let routes = r#"
+        [roles.chore]
+        offerings = [{ harness="codex", route="codex_chatgpt", model="writer", effort="high" }]
+        [roles.verify]
+        offerings = [
+          { harness="claude", route="claude_plan", model="critic" },
+          { harness="codex", route="codex_chatgpt", model="other", effort="high" },
+        ]
+    "#;
+    let f = Registered::with_cards_and_policy(spec, chore(SIBLING), |conn| {
+        policy_with_routes(conn, routes);
+    });
+    let held = tempfile::tempdir().unwrap();
+    let hold = held.path().join("hold");
+    let tree = one_file(&f.git, "test_slow.py", &held_test(&hold, ""));
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    fs::write(&hold, "").unwrap();
+    let (socket, db) = (f.paths.human_socket(), f.paths.db());
+    let person = std::thread::spawn(move || {
+        let conn = orch_store::open(&db).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while read::get_card(&conn, CARD).unwrap().unwrap().state != "checking" {
+            assert!(Instant::now() < deadline, "the check never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pins = format!(r#"{{"verify":"{SECOND}"}}"#);
+        let line = goal_models("r-1", r#"["openai","anthropic"]"#, &pins);
+        let answer = ask(&socket, &line);
+        fs::remove_file(&hold).unwrap();
+        answer
+    });
+    resident.step(&mut judge).unwrap();
+    let ended = person.join();
+    assert_released(held.path());
+    let done = ended.unwrap();
+    assert_eq!(done["result"]["status"], "done", "{done}");
+    assert_eq!(judge.results.len(), 1, "nobody judged yet");
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(row(&f, CARD).state, "merged");
+    let by: String = f
+        .conn
+        .query_row("SELECT verifier_offering FROM verdicts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(by, SECOND);
+}
+
+/// What the page of a choice asks before it sends one.
+#[test]
+fn the_routes_of_a_choice_are_shown_before_it_is_made() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    let mut ask = |args: String| {
+        let line = format!(
+            r#"{{"v":1,"id":"q-1","op":"ux_query","args":{{"name":"orchestration",{args}}}}}"#
+        );
+        answer_while_waiting(&mut resident, &socket, line)
+    };
+    let card = ask(format!(r#""card_id":"{CARD}""#));
+    let roles = card["result"]["roles"].as_array().unwrap();
+    assert_eq!(roles.len(), 1, "{card}");
+    assert_eq!(roles[0]["active"], json!([WRITER, SECOND]));
+    let models = r#"{"preset":"balanced","enabled_vendors":["openai"],"allow_api":false,"allow_free_tier":false,"role_pins":{},"auto_adjusted":[],"downgraded_same_vendor":false}"#;
+    let goal = ask(format!(r#""goal_id":"G1","override":{models}"#));
+    let roles = goal["result"]["roles"].as_array().unwrap();
+    let judges = roles.iter().find(|r| r["role"] == "verify").unwrap();
+    assert_eq!(judges["active"], json!([]), "{goal}");
+    assert_eq!(
+        judges["skipped"][0]["reason"]["key"],
+        "route.skip.turned_off"
+    );
+    // Nothing was taken.
+    let stored = orch_store::v4::goal_models(&f.conn, "G1").unwrap();
+    assert!(stored.is_none());
+    let bad = ask(r#""goal_id":"nobody""#.to_owned());
+    assert_eq!(bad["error"]["code"], "bad_request", "{bad}");
+}
