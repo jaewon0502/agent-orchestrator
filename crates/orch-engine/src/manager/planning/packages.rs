@@ -16,6 +16,7 @@ use crate::dependencies::{self, Entry, crate_name, python_name};
 use crate::manager::engine::Result;
 use crate::manager::envcache::{Written, entry};
 use crate::manager::worker_status::MissingDependency;
+use crate::stacks::Stack;
 
 /// A package that a preparation put into a manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,7 +117,9 @@ pub(super) fn settle<E>(
     let mut files = BTreeMap::new();
     let mut mine = Vec::new();
     for (old, key) in own {
-        if needed(wanted, &old, &key) {
+        // The checks of the repository run by its test runner, whatever a later design says.
+        let runs = Stack::of(&old.name).is_some_and(|s| s.ecosystem() == old.ecosystem);
+        if runs || needed(wanted, &old, &key) {
             mine.push(old);
         } else if !needed(others, &old, &key) {
             let gone = remove(folder, &old, change)?;
@@ -686,5 +689,28 @@ mod tests {
             assert_eq!(all.is_empty(), stays, "{noted}");
             assert_eq!(wrote, [], "{noted}");
         }
+    }
+
+    /// The first preparation of a repository chooses the runner of its tests, and only that one.
+    #[test]
+    fn the_test_runner_stays_when_the_next_design_does_not_name_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("package.json");
+        fs::write(&at, "{}").unwrap();
+        let says = |what: &str| {
+            let version = what.strip_prefix("vitest@").unwrap_or("3");
+            let named = format!(r#"{{"devDependencies": {{"vitest": "{version}"}}}}"#);
+            Some(if what.starts_with("remove") {
+                "{}".to_owned()
+            } else {
+                named
+            })
+        };
+        let named = |version| asked(Ecosystem::Npm, &[("vitest", version)]);
+        let (_, wrote) = settled(&at, &named(""), &[], &says);
+        let (all, wrote) = settled(&at, &[], &wrote, &says);
+        assert_eq!(all, [""; 0]);
+        let (all, _) = settled(&at, &named("4"), &wrote, &says);
+        assert_eq!(all, ["vitest@4"]);
     }
 }
