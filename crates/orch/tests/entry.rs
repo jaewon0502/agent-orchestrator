@@ -287,12 +287,17 @@ impl Home {
 
     /// The same at a terminal that cannot draw a screen.
     fn types_plain(&self, args: &[&str]) -> Typed<'_> {
+        self.types_at(&self.plain(), "work", args)
+    }
+
+    /// `orch` at a terminal that cannot draw a screen.
+    fn plain(&self) -> PathBuf {
         let plain = self.0.join("plain");
         script(
             &plain,
             &format!("#!/bin/sh\necho $$ > \"$ENTRY_PID\"\nTERM=dumb exec '{ORCH}' \"$@\"\n"),
         );
-        self.types_at(&plain, "work", args)
+        plain
     }
 
     fn types_at(&self, start: &Path, folder: &str, args: &[&str]) -> Typed<'_> {
@@ -733,6 +738,121 @@ fn a_subfolder_works_with_the_python_of_its_repository() {
     orch.opens();
     orch.quits();
     assert_eq!(orch.ends().0, 0);
+    let db = orch_store::open_read_only(StatePaths::new(home.state()).db()).unwrap();
+    let all = "SELECT group_concat(source_path) FROM repos";
+    let registered: String = db.query_row(all, [], |r| r.get(0)).unwrap();
+    assert_eq!(registered, home.0.join("work").to_str().unwrap());
+
+    // A goal there works on the whole repository, so its question names that.
+    let mut orch = home.types_in("work/sub", &["make a page"]);
+    orch.shows(&ko("act_ask_goal"));
+    orch.types("q\r");
+    orch.shows(&ko("open_cancelled"));
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&format!("{registered}\r")), "{text}");
+}
+
+/// The yes registers the repository around the folder, so the question names that one: on the
+/// first page of the screen, at a terminal that cannot draw one, and once there are settings.
+#[test]
+fn a_subfolder_is_asked_about_as_its_repository() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    fs::create_dir(home.0.join("work/sub")).unwrap();
+    let work = home.0.join("work");
+    let work = work.to_str().unwrap();
+    let names_it = |text: &str| {
+        assert!(text.contains(work), "{text}");
+        assert!(!text.contains("work/sub"), "{text}");
+    };
+
+    let mut orch = home.types_in("work/sub", &[]);
+    orch.draws("ui.operate.first.folder");
+    orch.shows("2.1.337");
+    orch.types("\u{1b}");
+    names_it(&orch.ends().1);
+
+    let mut orch = home.types_at(&home.plain(), "work/sub", &[]);
+    orch.shows("2.1.337");
+    orch.types("q\r");
+    orch.shows(&ko("open_cancelled"));
+    names_it(&orch.ends().1);
+    assert!(home.untouched());
+
+    let control = home.0.join("config/control");
+    fs::create_dir_all(&control).unwrap();
+    fs::write(control.join("routes.toml"), "").unwrap();
+    let mut orch = home.types_at(&home.plain(), "work/sub", &[]);
+    orch.shows(&ko("open_add"));
+    orch.types("q\r");
+    orch.shows(&ko("open_cancelled"));
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1);
+    names_it(&text);
+    assert!(!home.state().exists());
+}
+
+/// A yes is for the folder that was shown. One that became part of a repository since then
+/// would register that repository instead.
+#[test]
+fn a_folder_that_became_another_after_the_question_is_not_registered() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    fs::create_dir_all(home.0.join("work/sub/.venv/bin")).unwrap();
+    fs::copy(
+        home.0.join("work/.venv/bin/python"),
+        home.0.join("work/sub/.venv/bin/python"),
+    )
+    .unwrap();
+    let mut orch = home.types_at(&home.plain(), "work/sub", &[]);
+    orch.shows(&format!("{}\r", home.0.join("work/sub").display()));
+    home.repository();
+    orch.types("\r");
+    orch.shows(&about(
+        "open_changed",
+        home.0.join("work").to_str().unwrap(),
+    ));
+    assert_eq!(orch.ends().0, 1);
+    assert!(home.untouched());
+}
+
+/// The same while orch looks for the Python after the yes, which takes its time.
+#[test]
+fn a_folder_that_became_another_after_the_yes_is_not_registered() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    fs::create_dir_all(home.0.join("work/sub/.venv/bin")).unwrap();
+    let ran = home.0.join("ran");
+    script(
+        &home.0.join("work/sub/.venv/bin/python"),
+        &format!(
+            "#!/bin/sh\n: > '{ran}/looks'\nwhile [ ! -e '{ran}/goes-on' ]; do sleep 0.05; done\n\
+             exec '{work}/.venv/bin/python' \"$@\"\n",
+            ran = ran.display(),
+            work = home.0.join("work").display(),
+        ),
+    );
+    let mut orch = home.types_at(&home.plain(), "work/sub", &[]);
+    orch.shows(&format!("{}\r", home.0.join("work/sub").display()));
+    orch.types("\r");
+    orch.until("the look for a Python", |_| ran.join("looks").exists());
+    home.repository();
+    fs::write(ran.join("goes-on"), "").unwrap();
+    orch.shows(&about(
+        "open_changed",
+        home.0.join("work").to_str().unwrap(),
+    ));
+    assert_eq!(orch.ends().0, 1);
+    assert!(!home.state().join("manager.log").exists());
+    let db = orch_store::open_read_only(StatePaths::new(home.state()).db()).unwrap();
+    let repos = "SELECT COUNT(*) FROM repos";
+    let repos: i64 = db.query_row(repos, [], |row| row.get(0)).unwrap();
+    assert_eq!(repos, 0);
 }
 
 /// §23.1: without a git it can use, orch cannot tell what a repository is.
@@ -879,9 +999,11 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
         orch.shows(&ko("open_cancelled"));
         assert_eq!(orch.ends().0, 1);
     }
-    let (code, text) = home.types(&["release L7"]).ends();
-    assert_eq!(code, 1);
-    assert!(text.contains(&about("act_no_hold", "L7")), "{text}");
+    for args in [&["release L7"][..], &["unhold", "L7"]] {
+        let (code, text) = home.types(args).ends();
+        assert_eq!(code, 1);
+        assert!(text.contains(&about("act_no_hold", "L7")), "{text}");
+    }
     let mut orch = home.types(&["make a page"]);
     orch.shows(&ko("act_ask_goal"));
     orch.types("\r");
@@ -1010,6 +1132,102 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     home.no_manager();
 }
 
+/// The commands of §19.3 at a terminal, with the manager that a person's own files started.
+#[test]
+fn a_terminal_without_the_screen_reads_and_confirms_what_the_screens_do() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.starts();
+    orch.opens();
+    orch.quits();
+    assert_eq!(orch.ends().0, 0);
+    let run = |args: &[&str], want: i32| {
+        let (code, text) = home.types(args).ends();
+        assert_eq!(code, want, "{args:?} {text}");
+        text
+    };
+    let answers = |args: &[&str], question: &str, key: &str, want: i32, said: &str| {
+        let mut orch = home.types(args);
+        orch.shows(question);
+        orch.types(key);
+        orch.shows(said);
+        assert_eq!(orch.ends().0, want, "{args:?}");
+    };
+
+    // Two words that a person took for a command never become a goal.
+    for args in [
+        &["goal", "add"][..],
+        &["say", "stop the page"],
+        &["top", "now"],
+    ] {
+        assert!(run(args, 2).contains(&about("script_form", args[0])));
+    }
+    assert!(run(&["goal", "list"], 0).contains(&about("summary_goals", "0")));
+    // In quotes the same words are a sentence.
+    let goal = ko("act_ask_goal");
+    answers(&["say stop on the page"], &goal, "\r", 0, &ko("say_taken"));
+    assert!(run(&["goal", "show", "G1"], 0).contains("G1 "));
+    assert!(run(&["events"], 0).contains("  policy_applied  "));
+    assert!(run(&["log", "attempt", "A999"], 1).contains(&about("log_gone", "A999")));
+
+    // The person's own change of the files, read and confirmed here.
+    assert!(run(&["policy", "apply"], 0).contains(&ko("policy_same")));
+    let policy = home.0.join("config/control/policy.toml");
+    let before = fs::read_to_string(&policy).unwrap();
+    let after = before.replace("human_reserve_pct = 20", "human_reserve_pct = 30");
+    assert_ne!(before, after);
+    fs::write(&policy, &after).unwrap();
+    // At once, though an idle manager looks at the files only every second.
+    assert!(run(&["policy", "diff"], 0).contains("human_reserve_pct"));
+    fs::write(&policy, "[quota\n").unwrap();
+    let refused = run(&["policy", "apply"], 1);
+    assert!(refused.contains("policy.toml") && !refused.contains('?'));
+    fs::write(&policy, after).unwrap();
+    let (apply, ask) = (&["policy", "apply"][..], ko("act_ask_apply"));
+    answers(apply, &ask, "q\r", 1, &ko("open_cancelled"));
+    // Nobody is there to confirm it.
+    let out = home.command(ORCH).args(apply).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(run(&["policy", "diff"], 0).contains("human_reserve_pct"));
+    answers(apply, &ask, "\r", 0, &ko("act_applied"));
+    assert!(run(&["policy", "diff"], 0).contains(&ko("policy_same")));
+
+    // A change longer than a row holds (§27.1) is shown to its end before it is applied.
+    let long = "# why\n".repeat(500) + &before.replace("_pct = 20", "_pct = 40");
+    fs::write(&policy, long).unwrap();
+    assert!(run(&["policy", "diff"], 0).contains("+human_reserve_pct = 40"));
+    let mut orch = home.types(apply);
+    orch.shows("+human_reserve_pct = 40");
+    orch.shows(&ask);
+    orch.types("\r");
+    orch.shows(&ko("act_applied"));
+    assert_eq!(orch.ends().0, 0);
+
+    let paths = StatePaths::new(home.state());
+    let offerings = orch_engine::manager::install::offerings(&paths).unwrap();
+    let id = offerings[0].id.as_str();
+    let off = || {
+        let db = orch_store::open_read_only(paths.db()).unwrap();
+        db.query_row("SELECT disabled FROM offerings WHERE id = ?1", [id], |r| {
+            r.get::<_, bool>(0)
+        })
+        .unwrap()
+    };
+    for (verb, now) in [("disable", true), ("enable", false)] {
+        let (ask, done) = (format!("act_ask_{verb}"), format!("act_{verb}d"));
+        let args = ["offering", verb, id];
+        answers(&args, &about(&ask, id), "q\r", 1, &ko("open_cancelled"));
+        assert_eq!(off(), !now);
+        answers(&args, &about(&ask, id), "\r", 0, &about(&done, id));
+        assert_eq!(off(), now);
+    }
+    run(&["offering", "disable", "nobody"], 1);
+}
+
 /// A signal from outside ends the screen, and the shell gets its terminal back.
 #[test]
 fn a_terminated_screen_gives_the_terminal_back() {
@@ -1056,5 +1274,25 @@ fn a_repository_without_a_commit_is_named_before_anything_is_made() {
     let (code, text) = home.types_plain(&[]).ends();
     assert_eq!(code, 1);
     assert!(text.contains(&ko("open_no_commit")), "{text}");
+    assert!(home.untouched());
+}
+
+/// The person agrees to the folder that the question names, so one whose name a terminal would
+/// change is refused before anything is asked.
+#[test]
+fn a_folder_that_cannot_be_named_is_not_asked_about() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    for folder in ["wo\u{200b}rk", "wo\trk"] {
+        fs::create_dir(home.0.join(folder)).unwrap();
+        // With the first page of the screen, and at a terminal that cannot draw one.
+        for start in [home.start(), home.plain()] {
+            let (code, text) = home.types_at(&start, folder, &[]).ends();
+            assert!(text.contains(&ko("open_unnamed")), "{folder:?} {text}");
+            assert!(text.contains("wo?rk"), "{folder:?} {text}");
+            assert_eq!(code, 1);
+        }
+    }
     assert!(home.untouched());
 }
