@@ -154,6 +154,26 @@ fn with_plan(reply: Value, hash: &str) -> EngineLink<MockEngine> {
     })
 }
 
+/// The row still offers the action, and the hash is the one of its plan.
+#[test]
+fn a_plan_whose_changes_are_cut_is_not_applied() {
+    let hash = "a".repeat(64);
+    for cut in [true, false] {
+        let mut link = with_row(challenge(true), json!([]), |row| {
+            row["detail"] = json!({"text":"policy.toml: 20 -> 30", "origin":"human",
+                "tainted":false,"truncated":cut});
+            row["control_apply"] = json!({"plan_hash":hash});
+        });
+        let answer = link.act(&apply(&hash));
+        if cut {
+            assert_eq!(answer, Err(LinkError::InvalidAction));
+            assert!(link.client_mut().requests().is_empty() && link.challenge().is_none());
+        } else {
+            assert_eq!(answer.unwrap().status, ActionStatus::NeedsConfirm);
+        }
+    }
+}
+
 #[test]
 fn even_a_matching_plan_must_be_a_lowercase_sha256() {
     for hash in [
