@@ -1212,6 +1212,10 @@ fn a_package_of_the_machine_asks_y_or_n() {
             assert_eq!(copied.map(|c| &c.display), system.command.as_ref());
         }
     }
+    // Nobody was shown the command yet.
+    let unseen = db.act("r-0", decide("D1", "approve"), None);
+    assert_eq!(unseen.status, ActionStatus::Stale);
+    db.board.publish(&db.conn, &db.facts, NOW).unwrap();
     let taken = db.act("r-1", decide("D1", "approve"), None);
     assert_eq!(taken.status, ActionStatus::Accepted);
     assert!(db.snapshot().todo.decide_now.is_empty());

@@ -192,14 +192,15 @@ pub(crate) enum Decided {
 }
 
 /// Take a person's answer to a request (`package_decide`). A refused card goes on without the
-/// change.
+/// change. `shown` is what the row told the person about a package of the machine.
 pub(crate) fn decide(
     conn: &mut Connection,
     id: &str,
     approve: bool,
+    shown: Option<&SystemPackage>,
     now: f64,
 ) -> std::result::Result<Decided, StoreError> {
-    decide_on(conn, &Machine::default(), id, approve, now)
+    decide_on(conn, &Machine::default(), id, approve, shown, now)
 }
 
 /// [`decide`], where `machine` says what a yes to a package of the machine does.
@@ -208,6 +209,7 @@ fn decide_on(
     machine: &Machine,
     id: &str,
     approve: bool,
+    shown: Option<&SystemPackage>,
     now: f64,
 ) -> std::result::Result<Decided, StoreError> {
     if orch_store::user_version(conn)? < 4 {
@@ -220,6 +222,14 @@ fn decide_on(
         };
         if row.state != PENDING {
             return Ok(Decided::Stale);
+        }
+        if approve && let Some(asked) = wanted(&row).filter(|w| w.ecosystem == Ecosystem::System) {
+            // Homebrew can come or go after the row was drawn: "I did it" is no yes to a command
+            // of orch, and the other way round.
+            let means = on_machine(machine, &asked, None);
+            if !shown.is_some_and(|s| s.command == means.command && s.by_hand == means.by_hand) {
+                return Ok(Decided::Stale);
+            }
         }
         let to = if approve { APPROVED } else { REJECTED };
         v4::decide_package_request(tx, id, to, HUMAN, now)?;
@@ -1091,9 +1101,18 @@ mod tests {
         assert!(!room.tick()?);
 
         room.leave("C00002", &[("work.py", "x = 1\n")])?;
-        assert_eq!(decide(&mut room.db, "D2", false, 11.0)?, Decided::NotFound);
-        assert_eq!(decide(&mut room.db, "D1", false, 11.0)?, Decided::Done);
-        assert_eq!(decide(&mut room.db, "D1", true, 12.0)?, Decided::Stale);
+        assert_eq!(
+            decide(&mut room.db, "D2", false, None, 11.0)?,
+            Decided::NotFound
+        );
+        assert_eq!(
+            decide(&mut room.db, "D1", false, None, 11.0)?,
+            Decided::Done
+        );
+        assert_eq!(
+            decide(&mut room.db, "D1", true, None, 12.0)?,
+            Decided::Stale
+        );
         assert_eq!(room.state()?, "ready");
         room.add_to_main("other.py", "y = 1\n")?;
         assert_eq!(room.next("C00002")?.ok_or("the work")?.len(), 3);
@@ -1118,7 +1137,7 @@ mod tests {
     fn an_approved_change_is_committed_and_the_work_goes_on_on_top_of_it() -> Test {
         let mut room = Room::new(Path::new("/nowhere"))?;
         assert!(room.ask(&pandas())?);
-        assert_eq!(decide(&mut room.db, "D1", true, 11.0)?, Decided::Done);
+        assert_eq!(decide(&mut room.db, "D1", true, None, 11.0)?, Decided::Done);
         assert_eq!(room.state()?, WAITING);
         let main = room.git.rev_parse(MAIN_REF)?;
         // What the attempt left: its own file, and its own idea of the requirements.
@@ -1193,7 +1212,7 @@ mod tests {
         }
         // Another card merged while the person thought about it.
         room.add_to_main("other.py", "y = 1\n")?;
-        decide(&mut room.db, "D1", true, 11.0)?;
+        decide(&mut room.db, "D1", true, None, 11.0)?;
         room.installed(0, &[("requirements.txt", "attrs\npandas>=2\n")])?;
         assert!(room.tick()?);
         let all = ["other.py", "requirements.txt", "two.py"];
@@ -1201,7 +1220,7 @@ mod tests {
 
         // The package is there already: the other card asked for it too, or the manager
         // stopped right after the commit.
-        decide(&mut room.db, "D2", true, 12.0)?;
+        decide(&mut room.db, "D2", true, None, 12.0)?;
         room.installed(1, &[])?;
         assert!(room.tick()?);
         let all = ["other.py", "requirements.txt", "three.py"];
@@ -1238,14 +1257,14 @@ mod tests {
             Ok(rows.map(|r| (r.state, r.decided_by)).collect())
         };
         assert!(!room.tick()?);
-        decide(&mut room.db, "D1", true, 11.0)?;
+        decide(&mut room.db, "D1", true, None, 11.0)?;
         assert!(room.tick()?);
         let answered = (APPROVED.to_owned(), Some("human".to_owned()));
         let open = (PENDING.to_owned(), None);
         assert_eq!(states(&room)?, [answered.clone(), answered, open.clone()]);
 
         // A refusal is about one card, and the last answer about a package counts.
-        decide(&mut room.db, "D3", false, 12.0)?;
+        decide(&mut room.db, "D3", false, None, 12.0)?;
         assert!(room.ask_for("C00005", &pandas())?);
         room.tick()?;
         assert_eq!(states(&room)?[3], open);
@@ -1270,7 +1289,7 @@ mod tests {
             Ok(())
         };
         assert!(room.ask(&pandas())?);
-        decide(&mut room.db, "D1", true, 11.0)?;
+        decide(&mut room.db, "D1", true, None, 11.0)?;
         run(&mut room)?;
         let hold = read::card_hold(&room.db, "C00002")?.ok_or("hold")?;
         let log = hold.facts.ok_or("facts")?["install_log"][0].clone();
@@ -1440,7 +1459,7 @@ mod tests {
             ..pandas()
         };
         assert!(room.ask(&react)?);
-        decide(&mut room.db, "D1", true, 11.0)?;
+        decide(&mut room.db, "D1", true, None, 11.0)?;
         assert!(room.tick()?);
         assert!(room.packages.busy());
         let end = Instant::now() + Duration::from_secs(60);
@@ -1476,8 +1495,11 @@ mod tests {
         /// The person says yes to `id` at `at`, and the work on it ends.
         fn yes(&mut self, id: &str, at: f64) -> Test {
             let machine = &self.packages.machine;
+            let (pending, _) = shown_on(&self.db, machine)?;
+            let row = pending.into_iter().find(|p| p.request.request_id == id);
+            let shown = row.and_then(|p| p.request.system);
             assert_eq!(
-                decide_on(&mut self.db, machine, id, true, at)?,
+                decide_on(&mut self.db, machine, id, true, shown.as_ref(), at)?,
                 Decided::Done
             );
             self.clock.0.set(at + 1.0);
@@ -1575,7 +1597,10 @@ mod tests {
         room.clock.0.set(30.0);
         room.finish()?;
         assert_eq!(room.rows()?[2].state, PENDING);
-        assert_eq!(decide(&mut room.db, "D3", false, 31.0)?, Decided::Done);
+        assert_eq!(
+            decide(&mut room.db, "D3", false, None, 31.0)?,
+            Decided::Done
+        );
         assert!(!room.tick()?);
         assert_eq!(fake.runs("install"), 3);
         Ok(())
@@ -1589,7 +1614,10 @@ mod tests {
             version_spec: Some("8".to_owned()),
             ..asked("ffmpeg", PackageChange::Upgrade)
         };
-        assert_eq!(decide(&mut room.db, "D1", false, 10.0)?, Decided::Done);
+        assert_eq!(
+            decide(&mut room.db, "D1", false, None, 10.0)?,
+            Decided::Done
+        );
         assert!(room.ask(&pinned)?);
         let why = |asks: Option<orch_contract::MessageRef>| asks.map(|m| m.key);
         let asks = room.asks()?;
@@ -1618,6 +1646,27 @@ mod tests {
             room.told()?,
             "add ffmpeg (system): the person said yes, the manager could not check the result"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_yes_to_what_the_machine_no_longer_needs_is_asked_again() -> Test {
+        let (bare, fake) = (Fake::new("macos", false, &[]), Fake::mac());
+        // Homebrew comes, or goes, between the row and the answer.
+        for (before, after) in [(&bare, &fake), (&fake, &bare)] {
+            let mut room = on(before)?;
+            let shown = room.asks()?;
+            room.packages.machine = after.machine.clone();
+            let machine = &after.machine;
+            for shown in [Some(&shown), None] {
+                let said = decide_on(&mut room.db, machine, "D1", true, shown, 11.0)?;
+                assert_eq!(said, Decided::Stale);
+            }
+            assert!(!room.tick()?);
+            assert_eq!(room.rows()?[0].state, PENDING);
+            assert_eq!(fake.runs(""), 0);
+            assert_ne!(room.asks()?.by_hand, shown.by_hand);
+        }
         Ok(())
     }
 
@@ -1678,7 +1727,8 @@ mod tests {
             }
             Ok(())
         };
-        decide_on(&mut room.db, &fake.machine, "D1", true, 11.0)?;
+        let shown = room.asks()?;
+        decide_on(&mut room.db, &fake.machine, "D1", true, Some(&shown), 11.0)?;
         busy(&mut room, 1)?;
         // The manager ends in the middle, and the next one goes on with the same answer.
         room.packages = Packages::default();
