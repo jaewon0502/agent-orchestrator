@@ -293,13 +293,15 @@ pub(super) fn judged_by_another(config: &ControlConfig) -> bool {
 /// Let Auto land the goal by itself, in the step that finishes it. A goal that an older version
 /// finished has no such word: none of those versions landed one without the person.
 pub(super) fn lands_alone(tx: &Transaction<'_>, goal_id: &str, now: f64) -> Result<(), StoreError> {
-    kv_set(
-        tx,
-        &format!("goal:{goal_id}:lands_alone"),
-        &json!(true),
-        now,
-    )
+    kv_set(tx, &lands_alone_key(goal_id), &json!(true), now)
 }
+
+fn lands_alone_key(goal_id: &str) -> String {
+    format!("goal:{goal_id}:lands_alone")
+}
+
+/// The word of [`lands_alone`] once git gave no answer to a first try.
+const TRIED: &str = "tried";
 
 /// Whether [`land_alone`] has a goal to land.
 pub(super) fn waits_in_auto(conn: &Connection, repo: &str) -> Result<bool, StoreError> {
@@ -308,7 +310,8 @@ pub(super) fn waits_in_auto(conn: &Connection, repo: &str) -> Result<bool, Store
 
 /// Land the finished goals of `repo` that are in Auto where their design says (§24.3), and on a
 /// branch instead of `main` when no other model is left to judge (§32.2). One that is refused
-/// stays with the person: its failed row keeps this from trying it again.
+/// stays with the person: its failed row keeps this from trying it again. When git only gave no
+/// answer about the person's repository, the next step tries once more before that.
 pub(super) fn land_alone(
     conn: &mut Connection,
     repo: &str,
@@ -343,7 +346,18 @@ pub(super) fn land_alone(
             continue;
         };
         let (reason, detail) = why.reason();
-        let log = json!({"state": "done", "landing": "failed", "reason": reason, "detail": detail});
+        let word = lands_alone_key(&goal_id);
+        let again = matches!(why, LandingError::NoAnswer { .. })
+            && read::kv_get(conn, &word)? != Some(json!(TRIED));
+        let landing = if again { "again" } else { "failed" };
+        let log = json!({"state": "done", "landing": landing, "reason": reason, "detail": detail});
+        if again {
+            orch_store::write(conn, |tx| {
+                warn(tx, log)?;
+                kv_set(tx, &word, &json!(TRIED), now)
+            })?;
+            continue;
+        }
         let tried = if target == LandingTarget::Main {
             &start.repo.default_branch
         } else {
@@ -599,6 +613,46 @@ mod tests {
             );
             let phase = v4::get_goal_v4_meta(&conn, "G3").unwrap().unwrap().phase;
             assert_eq!(phase, "briefing");
+        }
+    }
+
+    #[test]
+    fn a_landing_of_auto_that_git_did_not_answer_is_tried_once_more() {
+        use crate::phase0::git::testing::leave_unanswered;
+        for answers_then in [true, false] {
+            let repos = Repos::new("main");
+            let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+            let (_dir, mut conn) = finished(&repos);
+            in_mode(&conn, "auto", "branch");
+            let alone = |conn: &mut Connection| land_alone(conn, "R1", &repos.guard, 4.0).unwrap();
+            leave_unanswered(Some("--is-shallow"));
+            assert!(alone(&mut conn).is_empty(), "nobody is told yet");
+            assert!(landings(&conn).is_empty());
+            assert!(waits_in_auto(&conn, "R1").unwrap());
+            let again = ("again".to_owned(), "no_answer".to_owned());
+            assert_eq!(reasons(&conn), std::slice::from_ref(&again));
+
+            if answers_then {
+                leave_unanswered(None);
+            }
+            let events = alone(&mut conn);
+            leave_unanswered(None);
+            if answers_then {
+                assert_eq!(landings(&conn), [row("branch", "orch/G3", "landed")]);
+                assert_eq!(git(&repos.source, &["rev-parse", "orch/G3"]), sha);
+                assert_eq!(reasons(&conn), [again]);
+            } else {
+                assert_eq!(last_told(&events).key, MessageKey::BriefLandingAutoFailed);
+                assert_eq!(landings(&conn), [row("branch", "orch/G3", "failed")]);
+                let failed = ("failed".to_owned(), "no_answer".to_owned());
+                assert_eq!(reasons(&conn), [again, failed]);
+                let sql = "SELECT json_extract(payload, '$.detail') FROM events \
+                           WHERE kind = 'goal_state' ORDER BY id DESC LIMIT 1";
+                let detail: String = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+                let why = "git cannot say whether it is a shallow clone: git ran past its time";
+                assert_eq!(detail, why);
+            }
+            assert!(!waits_in_auto(&conn, "R1").unwrap());
         }
     }
 
