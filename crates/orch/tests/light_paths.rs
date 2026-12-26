@@ -297,7 +297,21 @@ fn slave_name(master: &File) -> String {
 
 /// Run `cmd` with stdin, stdout and stderr on a new pseudo-terminal.
 /// Returns the exit code, all it wrote, and the settings before and after.
-fn on_a_terminal(mut cmd: Command) -> (Option<i32>, Vec<u8>, Settings, Settings) {
+fn on_a_terminal(cmd: Command) -> (Option<i32>, Vec<u8>, Settings, Settings) {
+    typing(cmd, None)
+}
+
+/// The end of every question that Enter alone answers.
+const ASKS: &str = "Enter, 아니면 q: ";
+
+/// The exit code and the text of `cmd` for a person who answers its question with Enter.
+fn agreeing(cmd: Command) -> (Option<i32>, String) {
+    let (code, written, ..) = typing(cmd, Some("\r"));
+    (code, said(written))
+}
+
+/// As [`on_a_terminal`], with `keys` typed once a question waits for them.
+fn typing(mut cmd: Command, mut keys: Option<&str>) -> (Option<i32>, Vec<u8>, Settings, Settings) {
     let (master, name) = open_pty();
     let slave = fs::OpenOptions::new()
         .read(true)
@@ -329,6 +343,11 @@ fn on_a_terminal(mut cmd: Command) -> (Option<i32>, Vec<u8>, Settings, Settings)
     let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         drain(&mut written);
+        if String::from_utf8_lossy(&written).ends_with(ASKS)
+            && let Some(keys) = keys.take()
+        {
+            (&master).write_all(keys.as_bytes()).unwrap();
+        }
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
@@ -913,6 +932,152 @@ fn a_question_about_something_else_is_not_asked() {
         let asked = asked.lock().unwrap();
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0]["action"], "goal_cancel");
+    }
+}
+
+/// A manager's side of an action that needs a person's word: it asks, and does it once confirmed.
+fn confirming(request: &Value) -> Value {
+    let (id, action) = (&request["args"]["request_id"], &request["args"]["action"]);
+    if action == "confirm" {
+        return json!({"request_id": id, "status": "done"});
+    }
+    json!({"request_id": id, "status": "needs_confirm",
+        "challenge": {"challenge_id": "c1", "op": action,
+            "op_label": {"key": "action.control_apply.label"}, "human_only": true,
+            "expires_at": 9.0}})
+}
+
+/// A route named by an alias of 64 characters, the longest that `aliases.toml` takes, which ends
+/// in `last`.
+fn long_route(last: char) -> String {
+    format!("claude.claude_plan.{}{last}.high", "a".repeat(63))
+}
+
+/// §27.5: the yes is for one route, so the question has all of its name. Two long names can
+/// differ in their last letter alone.
+#[test]
+fn a_long_route_is_named_whole_before_and_after_the_yes() {
+    for (verb, last) in [
+        ("enable", 'x'),
+        ("enable", 'y'),
+        ("disable", 'x'),
+        ("disable", 'y'),
+    ] {
+        let id = long_route(last);
+        let root = Root::new();
+        let asked = answering(&root, "operate", confirming);
+        let (code, text) = agreeing(root.command(&["offering", verb, &id]));
+        let target = [("target", &*id)];
+        assert!(
+            text.contains(&ko(&format!("act_ask_{verb}"), &target)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&ko(&format!("act_{verb}d"), &target)),
+            "{text}"
+        );
+        assert_eq!(code, Some(0));
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        let params = json!({"kind": format!("offering_{verb}"), "offering_id": id});
+        assert_eq!(asked[0]["params"], params);
+        assert_eq!(asked[1]["params"]["challenge_id"], "c1");
+    }
+}
+
+/// So does a sentence, and the answer to a stop or a resume that asks nothing.
+#[test]
+fn a_long_route_is_named_whole_by_a_stop_and_a_resume() {
+    let id = long_route('x');
+    let target = [("target", &*id)];
+    for (verb, said_of_it) in [("stop", "act_stopped"), ("resume", "act_resumed")] {
+        let root = Root::new();
+        answering(&root, "operate", stopped);
+        let out = root.command(&[verb, "--offering", &id]).output().unwrap();
+        assert_eq!(said(out.stdout), ko(said_of_it, &target) + "\n");
+    }
+    let root = Root::new();
+    answering(&root, "operate", |request| {
+        json!({"request_id": request["args"]["request_id"], "status": "rejected",
+            "error": {"code": "not_found", "message": {"key": "error.not_found"}}})
+    });
+    let out = root
+        .command(&["resume", "--offering", &id])
+        .output()
+        .unwrap();
+    assert_eq!(said(out.stderr), ko("act_not_stopped", &target) + "\n");
+
+    let root = Root::new();
+    answering(&root, "operate", stopped);
+    let (code, text) = agreeing(root.command(&[&format!("stop {id}")]));
+    assert!(text.contains(&ko("act_ask_stop", &target)), "{text}");
+    assert!(text.contains(&ko("act_stopped", &target)), "{text}");
+    assert_eq!(code, Some(0));
+}
+
+/// A name that a terminal would act on or hide is not asked about, and nothing is sent.
+#[test]
+fn what_cannot_be_named_is_not_asked_about_or_sent() {
+    for part in ["a\nb", "\u{1b}[2J", "a\u{200b}b", "a b"] {
+        let id = format!("claude.claude_plan.{part}.high");
+        for args in [
+            ["offering", "enable", &id],
+            ["offering", "disable", &id],
+            ["stop", "--offering", &id],
+            ["resume", "--offering", &id],
+        ] {
+            let root = Root::new();
+            let asked = answering(&root, "operate", confirming);
+            let (code, text) = agreeing(root.command(&args));
+            assert_eq!(text, ko("act_unnamed", &[]) + "\r\n", "{args:?}");
+            assert_eq!(code, Some(1));
+            assert!(asked.lock().unwrap().is_empty(), "{args:?}");
+        }
+    }
+}
+
+/// §18.1: the hold of a card is lifted on the route of the question, which the manager named.
+#[test]
+fn a_hold_is_lifted_only_on_a_route_that_can_be_named() {
+    let blocked = include_str!("../../orch-mock/scenarios/hold_blocked.json");
+    let doc: Value = serde_json::from_str(blocked).unwrap();
+    let held = |field: &str, id: &str| {
+        let steps = doc["script"].as_array().unwrap().iter();
+        let mut found = steps.map(|s| &s["event"][field]);
+        found.rfind(|v| v[id].is_string()).unwrap().clone()
+    };
+    let mut view = scenario(blocked);
+    view["cards"] = json!([held("card", "card_id")]);
+    view["todo"]["decide_now"] = json!([held("item", "item_id")]);
+    for (route, whole) in [
+        (long_route('x'), true),
+        ("claude.claude_plan.\u{1b}[2J.high".to_owned(), false),
+    ] {
+        let mut diagnosis = doc["queries"]["diagnosis"].clone();
+        diagnosis["recommended_route"]["offering_id"] = json!(route);
+        let view = view.clone();
+        let root = Root::new();
+        let asked = answering(
+            &root,
+            "operate",
+            move |request| match request["args"]["name"].as_str() {
+                Some("snapshot") => view.clone(),
+                Some(_) => diagnosis.clone(),
+                None => confirming(request),
+            },
+        );
+        let (code, text) = agreeing(root.command(&["release C00012"]));
+        let asked = asked.lock().unwrap();
+        let sent = asked.iter().filter(|a| a["params"].is_object()).count();
+        if whole {
+            let args = [("target", "C00012"), ("route", &*route)];
+            assert!(text.contains(&ko("act_ask_release", &args)), "{text}");
+            assert!(text.contains(&ko("act_released", &args)), "{text}");
+            assert_eq!((code, sent), (Some(0), 2));
+        } else {
+            assert_eq!(text, ko("act_unnamed", &[]) + "\r\n");
+            assert_eq!((code, sent), (Some(1), 0));
+        }
     }
 }
 

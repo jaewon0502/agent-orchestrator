@@ -196,6 +196,7 @@ messages! {
     PolicyNoPlan = "policy_no_plan",
     PolicyCut = "policy_cut",
     PolicyUnread = "policy_unread",
+    ActUnnamed = "act_unnamed",
 }
 
 type Catalog = BTreeMap<String, String>;
@@ -350,8 +351,9 @@ fn words(params: &ActionParams) -> (Msg, Msg) {
     }
 }
 
-/// What the words of an action name, as ids only.
-fn names(params: &ActionParams) -> [(&'static str, &str); 2] {
+/// What the words of an action name, as ids only. `None` when one of them cannot be shown whole:
+/// nobody could tell what they agree to.
+fn names(params: &ActionParams) -> Option<[(&'static str, &str); 2]> {
     use ActionParams as P;
     let (target, route) = match params {
         P::Stop { target, .. } | P::Resume { target, .. } => (target.as_deref(), None),
@@ -362,31 +364,40 @@ fn names(params: &ActionParams) -> [(&'static str, &str); 2] {
         P::GoalCancel { goal_id: id }
         | P::OfferingEnable { offering_id: id }
         | P::OfferingDisable { offering_id: id } => (Some(id.as_str()), None),
-        _ => (None, None),
+        P::Pause { target: None, .. } | P::ControlApply { .. } => (None, None),
+        _ => return None,
     };
-    [
-        ("target", target.map_or("", plain)),
-        ("route", route.map_or("", plain)),
-    ]
+    let whole = target.into_iter().chain(route).all(is_plain);
+    whole.then_some([
+        ("target", target.unwrap_or_default()),
+        ("route", route.unwrap_or_default()),
+    ])
 }
 
-/// The question that shows `params` to the person before they are sent (§18.1).
-pub(crate) fn question(params: &ActionParams) -> String {
-    say(locale(), words(params).0, &names(params))
+/// The answer to an action that [`names`] cannot name.
+fn unnamed() -> Reply {
+    Reply::err(1, line(locale(), Msg::ActUnnamed, &[]))
+}
+
+/// The question that shows `params` to the person before they are sent (§18.1), or what to
+/// answer instead of one that cannot say what it is about.
+pub(crate) fn question(params: &ActionParams) -> Result<String, Reply> {
+    let names = names(params).ok_or_else(unnamed)?;
+    Ok(say(locale(), words(params).0, &names))
 }
 
 /// As [`question`] for a resume that lifts what `row` tells of: what changed in a repository is
 /// shown with it (§7.1).
-pub(crate) fn resume_question(params: &ActionParams, row: &TodoItem) -> String {
-    let asked = question(params);
+pub(crate) fn resume_question(params: &ActionParams, row: &TodoItem) -> Result<String, Reply> {
+    let asked = question(params)?;
     let Some(detail) = row.detail.as_ref().filter(|_| row.repo_changes.is_some()) else {
-        return asked;
+        return Ok(asked);
     };
     let more = if detail.truncated { "\u{2026}" } else { "" };
     let detail: String = detail.text.chars().filter(|c| !c.is_control()).collect();
     let detail = detail + more;
     let changed = say(locale(), Msg::ActPausedFor, &[("detail", &detail)]);
-    format!("{changed}\n{asked}")
+    Ok(format!("{changed}\n{asked}"))
 }
 
 /// As [`question`] for a full stop: it says how many attempts end (§18.1).
@@ -418,25 +429,29 @@ pub(crate) fn act(
         return first.unwrap_or_else(|nothing| nothing);
     };
     let said = first.map_or_else(|_| String::new(), |reply| reply.out);
-    let second = match agree(&resume_question(&params, &row)) {
+    let second = match resume_question(&params, &row).and_then(|asked| agree(&asked)) {
         Ok(()) => once(params, Some(&row), &|_: &str| Ok(())).unwrap_or_else(|gone| gone),
         Err(reply) => reply,
     };
     second.after(said)
 }
 
-/// One action. `Err` is the answer to a resume that found nothing to lift.
+/// One action, sent only when it can be named. `Err` is the answer to a resume that found nothing
+/// to lift.
 fn once(
     params: ActionParams,
     row: Option<&TodoItem>,
     agree: &impl Fn(&str) -> Result<(), Reply>,
 ) -> Result<Reply, Reply> {
     let l = locale();
-    let (op, asked) = (params.action(), question(&params));
-    let done = line(l, words(&params).1, &names(&params));
+    let Some(names) = names(&params) else {
+        return Ok(unnamed());
+    };
+    let (op, (ask, done)) = (params.action(), words(&params));
+    let (asked, done) = (say(l, ask, &names), line(l, done, &names));
     let not_stopped = match &params {
         ActionParams::Resume { target: None, .. } => Some(line(l, Msg::ActNothingStopped, &[])),
-        ActionParams::Resume { .. } => Some(line(l, Msg::ActNotStopped, &names(&params))),
+        ActionParams::Resume { .. } => Some(line(l, Msg::ActNotStopped, &names)),
         _ => None,
     };
     let send = |params, row| {
@@ -525,12 +540,16 @@ pub(crate) fn why(error: &ClientError) -> Msg {
     }
 }
 
-/// An id or wire name as received, or `?` when it is not plainly one.
+/// Whether `s` is plainly an id or a wire name. It has no greatest length: a cut one is no name.
+fn is_plain(s: &str) -> bool {
+    let known = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':');
+    !s.is_empty() && s.bytes().all(known)
+}
+
+/// An id or wire name as received, or `?` when it is not plainly one. This is for lines that only
+/// tell something: what an action is about goes through [`names`].
 pub(crate) fn plain(s: &str) -> &str {
-    let ok = (1..=64).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'));
-    if ok { s } else { "?" }
+    if is_plain(s) { s } else { "?" }
 }
 
 /// The human `orch status`: counts, stops and the queue pause, goals and to-do
@@ -688,17 +707,17 @@ mod tests {
             target: Some("R1".into()),
         };
         let asked = |row: &serde_json::Value| {
-            resume_question(&params, &serde_json::from_value(row.clone()).unwrap())
+            resume_question(&params, &serde_json::from_value(row.clone()).unwrap()).unwrap()
         };
         let changed = asked(&row);
         assert!(changed.contains("main: moved") && !changed.contains('\u{1b}'));
-        assert!(changed.ends_with(&question(&params)));
+        assert!(changed.ends_with(&question(&params).unwrap()));
         assert!(!changed.contains('\u{2026}'));
         // The person is told that there is more than they see.
         row["detail"]["truncated"] = json!(true);
         assert!(asked(&row).contains("main: moved\u{2026}"));
         row["detail"] = json!(null);
-        assert_eq!(asked(&row), question(&params));
+        assert_eq!(asked(&row), question(&params).unwrap());
     }
 
     /// Hangul syllables and jamo, the letters R5 keeps out of source.
@@ -740,6 +759,15 @@ mod tests {
         );
         assert!(ko(Msg::StopRefused).contains("{code}"));
         assert!(!say(Locale::Ko, Msg::StopRefused, &[("code", "x")]).contains("{code}"));
+    }
+
+    /// `orch resume` sends the person here for the name of what is stopped.
+    #[test]
+    fn the_summary_names_a_long_route_whole() {
+        let route = format!("claude.claude_plan.{}.high", "a".repeat(64));
+        let mut status = sample();
+        status.engine.stops[1].targets = vec![route.clone()];
+        assert!(summary(&status, true).contains(&format!(" {route}\n")));
     }
 
     #[test]
@@ -836,10 +864,10 @@ mod tests {
 
     #[test]
     fn plain_keeps_ids_and_wire_names_only() {
-        for ok in ["G1", "C00001", "decide_now", "a.b:c-d"] {
+        for ok in ["G1", "C00001", "decide_now", "a.b:c-d", &"x".repeat(200)] {
             assert_eq!(plain(ok), ok);
         }
-        for bad in ["", "two words", "\u{1b}[2J", "\u{c904}", &"x".repeat(65)] {
+        for bad in ["", "two words", "\u{1b}[2J", "\u{c904}"] {
             assert_eq!(plain(bad), "?");
         }
     }

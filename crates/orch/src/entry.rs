@@ -1111,7 +1111,7 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
     // The row says which state the person was shown.
     let run = |params, row: Option<&_>| light::act(params, row, |_| Ok(()));
     if !matches!(params, ActionParams::Resume { target: None, .. }) {
-        agreed(&light::question(&params))?;
+        agreed(&light::question(&params)?)?;
         return Ok(run(params, row.as_ref()));
     }
     let standing = orch_client::standing(root)
@@ -1119,7 +1119,8 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
     let mut said = None;
     for (params, row) in standing {
         let before = said.map_or_else(String::new, |reply: Reply| reply.out);
-        let reply = match agreed(&light::resume_question(&params, &row)) {
+        let asked = light::resume_question(&params, &row);
+        let reply = match asked.and_then(|asked| agreed(&asked)) {
             Ok(()) => run(params, Some(&row)),
             Err(reply) => reply,
         };
