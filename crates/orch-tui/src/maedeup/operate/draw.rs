@@ -194,6 +194,18 @@ fn route_wait(l: Locale, wait: &PlanningWait, out: &mut Vec<Line<'static>>) {
     }
 }
 
+/// Which kind of work orch takes the goal for before its design (§25.1).
+fn guess(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+    if let Some(guess) = &s.playbook_guess {
+        let values = [
+            ("playbook", playbook(l, guess.playbook)),
+            ("why", &notice(l, &guess.reason)),
+        ];
+        let text = T::PlaybookGuess.fill(l, &values);
+        out.push(Line::from(span(text, MUTED)));
+    }
+}
+
 /// What was made ready for the goal, step by step.
 fn prepared(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
     let Some(prepare) = &s.prepare else { return };
@@ -621,8 +633,14 @@ impl Operate {
             route_wait(l, wait, &mut lines);
         }
         let mut focus = None;
+        if matches!(
+            s.phase,
+            Phase::Intake | Phase::Questioning | Phase::Blueprint
+        ) {
+            self.about_questions(l, s, &mut lines);
+        }
         if matches!(s.phase, Phase::Intake | Phase::Questioning) {
-            self.guess(l, s, &mut lines);
+            guess(l, s, &mut lines);
         }
         match s.phase {
             Phase::Questioning if self.at_input => Self::input_lines(l, s, &mut lines),
@@ -696,23 +714,17 @@ impl Operate {
         }
     }
 
-    /// Why the questions may not fit the goal, and which kind of work orch takes it for (§25.1).
-    fn guess(&self, l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+    /// Why there are no questions about the goal, or some that may not fit it (§25.1).
+    fn about_questions(&self, l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+        use MessageKey::{Phase0FixedQuestions, Phase0NoQuestions};
         let banners = self.snapshot().into_iter().flat_map(|s| &s.banners);
         let goal = Scalar::Str(s.goal_id.clone());
-        let fixed = banners.map(|b| &b.message).find(|m| {
-            m.key == MessageKey::Phase0FixedQuestions && m.args.get("goal_id") == Some(&goal)
+        let told = banners.map(|b| &b.message).find(|m| {
+            matches!(m.key, Phase0NoQuestions | Phase0FixedQuestions)
+                && m.args.get("goal_id") == Some(&goal)
         });
-        if let Some(fixed) = fixed {
-            out.push(Line::from(span(notice(l, fixed), GOLD)));
-        }
-        if let Some(guess) = &s.playbook_guess {
-            let values = [
-                ("playbook", playbook(l, guess.playbook)),
-                ("why", &notice(l, &guess.reason)),
-            ];
-            let text = T::PlaybookGuess.fill(l, &values);
-            out.push(Line::from(span(text, MUTED)));
+        if let Some(told) = told {
+            out.push(Line::from(span(notice(l, told), GOLD)));
         }
     }
 

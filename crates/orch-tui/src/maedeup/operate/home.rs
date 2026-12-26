@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Instant};
 
 /// The keys a row may name (§26.11). The other letters belong to the home.
-const ROW_KEYS: [&str; 5] = ["enter", "x", "c", "d", "r"];
+const ROW_KEYS: [&str; 6] = ["enter", "x", "n", "c", "d", "r"];
 
 /// What a key does to the selected row.
 enum Act {
@@ -232,8 +232,9 @@ impl Operate {
 
     /// Run a key of the selected row. `false` leaves the key to the home itself.
     pub(super) fn act_on_home(&mut self, code: KeyCode, now: Instant) -> bool {
-        let Some(name) = running::key_name(code).filter(|n| ROW_KEYS.contains(&n.as_str())) else {
-            return false;
+        let mut name = match running::key_name(code) {
+            Some(name) if name == "y" || ROW_KEYS.contains(&name.as_str()) => name,
+            _ => return false,
         };
         if name == "x" && self.home.closable().is_some() {
             // The next press may act on the row, so it must not be the same one held down.
@@ -272,6 +273,13 @@ impl Operate {
             }
             return self.frame.is_some();
         };
+        if name == "y" {
+            if !row.actions.iter().any(|a| a.key == "y") {
+                return false;
+            }
+            // What it lets in has to be read first, on the page that Enter opens.
+            name = "enter".into();
+        }
         let Some(act) = self.act_of(s, row, &name) else {
             return false;
         };

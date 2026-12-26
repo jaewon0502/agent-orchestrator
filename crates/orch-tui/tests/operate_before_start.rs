@@ -38,23 +38,59 @@ fn the_questions_say_which_playbook_orch_guesses() {
     assert!(!r.draw().contains(title));
 }
 
-#[test]
-fn built_in_questions_say_that_they_are_built_in() {
-    let mut r = Rig::load("s0_no_route_waits", 45.0);
-    let shown = r.draw();
-    assert!(shown.contains(FIXED) && shown.contains("1/"), "{shown}");
-    assert_eq!(r.screen.open_goal(), Some("G1"));
-
-    // Those of another goal say nothing about this one.
-    let mut data = scenario("s0_no_route_waits");
+/// The page of a goal whose questions came to nothing, with this message instead.
+fn told(data: &mut Value, key: &str, goal: &str) {
     for step in data["script"].as_array_mut().unwrap() {
         if let Some(banner) = step["event"].get_mut("banner") {
-            banner["message"]["args"]["goal_id"] = json!("G9");
+            banner["message"]["key"] = json!(key);
+            banner["message"]["args"]["goal_id"] = json!(goal);
         }
     }
-    let mut r = Rig::start(&data, 45.0, OPERATE);
+}
+
+/// The page of G1 at its design.
+fn page(data: &Value) -> String {
+    let mut r = Rig::start(data, 45.0, OPERATE);
+    if r.screen.open_goal().is_none() {
+        r.key('g');
+        r.settle();
+    }
+    assert_eq!(r.screen.open_goal(), Some("G1"));
+    r.draw()
+}
+
+#[test]
+fn a_goal_without_questions_says_on_the_home_and_at_its_design_that_the_ai_decides() {
+    const NONE: &str = "질문 없이 AI가 알아서 정합니다";
+    let data = scenario("s0_no_route_waits");
+    let mut r = Rig::home_at(&data, 45.0, OPERATE);
     let shown = r.draw();
-    assert!(shown.contains("1/") && !shown.contains(FIXED), "{shown}");
+    assert!(shown.contains(NONE), "{shown}");
+
+    // While the design is made, and once it is there.
+    let mut made = data.clone();
+    let design = scenario("s1_web")["script"][0]["event"]["session"]["blueprint"].clone();
+    assert!(design.is_object());
+    for step in made["script"].as_array_mut().unwrap() {
+        if step["event"]["kind"] == "phase0_update" && step["after_s"] == 40 {
+            step["event"]["session"]["blueprint"] = design.clone();
+        }
+    }
+    for data in [&data, &made] {
+        let shown = page(data);
+        assert!(shown.contains(NONE) && !shown.contains("1/"), "{shown}");
+    }
+
+    // That of another goal says nothing about this one.
+    let mut other = data.clone();
+    told(&mut other, "phase0.no_questions", "G9");
+    let shown = page(&other);
+    assert!(!shown.contains(NONE), "{shown}");
+    // An older recording said that built-in questions were asked, and is still read.
+    let mut older = data;
+    told(&mut older, "phase0.fixed_questions", "G1");
+    let shown = page(&older);
+    assert!(shown.contains(FIXED), "{shown}");
 }
 
 #[test]

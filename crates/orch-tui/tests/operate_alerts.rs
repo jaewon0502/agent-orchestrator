@@ -128,6 +128,20 @@ fn a_question_that_is_not_on_the_screen_has_no_keys() {
     assert!(r.draw().contains(ko(T::AskAlerts)));
 }
 
+/// `y` and `n` have one meaning on a screen, and a decision that takes them comes first.
+#[test]
+fn the_question_waits_while_a_decision_takes_its_keys() {
+    let mut data = data();
+    let asks = scenario("package_auto_logged");
+    let script = asks["script"].as_array().unwrap();
+    let mut rows = script.iter().map(|s| &s["event"]["item"]);
+    let row = rows.find(|row| row["item_id"] == "package_request:D8");
+    data["snapshot"]["todo"]["decide_now"][1] = row.unwrap().clone();
+    let mut r = asked(&data);
+    assert!(!r.draw().contains(ko(T::AskAlerts)), "{}", r.draw());
+    assert!(!r.screen.alerts_answered());
+}
+
 #[test]
 fn the_title_counts_the_decisions_and_nothing_else() {
     let mut r = Rig::home(&data());
