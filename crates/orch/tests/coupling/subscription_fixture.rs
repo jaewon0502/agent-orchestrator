@@ -319,7 +319,9 @@ fn main() -> io::Result<()> {
         fs::write(root.join("hanging"), "")?;
         std::thread::sleep(std::time::Duration::from_secs(120));
     }
-    if prompt.contains("SELF_CHECK_CASE") {
+    // agy ends a turn as failed for one refused command, so it gets none that may be refused.
+    assert!(claude || !prompt.contains(" __check "));
+    if claude && prompt.contains("SELF_CHECK_CASE") {
         let (before, after) = prompt.split_once(" __check ").expect("the check of the worker");
         let line = |text: &str| text.split(r"\n").next().unwrap_or_default().to_owned();
         let command = format!(

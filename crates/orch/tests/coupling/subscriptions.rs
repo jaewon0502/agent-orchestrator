@@ -323,8 +323,8 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         assert!(wip(attempt).is_none());
         assert_eq!(delivered(), (settled, u32::from(settled)), "{case}");
     }
-    // The check that the worker runs itself names what it may not change, as the one after it
-    // would. The turn takes that back and ends well.
+    // The check that a Claude worker runs itself names what it may not change, as the one after
+    // it would. The turn takes that back and ends well. An agy worker is not told of it.
     let checked = worker("A16", "SELF_CHECK_CASE");
     assert!(matches!(checked, WorkResult::Collected(_)), "{checked:?}");
     assert!(!paths.root.join("attempts/A16").exists());

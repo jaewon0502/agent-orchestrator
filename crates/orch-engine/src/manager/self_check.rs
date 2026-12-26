@@ -45,12 +45,16 @@ struct Attempt {
 }
 
 /// The command line for the worker in `workdir`. Without one it finishes unchecked, as the
-/// check after its run is the one that counts.
+/// check after its run is the one that counts. For agy there is none: one refused command
+/// fails its whole turn, and its sandbox may refuse one that works outside the worktree.
 pub(super) fn command(
     job: &Work<'_>,
     workspace: &Workspace,
     (workdir, seed, packages): (&Path, &str, bool),
 ) -> Option<String> {
+    if job.offering.harness == "agy" {
+        return None;
+    }
     let orch = deadline::orch()?;
     let dir = deadline::reports(workdir)?;
     let spec = &job.card.spec;
