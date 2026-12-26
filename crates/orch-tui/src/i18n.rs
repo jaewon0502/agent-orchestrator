@@ -866,6 +866,7 @@ screen_text! {
     CueReason = "home.cue.reason",
     CueNote = "home.cue.note",
     CueStarts = "home.cue.starts",
+    CueNoRights = "home.cue.no_rights",
     CueNone = "home.cue.none",
     CueBlocked = "home.cue.blocked",
     HomeYourTurn = "home.your_turn",

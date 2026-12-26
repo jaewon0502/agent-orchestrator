@@ -351,6 +351,8 @@ pub struct Operate {
     shown_since: Instant,
     /// When the feed of the home last put another row under the selection.
     row_since: Option<Instant>,
+    /// Whether the rows or cards of the home were on the screen before.
+    home_seen: bool,
     last_enter: Option<Instant>,
     /// The last key that asked a page for something, to tell a held key from a new press.
     last_act: Option<(KeyCode, usize, Instant)>,
@@ -597,6 +599,7 @@ impl Operate {
             turn: now,
             shown_since: now,
             row_since: None,
+            home_seen: false,
             last_enter: None,
             last_act: None,
             ahead: None,
@@ -935,6 +938,7 @@ impl Operate {
         self.home.set_writable(writable);
         self.home
             .set_keys(self.row_keys(), self.card_keys(), self.quick_keys());
+        self.home.refused = self.enter_refused();
         self.follow_settings();
         self.follow_alone(now);
         self.keep_canvas(now);

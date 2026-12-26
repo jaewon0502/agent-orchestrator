@@ -4,7 +4,7 @@ use super::{
     stop,
 };
 use crate::link::ForegroundFrame;
-use crate::maedeup::mapping::decide_order;
+use crate::maedeup::{Page as HomePage, Source, mapping::decide_order};
 use orch_contract::{
     EngineState, GoalPhase, GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, Urgency, ids::Kind,
 };
@@ -225,9 +225,27 @@ impl Operate {
         true
     }
 
-    /// Notice when the feed of the home put another row under the selection.
+    /// Whether the rows of the home are on the screen: no page, menu or line hides them. In a wide
+    /// window they stand beside the work of a card.
+    fn rows_shown(&self) -> bool {
+        self.home.page() == HomePage::Home
+            && !self.goal_page
+            && self.compose.is_none()
+            && self.palette.is_none()
+            && (self.over.is_empty() || self.beside_home(self.size.get().0))
+    }
+
+    /// Notice when the feed of the home put another row under the selection. Out of sight nobody
+    /// can read it, so the time counts from when the home is on the screen again.
     pub(super) fn see_rows(&mut self, now: Instant) {
-        if self.home.take_moved() {
+        let shown = self.rows_shown();
+        if shown {
+            self.home.see_loss();
+        }
+        // What the home shows first has not changed for anyone.
+        let first = !self.home_seen;
+        self.home_seen |= shown && self.home.source == Source::Snapshot;
+        if (shown || first) && self.home.take_moved() {
             self.row_since = Some(now);
         }
     }
@@ -403,6 +421,15 @@ impl Operate {
         }
         keys.push(T::HomeFind);
         keys.into_iter().map(|key| key.text(l)).collect()
+    }
+
+    /// Whether Enter on the selected row is refused here: it asks the engine for something. What
+    /// it copies or opens needs no right.
+    pub(super) fn enter_refused(&self) -> bool {
+        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
+        let row = self.snapshot().zip(self.home_row());
+        let act = row.and_then(|(s, row)| self.act_of(s, row, "enter"));
+        !writable && matches!(act, Some(Act::Run(Step::Send(_))))
     }
 
     /// The keys of the selected row, for the home to draw. Only what a press here does.

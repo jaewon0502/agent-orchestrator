@@ -4,12 +4,13 @@
 mod rig;
 
 use crossterm::event::{
-    Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind as K,
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind as K,
 };
-use orch_tui::i18n::ScreenText as T;
+use orch_tui::{i18n::ScreenText as T, maedeup::Page};
 use rig::*;
 use serde_json::{Value, json};
 use std::{
+    sync::atomic::Ordering::SeqCst,
     thread,
     time::{Duration, Instant},
 };
@@ -273,4 +274,294 @@ fn a_row_that_changed_behind_the_cards_runs_nothing_at_once() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The row goes while the feed is lost. The home is empty for a while and then has the cards
+/// alone, but the row was the last thing that the person read there.
+#[test]
+fn a_row_that_went_while_the_feed_was_lost_opens_no_card() {
+    for (wait, opens) in [(0, false), (749, false), (750, true)] {
+        let mut r = on_the_last_row();
+        r.screen.home_mut().refresh(None);
+        r.draw();
+        r.advance(GOES);
+        // Longer than the guard, so that only the return can start it.
+        r.now += millis(5000);
+        r.draw();
+        // The feed can say more than once that it is lost.
+        r.screen.home_mut().refresh(None);
+        drawn_without_the_row(&mut r);
+        r.now += millis(wait);
+        r.enter();
+        assert_eq!(opened(&mut r, FIRST), opens, "{wait}\n{}", r.draw());
+        let told = (!opens).then_some(T::Changed);
+        assert_eq!(r.screen.notice(), told, "{wait}");
+        assert!(r.none_sent());
+    }
+}
+
+/// A feed that comes back without any row, as before, has changed nothing.
+#[test]
+fn a_feed_that_comes_back_the_same_opens_the_card_at_once() {
+    let mut r = last_row_gone(&[]);
+    r.now += millis(5000);
+    r.screen.home_mut().refresh(None);
+    r.draw();
+    r.now += millis(5000);
+    drawn_without_the_row(&mut r);
+    r.enter();
+    assert!(opened(&mut r, FIRST), "{}", r.draw());
+}
+
+/// The row goes behind another page. Nobody can see that there, so the time to read counts from
+/// the return to the home.
+#[test]
+fn a_row_that_went_behind_another_page_opens_no_card() {
+    let mut wrong = Vec::new();
+    // The settings, the events and the page of the goal.
+    for page in ['o', 'e', 'g'] {
+        for (wait, opens) in [(0, false), (749, false), (750, true)] {
+            let mut r = on_the_last_row();
+            r.key(page);
+            r.settle();
+            assert!(!r.draw().contains("1/1"), "{page}\n{}", r.draw());
+            r.advance(GOES);
+            r.refresh();
+            // The row is gone for long, all behind the page.
+            r.draw();
+            r.now += millis(5000);
+            r.draw();
+            r.press(KeyCode::Esc);
+            drawn_without_the_row(&mut r);
+            r.now += millis(wait);
+            r.enter();
+            if opened(&mut r, FIRST) != opens || r.screen.notice() == Some(T::Changed) && opens {
+                wrong.push((page, wait));
+            }
+            assert!(r.none_sent());
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Nothing changed behind the page, so the first Enter after it is meant for what is there.
+#[test]
+fn a_page_that_nothing_changed_behind_delays_no_enter() {
+    let mut r = last_row_gone(&[]);
+    r.now += millis(5000);
+    r.key('o');
+    r.settle();
+    r.press(KeyCode::Esc);
+    r.draw();
+    r.enter();
+    assert!(opened(&mut r, FIRST), "{}", r.draw());
+}
+
+/// The screen starts on the page of a goal. The rows that the person then sees first have not
+/// changed, so Enter is meant for them at once, with a row and with cards alone.
+#[test]
+fn the_first_enter_after_starting_on_a_goal_is_taken() {
+    for rows in [true, false] {
+        let mut data = data();
+        data["script"] = json!([]);
+        if !rows {
+            data["snapshot"]["todo"]["decide_now"] = json!([]);
+        }
+        let mut r = Rig::start(&data, 0.0, OPERATE);
+        // A goal that waits for an answer opens by itself. This one is opened before the feed has
+        // given the home anything to show, which is the same for the home.
+        r.key('g');
+        assert!(r.screen.open_goal().is_some(), "{}", r.draw());
+        // Past the welcome of the home, as the terminal loop starts.
+        let enter = KeyCode::Enter.into();
+        assert!(!r.screen.home_mut().key(enter));
+        r.refresh();
+        r.draw();
+        r.now += millis(5000);
+        r.draw();
+        r.press(KeyCode::Esc);
+        let shown = r.draw();
+        assert!(r.screen.open_goal().is_none(), "{shown}");
+        assert_eq!(shown.contains(ko(T::HomeNoDecision)), !rows, "{shown}");
+        r.enter();
+        assert_ne!(r.screen.notice(), Some(T::Changed), "rows {rows}");
+        if rows {
+            // This row can only be read here, so Enter opens it for reading.
+            let now = r.draw();
+            assert!(now.contains("C00014") && now != shown, "{now}");
+            assert!(!now.contains(FIRST), "{now}");
+        } else {
+            assert!(opened(&mut r, FIRST), "{}", r.draw());
+        }
+        assert!(r.none_sent());
+    }
+}
+
+/// What can be over the home, and what then has to be pressed to be back.
+const COVERS: [&str; 12] = [
+    "t",
+    "?",
+    "o",
+    "e",
+    "b",
+    "w",
+    "s",
+    "g",
+    "/",
+    "q",
+    "ctrl+p",
+    "own settings",
+];
+
+/// Put this over the home and see that the rows are not on the screen.
+#[track_caller]
+fn cover(r: &mut Rig, with: &str) {
+    match with {
+        "ctrl+p" => {
+            let key = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+            r.event(key);
+        }
+        // Without the engine `o` leads to the settings of this screen alone.
+        "own settings" => {
+            r.wire.down.store(true, SeqCst);
+            r.until("the loss", |r| !r.screen.connected());
+            r.screen.home_mut().refresh(None);
+            r.key('o');
+            assert_eq!(r.screen.home_mut().page(), Page::Settings);
+            r.wire.down.store(false, SeqCst);
+            r.until("a connection", |r| r.screen.connected());
+        }
+        key => r.key(key.chars().next().unwrap()),
+    }
+    r.settle();
+    let shown = r.draw();
+    let rows = ["1/1 ", "2/2 "].iter().any(|at| shown.contains(at));
+    // The question of `q` can leave them in view.
+    assert!(!rows || with == "q", "{with}\n{shown}");
+}
+
+/// The row that Enter was meant for goes behind each of these, and one whose Enter sends a
+/// request takes its place. Nobody has read that one yet.
+#[test]
+fn a_row_that_changed_out_of_sight_runs_nothing_at_once() {
+    let mut wrong = Vec::new();
+    for with in COVERS {
+        for wait in [0, 749, 750] {
+            let mut r = Rig::home(&data_with_resume());
+            r.key('2');
+            r.settle();
+            assert!(r.draw().contains("2/2"), "{}", r.draw());
+            cover(&mut r, with);
+            r.advance(GOES);
+            r.refresh();
+            r.draw();
+            r.now += millis(5000);
+            r.draw();
+            r.press(KeyCode::Esc);
+            drawn_without_the_row(&mut r);
+            assert!(r.draw().contains("1/1"), "{with}\n{}", r.draw());
+            r.now += millis(wait);
+            r.enter();
+            r.until_still("the answer", |r| !r.screen.busy());
+            let sent = r.sent().len();
+            let told = r.screen.notice() == Some(T::Changed);
+            if (sent, told) != (usize::from(wait == 750), wait != 750) {
+                wrong.push(format!(
+                    "{with} +{wait}: sent {sent}, {:?}",
+                    r.screen.notice()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Enter opens the row of the held card, at once or not.
+#[track_caller]
+fn takes_enter(r: &mut Rig) -> bool {
+    let home = r.draw();
+    assert!(home.contains(HELD), "{home}");
+    r.enter();
+    let shown = r.draw();
+    let taken = r.screen.notice() != Some(T::Changed);
+    assert_eq!(taken, shown.contains(ko(T::ReviewPage)), "{shown}");
+    taken
+}
+
+/// The feed was lost for a moment while nobody saw the home. The row is the one that was read.
+#[test]
+fn a_loss_that_nobody_saw_delays_no_enter() {
+    let mut wrong = Vec::new();
+    for with in ["t", "?", "e", "g"] {
+        for losses in [1, 2] {
+            let mut r = on_the_last_row();
+            cover(&mut r, with);
+            for _ in 0..losses {
+                r.screen.home_mut().refresh(None);
+                r.draw();
+            }
+            r.refresh();
+            r.draw();
+            r.now += millis(5000);
+            r.draw();
+            r.press(KeyCode::Esc);
+            if !takes_enter(&mut r) {
+                wrong.push((with, losses));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The same loss does not make a row that changed before it one that was read.
+#[test]
+fn a_loss_that_nobody_saw_forgets_no_change() {
+    for with in ["t", "e"] {
+        let mut r = Rig::home(&data_with_resume());
+        r.key('2');
+        r.settle();
+        cover(&mut r, with);
+        r.advance(GOES);
+        r.refresh();
+        r.draw();
+        r.screen.home_mut().refresh(None);
+        r.draw();
+        r.refresh();
+        r.now += millis(5000);
+        r.draw();
+        r.press(KeyCode::Esc);
+        drawn_without_the_row(&mut r);
+        r.enter();
+        r.idle();
+        assert_eq!(r.screen.notice(), Some(T::Changed), "{with}");
+        assert!(r.none_sent(), "{with}");
+    }
+}
+
+/// From 120 columns on, the home stands beside the work of a card and its rows can be read there
+/// (§26.3). One column less, and the work hides them.
+#[test]
+fn a_row_that_changed_beside_the_work_was_seen() {
+    for (width, seen) in [(120, true), (119, false)] {
+        let mut data = data_with_resume();
+        data["script"][0]["event"]["item_id"] = json!(RESUME);
+        let mut r = Rig::home(&data);
+        r.size = (width, 40);
+        r.settle();
+        assert!(r.draw().contains("1/2"), "{}", r.draw());
+        go(&mut r, "tab");
+        r.enter();
+        assert!(opened(&mut r, FIRST), "{}", r.draw());
+        r.advance(GOES);
+        r.refresh();
+        let shown = r.draw();
+        assert_eq!(shown.contains(HELD), seen, "{width}\n{shown}");
+        r.now += millis(5000);
+        r.draw();
+        r.press(KeyCode::Esc);
+        go(&mut r, "tab");
+        assert!(r.draw().contains("1/1"), "{}", r.draw());
+        assert_eq!(takes_enter(&mut r), seen, "{width}");
+        assert!(r.none_sent());
+    }
 }
