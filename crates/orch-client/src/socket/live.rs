@@ -1,8 +1,9 @@
 //! Screen-side sessions. Only a subscription keeps a socket open between
 //! polls. A quiet screen can outlive the server's 10-second RPC idle timeout.
 use super::{
-    ClientError, Hello, SocketAccess, TIMEOUT, decode, envelope, handshake, json::QueryResult,
-    protocol, read_reply, snapshot, stream::Subscription, write_request,
+    ACTION_REPLY, ClientError, Hello, SocketAccess, TIMEOUT, action_deadlines, decode, envelope,
+    handshake, json::QueryResult, protocol, read_reply, snapshot, stream::Subscription,
+    write_request,
 };
 use crate::{EngineClient, same_major};
 use orch_contract::{
@@ -34,7 +35,11 @@ fn full_stop(action: &ActionRequest) -> bool {
 // (backend.py STOP_TIMEOUT_S / CALL_TIMEOUT_S). Only a full stop has the
 // shorter wait and a file fallback. A scoped stop uses the normal inbox.
 fn reply_timeout(action: &ActionRequest) -> Duration {
-    Duration::from_secs(if full_stop(action) { 3 } else { 5 })
+    if full_stop(action) {
+        Duration::from_secs(3)
+    } else {
+        ACTION_REPLY
+    }
 }
 
 /// Unix transport for one screen. Call [`EngineClient::hello`] followed by
@@ -67,7 +72,8 @@ impl SocketClient {
 
     /// Request the foreground lease on compatible, operating terminals only.
     /// After connecting, use [`Self::has_lease`] to decide whether to schedule
-    /// [`Self::renew_lease`] every five seconds on the screen's engine task.
+    /// [`Self::renew_lease`] every [`RENEW_EVERY`](super::RENEW_EVERY) on the screen's engine
+    /// task.
     #[must_use]
     pub fn foreground(path: impl Into<PathBuf>) -> Self {
         Self {
@@ -139,9 +145,9 @@ impl SocketClient {
             return Err(ClientError::Protocol("action unavailable".into()));
         }
         authorize(hello, action)?;
-        let deadline = Instant::now() + TIMEOUT;
-        let mut stream = self.rpc(deadline)?;
-        Ok(act(&mut stream, deadline, hello, action))
+        let (greeted, written) = action_deadlines(Instant::now());
+        let mut stream = self.rpc(greeted)?;
+        Ok(act(&mut stream, written, hello, action))
     }
 
     fn start(&mut self, wait: impl Fn(Duration)) -> Result<Snapshot, ClientError> {

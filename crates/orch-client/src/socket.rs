@@ -25,6 +25,38 @@ const MAX_LINE: usize = 256 * 1024; // Server limit, including LF.
 const TIMEOUT: Duration = Duration::from_secs(2);
 const VERSION: u8 = 1;
 
+/// How long an action waits to connect and to be greeted. The engine looks at every process
+/// before it reads the hello (DESIGN §2.1), which takes seconds on a busy machine. It stops
+/// looking sooner than this, so it always answers a client that still waits. Lookups,
+/// snapshots and lease renewals keep [`TIMEOUT`]: they can simply be asked again.
+pub const ACTION_GREETING: Duration = Duration::from_secs(4);
+/// What an action has left to write its request in when the greeting took all of its time.
+const ACTION_WRITE: Duration = Duration::from_millis(500);
+/// How long an action waits for its answer once it is written: the four seconds the manager
+/// may take to start on it, and one more.
+const ACTION_REPLY: Duration = Duration::from_secs(5);
+/// The longest one action can take.
+pub const ACTION_LIMIT: Duration =
+    Duration::from_millis(millis(ACTION_GREETING) + millis(ACTION_WRITE) + millis(ACTION_REPLY));
+/// How often a screen renews its lease (DESIGN §27.6). It does not while an action runs.
+pub const RENEW_EVERY: Duration = Duration::from_secs(5);
+
+// An action that starts just before a renewal is due, and takes as long as it can, ends in
+// time for that renewal: 5 s + 9.5 s, of the 15 s that a lease lasts. A lookup that a screen
+// makes just before its action, up to 2 s, is not in this sum.
+const _: () = assert!(millis(RENEW_EVERY) + millis(ACTION_LIMIT) < millis(stream::LOST));
+
+const fn millis(d: Duration) -> u64 {
+    d.as_secs() * 1000 + d.subsec_millis() as u64
+}
+
+/// Until when an action that starts at `now` may wait for its greeting, and until when it may
+/// write its request.
+fn action_deadlines(now: Instant) -> (Instant, Instant) {
+    let greeted = now + ACTION_GREETING;
+    (greeted, greeted + ACTION_WRITE)
+}
+
 /// Read the human socket's current snapshot without acquiring a lease.
 ///
 /// This blocks for at most one two-second I/O budget across connect, hello
@@ -89,9 +121,9 @@ pub(crate) fn act(
     path: &Path,
     request: &orch_contract::ActionRequest,
 ) -> Result<orch_contract::ActionResponse, ClientError> {
-    let deadline = Instant::now() + TIMEOUT;
-    let (mut stream, hello) = handshake(path, deadline)?;
-    live::act(&mut stream, deadline, &hello, request)
+    let (greeted, written) = action_deadlines(Instant::now());
+    let (mut stream, hello) = handshake(path, greeted)?;
+    live::act(&mut stream, written, &hello, request)
 }
 
 fn snapshot(

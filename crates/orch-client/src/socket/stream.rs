@@ -13,7 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LOST: Duration = Duration::from_secs(15);
+/// A lease lasts this long after its last renewal, and a silent stream counts as lost.
+pub(super) const LOST: Duration = Duration::from_secs(15);
 // Bound both the time spent draining a busy stream per poll and the memory
 // for events held until the next poll while waiting for a lease reply.
 const MAX_EVENTS: usize = 1_000;
