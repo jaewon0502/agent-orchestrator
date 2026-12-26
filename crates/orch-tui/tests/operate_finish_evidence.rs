@@ -232,14 +232,29 @@ fn what_the_engine_leaves_empty_is_not_called_none() {
 fn the_checks_the_engine_ran_have_names() {
     // What the engine sends for a finished goal, and an id that only a design gives.
     let mut r = briefed("s5_web", |b| {
-        b["trusted_base"]["checks"] =
-            json!(["nonexec", "red_check", "acceptance", "full_test", "lint"]);
+        b["trusted_base"]["checks"] = json!([
+            "nonexec",
+            "lint",
+            "typecheck",
+            "red_check",
+            "acceptance",
+            "full_test",
+            "own_check"
+        ]);
     });
-    let checks = [T::ChangedFiles, T::FailsFirst, T::PinnedTests, T::WholeTest].map(ko);
+    let checks = [
+        T::ChangedFiles,
+        T::CheckLint,
+        T::CheckTypes,
+        T::FailsFirst,
+        T::PinnedTests,
+        T::WholeTest,
+    ]
+    .map(ko);
     let shown = r.draw();
     assert_eq!(
         fact(&shown, T::Checks),
-        format!("{}, lint", checks.join(", "))
+        format!("{}, own_check", checks.join(", "))
     );
 }
 
