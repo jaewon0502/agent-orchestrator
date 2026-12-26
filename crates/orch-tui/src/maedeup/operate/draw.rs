@@ -206,7 +206,7 @@ fn repo_of<'a>(all: &'a Snapshot, s: &Phase0Session) -> Option<&'a str> {
 }
 
 /// A full stop. The engine calls itself paused then too, and only the stop tells them apart.
-fn all_stopped(all: &Snapshot) -> bool {
+pub(super) fn all_stopped(all: &Snapshot) -> bool {
     all.engine.state == EngineState::Stopped || all.engine.stops.iter().any(|s| s.scope == "all")
 }
 
