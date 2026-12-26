@@ -1296,8 +1296,8 @@ impl Operate {
                 let text = format!("{dot} {}  {}", i + 1, name.text(l));
                 lines.push(Line::from(span(text, color)));
             }
-        } else if let Some(at) = self.rules {
-            lines = self.rule_lines(l, at);
+        } else if let Some(id) = &self.rules {
+            lines = self.rule_lines(l, id);
         } else {
             return;
         }

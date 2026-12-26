@@ -303,8 +303,8 @@ pub struct Operate {
     body: Cell<(usize, u16, u16)>,
     /// The list of playbooks is open over the blueprint.
     picking: bool,
-    /// The list of guardrails is open over the blueprint, on this one.
-    rules: Option<usize>,
+    /// The list of guardrails is open over the blueprint, on the one with this id.
+    rules: Option<String>,
     /// The design and the plan show more than their summary.
     details: bool,
     /// The version whose countdown a key has asked the engine to stop, and the last such key.
@@ -1245,8 +1245,9 @@ impl Operate {
         if before != after {
             self.dialog = None;
             self.picking = false;
-            // The version that one of its own keys made leaves the list open.
-            self.rules = self.rules.filter(|_| self.rules_open());
+            // The version that one of its own keys made leaves the list open, on the same rule
+            // wherever it stands now.
+            self.rules = self.rules.take().filter(|id| self.has_rule(id));
             self.at_input = false;
             self.refusals.clear();
             self.scroll.set(0);
@@ -1722,8 +1723,8 @@ impl Operate {
             self.choose_playbook(latin, now);
             return false;
         }
-        if let Some(at) = self.rules {
-            self.rule_key(latin, at, now);
+        if let Some(id) = self.rules.clone() {
+            self.rule_key(latin, &id, now);
             return false;
         }
         if self.started.is_some() {

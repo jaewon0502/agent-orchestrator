@@ -459,37 +459,38 @@ impl Operate {
         shown.filter(|b| b.confirmed.is_none())
     }
 
-    pub(super) fn rules_open(&self) -> bool {
-        self.still_open().is_some_and(|b| !b.guardrails.is_empty())
+    pub(super) fn has_rule(&self, id: &str) -> bool {
+        self.still_open()
+            .is_some_and(|b| b.guardrails.iter().any(|g| g.rule_id == id))
     }
 
     pub(super) fn open_rules(&mut self, now: Instant) {
-        if self.still_open().is_none() {
+        let Some(bp) = self.still_open() else {
             return;
-        }
-        if !self.rules_open() {
+        };
+        let Some(first) = bp.guardrails.first().map(|g| g.rule_id.clone()) else {
             return self.tell(T::NoRules);
-        }
+        };
         if self.ready(now) {
-            self.rules = Some(0);
+            self.rules = Some(first);
             self.notice = None;
             self.repaint(now);
         }
     }
 
-    /// Space turns the rule `at` off or on. The engine answers with a new version of the design.
-    pub(super) fn rule_key(&mut self, code: KeyCode, at: usize, now: Instant) {
-        let Some(bp) = self.still_open() else {
+    /// Space turns the rule `id` off or on. The engine answers with a new version of the design.
+    pub(super) fn rule_key(&mut self, code: KeyCode, id: &str, now: Instant) {
+        let rules = self.still_open().map_or(&[][..], |b| &b.guardrails);
+        let Some(at) = rules.iter().position(|g| g.rule_id == id) else {
             self.rules = None;
             return;
         };
-        let last = bp.guardrails.len().saturating_sub(1);
-        let at = at.min(last);
+        let name = |at: usize| rules.get(at).map(|g| g.rule_id.clone());
         match code {
-            KeyCode::Up => self.rules = Some(at.saturating_sub(1)),
-            KeyCode::Down => self.rules = Some((at + 1).min(last)),
+            KeyCode::Up => self.rules = name(at.saturating_sub(1)),
+            KeyCode::Down => self.rules = name((at + 1).min(rules.len() - 1)),
             KeyCode::Char(' ') => {
-                let g = &bp.guardrails[at];
+                let g = &rules[at];
                 if found(g) {
                     return self.tell(T::RulesOfRepository);
                 }
@@ -508,7 +509,7 @@ impl Operate {
         self.repaint(now);
     }
 
-    pub(super) fn rule_lines(&self, l: Locale, at: usize) -> Vec<Line<'static>> {
+    pub(super) fn rule_lines(&self, l: Locale, id: &str) -> Vec<Line<'static>> {
         let mut lines = vec![Line::from(span(T::RulesTitle.text(l), WHITE))];
         let Some(bp) = self.still_open() else {
             return lines;
@@ -516,9 +517,8 @@ impl Operate {
         if bp.guardrails.iter().any(found) {
             lines.push(Line::from(span(T::RulesOfRepository.text(l), MUTED)));
         }
-        let at = at.min(bp.guardrails.len().saturating_sub(1));
-        for (i, g) in bp.guardrails.iter().enumerate() {
-            let mark = if i == at { "›" } else { " " };
+        for g in &bp.guardrails {
+            let mark = if g.rule_id == id { "›" } else { " " };
             let (dot, color) = if g.enabled {
                 ("●", GOLD)
             } else {

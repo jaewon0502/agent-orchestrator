@@ -846,3 +846,72 @@ fn the_design_says_in_plain_words_what_its_guardrails_hold_to() {
     assert!(packages.contains("ruff, mypy"), "{packages}");
     assert!(!packages.contains(ko(T::HardToUndo)), "{packages}");
 }
+
+/// Another terminal can change the design while the list is open. Space must not go to the rule
+/// that took the place of the chosen one.
+#[test]
+fn a_new_version_keeps_the_chosen_rule_or_closes_the_list() {
+    let rules = |ids: &[&str]| -> Value {
+        let rule = |id: &&str| {
+            let kind = if *id == "unused" { "unused" } else { "lint" };
+            json!({
+                "rule_id": format!("py.ruff.{id}"), "kind": kind, "tool": "ruff",
+                "enabled": true, "origin": "seed", "config_paths": ["ruff.toml"],
+                "warn_until": null
+            })
+        };
+        ids.iter().map(rule).collect()
+    };
+    for (after, stays) in [
+        (&["pyflakes", "bugbear", "unused"][..], true),
+        (&["pyflakes", "bugbear"][..], false),
+    ] {
+        let mut r = designs(|v1, v2| {
+            v1["guardrails"] = rules(&["bugbear", "unused"]);
+            v2["guardrails"] = rules(after);
+        });
+        r.key('r');
+        r.settle();
+        r.press(KeyCode::Down);
+        r.settle();
+        r.advance(20.0);
+        r.until_shown("v2");
+        r.settle();
+        let shown = r.draw();
+        assert_eq!(shown.contains(ko(T::RulesTitle)), stays, "{shown}");
+        if stays {
+            let chosen = shown.lines().find(|l| l.contains('›')).unwrap();
+            assert!(chosen.contains(ko(T::RuleUnused)), "{shown}");
+            r.key(' ');
+            r.until("request", |r| !r.sent().is_empty());
+            let sent = r.sent();
+            assert_eq!(sent[0].expect.blueprint.as_ref().unwrap().version, 2);
+            let ActionParams::BlueprintSet { field, .. } = &sent[0].params else {
+                panic!("{sent:?}");
+            };
+            assert_eq!(field, "guardrails.py.ruff.unused.enabled");
+        } else {
+            assert!(r.none_sent());
+        }
+    }
+}
+
+#[test]
+fn a_list_that_a_small_window_cuts_off_changes_no_rule() {
+    let mut r = Rig::load("s1_cli", 7.0);
+    r.size = (48, 15);
+    r.draw();
+    r.settle();
+    r.key('r');
+    r.settle();
+    let shown = r.draw();
+    // The sentence takes two rows here.
+    let start: Vec<_> = ko(T::Widen).split(' ').take(3).collect();
+    assert!(shown.contains(&start.join(" ")), "{shown}");
+    r.key(' ');
+    r.settle();
+    assert!(r.none_sent());
+    r.press(KeyCode::Esc);
+    r.settle();
+    assert!(!r.draw().contains(ko(T::RulesTitle)));
+}
