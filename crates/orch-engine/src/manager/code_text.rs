@@ -70,8 +70,33 @@ impl Mark {
     /// Whether it does to its test what `old` did already. One that said where the test runs
     /// does not stand for one that always stops it.
     pub fn is_as(&self, old: &Self) -> bool {
-        (&self.owner, &self.what) == (&old.owner, &old.what)
-            && (self.conditional || !old.conditional)
+        let alike = self.what == old.what || self.stops() && old.stops();
+        self.owner == old.owner && alike && (self.conditional || !old.conditional)
+    }
+
+    /// Whether `old` kept the test from running anywhere, or hid that it fails, and this one
+    /// does so at some places at most.
+    pub fn is_less_than(&self, old: &Self) -> bool {
+        let less = old.stops() || !old.others() && self.conditional;
+        let on = old.owner.is_empty() || old.is_on(&self.owner);
+        on && !old.conditional && less && !self.told && !self.others()
+    }
+
+    /// Whether the test does not run where it holds.
+    fn stops(&self) -> bool {
+        let runs = [
+            "xfail",
+            "expectedFailure",
+            "fails",
+            "failing",
+            "should_panic",
+        ];
+        !runs.contains(&&*self.what) && !self.others()
+    }
+
+    /// Whether it stops the other tests.
+    fn others(&self) -> bool {
+        self.what == "only"
     }
 
     /// Whether it is on the test `name`, or on a group around it.
@@ -99,7 +124,7 @@ impl Source {
             return super::python::reading::read(data);
         }
         let text = std::str::from_utf8(data).ok()?;
-        let masked = Masked::new(lang, text);
+        let masked = Masked::new(lang, text).without_dead();
         let mut found = match lang {
             "js" => js(text, &masked),
             "go" => go(text, &masked),
@@ -284,25 +309,104 @@ impl Masked {
     }
 
     /// The first `return` in the block that opens at `open` that always leaves it before the
-    /// rest. `returns` holds how one ends in this language, and `always` says whether one that
-    /// stands in the block itself can have no condition.
-    fn returns_early(&self, open: usize, returns: &Regex, always: bool) -> Option<usize> {
+    /// rest. `returns` holds how one ends in this language.
+    fn returns_early(&self, open: usize, returns: &Regex) -> Option<usize> {
         let end = self.close(open);
         returns
             .find_iter(&self.code[open..end])
             .map(|m| (open + m.start(), open + m.end()))
             .find(|(at, after)| {
-                let rest = self.code[*after..end].trim_start_matches([';', ' ', '\t', '\r', '\n']);
-                self.depth(open, *at) == 1
-                    && (always || self.starts_statement(*at))
-                    && !rest.starts_with('}')
+                let left = |c: char| c == ';' || c == '}' || c.is_whitespace();
+                let rest = &self.code[*after..(end - 1).max(*after)];
+                self.is_reached(open, *at) && !rest.trim_start_matches(left).is_empty()
             })
             .map(|(at, _)| at)
     }
 
-    /// Whether what stands before `at` has ended, so that it is no condition of it.
-    fn starts_statement(&self, at: usize) -> bool {
-        self.code[..at].trim_end().ends_with(['{', '}', ';'])
+    /// Whether what stands at `at` always runs when the block that opens at `open` does: no
+    /// condition is around it, or one that always holds.
+    fn is_reached(&self, open: usize, at: usize) -> bool {
+        let mut around = Vec::new();
+        for (i, b) in self.code[open..at].bytes().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => around.push(open + i),
+                b')' | b']' | b'}' => {
+                    around.pop();
+                }
+                _ => {}
+            }
+        }
+        let holds = |at: usize| {
+            self.condition(at)
+                .is_none_or(|c| constant(&c) == Some(true))
+        };
+        let block = |at: &usize| self.code.as_bytes()[*at] == b'{' && holds(*at);
+        around.first() == Some(&open) && around[1..].iter().all(block) && holds(at)
+    }
+
+    /// Under what the statement or the block at `at` runs, when that is not always so.
+    fn condition(&self, at: usize) -> Option<String> {
+        static IF: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?:^|[^\w.])if\b([^{};]*)$").expect("conditions"));
+        static OTHER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:=>|=|\)|,|\||\b(?:else|loop|do|try|unsafe|async|move|select)|\bdefault\s*:|\b(?:while|for|match|switch|case|fn|func|function|catch|with|class|struct|impl|trait|mod)\b[^{};]*)$")
+                .expect("what a block can belong to")
+        });
+        let block = self.code.as_bytes()[at] == b'{';
+        // The statement it ends or belongs to.
+        let whole = self.code[..at].trim_end();
+        let begins = whole.rfind(['{', '}', ';']).map_or(0, |at| at + 1);
+        let before = &whole[begins..];
+        if let Some(found) = IF.captures(before) {
+            let start = found.get(0).expect("always there").start();
+            if before[..=start].trim_end().ends_with("else") {
+                return Some("unknown".to_owned());
+            }
+            let said = found[1].trim();
+            // `if (a) return` has its condition in brackets, and what follows them is no part.
+            let open = found.get(1).expect("always there").start();
+            let open = open + found[1].len() - found[1].trim_start().len();
+            let whole = said.starts_with('(') && self.close(begins + open) == whole.len();
+            if whole || block {
+                let inside = said.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+                return Some(inside.filter(|_| whole).unwrap_or(said).to_owned());
+            }
+            // `if (a) go()` ended on a line before this one.
+            return None;
+        }
+        if block {
+            // `if unsafe { root() } == 0 {` has a condition that is not read here.
+            return (!before.trim().is_empty()).then(|| "unknown".to_owned());
+        }
+        // A call that ended without a semicolon is no condition of a statement on a new line.
+        let ended = |m: &Match<'_>| m.as_str() == ")";
+        let other = OTHER.find(before).filter(|m| !ended(m));
+        other.map(|_| "unknown".to_owned())
+    }
+
+    /// Take out what stands under a condition that never holds.
+    fn without_dead(mut self) -> Self {
+        static IF: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\bif\s*(\(\s*!?\w+\s*\)|\s!?\w+)\s*\{").expect("plain conditions")
+        });
+        let blocks = IF.captures_iter(&self.code).filter_map(|m| {
+            let never = constant(m[1].trim_matches(['(', ')', ' '])) == Some(false);
+            let open = m.get(0).expect("always there").end();
+            never.then(|| (open, self.close(open - 1) - 1))
+        });
+        for (from, to) in blocks.collect::<Vec<_>>() {
+            for text in [&mut self.code, &mut self.plain] {
+                let blank: String = text[from.min(to)..to]
+                    .chars()
+                    .flat_map(|c| {
+                        let with = if c == '\n' { '\n' } else { ' ' };
+                        std::iter::repeat_n(with, c.len_utf8())
+                    })
+                    .collect();
+                text.replace_range(from.min(to)..to, &blank);
+            }
+        }
+        self
     }
 
     fn handler(&self, from: usize, open: usize, every: Quiet) -> Option<Handler> {
@@ -399,16 +503,27 @@ pub(super) fn half_of_digit(digits: f64) -> f64 {
     0.5 * 10f64.powf(-digits)
 }
 
-/// Whether an expression of JavaScript is always true or always false.
-fn js_constant(code: &str) -> Option<bool> {
+/// Whether an expression is always true or always false, in a language with these brackets. What
+/// is in its strings was taken out.
+fn constant(code: &str) -> Option<bool> {
+    static SAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(\w+)\s*(===?|!==?)\s*(\w+)$").expect("comparisons of plain values")
+    });
     let code = code.trim();
     if let Some(not) = code.strip_prefix('!') {
-        return js_constant(not).map(|b| !b);
+        return constant(not).map(|b| !b);
+    }
+    if let Some(sides) = SAME.captures(code)
+        && is_plain(&sides[1])
+        && is_plain(&sides[3])
+    {
+        return Some((sides[1] == sides[3]) == sides[2].starts_with('='));
     }
     match code {
         "true" => Some(true),
         "false" | "null" | "undefined" => Some(false),
-        _ if code.starts_with(['"', '\'']) => Some(code.len() > 2),
+        // One string, and not an expression that begins with one.
+        _ if code.starts_with(['"', '\'']) => is_plain(code).then_some(code.len() > 2),
         _ => code.parse::<f64>().ok().map(|n| n != 0.0),
     }
 }
@@ -452,8 +567,11 @@ fn js(text: &str, masked: &Masked) -> Source {
     static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"=>\s*\{|\bfunction\b[^{}()]*\([^()]*\)\s*\{").expect("callbacks")
     });
-    static RETURN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\breturn[ \t]*[;\n]").expect("returns"));
+    // One that gives back nothing that could still fail.
+    static RETURN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\breturn(?:[ \t]+(?:undefined|null|true|false|void 0|\d+|""|''|Promise\.resolve\(\)))?[ \t\r]*(?:[;\n]|\})"#)
+            .expect("returns")
+    });
 
     let code = &masked.code;
     let mut found = Source::default();
@@ -482,7 +600,7 @@ fn js(text: &str, masked: &Masked) -> Source {
             open = after + at;
         } else if how.contains("If") {
             let condition = masked.arguments(open).first().copied();
-            always = condition.and_then(js_constant);
+            always = condition.and_then(constant);
             open = masked.close(open);
         }
         if code.as_bytes().get(open) != Some(&b'(') {
@@ -538,7 +656,7 @@ fn js(text: &str, masked: &Masked) -> Source {
             }
             for option in masked.arguments(from) {
                 let (key, value) = option.split_once(':').unwrap_or((option, ""));
-                let stops = js_constant(value);
+                let stops = constant(value);
                 if JS_OPTIONS.contains(&key.trim()) && stops != Some(false) {
                     found.marks.push(mark(key.trim(), at, stops.is_none()));
                 }
@@ -555,12 +673,10 @@ fn js(text: &str, masked: &Masked) -> Source {
             for skip in SKIPS.find_iter(body).chain(own) {
                 let (from, args) = (open + skip.start(), open + skip.end() - 1);
                 let stops = match masked.arguments(args).first() {
-                    Some(when) if !when.starts_with(['"', '\'', '`']) => js_constant(when),
+                    Some(when) if !when.starts_with(['"', '\'', '`']) => constant(when),
                     _ => Some(true),
                 };
-                let first = block.is_some_and(|block| {
-                    from > block && masked.depth(block, from) == 1 && masked.starts_statement(from)
-                });
+                let first = block.is_some_and(|b| from > b && masked.is_reached(b, from));
                 if stops != Some(false) {
                     let conditional = !first || stops.is_none();
                     found
@@ -568,7 +684,7 @@ fn js(text: &str, masked: &Masked) -> Source {
                         .push(mark("skip()", line(code, from), conditional));
                 }
             }
-            let early = block.and_then(|block| masked.returns_early(block, &RETURN, false));
+            let early = block.and_then(|block| masked.returns_early(block, &RETURN));
             if let Some(from) = early {
                 found.marks.push(mark("return", line(code, from), false));
             }
@@ -653,7 +769,7 @@ fn go(text: &str, masked: &Masked) -> Source {
     static BUILD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^//(?:go:build|\s*\+build)\s+(.*)$").expect("Go build tags"));
     static RETURN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\breturn[ \t\r]*[;\n]").expect("returns"));
+        LazyLock::new(|| Regex::new(r"\breturn[ \t\r]*(?:[;\n]|\})").expect("returns"));
     static ERROR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\bif\s+(?:[^{};\n]*;\s*)?(?:err\w*|\w*Err)\s*!=\s*nil\s*\{|\bif\s+\w+\s*:=\s*recover\(\)\s*;\s*\w+\s*!=\s*nil\s*\{")
             .expect("Go handlers")
@@ -696,12 +812,12 @@ fn go(text: &str, masked: &Masked) -> Source {
         }
         for skip in SKIP.find_iter(body) {
             let from = open + skip.start();
-            let conditional = masked.depth(open, from) > 1;
+            let conditional = !masked.is_reached(open, from);
             found
                 .marks
                 .push(mark(&name, "Skip", line(code, from), conditional));
         }
-        if let Some(from) = masked.returns_early(open, &RETURN, true) {
+        if let Some(from) = masked.returns_early(open, &RETURN) {
             found
                 .marks
                 .push(mark(&name, "return", line(code, from), false));
@@ -900,7 +1016,7 @@ fn rust(masked: &Masked) -> Source {
         }
         tested.push((open, end));
         found.marks.extend(marks(&name, attrs.start(), attrs.end()));
-        if let Some(from) = masked.returns_early(open, &RETURN, true) {
+        if let Some(from) = masked.returns_early(open, &RETURN) {
             found.marks.push(Mark {
                 owner: name.clone(),
                 what: "return".to_owned(),

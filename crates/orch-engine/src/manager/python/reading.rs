@@ -8,7 +8,7 @@ use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    BoolOp, CmpOp, Decorator, ExceptHandler, Expr, ExprCall, Number, Stmt, UnaryOp,
+    BoolOp, CmpOp, Decorator, ExceptHandler, Expr, ExprCall, ExprName, Number, Stmt, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextSize};
 
@@ -68,7 +68,8 @@ pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
             first: false,
             found: &mut found.marks,
             quiet: &mut found.quiet,
-            of_pytest: of_pytest(body),
+            names: names(body),
+            waiting: HashMap::new(),
             at: &at,
         };
         for stmt in body {
@@ -159,24 +160,45 @@ fn argument<'a>(call: &'a ExprCall, name: &str, at: usize) -> Option<&'a Expr> {
     keyword.map_or_else(|| call.arguments.args.get(at), |k| Some(&k.value))
 }
 
-/// What the file calls the functions of pytest that stop a test, when it takes them by name.
-fn of_pytest(body: &[Stmt]) -> HashMap<String, String> {
+/// What the file calls pytest, unittest and what it takes from them by name.
+fn names(body: &[Stmt]) -> HashMap<String, String> {
     let mut found = HashMap::new();
     for stmt in body {
         let (names, prefix) = match stmt {
-            Stmt::ImportFrom(i) if i.module.as_deref() == Some("pytest") => (&i.names, "pytest."),
-            Stmt::Import(i) => (&i.names, ""),
+            Stmt::ImportFrom(i) => (&i.names, i.module.as_deref()),
+            Stmt::Import(i) => (&i.names, None),
             _ => continue,
         };
         for name in names {
-            let full = format!("{prefix}{}", name.name);
-            if full.starts_with("pytest") {
+            let full = match prefix {
+                Some(module) => format!("{module}.{}", name.name),
+                None => name.name.to_string(),
+            };
+            let module = full.split('.').next().unwrap_or_default();
+            if matches!(module, "pytest" | "unittest") {
                 let local = name.asname.as_ref().unwrap_or(&name.name);
                 found.insert(local.to_string(), full);
             }
         }
     }
     found
+}
+
+/// Whether what stands after the statement never runs.
+fn leaves(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return(_) => true,
+        Stmt::If(i) => constant(&i.test) == Some(true) && i.body.iter().any(leaves),
+        _ => false,
+    }
+}
+
+/// The `return` that [`leaves`] found.
+fn return_in(stmt: &Stmt) -> &Stmt {
+    match stmt {
+        Stmt::If(i) => i.body.iter().find(|s| leaves(s)).map_or(stmt, return_in),
+        _ => stmt,
+    }
 }
 
 fn float(e: &Expr) -> Option<f64> {
@@ -569,6 +591,13 @@ impl<'a> Visitor<'a> for Look<'_> {
         if let Stmt::Assert(a) = stmt {
             self.assert(&a.test);
         }
+        // Nothing reaches what stands under a condition that never holds.
+        if let Stmt::If(i) = stmt
+            && constant(&i.test) == Some(false)
+        {
+            let rest = i.elif_else_clauses.iter();
+            return rest.for_each(|clause| visitor::walk_elif_else_clause(self, clause));
+        }
         visitor::walk_stmt(self, stmt);
     }
 
@@ -587,8 +616,10 @@ struct Marks<'b> {
     first: bool,
     found: &'b mut Vec<Mark>,
     quiet: &'b mut Vec<Handler>,
-    /// See [`of_pytest`].
-    of_pytest: HashMap<String, String>,
+    /// See [`names`].
+    names: HashMap<String, String>,
+    /// The marks that the file gave a name of its own, for the tests that take them.
+    waiting: HashMap<String, Vec<Mark>>,
     at: &'b dyn Fn(TextSize) -> usize,
 }
 
@@ -622,7 +653,7 @@ impl Marks<'_> {
     /// The name with what the file calls pytest or its function put right.
     fn full(&self, name: String) -> String {
         let (first, rest) = name.split_once('.').unwrap_or((&name, ""));
-        match self.of_pytest.get(first) {
+        match self.names.get(first) {
             Some(full) if rest.is_empty() => full.clone(),
             Some(full) => format!("{full}.{rest}"),
             None => name,
@@ -641,8 +672,8 @@ impl Marks<'_> {
             self.visit_expr(&d.expression);
         }
         for (i, stmt) in body.iter().enumerate() {
-            if function && is_test(name) && stmt.is_return_stmt() && i + 1 < body.len() {
-                self.mark("return", stmt.start(), false);
+            if function && is_test(name) && leaves(stmt) && i + 1 < body.len() {
+                self.mark("return", return_in(stmt).start(), false);
             }
             if !function {
                 self.no_test(stmt, true);
@@ -653,8 +684,36 @@ impl Marks<'_> {
         self.owner = outer;
     }
 
+    /// Whether the statement only gives marks a name, for tests to take them.
+    fn waits(&mut self, stmt: &Stmt) -> bool {
+        let Stmt::Assign(a) = stmt else { return false };
+        let [Expr::Name(name)] = &*a.targets else {
+            return false;
+        };
+        if !self.owner.is_empty() || name.id == "pytestmark" {
+            return false;
+        }
+        let before = self.found.len();
+        self.decorator(&a.value);
+        self.visit_expr(&a.value);
+        let marks = self.found.split_off(before);
+        self.waiting.insert(name.id.to_string(), marks);
+        true
+    }
+
+    /// The marks that `name` stands for are on the test here.
+    fn waited(&mut self, name: &ExprName) {
+        for mark in self.waiting.get(name.id.as_str()).into_iter().flatten() {
+            self.found.push(Mark {
+                owner: self.owner.clone(),
+                line: (self.at)(name.start()),
+                ..mark.clone()
+            });
+        }
+    }
+
     fn decorator(&mut self, e: &Expr) {
-        let name = dotted(e);
+        let name = self.full(dotted(e));
         let last = name.rsplit('.').next().unwrap_or_default();
         if !name.contains("mark.") && UNITTEST.contains(&last) {
             let condition = match e {
@@ -664,6 +723,7 @@ impl Marks<'_> {
                 _ => None,
             };
             let stops = match condition {
+                None if !e.is_call_expr() && matches!(last, "skipIf" | "skipUnless") => None,
                 None => Some(true),
                 Some(c) if last == "skipUnless" => constant(c).map(|runs| !runs),
                 Some(c) => constant(c),
@@ -710,6 +770,9 @@ fn does_nothing(stmt: &Stmt) -> bool {
 impl<'a> Visitor<'a> for Marks<'_> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         let first = std::mem::take(&mut self.first);
+        if self.waits(stmt) {
+            return;
+        }
         match stmt {
             Stmt::FunctionDef(f) => {
                 return self.inside(&f.name, &f.decorator_list, &f.body, true);
@@ -777,10 +840,13 @@ impl<'a> Visitor<'a> for Marks<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Name(name) = expr {
+            self.waited(name);
+        }
         // `pytest.mark.skip`, as a decorator, in `pytestmark` or in `pytest.param(marks=...)`.
         let (name, call) = match expr {
-            Expr::Call(c) => (dotted(&c.func), Some(c)),
-            Expr::Attribute(_) => (dotted(expr), None),
+            Expr::Call(c) => (self.full(dotted(&c.func)), Some(c)),
+            Expr::Attribute(_) => (self.full(dotted(expr)), None),
             _ => (String::new(), None),
         };
         let last = name.rsplit_once("mark.").map_or("", |(_, last)| last);
@@ -790,6 +856,8 @@ impl<'a> Visitor<'a> for Marks<'_> {
                     Some(condition) => mark_condition(condition),
                     None => stops(c.arguments.args.iter().map(mark_condition)),
                 },
+                // Its condition may come where the name is taken.
+                None if last == "skipif" => None,
                 _ => Some(true),
             };
             if stops != Some(false) {

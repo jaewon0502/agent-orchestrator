@@ -249,6 +249,10 @@ fn code(files: &[File<'_>], tools: &[guardrails::Configured], found: &mut Weaken
             if was_in(&mut here) || was_in(&mut marked) {
                 continue;
             }
+            // It never ran, and runs in some places now.
+            if old.marks.iter().any(|was| mark.is_less_than(was)) {
+                continue;
+            }
             // A new test may say where it can run. One that ran everywhere may not stop.
             let moved = || left.iter().any(|(_, name)| mark.is_on(name));
             if !mark.conditional || covers(mark, &old.tests) || moved() {
@@ -878,6 +882,7 @@ fn commands(file: &File<'_>, found: &mut Weakening) {
 #[cfg(test)]
 mod tests {
     mod asserts;
+    mod skips;
 
     use std::fs;
     use std::path::Path;
