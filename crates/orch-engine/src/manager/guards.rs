@@ -5,6 +5,8 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::{fs, io};
 
 use orch_contract::{Check as Verification, GuardrailCheck, GuardrailKind, Milestone};
 use orch_store::gates::{self, Counts};
@@ -683,6 +685,14 @@ fn base_of(job: &Check<'_>) -> std::result::Result<String, CanonicalError> {
     if job.card.spec.kind != CardKind::Plan {
         return Ok(job.from_tree.to_owned());
     }
+    let entries = job.git.ls_tree(job.tree)?;
+    let files = entries.keys().map(|path| glob_text(path).into_owned());
+    let settings = settings_among(files, &files_of(job.git, job.tree)?);
+    job.git.overlay(job.from_tree, job.tree, &settings)
+}
+
+/// The patterns of the settings that a guardrail may take, with what those among `files` take in.
+fn settings_among(files: impl Iterator<Item = String>, read: guardrails::Read<'_>) -> Vec<String> {
     let mut settings: Vec<String> = protected::TEST_CONFIG_GLOBS
         .iter()
         // Code that a test run loads, which no guardrail takes its settings from.
@@ -690,12 +700,9 @@ fn base_of(job: &Check<'_>) -> std::result::Result<String, CanonicalError> {
         .chain(&SETTINGS)
         .map(|glob| (*glob).to_owned())
         .collect();
-    let entries = job.git.ls_tree(job.tree)?;
-    let named = entries.keys().map(|path| glob_text(path).into_owned());
-    let named = named.filter(|path| protected::matches_any(path, &settings, false));
-    let read = files_of(job.git, job.tree)?;
-    settings.extend(guardrails::taken_in(named.collect(), &read));
-    job.git.overlay(job.from_tree, job.tree, &settings)
+    let named = files.filter(|path| protected::matches_any(path, &settings, false));
+    settings.extend(guardrails::taken_in(named.collect(), read));
+    settings
 }
 
 /// The settings that are no test configuration, since any card may change how a project builds.
@@ -802,9 +809,103 @@ pub(super) fn counted<'a>(tool: &str, found: impl IntoIterator<Item = &'a Hit>) 
     counts
 }
 
-/// Whether what a tool `found` for `check` breaks none of its rules. No answer passes nothing.
-pub(super) fn clean(check: &GuardrailCheck, found: std::result::Result<Vec<Hit>, Problem>) -> bool {
-    found.is_ok_and(|hits| broken(check, &hits).is_empty())
+/// Whether an undo that leaves the checkout `after` breaks no rule of `check` more often than main
+/// did before it. `find` runs the tool in a checkout, and `before` writes main into an empty folder.
+/// A tool without an answer passes nothing.
+pub(super) fn undone(
+    check: &GuardrailCheck,
+    after: &Path,
+    find: &dyn Fn(&Path) -> std::result::Result<Vec<Hit>, Problem>,
+    before: &dyn Fn(&Path) -> bool,
+) -> bool {
+    let count = |mut hits: Vec<Hit>| {
+        hits.retain(|h| guardrails::rule_of(&check.rules, &check.tool, &h.code).is_some());
+        counted(&check.tool, &hits)
+    };
+    let Ok(now) = find(after).map(count) else {
+        return false;
+    };
+    if now.is_empty() {
+        return true;
+    }
+    let main = || {
+        let dir = tempfile::tempdir().ok()?;
+        before(dir.path()).then_some(dir)
+    };
+    let Some(mut dir) = main() else {
+        return false;
+    };
+    // An undo that brings settings back is no more to blame for old code than a plan card.
+    let laid = lay_settings(after, dir.path());
+    let there = match (find(dir.path()), laid) {
+        (Ok(hits), Ok(_)) => hits,
+        (Err(Problem::Failed), Ok(true)) => {
+            let Some(plain) = main() else {
+                return false;
+            };
+            dir = plain;
+            let Ok(hits) = find(dir.path()) else {
+                return false;
+            };
+            hits
+        }
+        _ => return false,
+    };
+    let there = count(there);
+    let mut moved = Moved::of(&there, &|path| !after.join(path).exists());
+    now.iter().all(|(pair, n)| {
+        let over = n - there.get(pair).copied().unwrap_or(0);
+        over <= 0 || !dir.path().join(&pair.1).exists() && moved.along(&pair.0, over)
+    })
+}
+
+/// Give the checkout `to` the settings of the one in `from`. Whether that changed any.
+fn lay_settings(from: &Path, to: &Path) -> io::Result<bool> {
+    let (new, old) = (files_below(from)?, files_below(to)?);
+    let read = |path: &str| fs::read(from.join(path)).ok();
+    let settings = settings_among(new.iter().cloned(), &read);
+    let mut changed = false;
+    for path in new.union(&old) {
+        if !protected::matches_any(path, &settings, false) {
+            continue;
+        }
+        let at = to.join(path);
+        match read(path) {
+            Some(data) if fs::read(&at).is_ok_and(|old| old == data) => continue,
+            Some(data) => {
+                fs::create_dir_all(at.parent().unwrap_or(to))?;
+                fs::write(&at, data)?;
+            }
+            None => fs::remove_file(&at)?,
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// The plain files of the checkout `top` by their paths, without those of git and of packages.
+fn files_below(top: &Path) -> io::Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    let mut left = vec![String::new()];
+    while let Some(dir) = left.pop() {
+        for entry in fs::read_dir(top.join(&dir))? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let path = match dir.as_str() {
+                "" => name.clone(),
+                dir => format!("{dir}/{name}"),
+            };
+            let kind = entry.file_type()?;
+            if kind.is_file() {
+                found.insert(path);
+            } else if kind.is_dir() && !matches!(name.as_str(), ".git" | "node_modules") {
+                left.push(path);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Lower the baseline of `repo` to what the check of the tree that is on main now counted.

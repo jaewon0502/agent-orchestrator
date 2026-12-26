@@ -32,7 +32,7 @@ use crate::hold_actions::{
 };
 use crate::manager::finish;
 use crate::manager::undo::{
-    ConfiguredUndoChecks, FULL_TEST, LandingBlockReason, ReadyGoalUndo, ReadyLastUndo,
+    ConfiguredUndoChecks, FULL_TEST, LandingBlockReason, MainBefore, ReadyGoalUndo, ReadyLastUndo,
     RevertCheckScope, UndoError, UndoGoalOutcome, UndoLastOutcome, apply_undo_goal,
     apply_undo_last_merge, load_configured_undo_checks,
 };
@@ -54,10 +54,18 @@ pub(super) enum UndoChecks {
 }
 
 impl UndoChecks {
-    fn run(&self, tree: &Path, scope: RevertCheckScope, cancel: &AtomicBool) -> Checked {
+    fn run(
+        &self,
+        tree: &Path,
+        scope: RevertCheckScope,
+        main: &MainBefore,
+        cancel: &AtomicBool,
+    ) -> Checked {
         match self {
             Self::Hook(hook) => Ok((!hook(tree, scope)?).then(|| FULL_TEST.to_owned())),
-            Self::Configured(checks) => checks.first_failure(tree, scope, cancel),
+            Self::Configured(checks) => {
+                checks.first_failure(tree, scope, &|to| main.write(to), cancel)
+            }
         }
     }
 }
@@ -294,27 +302,29 @@ impl Board {
         job: Job,
         checks: UndoChecks,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
-        let ((tree, scope), target) = match &job {
-            Job::UndoLast { ready, .. } => (ready.tree(), Some(ready.target())),
-            Job::UndoGoal { ready, .. } => (ready.tree(), ready.targets().first()),
+        let ((tree, scope), main, target) = match &job {
+            Job::UndoLast { ready, .. } => (ready.tree(), ready.before(), Some(ready.target())),
+            Job::UndoGoal { ready, .. } => (ready.tree(), ready.before(), ready.targets().first()),
             Job::Workspace { .. } => return Err(()),
         };
         let target = target.ok_or(())?;
         let (goal_id, repo_id) = (target.goal_id.clone(), target.repo_id.clone());
         let tree = tree.to_owned();
         let running =
-            Running::start(move |cancel| checks.run(&tree, scope, cancel)).map_err(drop)?;
+            Running::start(move |cancel| checks.run(&tree, scope, &main, cancel)).map_err(drop)?;
         let told = undo_banner(&goal_id);
         Ok(self.accept(req, running, job, goal_id, repo_id, &told))
     }
 
-    /// Run the repository's `checks` on the person's own fix aside and accept it.
+    /// Run the repository's `checks` on the person's own fix of the tree `start` aside and accept
+    /// it.
     pub(super) fn accept_workspace(
         &self,
         req: &ActionRequest,
         job: Job,
         (goal_id, repo_id): (String, String),
         canonical: Canonical,
+        start: String,
         checks: ConfiguredUndoChecks,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         let Job::Workspace { card_id, tree, .. } = &job else {
@@ -327,7 +337,9 @@ impl Board {
             canonical
                 .write_files(&tree, scratch.path())
                 .map_err(|_| UndoError::GitFailed("cannot write the workspace tree"))?;
-            checks.first_failure(scratch.path(), RevertCheckScope::TreeChanged, cancel)
+            let before = |to: &Path| canonical.write_files(&start, to).is_ok();
+            let scope = RevertCheckScope::TreeChanged;
+            checks.first_failure(scratch.path(), scope, &before, cancel)
         })
         .map_err(drop)?;
         Ok(self.accept(req, running, job, goal_id, repo_id, &told))

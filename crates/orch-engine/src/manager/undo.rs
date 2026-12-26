@@ -202,21 +202,26 @@ impl ConfiguredUndoChecks {
     ///   every configured check is marked `Full`, so at least one check always executes).
     /// - `TreeChanged`: runs every configured deterministic check (including `Full`).
     ///
+    /// Nothing is known here of what was there before, so any finding of a guardrail counts.
+    ///
     /// # Errors
     /// Returns [`UndoError`] only on I/O or invalid configuration; command failures, unmet check
     /// assertions, unsupported required check kinds, or timeouts return `Ok(false)`.
     pub fn run(&self, worktree: &Path, scope: RevertCheckScope) -> Result<bool, UndoError> {
         Ok(self
-            .first_failure(worktree, scope, &AtomicBool::new(false))?
+            .first_failure(worktree, scope, &|_| false, &AtomicBool::new(false))?
             .is_none())
     }
 
-    /// As [`Self::run`], naming the first check that did not pass. Once `cancel` is set, the
-    /// running command and its process group are ended and no further check starts.
+    /// As [`Self::run`], naming the first check that did not pass. `before` writes the files that
+    /// `worktree` was made from into an empty folder, and says whether it could: what a guardrail
+    /// finds in them already is held against nobody. Once `cancel` is set, the running command and
+    /// its process group are ended and no further check starts.
     pub(crate) fn first_failure(
         &self,
         worktree: &Path,
         scope: RevertCheckScope,
+        before: &dyn Fn(&Path) -> bool,
         cancel: &AtomicBool,
     ) -> Result<Option<String>, UndoError> {
         let selected: Vec<&UndoCheckItem> = match scope {
@@ -245,11 +250,15 @@ impl ConfiguredUndoChecks {
         for item in selected {
             let passed = match &item.kind {
                 UndoCheckKind::Guardrail(check) => {
-                    let stopped = || cancel.load(Ordering::Relaxed);
-                    guards::clean(
-                        check,
-                        local::findings_with(worktree, check, &project, &stopped),
-                    )
+                    let find = |dir: &Path| {
+                        let stopped = || cancel.load(Ordering::Relaxed);
+                        if dir == worktree {
+                            return local::findings_with(dir, check, &project, &stopped);
+                        }
+                        let other = self.cache.as_ref().map(|c| c.project(dir));
+                        local::findings_with(dir, check, &other.unwrap_or_default(), &stopped)
+                    };
+                    guards::undone(check, worktree, &find, before)
                 }
                 _ => run_undo_check_item(worktree, &project, item, cancel)?,
             };
@@ -855,7 +864,7 @@ fn run_undo_check_item(
                 smoke_passed(&out, *expect_exit, stdout_contains, stdout_json_keys)
             }))
         }
-        // The caller reads the first.
+        // The first needs main as it was, which only the caller has.
         UndoCheckKind::Guardrail(_) | UndoCheckKind::Unsupported => Ok(false),
     }
 }
@@ -1039,6 +1048,43 @@ struct PreparedRevert {
     final_main: String,
     steps: Vec<RevertStep>,
     check_scope: RevertCheckScope,
+}
+
+/// Main as an undo found it, which the checks of the undo are held against.
+#[derive(Clone)]
+pub(crate) struct MainBefore {
+    /// A repository that has it.
+    scratch: PathBuf,
+    commit: String,
+}
+
+impl MainBefore {
+    /// Write its files into the empty folder `to`. Whether that worked.
+    pub(crate) fn write(&self, to: &Path) -> bool {
+        let (Some(from), Some(dir)) = (self.scratch.to_str(), to.to_str()) else {
+            return false;
+        };
+        let clone = [
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--no-hardlinks",
+            "--",
+            from,
+            dir,
+        ];
+        let checkout = ["checkout", "-q", "--detach", &self.commit];
+        run_git(&self.scratch, false, &clone).is_some() && run_git(to, false, &checkout).is_some()
+    }
+}
+
+impl PreparedRevert {
+    fn before(&self) -> MainBefore {
+        MainBefore {
+            scratch: self.scratch.clone(),
+            commit: self.initial_main.clone(),
+        }
+    }
 }
 
 enum PrepareResult {
@@ -1406,6 +1452,10 @@ impl ReadyLastUndo {
         (&self.prepared.scratch, self.prepared.check_scope)
     }
 
+    pub(crate) fn before(&self) -> MainBefore {
+        self.prepared.before()
+    }
+
     pub(crate) fn target(&self) -> &UndoTarget {
         &self.target
     }
@@ -1677,6 +1727,10 @@ impl ReadyGoalUndo {
     /// The tree the checks run on, and which of them.
     pub(crate) fn tree(&self) -> (&Path, RevertCheckScope) {
         (&self.prepared.scratch, self.prepared.check_scope)
+    }
+
+    pub(crate) fn before(&self) -> MainBefore {
+        self.prepared.before()
     }
 
     /// The merges it undoes, newest first. Never empty.
