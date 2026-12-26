@@ -558,7 +558,8 @@ trait Terminal {
 /// the page changed, or before the screen reached the manager, is refused with a line that says
 /// so, and a person then presses it again. One that came while the page looked something up is
 /// refused as well, but that line goes with the end of the lookup, at times before it was ever
-/// drawn. The person then sees the page as it was, and presses the key again too.
+/// drawn. The person then sees the page as it was, and presses the key again too. So they do
+/// when the engine was too busy to answer in time and nothing came of the key.
 ///
 /// A person takes `read` before pressing again, and does it only when the page then still says no
 /// or still is as it was: one that moved on meanwhile has taken the key. `unseen` is how long a
@@ -587,6 +588,7 @@ fn press_until(
     let mut from = words(&at.page());
     at.types(key);
     let mut since = Instant::now();
+    let mut unknown = false;
     loop {
         let page = at.page();
         if done(&page) {
@@ -594,6 +596,15 @@ fn press_until(
         }
         if Instant::now() >= deadline {
             return Err(page);
+        }
+        if unknown != has(&page, "ui.operate.result.no_answer") {
+            unknown = !unknown;
+            // The screen does not know whether the engine took the key. If it did, something
+            // else on this page changes too.
+            if unknown {
+                since = Instant::now();
+                from = words(&page);
+            }
         }
         let said_no = refused(&page);
         // Whatever takes a key says so on the page, at least that it is being sent.
@@ -679,6 +690,13 @@ fn a_key_is_pressed_again_only_on_a_page_that_did_not_take_it() {
     );
     assert_eq!(pressed(&[(asks, 1), (&loading, 9)]), 2);
     assert_eq!(pressed(&[(asks, 1), (&loading, 1), (asks, 9)]), 2);
+    // Nobody knows what became of the key, and nothing else on the page changes; or it does.
+    let silent = text("ui.operate.result.no_answer");
+    assert_eq!(pressed(&[(asks, 1), (&silent, 9)]), 2);
+    assert_eq!(
+        pressed(&[(asks, 1), (&silent, 1), (&sending, 3), (END, 1)]),
+        1
+    );
     // The line went, and the page is another one by now.
     assert_eq!(
         pressed(&[(asks, 1), (&loading, 1), ("a newer question", 9)]),
