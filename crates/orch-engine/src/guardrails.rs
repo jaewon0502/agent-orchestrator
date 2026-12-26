@@ -254,6 +254,19 @@ pub fn taken_in(from: Vec<String>, read: Read<'_>) -> Vec<String> {
     found
 }
 
+/// Whether the file `path` can say what `tool` is to find. What it finds in such a file itself
+/// says nothing on its own of who wrote it: the rule may be as new as the line.
+#[must_use]
+pub fn steers(tool: &str, path: &str) -> bool {
+    const CODE: [&str; 9] = ["py", "js", "cjs", "mjs", "jsx", "ts", "cts", "mts", "tsx"];
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let code = name
+        .rsplit_once('.')
+        .is_some_and(|(_, end)| CODE.contains(&end));
+    let mut known = KNOWN.iter().filter(|k| k.tool == tool);
+    !code || known.any(|k| k.files.contains(&name))
+}
+
 /// The path that `to` names in the file `path`. `None` when it leads out of the repository.
 fn relative(path: &str, to: &str) -> Option<String> {
     let mut parts: Vec<&str> = path.split('/').collect();

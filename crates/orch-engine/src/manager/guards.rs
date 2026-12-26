@@ -352,7 +352,8 @@ impl Guards {
             return Ok(Ok(Vec::new()));
         }
         let files = Files::of(job)?;
-        let start = match start(look, job, check, found)? {
+        let asked = more.iter().map(|(_, path)| path.as_str()).collect();
+        let start = match start(look, job, check, found, &files, &asked)? {
             Ok(start) => start,
             Err(problem) => return Ok(Err(problem)),
         };
@@ -405,12 +406,21 @@ impl Guards {
                 layers: first.layers.clone(),
                 counts: Some((count(was), count(n))),
             };
-            if of.iter().all(|h| start.sure(h)) || files.touched.contains(&pair.1) {
+            if of.iter().all(|h| start.sure(h)) {
+                held.push(broken);
+                continue;
+            }
+            // Nothing says how often its settings find this in the code as it was. What is on a
+            // line of the change is new all the same.
+            let written = files.written(&pair.1, &of)?;
+            if let Some(first) = written.first() {
+                broken.line = first.line;
+                broken.counts = Some((of.len() - written.len(), of.len()));
                 held.push(broken);
             } else {
                 broken.what.push_str(
-                    " (in a file this change leaves as it is, so its new settings may be all that \
-                     finds it)",
+                    " (in code that was there before this change, so its new settings may be all \
+                     that finds it)",
                 );
                 unsure.push(broken);
             }
@@ -467,15 +477,17 @@ impl Moved {
 }
 
 /// The files a card changes.
-struct Files {
+struct Files<'a> {
+    job: &'a Check<'a>,
     new: BTreeSet<String>,
     gone: BTreeSet<String>,
     touched: BTreeSet<String>,
 }
 
-impl Files {
-    fn of(job: &Check<'_>) -> std::result::Result<Self, CanonicalError> {
+impl<'a> Files<'a> {
+    fn of(job: &'a Check<'a>) -> std::result::Result<Self, CanonicalError> {
         let mut files = Self {
+            job,
             new: BTreeSet::new(),
             gone: BTreeSet::new(),
             touched: BTreeSet::new(),
@@ -491,6 +503,49 @@ impl Files {
         }
         Ok(files)
     }
+
+    /// Those of `hits`, all in the file `path`, on lines that were neither in it before nor in a
+    /// file that is gone, from where they could have come.
+    fn written<'h>(
+        &self,
+        path: &str,
+        hits: &[&'h Hit],
+    ) -> std::result::Result<Vec<&'h Hit>, CanonicalError> {
+        let text =
+            |tree: &str, path: &str| -> std::result::Result<Option<String>, CanonicalError> {
+                let data = files_of(self.job.git, tree)?(path);
+                Ok(data.map(|data| String::from_utf8_lossy(&data).into_owned()))
+            };
+        let mut before = Vec::new();
+        if self.new.contains(path) {
+            for path in &self.gone {
+                before.extend(text(self.job.from_tree, path)?);
+            }
+        } else {
+            before.extend(text(self.job.from_tree, path)?);
+        }
+        let mut before: Vec<&str> = before
+            .iter()
+            .flat_map(|t| t.lines())
+            .map(str::trim)
+            .collect();
+        let now = text(self.job.tree, path)?.unwrap_or_default();
+        let now: Vec<&str> = now.lines().map(str::trim).collect();
+        let mut lines: BTreeSet<usize> = hits.iter().map(|h| h.line).collect();
+        lines.retain(|line| {
+            let Some(line) = line.checked_sub(1).and_then(|at| now.get(at)) else {
+                // It names no place.
+                return self.touched.contains(path);
+            };
+            let old = before.iter().position(|l| l == line);
+            old.map(|at| before.swap_remove(at)).is_none()
+        });
+        Ok(hits
+            .iter()
+            .copied()
+            .filter(|h| lines.contains(&h.line))
+            .collect())
+    }
 }
 
 /// How often a tool found each thing before the card.
@@ -499,25 +554,32 @@ struct Start {
     counts: Counts,
     /// The projects without an answer then.
     silent: BTreeSet<String>,
-    /// The projects that could not be measured with the settings of the card.
-    unsure: BTreeSet<String>,
+    /// The files of each project that could not be measured with the settings of the card. `None`
+    /// is all of them.
+    unsure: BTreeMap<String, Option<BTreeSet<String>>>,
 }
 
 impl Start {
     fn sure(&self, hit: &Hit) -> bool {
-        !self.unsure.contains(&hit.project)
+        match self.unsure.get(&hit.project) {
+            None => true,
+            Some(None) => false,
+            Some(Some(paths)) => !paths.contains(&hit.path),
+        }
     }
 }
 
 type Outcome<T> = std::result::Result<std::result::Result<T, Problem>, CanonicalError>;
 
 /// What the tool of `check` counted before the card, in the projects that `found` has an answer
-/// for.
+/// for. `asked` are the files with more in them now than is known.
 fn start(
     look: &Look<'_>,
     job: &Check<'_>,
     check: &GuardrailCheck,
     found: &Answer,
+    files: &Files<'_>,
+    asked: &BTreeSet<&str>,
 ) -> Outcome<Start> {
     let base = base_of(job)?;
     let mut projects: BTreeSet<String> = found.projects.iter().cloned().collect();
@@ -525,13 +587,13 @@ fn start(
     projects.retain(|p| !found.silent.contains(p));
     let mut start = Start::default();
     for project in projects {
-        match measured(look, job, check, &project, &base)? {
-            Ok((counts, with_settings)) => {
+        match measured(look, job, check, &project, &base, files, asked)? {
+            Ok((counts, unsure)) => {
                 for (pair, n) in counts {
                     *start.counts.entry(pair).or_default() += n;
                 }
-                if !with_settings {
-                    start.unsure.insert(project);
+                if unsure.as_ref().is_none_or(|paths| !paths.is_empty()) {
+                    start.unsure.insert(project, unsure);
                 }
             }
             Err(Problem::Failed) => {
@@ -543,39 +605,77 @@ fn start(
     Ok(Ok(start))
 }
 
-/// The same for one project, and whether that was with the settings of the card.
+/// The same for one project, and [`Start::unsure`] of it.
+///
+/// A plan card may change the settings, so the code as it was is measured with those of the card.
+/// They may need files that only come with them, such as a package of a new layer, and they may
+/// be code themselves. So there are several trees to measure, each with less of the card in it.
 fn measured(
     look: &Look<'_>,
     job: &Check<'_>,
     check: &GuardrailCheck,
     project: &str,
     base: &str,
-) -> Outcome<(Counts, bool)> {
+    files: &Files<'_>,
+    asked: &BTreeSet<&str>,
+) -> Outcome<(Counts, Option<BTreeSet<String>>)> {
     let at = |tree: &str| {
         let hits = look.project(tree, check, project);
         hits.map(|hits| counted(&check.tool, &hits))
     };
-    let mut there = match at(base) {
+    let plan = job.card.spec.kind == CardKind::Plan;
+    let mut tree = base.to_owned();
+    let mut there = at(&tree);
+    if plan && there == Err(Problem::Failed) && !files.new.is_empty() {
+        let new: Vec<_> = files.new.iter().collect();
+        tree = job.git.overlay(&tree, job.tree, &new)?;
+        there = at(&tree);
+    }
+    let mut there = match there {
         Ok(there) => there,
-        // The settings may need what only comes with them, such as a package of a new layer.
-        Err(Problem::Failed) => return Ok(at(job.from_tree).map(|there| (there, false))),
+        Err(Problem::Failed) if plan => {
+            return Ok(at(job.from_tree).map(|there| (there, None)));
+        }
         Err(problem) => return Ok(Err(problem)),
     };
-    // Settings can be code that is checked itself, such as `eslint.config.js`. What the card wrote
-    // there was not there before it.
-    let taken = job.git.changes::<&str>(job.from_tree, base, &[])?;
-    let taken: BTreeSet<_> = taken.iter().map(|c| glob_text(&c.path)).collect();
-    if there.keys().any(|(_, path)| taken.contains(path.as_str())) {
-        let before = match at(job.from_tree) {
-            Ok(before) => before,
-            Err(Problem::Failed) => Counts::new(),
+    // What the card wrote in the files that came with it was not there before.
+    let laid = job.git.changes::<&str>(job.from_tree, &tree, &[])?;
+    let laid: BTreeSet<String> = laid
+        .iter()
+        .map(|c| glob_text(&c.path).into_owned())
+        .collect();
+    there.retain(|(_, path), _| !laid.contains(path));
+    let steers = |path: &String| guardrails::steers(&check.tool, path);
+    let mut unsure: BTreeSet<String> = laid.iter().filter(|p| steers(p)).cloned().collect();
+    // Their code as it was, where that matters: something new is in it, or may have come from it.
+    let moves = asked.iter().any(|path| files.new.contains(*path));
+    let wanted = laid.into_iter().filter(|path| {
+        let old = !files.new.contains(path);
+        old && (asked.contains(path.as_str()) || moves && files.gone.contains(path))
+    });
+    let (mut alone, code): (Vec<String>, Vec<String>) = wanted.partition(steers);
+    let mut take = |from: Counts, paths: &[String]| {
+        there.extend(from.into_iter().filter(|((_, p), _)| paths.contains(p)));
+    };
+    if !code.is_empty() {
+        match at(&job.git.overlay(&tree, job.from_tree, &code)?) {
+            Ok(before) => take(before, &code),
+            Err(Problem::Failed) => {
+                unsure.extend(code.iter().cloned());
+                unsure.extend(files.new.iter().cloned());
+                alone.extend(code);
+            }
             Err(problem) => return Ok(Err(problem)),
-        };
-        there.retain(|(_, path), _| !taken.contains(path.as_str()));
-        let before = before.into_iter();
-        there.extend(before.filter(|((_, path), _)| taken.contains(path.as_str())));
+        }
     }
-    Ok(Ok((there, true)))
+    if !alone.is_empty() {
+        match at(job.from_tree) {
+            Ok(before) => take(before, &alone),
+            Err(Problem::Failed) => {}
+            Err(problem) => return Ok(Err(problem)),
+        }
+    }
+    Ok(Ok((there, Some(unsure))))
 }
 
 /// The tree a card is held against: with the settings of a plan card, which may change them.
@@ -770,13 +870,15 @@ mod tests {
 
     /// Finds the codes that a file of settings or `app.py` names, where a line has one in a
     /// comment. It gives no answer where there is a `clash.py`, or where a file is not there that
-    /// the settings need.
+    /// the settings need, or has not the word they want in it.
     const LINTER: &str = "import json, pathlib, re, sys\n\
         if pathlib.Path('clash.py').exists(): sys.exit(2)\n\
         reads = [p for p in pathlib.Path('.').rglob('*') if p.suffix in ('.toml', '.json')]\n\
         reads += pathlib.Path('.').glob('app.py')\n\
         on = ' '.join(p.read_text() for p in reads)\n\
         if any(not pathlib.Path(n).exists() for n in re.findall('needs=([a-z.]+)', on)): sys.exit(2)\n\
+        for n, word in re.findall('has=([a-z.]+):([A-Z]+)', on):\n    \
+        if word not in pathlib.Path(n).read_text(): sys.exit(2)\n\
         found = [{'code': c, 'filename': str(p.resolve()), 'location': {'row': n}}\n    \
         for p in sorted(pathlib.Path('.').rglob('*.*')) if p.suffix in ('.py', '.js')\n    \
         for n, line in enumerate(p.read_text().splitlines(), 1)\n    \
@@ -1119,6 +1221,364 @@ mod tests {
         }
     }
 
+    #[derive(Debug, PartialEq)]
+    enum End {
+        Passes,
+        /// It passes, and the judge is told of these files.
+        Tells(Vec<String>),
+        Fails(Vec<String>),
+    }
+
+    /// What a plan card brings and what is said of it, for every kind of setting and file.
+    #[test]
+    fn a_plan_card_answers_for_what_it_adds_and_for_nothing_that_was_there() {
+        let old = "a(); // E501\n";
+        let noted = "a(); // E501\nb();\n";
+        let worse = "a(); // E501\nb(); // E501\n";
+        let unused = "a(); // E501\nb(); // F401\n";
+        let py = |text: &str| text.replace("//", "#");
+        let (p_old, p_noted, p_worse) = (py(old), py(noted), py(worse));
+        let (p_old, p_noted, p_worse) = (&*p_old, &*p_noted, &*p_worse);
+        let p_unused = &*py(unused);
+        let loose = ("ruff.toml", "F401");
+        let tight = ("ruff.toml", "F401 E501");
+        let needs = ("ruff.toml", "F401 E501 needs=svc.py");
+        let has = ("ruff.toml", "F401 E501 has=svc.py:READY");
+        let has_js = ("ruff.toml", "F401 E501 has=vite.config.js:READY");
+        let svc = ("svc.py", "x = 1\n");
+        let ready = ("svc.py", "READY = 1\n");
+        let clash = ("clash.py", "");
+        let rules = |on: &str, rest: &str| format!("rules = '{on}'\n{rest}");
+        let (r_old, r_tight) = (rules("F401", old), rules("F401 E501", old));
+        let r_worse = rules("F401 E501", worse);
+        let r_unused = rules("F401 E501", unused);
+        let r_loose_unused = rules("F401", unused);
+        let r_both = rules("F401 E501", "b();\n");
+        let r_one = rules("F401", "b();\n");
+        let ts = |on: &str| format!(r#"{{"include": ["a.ts", "vite.config.ts"], "on": "{on}"}}"#);
+        let (ts_loose, ts_tight) = (ts("TS2322"), ts("TS2322 TS6133"));
+        let ts_old = "a(); // TS6133\n";
+        let ts_noted = "// why\na(); // TS6133\n";
+        let ts_worse = "a(); // TS6133\nb(); // TS6133\n";
+        let (ready_old, ready_worse) = (format!("READY\n{p_old}"), format!("READY\n{p_worse}"));
+        let vite = "vite.config.js";
+        let eslint = "eslint.config.js";
+
+        type Files<'a> = Vec<(&'a str, &'a str)>;
+        let fails = |path: &str| End::Fails(vec![path.to_owned()]);
+        let tells = |path: &str| End::Tells(vec![path.to_owned()]);
+        let cases: Vec<(&str, &str, Files<'_>, Files<'_>, End)> = vec![
+            // Settings that are no code, and a file that is code only.
+            (
+                "tighter, plain, old",
+                "ruff",
+                vec![loose, ("a.py", p_old)],
+                vec![tight, ("a.py", p_noted)],
+                End::Passes,
+            ),
+            (
+                "tighter, plain, new",
+                "ruff",
+                vec![loose, ("a.py", p_old)],
+                vec![tight, ("a.py", p_worse)],
+                fails("a.py"),
+            ),
+            (
+                "tighter, plain, moved",
+                "ruff",
+                vec![loose, ("a.py", p_old)],
+                vec![tight, ("b.py", p_old)],
+                End::Passes,
+            ),
+            (
+                "tighter, plain, moved and new",
+                "ruff",
+                vec![loose, ("a.py", p_old)],
+                vec![tight, ("b.py", p_worse)],
+                fails("b.py"),
+            ),
+            (
+                "looser, plain, old",
+                "ruff",
+                vec![tight, ("a.py", p_old)],
+                vec![loose, ("a.py", p_noted)],
+                End::Passes,
+            ),
+            (
+                "looser, plain, new",
+                "ruff",
+                vec![tight, ("a.py", p_old)],
+                vec![loose, ("a.py", p_unused)],
+                fails("a.py"),
+            ),
+            // The same, and a file that is a setting of some program and code of this one.
+            (
+                "tighter, both, old",
+                "ruff",
+                vec![loose, (vite, p_old)],
+                vec![tight, (vite, p_noted)],
+                End::Passes,
+            ),
+            (
+                "tighter, both, new",
+                "ruff",
+                vec![loose, (vite, p_old)],
+                vec![tight, (vite, p_worse)],
+                fails(vite),
+            ),
+            (
+                "tighter, both, new of an old rule",
+                "ruff",
+                vec![loose, (vite, p_old)],
+                vec![tight, (vite, p_unused)],
+                fails(vite),
+            ),
+            (
+                "tighter, both, untouched",
+                "ruff",
+                vec![loose, (vite, p_old)],
+                vec![tight, (vite, p_old)],
+                End::Passes,
+            ),
+            (
+                "tighter, both, moved",
+                "ruff",
+                vec![loose, (vite, p_old)],
+                vec![tight, ("vitest.config.js", p_old)],
+                End::Passes,
+            ),
+            (
+                "tighter, both, moved and new",
+                "ruff",
+                vec![loose, (vite, p_old)],
+                vec![tight, ("vitest.config.js", p_worse)],
+                fails("vitest.config.js"),
+            ),
+            (
+                "tighter, both, added",
+                "ruff",
+                vec![loose],
+                vec![tight, (vite, p_old)],
+                fails(vite),
+            ),
+            (
+                "looser, both, old",
+                "ruff",
+                vec![tight, (vite, p_old)],
+                vec![loose, (vite, p_noted)],
+                End::Passes,
+            ),
+            (
+                "looser, both, new",
+                "ruff",
+                vec![tight, (vite, p_old)],
+                vec![loose, (vite, p_unused)],
+                fails(vite),
+            ),
+            (
+                "tighter, eslint.config.js of another tool",
+                "ruff",
+                vec![loose, (eslint, p_old)],
+                vec![tight, (eslint, p_noted)],
+                End::Passes,
+            ),
+            (
+                "tighter tsconfig, old",
+                "tsc",
+                vec![("tsconfig.json", &ts_loose), ("vite.config.ts", ts_old)],
+                vec![("tsconfig.json", &ts_tight), ("vite.config.ts", ts_noted)],
+                End::Passes,
+            ),
+            (
+                "tighter tsconfig, new",
+                "tsc",
+                vec![("tsconfig.json", &ts_loose), ("vite.config.ts", ts_old)],
+                vec![("tsconfig.json", &ts_tight), ("vite.config.ts", ts_worse)],
+                fails("vite.config.ts"),
+            ),
+            // The settings of the tool are code that it reads itself.
+            (
+                "own, tighter, old",
+                "eslint",
+                vec![(eslint, &r_old)],
+                vec![(eslint, &r_tight)],
+                tells(eslint),
+            ),
+            (
+                "own, tighter, new",
+                "eslint",
+                vec![(eslint, &r_old)],
+                vec![(eslint, &r_worse)],
+                fails(eslint),
+            ),
+            (
+                "own, tighter, new of an old rule",
+                "eslint",
+                vec![(eslint, &r_old)],
+                vec![(eslint, &r_unused)],
+                fails(eslint),
+            ),
+            (
+                "own, looser, old",
+                "eslint",
+                vec![(eslint, &r_tight)],
+                vec![(eslint, &r_old)],
+                End::Passes,
+            ),
+            (
+                "own, looser, new",
+                "eslint",
+                vec![(eslint, &r_tight)],
+                vec![(eslint, &r_loose_unused)],
+                fails(eslint),
+            ),
+            (
+                "own, moved",
+                "eslint",
+                vec![(eslint, &r_tight)],
+                vec![("eslint.config.mjs", &r_tight)],
+                End::Passes,
+            ),
+            (
+                "own, moved and tighter",
+                "eslint",
+                vec![(eslint, &r_old)],
+                vec![("eslint.config.mjs", &r_tight)],
+                tells("eslint.config.mjs"),
+            ),
+            (
+                "own, tighter, old in another setting",
+                "eslint",
+                vec![(eslint, &r_one), (vite, old)],
+                vec![(eslint, &r_both), (vite, noted)],
+                End::Passes,
+            ),
+            (
+                "own, tighter, new in another setting",
+                "eslint",
+                vec![(eslint, &r_one), (vite, old)],
+                vec![(eslint, &r_both), (vite, worse)],
+                fails(vite),
+            ),
+            // The new settings need a file that comes with them.
+            (
+                "needs a new file, untouched",
+                "ruff",
+                vec![loose, ("a.py", p_old)],
+                vec![needs, svc, ("a.py", p_old)],
+                End::Passes,
+            ),
+            (
+                "needs a new file, old",
+                "ruff",
+                vec![loose, ("a.py", p_old)],
+                vec![needs, svc, ("a.py", p_noted)],
+                End::Passes,
+            ),
+            (
+                "needs a new file, new",
+                "ruff",
+                vec![loose, ("a.py", p_old)],
+                vec![needs, svc, ("a.py", p_worse)],
+                fails("a.py"),
+            ),
+            (
+                "needs a new file, new in it",
+                "ruff",
+                vec![loose],
+                vec![needs, ("svc.py", p_old)],
+                fails("svc.py"),
+            ),
+            (
+                "needs a new file, old in a setting",
+                "ruff",
+                vec![loose, (vite, p_old)],
+                vec![needs, svc, (vite, p_noted)],
+                End::Passes,
+            ),
+            // They need an old file as the card made it, so nothing else can be measured with them.
+            (
+                "needs a change, untouched",
+                "ruff",
+                vec![loose, svc, ("a.py", p_old)],
+                vec![has, ready, ("a.py", p_old)],
+                tells("a.py"),
+            ),
+            (
+                "needs a change, old",
+                "ruff",
+                vec![loose, svc, ("a.py", p_old)],
+                vec![has, ready, ("a.py", p_noted)],
+                tells("a.py"),
+            ),
+            (
+                "needs a change, moved",
+                "ruff",
+                vec![loose, svc, ("a.py", p_old)],
+                vec![has, ready, ("b.py", p_old)],
+                tells("b.py"),
+            ),
+            (
+                "needs a change, new",
+                "ruff",
+                vec![loose, svc, ("a.py", p_old)],
+                vec![has, ready, ("a.py", p_worse)],
+                fails("a.py"),
+            ),
+            (
+                "needs a change, new of an old rule",
+                "ruff",
+                vec![loose, svc, ("a.py", p_old)],
+                vec![has, ready, ("a.py", p_unused)],
+                fails("a.py"),
+            ),
+            (
+                "needs a change of a setting, old",
+                "ruff",
+                vec![loose, (vite, p_old)],
+                vec![has_js, (vite, &ready_old)],
+                tells(vite),
+            ),
+            (
+                "needs a change of a setting, new",
+                "ruff",
+                vec![loose, (vite, p_old)],
+                vec![has_js, (vite, &ready_worse)],
+                fails(vite),
+            ),
+            // No answer before the card at all.
+            (
+                "no answer before",
+                "ruff",
+                vec![loose, clash, ("a.py", p_old)],
+                vec![tight, ("a.py", p_old)],
+                tells("a.py"),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, tool, base, after, expected) in &cases {
+            for ratchet in [true, false] {
+                let trees: Trees<'_> = [base, after];
+                let Some(end) = judged_by(tool, CardKind::Plan, &[], trees, ratchet, None) else {
+                    return;
+                };
+                let paths = |all: Vec<Broken>| -> Vec<String> {
+                    let all: BTreeSet<_> = all.into_iter().map(|b| b.path).collect();
+                    all.into_iter().collect()
+                };
+                let end = match end {
+                    Ok(noted) if noted.facts.is_empty() => End::Passes,
+                    Ok(noted) => End::Tells(paths(noted.facts)),
+                    Err(broken) => End::Fails(paths(broken)),
+                };
+                if end != *expected {
+                    wrong.push(format!("{what} ({ratchet}): {end:?}, not {expected:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_plan_card_whose_settings_need_its_own_code_is_held_to_that_code() {
         let settings = ("ruff.toml", "F401");
@@ -1136,11 +1596,7 @@ mod tests {
             // Whether the settings or the new code are the reason elsewhere, the judge weighs.
             let clean = plan(&[needs, old, ("svc.py", "y = 1\n")]).unwrap().unwrap();
             let told = clean.lines();
-            assert!(told.contains("ui.py:1 ruff E501"), "{told}");
-            assert!(
-                told.contains("a file this change leaves as it is"),
-                "{told}"
-            );
+            assert_eq!(told, "");
         }
         // Settings that end the tool on the card's own tree are its doing in a new project. In
         // another one the judge hears that the check did not run.
