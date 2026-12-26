@@ -229,20 +229,38 @@ pub(crate) mod testing {
 
     thread_local! {
         pub(super) static DEADLINE_CAP: Cell<Option<Duration>> = const { Cell::new(None) };
-        static SILENT: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static SILENT: Cell<Option<(&'static str, Option<usize>)>> = const { Cell::new(None) };
     }
 
     /// From now on no git answers this thread in time when its arguments contain `words`, on a
     /// person's folder and in a landing alike; with `None` each answers again.
     pub(crate) fn leave_unanswered(words: Option<&'static str>) {
-        SILENT.set(words);
+        SILENT.set(words.map(|words| (words, None)));
     }
 
-    /// `Err` for a git that [`leave_unanswered`] names.
+    /// The same for one git alone, the one after `before` others with `words`.
+    pub(crate) fn leave_one_unanswered(words: &'static str, before: usize) {
+        SILENT.set(Some((words, Some(before))));
+    }
+
+    /// `Err` for a git that [`leave_unanswered`] or [`leave_one_unanswered`] names.
     pub(crate) fn answers(args: &[&str]) -> Result<(), super::Unended> {
-        match SILENT.get() {
-            Some(words) if args.join(" ").contains(words) => Err(super::Unended::TimedOut),
-            _ => Ok(()),
+        let Some((words, before)) = SILENT.get() else {
+            return Ok(());
+        };
+        if !args.join(" ").contains(words) {
+            return Ok(());
+        }
+        match before {
+            None => Err(super::Unended::TimedOut),
+            Some(0) => {
+                SILENT.set(None);
+                Err(super::Unended::TimedOut)
+            }
+            Some(n) => {
+                SILENT.set(Some((words, Some(n - 1))));
+                Ok(())
+            }
         }
     }
 

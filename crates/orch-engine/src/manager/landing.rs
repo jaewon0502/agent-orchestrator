@@ -90,8 +90,8 @@ pub enum LandingError {
     InvalidRepository(&'static str),
     UnsupportedTarget,
     GitFailed(&'static str),
-    /// `step` got no answer from git or the disk (`why`). The source may well be in order, and
-    /// no ref of it was moved for this: the same landing can be tried again.
+    /// `step` got no answer from git or the disk (`why`). The source may well be in order, and the
+    /// same landing can be tried again, also when it was the move of the ref that did not end.
     NoAnswer {
         step: &'static str,
         why: &'static str,
@@ -421,7 +421,7 @@ pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
     let failed = "fetch from canonical failed";
     let fetch = ["fetch", "--no-tags", "--", canonical_arg, "refs/heads/main"];
     ask_git(&source, false, &fetch, None, failed)?.ok_or(LandingError::GitFailed(failed))?;
-    let sha = rev_parse_commit(&source, "FETCH_HEAD")
+    let sha = ref_commit(&source, "FETCH_HEAD")?
         .ok_or(LandingError::GitFailed("missing fetched commit"))?;
 
     let branch = req.branch(&goal_id);
@@ -480,13 +480,10 @@ fn land_branch(
     let commits = count_commits(source, existing.as_deref(), sha);
     let old_oid = existing.unwrap_or_else(|| ZERO_OID.to_owned());
 
-    run_git(
-        source,
-        false,
-        &["update-ref", "--no-deref", "--", &full_ref, sha, &old_oid],
-    )
-    .ok_or(LandingError::GitFailed("branch update-ref failed"))?;
-    if resolve_ref_commit(source, &full_ref).as_deref() != Some(sha) {
+    let failed = "branch update-ref failed";
+    let update = ["update-ref", "--no-deref", "--", &full_ref, sha, &old_oid];
+    ask_git(source, false, &update, None, failed)?.ok_or(LandingError::GitFailed(failed))?;
+    if is_elsewhere(source, &full_ref, sha) {
         return Err(LandingError::GitFailed(
             "branch ref did not advance to expected commit",
         ));
@@ -552,7 +549,7 @@ fn land_main(
             );
         }
         if let Some(current) = &existing
-            && !is_ancestor(source, current, sha)
+            && !holds(source, current, sha)?
         {
             return land_branch(
                 source,
@@ -617,7 +614,7 @@ fn land_main(
                 Some((reason, default_branch)),
             );
         }
-        if resolve_ref_commit(source, &full_ref).as_deref() != Some(sha) {
+        if is_elsewhere(source, &full_ref, sha) {
             return Err(LandingError::GitFailed(
                 "default branch did not advance to expected commit",
             ));
@@ -632,7 +629,7 @@ fn land_main(
     let (old_oid, commits) = match existing {
         None => (ZERO_OID.to_owned(), count_commits(source, None, sha)),
         Some(current) => {
-            if !is_ancestor(source, &current, sha) {
+            if !holds(source, &current, sha)? {
                 return land_branch(
                     source,
                     goal_id,
@@ -647,13 +644,9 @@ fn land_main(
         }
     };
 
-    if run_git(
-        source,
-        false,
-        &["update-ref", "--no-deref", "--", &full_ref, sha, &old_oid],
-    )
-    .is_none()
-    {
+    let update = ["update-ref", "--no-deref", "--", &full_ref, sha, &old_oid];
+    let failed = "default branch update-ref failed";
+    if ask_git(source, false, &update, None, failed)?.is_none() {
         return land_branch(
             source,
             goal_id,
@@ -663,7 +656,7 @@ fn land_main(
             Some((FallbackReason::NotFastForward, default_branch)),
         );
     }
-    if resolve_ref_commit(source, &full_ref).as_deref() != Some(sha) {
+    if is_elsewhere(source, &full_ref, sha) {
         return Err(LandingError::GitFailed(
             "default branch did not advance to expected commit",
         ));
@@ -674,6 +667,12 @@ fn land_main(
         sha: sha.to_owned(),
         commits,
     })
+}
+
+/// Whether `full_ref` is not at `sha` although git just said that it moved it there. A look that
+/// gets no answer does not take git's word back: the landing is done, and is written down.
+fn is_elsewhere(source: &Path, full_ref: &str, sha: &str) -> bool {
+    ref_commit(source, full_ref).is_ok_and(|at| at.as_deref() != Some(sha))
 }
 
 pub(super) fn validate_owned_dir(path: &Path) -> Result<PathBuf, LandingError> {
@@ -1784,7 +1783,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_landing_that_git_did_not_answer_says_so_and_moves_nothing() {
-        use crate::phase0::git::testing::leave_unanswered;
+        use crate::phase0::git::testing::{leave_one_unanswered, leave_unanswered};
         let repos = Repos::new("main");
         let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
         let refs = git(&repos.source, &["for-each-ref"]);
@@ -1810,9 +1809,11 @@ pub(super) mod tests {
                 "the name of the branch cannot be checked",
             ),
             ("fetch", "fetch from canonical failed"),
+            ("FETCH_HEAD^{commit}", "a ref cannot be looked up"),
             ("symbolic-ref --quiet HEAD", "HEAD cannot be looked up"),
             ("refs/heads/main^{commit}", "a ref cannot be looked up"),
             ("worktree list", "worktree list failed"),
+            ("merge-base --is-ancestor", "the history cannot be read"),
         ] {
             leave_unanswered(Some(words));
             let error = to(LandingTarget::Main).unwrap_err();
@@ -1823,11 +1824,60 @@ pub(super) mod tests {
             assert_eq!(error.reason(), said);
             assert_eq!(git(&repos.source, &["for-each-ref"]), refs, "{words}");
         }
-        let landed = to(LandingTarget::Main).unwrap();
+        leave_unanswered(Some("update-ref"));
+        let error = to(LandingTarget::Branch).unwrap_err();
+        leave_unanswered(None);
+        assert_eq!(error.reason().0, "no_answer");
+
+        // Git has moved each of them, and only the look at it after that got no answer.
+        for (target, look) in [
+            (LandingTarget::Branch, "refs/heads/orch/G3^{commit}"),
+            (LandingTarget::Main, "refs/heads/main^{commit}"),
+        ] {
+            leave_one_unanswered(look, 1);
+            let landed = to(target);
+            leave_unanswered(None);
+            assert!(
+                matches!(&landed, Ok(LandingOutcome::Landed { sha: at, .. }) if *at == sha),
+                "{landed:?}"
+            );
+        }
+        assert_eq!(git(&repos.source, &["rev-parse", "main"]), sha);
+        assert_eq!(git(&repos.source, &["rev-parse", "orch/G3"]), sha);
+    }
+
+    #[test]
+    fn a_landing_on_a_main_not_checked_out_needs_no_answer_after_git_moved_it() {
+        use crate::phase0::git::testing::{leave_one_unanswered, leave_unanswered};
+        let repos = Repos::new("main");
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+        git(&repos.source, &["switch", "-q", "-c", "theirs"]);
+        let request = LandingRequest {
+            goal_id: "G3",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "main",
+            target: LandingTarget::Main,
+            branch: None,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        // Without an answer it is no other branch that gets the landing.
+        for words in ["merge-base --is-ancestor", "update-ref"] {
+            leave_unanswered(Some(words));
+            let error = land(&request).unwrap_err();
+            leave_unanswered(None);
+            assert_eq!(error.reason().0, "no_answer", "{words}");
+            assert_eq!(resolve_ref_commit(&repos.source, "orch/G3"), None);
+        }
+        leave_one_unanswered("refs/heads/main^{commit}", 1);
+        let landed = land(&request);
+        leave_unanswered(None);
         assert!(
-            matches!(&landed, LandingOutcome::Landed { sha: at, .. } if *at == sha),
+            matches!(&landed, Ok(LandingOutcome::Landed { ref_name, .. }) if ref_name == "main"),
             "{landed:?}"
         );
+        assert_eq!(git(&repos.source, &["rev-parse", "main"]), sha);
     }
 
     #[test]
