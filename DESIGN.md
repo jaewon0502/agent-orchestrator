@@ -4498,6 +4498,7 @@ class FailureDiagnosis:
     actions: tuple[ActionSpec, ...]
     cause_ask: CauseAsk | None = None                     # hold_ask_ai로 마지막에 물은 것과 그 답(§27.14). 판 고정 뒤
     judge_note_refs: tuple[FindingRef, ...] | None = None  # judge_notes와 같은 순서, 같은 수. finding_mark에 쓴다. 아직 코드가 없다. 판 고정 뒤
+    judge_note_marks: tuple[FindingMark | None, ...] | None = None  # 같은 순서, 같은 수. 사람이 한 표시이고 없으면 None. 아직 코드가 없다. 판 고정 뒤
 
 class PeekEntry: index: int; at: float; kind: str; name: str | None; summary: DisplayText; is_error: bool
 class PeekView: attempt_id: str; card_id: str; model: ModelInfo | None; entries: tuple[PeekEntry, ...]; next_index: int; raw_pages: int   # raw_pages는 raw_log 페이지 수(RawLogPage.pages)
