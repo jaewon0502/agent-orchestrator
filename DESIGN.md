@@ -566,6 +566,15 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 ### 7.2 작업자 기동 격리 (P0부터)
 
 - **환경:** allowlist로 만든다(PATH, LANG, TMPDIR, 작업별 HOME(agy는 §6.3 로그인 홈), 그 시도의 LLM 자격증명 경로 하나). `AWS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `SSH_AUTH_SOCK` 같은 push·배포·클라우드 자격증명 변수는 넘기지 않는다(2026-12-09 격리 결정 경계 2번: 작업자가 병합 게이트를 건너뛰어 push·배포하지 못하게 한다. 검사 환경도 같다). 사람 HOME의 파일(`~/.ssh` 등)은 이것으로 막지 못하고, 정본 `main`은 병합 게이트로만 바뀌는 것으로 지킨다(§7.1 R1, §9). 그 밖에 `GIT_CONFIG_GLOBAL`은 관리 프로그램 파일(credential.helper 없음), `GIT_TERMINAL_PROMPT=0`으로 둔다. 작업 트리에서 테스트를 돌려도 바이트코드가 남지 않게 `PYTHONDONTWRITEBYTECODE=1`도 넣는다(P1a).
+- **로컬 파일(`.worktreeinclude`, 2026-12-26 설계, 아직 코드가 없다):** 지금은 git이 무시하는 파일이 작업 폴더와 사본에 가지 않는다(예외는 §8.1의 무시된 Python 모듈).
+  - **대상:** 시작 커밋의 저장소 맨 위 `.worktreeinclude`에 적혀 있고(`.gitignore` 문법), 그 커밋의 `.gitignore`가 무시하며, 사람 폴더(`repos.source_path`)에 보통 파일로 있는 것만 복사한다. 커밋하지 않은 목록은 보지 않는다. `.git/info/exclude`나 전역 설정만 무시하는 파일도 뺀다. 그 규칙은 작업 폴더에 없어 복사한 파일이 변경분이 되기 때문이다. 관리 프로그램은 사람 폴더에서 `git ls-files --others --ignored`로 이름을 읽고 트리의 `.gitignore`만으로 다시 확인한다. 트리에 있는 파일은 덮어쓰지 않는다.
+  - **목록에 있어도 복사하지 않는 것:** 심볼릭 링크와 링크를 거치는 경로, 중첩 저장소와 서브모듈 안의 파일, 의존성 폴더와 캐시(`node_modules`, `site-packages`, `__pycache__`, `pyvenv.cfg`나 `CACHEDIR.TAG`가 있는 폴더. 의존성은 환경 캐시로만 온다, §24.2), 보호 파일(§9.3), 임포트 가로채기 파일과 테스트 파일(§8.1 1번). 파일 하나는 10MiB, 모두 합쳐 200개와 50MiB까지다. 큰 파일은 그것만 빼고, 개수나 합계를 넘으면 하나도 복사하지 않는다. 더 큰 데이터는 산출물(§17.7)로 둔다.
+  - **비밀 파일:** 이름이 `git_init`이 첫 커밋에서 빼는 목록(`.env`, 개인 키 같은 것, §32.1)에 들거나 내용이 비밀값 스캔(§8.1 2번)에 걸리는 파일이다. 사람이 파일을 이름으로 하나씩 고른 것만 복사하고, 패턴이나 `Auto`는 답이 되지 않는다. 답은 저장소, 경로, sha256에 묶어 DB에 두고 저장소에는 적지 않는다. 내용이 바뀌면 그 답은 맞지 않으므로 다시 묻는다. push·배포·클라우드 자격증명은 골라도 주지 않는다(위 '환경'의 경계 2번). `.netrc`·`.git-credentials`·`.npmrc`·`.pypirc`·SSH 개인 키와, `GITHUB_TOKEN`·`GH_TOKEN`·`GITLAB_TOKEN`·`HF_TOKEN`·`AWS_*`·`AZURE_*`·`GOOGLE_APPLICATION_CREDENTIALS`·`KUBECONFIG`·`DOCKER_AUTH_CONFIG`에 값을 준 파일이다. 이때는 걸린 이름만 보이고, 그 줄을 뺀 파일을 따로 두라고 알린다.
+  - **목표마다 한 벌:** 화면 2의 환경 준비 때 상태 디렉터리 `local-files/<goal_id>/`에 떠 두고, 그 목표의 폴더와 사본은 모두 이 한 벌에서 새 파일로 복사한다. 기준 SHA와 후보를 같은 파일로 돌려야 견줄 수 있어서다. 한 벌의 해시는 저장한 검사 결과와 기준선의 입력 키에 든다. 사람 폴더의 파일이 도중에 바뀌면 바꿔 쓰지 않고 알리며, 사람이 `local_files_set`(§27.5)을 보내면 다시 뜬다. 목표가 끝나면 지운다. 그 뒤의 되돌리기 검사나 완료 화면의 의견(§27.5)으로 다시 도는 목표는 그때 새로 뜬다.
+  - **받는 곳:** 작업자의 작업 폴더, 코드를 돌리는 모든 검사(기준선, red 확인과 build 미리 보기, 반례, 병합 재검사, 되돌리기), 구동 증거, M1 미리 보기, 사람이 직접 고치는 폴더다. 판정(사람이 시작한 재판정 포함)과 계획의 스냅숏(R0), 지휘관, 비실행 검사와 가드레일, 패키지 설치에는 가지 않는다. 비밀 파일은 증거 미리 돌리기(§27.8 규칙 17)와 원격 호스트에도 가지 않는다.
+  - **새지 않게 하는 검사:** 시도마다 복사한 경로를 적어 두고, 수집기(§7.3)는 작업자가 `.gitignore`를 고쳐도 그 경로를 가져가지 않는다. 다른 길로 diff에 들면 §8.1 1번이 `local_file_in_diff`로 떨어뜨린다. 고른 비밀 파일의 값(8자 이상, PEM은 본문 줄)은 `redact`(§6.4)와 비밀값 스캔에 등록한다. 그래서 로그, 인계, 프롬프트, 판정 입력에서는 가려지고 diff에 있으면 병합이 막힌다. 관리 프로그램이 만드는 지시문에는 파일 이름만 넣는다. 작업자는 자기 폴더의 파일을 읽을 수 있고, 읽은 내용은 그 AI 회사로 간다. 이것은 막지 못하므로 고를 때 화면이 그렇게 말한다.
+  - **없는 파일 알리기:** 목록에 glob 없이 적힌 파일이 사람 폴더에 없을 때, 목록에 없는 무시된 파일의 저장소 상대 경로를 시작 트리의 코드가 적고 있을 때(`git grep -F`), 떨어진 검사나 증거의 출력에 복사하지 않은 무시 파일의 그 경로가 나올 때다. 파일 이름과 할 일(`.worktreeinclude`에 한 줄 더해 커밋, `.gitignore`에도 넣기, 비밀 파일이면 고르기)을 `local_files` 항목(§27.4)으로 알리고 일은 세우지 않는다.
+  - **사람 폴더가 다를 때:** 폴더가 없어졌거나 새로 받은 clone이라 파일이 없으면 없는 것으로 알리고 그대로 돈다. 다른 clone이나 worktree는 찾아보지 않는다. 답은 `repo_id`마다, 한 벌은 목표마다 따로라서 관리 프로그램 하나가 여러 프로젝트를 맡아도 섞이지 않는다.
 - **Claude:**
   - 사람의 평소 Claude 로그인을 쓴다(2026-12-09 격리 결정. 작업자별 빈 `CLAUDE_CONFIG_DIR`은 없앴다). 사람 설정 파일의 env 블록·권한 규칙·훅이 끼어들지 않게 user 설정은 `--setting-sources`로 빼고, 관리 프로그램 설정은 `--settings <파일>`로만 준다. 작업 HOME은 따로 둔다. macOS에서는 로그인이 키체인에 있고, CLI는 `USER`와 HOME 아래 `Library/Keychains`로 찾으며 `CLAUDE_CONFIG_DIR`이 있으면 찾지 못한다(2.1.353에서 확인, 2026-12-24). 그래서 작업 HOME에 그 폴더를 링크하고 `CLAUDE_CONFIG_DIR`은 넘기지 않는다. 로그인을 파일(`~/.claude/.credentials.json`)에 두는 곳에서는 `CLAUDE_CONFIG_DIR`로 사람의 `~/.claude`를 가리킨다. P1a 참조 구현은 작업자별 `CLAUDE_CONFIG_DIR`과 setup-token 토큰을 쓴다.
   - `--safe-mode`(`CLAUDE_CODE_SAFE_MODE=1`, OAuth를 유지하면서 `CLAUDE.md`·훅·스킬·플러그인·MCP·커스텀 에이전트를 차단)와 `--mcp-config`/`--strict-mcp-config`의 조합을 P0에서 확인해 기본 격리 수단으로 쓴다(v4).
@@ -777,6 +786,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - 수락 테스트 경로, 테스트 설정(`**/conftest.py`, `**/sitecustomize.py`, `**/usercustomize.py`, `**/*.pth`, `pytest.ini`, `pytest.toml`, `.pytest.toml`, `.pytest.ini`, `pyproject.toml`의 `[tool.pytest*]`·`[tool.coverage*]`, `package.json`의 `jest`·`babel` 키, `setup.cfg`, `tox.ini`, `jest/vitest.config.*`, `vitest.workspace.*`, `.config/nextest.toml`, `.coveragerc`, 테스트 프로세스가 코드로 읽는 `vite.config.*`·`babel.config.*`·`.babelrc*`)
 - 스냅샷과 녹화 fixture, 계약 스키마, 결정 기록(`docs/decisions/**`, §10: plan 카드만 쓴다), CI 설정, `.gitattributes`
 - 에이전트 설정 파일(§7.2)
+- 로컬 파일 목록 `.worktreeinclude`(맨 위만, §7.2). 여기에 한 줄을 더하면 사람 폴더의 파일이 작업자에게 열린다(2026-12-26 설계, 아직 코드가 없다)
 
 **오케스트레이터 제어 파일 (v2, 따로 취급):**
 - 대상: 정책(policy.toml), 레지스트리, routes, 실행 장소 파일, 등급 별칭표, 판정 루브릭, 지휘관 지시문과 지휘관 설정.
@@ -1872,6 +1882,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
     worker/wrk.sock                           # 0700 디렉터리, 0600 소켓 (작업자 수집/요청)
   repos/<repo_id>.git                         # 대상 저장소별 bare 정본
   worktrees/<attempt_id>/                     # 맥 로컬 R1 시도별 작업 디렉터리
+  local-files/<goal_id>/                      # 0700(파일 0600), 그 목표에 넘기는 로컬 파일 한 벌(§7.2, 아직 코드가 없다)
   artifacts/<sha256>/                         # 맥 로컬 큰 산출물 저장소
   exports/inbox.jsonl                         # 읽기 전용 메시지함 내보내기
   logs/                                       # 관리 프로그램·시도·지휘관 로그(비밀값 마스킹)
@@ -2281,6 +2292,7 @@ Claude는 세션 초반 한도 이벤트로 첫 응답에 사용률이 실려 �
 - 검사 코드(테스트, `done_criteria`, 스모크, 구동 증거)는 사람 OS 계정으로, OS 샌드박스와 망 차단 없이 돈다. 그래서 사람 HOME의 파일(예: `~/.ssh`, 클라우드 자격증명 파일)을 읽고 망에 나갈 수 있다. 환경 변수를 비워도 파일은 막지 못한다. 남이 만든 저장소의 코드와 `untrusted_inputs: true` 입력도 같다.
 - 작업자도 OS 샌드박스 없이 돌아 작업 폴더 밖을 읽거나 쓸 수 있다. 정본 저장소 쓰기는 무결성 대조로 잡아내지만(1번), 읽기와 정본 밖 쓰기는 잡지 못한다.
 - 그 테스트 코드는 작업자(AI)가 썼다. 읽은 값이 검사 실패 글에 섞이면 비밀값 가리기(`redact`, §6.4)를 거쳐 다음 시도에 넘어가지만, 이 가리기는 알려진 모양의 값만 거른다.
+- 사람이 고른 비밀 파일(§7.2 '로컬 파일', 아직 코드가 없다)은 작업자와 테스트 코드가 읽고 망으로 보낼 수 있다. orch는 자기가 만드는 글과 diff에서만 그 값을 막는다. 그래서 진짜 서비스의 키보다 시험용 키를 담은 파일을 고르라고 화면이 권한다.
 - 패키지 설치는 패키지 관리자의 보통 동작대로(설치 스크립트 포함) 사람 계정에서 망을 열고 돈다(§25.5).
 - 같은 계정의 검사 코드는 환경 캐시 항목과 `datasets/`도 읽거나 바꿀 수 있다(검사 쪽의 읽기 전용은 파일 권한일 뿐). 그래서 ML 지표에 "지표 격리 약함" 배지를 띄운다.
 
@@ -4712,6 +4724,7 @@ Rust 크레이트([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절)와 Pyt
 | **공유 계약(0-B)** | `orch-contract` · `reduce`, `limits`, `status_schema.json`<br/>`orch-mock` · `MockEngine`, `scenarios/*.json` | §27 공유 계약 타입과 순수 리듀서, `orch status --json`의 고정 JSON Schema(`orch-contract`). Mock 엔진과 전 화면 시나리오(`orch-mock`). 순수 도우미 `derive_limit_row`(가장 최근 `LimitObservation`과 지금 시각 → `LimitRow`, §27.3)는 엔진 `quota`와 Mock이 같이 쓴다. 품질 전략 계약(위치는 §27.14 표)과 `LimitObservation`도 여기 있다 |
 | **Track A (엔진)** | `orch-engine` · `runners/local` | 검사 실행기(§24.2. 검사는 늘 로컬): 검사용 사본에서 사람 계정으로 돌린다(OS 샌드박스·망 차단 없음). §7.2 allowlist 환경과 민감 변수 비우기, 외부 API loopback 스텁, 환경 캐시 항목 연결. 실행기 작업 모델(참조: `runners/base.py`)과 결과 회수는 그대로 옮긴다 |
 | | `orch-engine` · `envcache` | 환경 캐시(§24.2, `U48`): 키 계산, 저장소 밖 orch 캐시 루트에 복사 모드로 빌드, 바꾸지 않는 항목(패키지 변경은 새 항목), 검사·작업자(R1)에 읽기 전용 노출, 쓰기가 필요한 스택의 검사별 개인 사본, 안 쓰는 항목 정리 |
+| | `orch-engine` · `localfiles` | 로컬 파일과 연 환경 변수(§7.2, §27.9, 아직 코드가 없다): 목록 읽기와 분류, 비밀 파일의 답, 목표마다 한 벌 뜨기와 지우기, 작업 폴더와 사본에 새 파일로 쓰기, 수집기와 §8.1 1번에 넘길 경로 목록, `redact`에 등록할 값, 없는 파일 찾기 |
 | | `orch-engine` · `quota` | 한도 관측(`U44`, §30 X26): `quota_observations` 기록, `derive_limit_row`로 `LimitRow` 만들기, 본인 몫 예약(`U7`), 모름 계정의 조심스러운 출발 + AIMD 동시 작업 상한, 소모 예상, 카운트다운 멈춤 판정(`U20`), agy 조회 주기 |
 | | `orch-engine` · `checks/smoke`, `checks/metric`, `checks/artifact` | `VerificationSpec` HTTP·CLI 스모크, ML 지표, 산출물 검사기. 구동 증거(`proof/`)가 이 실행 부분을 다시 쓴다 |
 | | `orch-engine` · `checks/gate_weakening` | 게이트 약화 감지(`U55`, 목록은 §27.8 규칙 14): 검사를 느슨하게 만드는 diff를 파일·줄과 함께 FAIL로 잡고, 판정에 넘길 사실 항목을 낸다. Python·TypeScript부터, 그 밖은 스택 틀이 규칙을 준다 |
@@ -4851,6 +4864,7 @@ Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrat
     - `merge:<병합 id>:undo`(`{reason, sure}`, 되돌린 이유), `verdict:<판정 id>:marks`(지적의 표시), `verdict:<판정 id>:false_pass`(놓친 결함), `judge_replay`(도는 재판정). 원장의 재판정 호출은 `role_tag = 'replay'`이고 목표와 시도를 비워, 검증 몫과 카드 비용에 들어가지 않는다(§8.6)
     - `verdict:<판정 id>:asked_unrequested`: 그 판정에 요청하지 않은 변경을 물었는지(§8.2). 없으면 묻지 않은 것이고, `Briefing.unrequested`가 빈 목록과 `None`을 이것으로 가른다
     - `goal:<목표>:proof_trial`: 증거 미리 돌리기의 마지막 결과(`ProofTrial`, §27.8 규칙 17). `proof_bundles`에 넣지 않는 것은 그 표의 마지막 행이 마일스톤의 지금 증거이기 때문이다. 도는 중에 관리 프로그램이 다시 뜨면 처음부터 돌린다
+    - `repo:<저장소>:local_files`(사람이 고른 비밀 파일의 경로, sha256, 고른 때)와 `goal:<목표>:local_files`(그 목표에 뜬 한 벌의 경로, sha256, 크기, 비밀 여부, §7.2). 파일 내용과 변수 값은 DB에 두지 않는다. `fixed`의 값은 사람이 적은 설계안의 일부라 `blueprints.contracts_json`에 있다
   - 폴더 등록: `goals.repo_id`가 `NOT NULL` 외래 키(V1)이고 관리 프로그램 하나가 저장소 하나를 맡으므로, `repos` 행은 관리 프로그램을 띄우기 전에 `orch`가 넣는다(`manager/install.rs`). 이때 비어 있는 bare canonical 저장소와 그 무결성 기준도 함께 만들고, 사용자 폴더는 읽기만 한다. canonical의 `main`은 화면 2 준비 단계(`canonical`)가 만든다. Git 저장소 안의 하위 폴더는 그 저장소 하나로 본다. `REFUSED` 폴더와 커밋이 없는 Git 저장소는 어떤 행도 만들지 않는다. 일반 폴더의 `folder_choice`는 `phase0_start`가 목표를 넣기 전에 실행한다: `git_init`은 이름으로 비밀값을 담는 파일(`.env`, 개인 키 같은 것)을 `.git/info/exclude`에 적어 빼고(폴더의 `.gitignore`가 다시 넣으라고 한 것도 뺀다) 폴더의 나머지 파일을 첫 커밋으로 담으며(실패하면 `.git`을 지운다), `subdir`은 빈 `orch-project` 폴더를 만들어 그 폴더를 저장소로 삼는다. 처음 폴더에서 `orch`를 다시 열어도 그 저장소가 열린다(그렇게 만든 저장소가 여럿이면 마지막 것). 기본 브랜치는 등록할 때 정하되, 그 브랜치가 폴더에서 없어졌거나, 정본 `main`이 아직 없고 이미 시작해 진행 중인 목표도 없으면 관리 프로그램을 띄울 때와 목표를 시작할 때 폴더의 지금 기본 브랜치로 바꾼다
 - **스키마 5, 기존 표 열 추가(6개):** 모두 `NULL`을 받고 기존 행은 `NULL`이다. `NULL`은 적은 적이 없다는 뜻이고 0이 아니다. 새 표는 없고 백업도 만들지 않는다(백업은 스키마 3에서 올릴 때의 규칙이다).
   - `goals`: `follows_goal TEXT → goals`(`goal_followup`이 이어 가는 끝난 목표, `Blueprint.follows_goal`), `single_judge_at REAL`·`single_judge_by TEXT`(쓸 수 있는 모델 하나로 진행하는 것을 사람이 받아들인 때와 사람, `GoalRow.single_judge`. 둘 다 있거나 둘 다 없다)
