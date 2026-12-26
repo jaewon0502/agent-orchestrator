@@ -100,6 +100,10 @@ impl Operate {
             self.repaint(now);
             return false;
         }
+        if self.rules.take().is_some() {
+            self.repaint(now);
+            return false;
+        }
         if self.started.is_some() {
             self.close_compose(now);
             return false;

@@ -10,9 +10,10 @@ use crate::maedeup::{
     mapping::{check, notice, plain, playbook, proof_kind},
     theme::*,
 };
+use crossterm::event::KeyCode;
 use orch_contract::{
-    ApprovalMode, ArtifactForm, Blueprint, FieldOrigin, GoalPhase as Phase, LandingTarget,
-    LimitPreset, Locale, Phase0Session, Scalar, Snapshot,
+    ApprovalMode, ArtifactForm, Blueprint, FieldOrigin, GoalPhase as Phase, GuardrailKind,
+    GuardrailSpec, LandingTarget, LimitPreset, Locale, Phase0Session, Scalar, Snapshot,
 };
 use ratatui::{style::Color, text::Line};
 use std::{collections::HashMap, time::Instant};
@@ -243,7 +244,9 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
         |b| &b.contracts.environment.packages,
         list(packages, none),
     );
-    f.hard_to_undo(!env.packages.is_empty());
+    // The tools of the guardrails can go again without a trace in the code.
+    let tool = |name: &str| bp.guardrails.iter().any(|g| g.tool == name);
+    f.hard_to_undo(env.packages.iter().any(|p| !tool(&p.name)));
     f.add(T::Form, "form", |b| (b.form, &b.form_label), form(l, bp));
     let kind = playbook(l, bp.playbook);
     f.add(
@@ -320,12 +323,12 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
             list(moves, none),
         );
     }
-    let rules = bp.guardrails.iter().filter(|g| g.enabled);
+    let rules = bp.guardrails.iter().filter(|g| g.enabled || found(g));
     f.add(
         T::Guardrails,
         "guardrails",
         |b| &b.guardrails,
-        list(rules.map(|g| g.rule_id.clone()), none),
+        list(rules.map(|g| rule(l, bp, g)), none),
     );
     f.add(
         T::Skills,
@@ -354,6 +357,37 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
         f.add(T::Arena, "arena", |b| &b.arena, text);
     }
     f.rows
+}
+
+/// Whether the repository had this rule before orch, which only the repository itself changes.
+fn found(g: &GuardrailSpec) -> bool {
+    g.origin == "detected"
+}
+
+/// What one guardrail holds to, in plain words, and with which tool.
+fn rule(l: Locale, bp: &Blueprint, g: &GuardrailSpec) -> String {
+    let what = match (g.rule_id.as_str(), g.kind) {
+        ("py.ruff.pyflakes", _) => T::RuleNames,
+        ("py.ruff.bugbear", _) => T::RuleTraps,
+        ("py.ruff.forbid_debug", _) => T::RuleDebug,
+        ("py.ruff.lint", _) if !found(g) => T::RuleLeftovers,
+        (_, GuardrailKind::Typecheck) => T::RuleTypes,
+        (_, GuardrailKind::ImportBoundary) => T::RuleLayers,
+        (_, GuardrailKind::Unused) => T::RuleUnused,
+        _ => T::RuleLint,
+    };
+    let mut text = format!("{} ({})", what.text(l), g.tool);
+    if g.kind == GuardrailKind::ImportBoundary && !bp.layers.is_empty() {
+        text = format!("{text} · {}", bp.layers.join(" → "));
+    }
+    if let Some(until) = g.warn_until {
+        let until = T::RuleWarns.fill(l, &[("milestone", until.as_str())]);
+        text = format!("{text} · {until}");
+    }
+    if found(g) && !g.enabled {
+        text = format!("{text} · {}", T::RuleNotRun.text(l));
+    }
+    text
 }
 
 /// The one after `now`, from the start again at the end.
@@ -417,6 +451,83 @@ impl Operate {
         if self.ready(now) {
             self.send(params, displayed, false, now);
         }
+    }
+
+    /// The design on the page while it can still change.
+    fn still_open(&self) -> Option<&Blueprint> {
+        let shown = self.session()?.blueprint.as_ref();
+        shown.filter(|b| b.confirmed.is_none())
+    }
+
+    pub(super) fn has_rule(&self, id: &str) -> bool {
+        self.still_open()
+            .is_some_and(|b| b.guardrails.iter().any(|g| g.rule_id == id))
+    }
+
+    pub(super) fn open_rules(&mut self, now: Instant) {
+        let Some(bp) = self.still_open() else {
+            return;
+        };
+        let Some(first) = bp.guardrails.first().map(|g| g.rule_id.clone()) else {
+            return self.tell(T::NoRules);
+        };
+        if self.ready(now) {
+            self.rules = Some(first);
+            self.notice = None;
+            self.repaint(now);
+        }
+    }
+
+    /// Space turns the rule `id` off or on. The engine answers with a new version of the design.
+    pub(super) fn rule_key(&mut self, code: KeyCode, id: &str, now: Instant) {
+        let rules = self.still_open().map_or(&[][..], |b| &b.guardrails);
+        let Some(at) = rules.iter().position(|g| g.rule_id == id) else {
+            self.rules = None;
+            return;
+        };
+        let name = |at: usize| rules.get(at).map(|g| g.rule_id.clone());
+        match code {
+            KeyCode::Up => self.rules = name(at.saturating_sub(1)),
+            KeyCode::Down => self.rules = name((at + 1).min(rules.len() - 1)),
+            KeyCode::Char(' ') => {
+                let g = &rules[at];
+                if found(g) {
+                    return self.tell(T::RulesOfRepository);
+                }
+                let params = P::BlueprintSet {
+                    field: format!("guardrails.{}.enabled", g.rule_id),
+                    value: Scalar::Bool(!g.enabled),
+                };
+                let displayed = self.displayed();
+                if self.ready(now) {
+                    self.send(params, displayed, false, now);
+                }
+            }
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('r') => self.rules = None,
+            _ => return,
+        }
+        self.repaint(now);
+    }
+
+    pub(super) fn rule_lines(&self, l: Locale, id: &str) -> Vec<Line<'static>> {
+        let mut lines = vec![Line::from(span(T::RulesTitle.text(l), WHITE))];
+        let Some(bp) = self.still_open() else {
+            return lines;
+        };
+        if bp.guardrails.iter().any(found) {
+            lines.push(Line::from(span(T::RulesOfRepository.text(l), MUTED)));
+        }
+        for g in &bp.guardrails {
+            let mark = if g.rule_id == id { "›" } else { " " };
+            let (dot, color) = if g.enabled {
+                ("●", GOLD)
+            } else {
+                ("○", TEXT)
+            };
+            let text = format!("{mark} {dot} {}", rule(l, bp, g));
+            lines.push(Line::from(span(text, color)));
+        }
+        lines
     }
 
     /// Ask for the other approval mode of this goal (§24.3). The engine asks back what that means,
