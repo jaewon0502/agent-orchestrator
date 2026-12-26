@@ -4338,7 +4338,12 @@ class BriefStats: cards_done: int; cards_total: int; checks_passed: int; merges:
                   models: tuple[ModelUsage, ...]
                   check_counts: CheckCounts | None = None; change_size: ChangeSize | None = None   # 판 고정 뒤
                   pairs: tuple[ModelPair, ...] | None = None   # 누가 만들고 누가 판정했나. 카드가 많은 순서로 20개까지. 판 고정 뒤
+                  unmerged: UnmergedSpend | None = None        # 반영되지 않은 작업에 쓴 양(§12). None이면 세지 않음. 아직 코드가 없다. 판 고정 뒤
 class ModelPair: maker: ModelInfo; judge: ModelInfo; cards: int         # maker가 만들고 judge가 통과시킨 카드 수. 판정자가 둘이면 두 쌍에 다 센다
+class UnmergedSpend:                 # 작업자 토큰 가운데 main에 남지 않은 몫(§12). 아직 코드가 없다
+    share: float | None              # 0~1. 아래 셋의 합. None이면 모름
+    failed: float | None; stopped: float | None; dropped: float | None   # 떨어짐 | 결과 없이 멈춤 | 카드 취소·병합 되돌림. share가 None이면 셋 다 None
+    unmeasured: int                  # 사용량을 남기지 않아 비율에 들지 않은 시도 수
 class CheckCounts: passed: int; failed: int; flaky: int; not_run: int   # 검사마다 마지막 실행 한 번씩. passed는 checks_passed와 같은 수
 class ChangeSize: files: int; added: int; removed: int                  # 목표를 시작한 커밋에 견준, 병합한 것 전부
 class LandingStateKind(StrEnum): NOT_LANDED; LANDING; LANDED; FAILED; REVERTED
@@ -4352,6 +4357,10 @@ class RequirementResult: requirement: Requirement; status: RequirementStatus; ca
                          reason: MessageRef | None = None           # 이 결과인 이유(brief.requirement.*). 판 고정 뒤(아직 코드가 없다)
 class NoteSeverity(StrEnum): HIGH = "high"; MEDIUM = "medium"; LOW = "low"
 class JudgeNote: card_id: str; severity: NoteSeverity; text: DisplayText   # 병합을 막지는 않은 판정 지적(origin=MODEL, 300자까지)
+class LeftoverKind(StrEnum): REMAINING = "remaining"; CAUTION = "caution"   # 작업자 보고의 claims 칸 이름(§10). 아직 코드가 없다
+class LeftoverRef: attempt_id: str; kind: LeftoverKind
+class Leftover: ref: LeftoverRef; card_id: str; text: DisplayText   # 병합된 시도의 작업자가 한 말(origin=WORKER, 500자까지). 확인되지 않음
+                feedback_id: str | None   # 고쳐 달라고 보냈으면 그 F…
 class RemarkPlace:                   # diff의 자리. 둘째 판에서 쓴다(§27.5). 아직 코드가 없다
     path: str; line: int; line_count: int   # 1부터. 50줄까지
     side: str ("new" | "old")              # old = 지운 줄
@@ -4384,6 +4393,8 @@ class Briefing:
     requirements: tuple[RequirementResult, ...] | None = None   # 설계안의 요구사항마다 하나, 같은 순서. 판 고정 뒤
     judge_notes: tuple[JudgeNote, ...] | None = None            # 심한 것부터 20개까지. 판 고정 뒤
     one_way_left_out: int | None = None                         # one_way는 20개까지. 다 싣지 못했으면 남은 수. None이면 키를 쓰지 않는다. 판 고정 뒤
+    leftovers: tuple[Leftover, ...] | None = None               # 작업자가 남긴 말. 늦게 병합된 카드부터 20개까지. 아직 코드가 없다. 판 고정 뒤
+    leftovers_left_out: int | None = None                       # 다 싣지 못했으면 남은 수. 판 고정 뒤
     remarks: tuple[RemarkRow, ...] | None = None                # 고쳐 달라고 한 것(§27.5). 확인하지 않은 것부터 30개까지. 저장한 브리핑이 아니라 질의에 답할 때 feedbacks에서 읽는다. 아직 코드가 없다. 판 고정 뒤
     remarks_left_out: int | None = None                         # 다 싣지 못했으면 남은 수. 판 고정 뒤
 
@@ -4436,6 +4447,7 @@ class EventPage: rows: tuple[EventRow, ...]; before: int | None   # 오래된 �
 - `o`는 그림 종류(`screenshot`)면 `artifact_id`로 `proof_open`(§27.5)을 보내고, TUI는 엔진이 검사해 돌려준 상태 디렉터리 경로 하나를 OS 열기 도구에 넘긴다(SSH면 경로만, §27.11). 글 종류(`cli_transcript`, `http_check`, `dom_check`, `state_chart`의 Mermaid 원문)는 질의 `proof_text{artifact_id}`로 받아 읽기 전용 겹창에 평문으로 그리고 OS 열기 도구에 넘기지 않는다(§26.11, I4). 모델이 준 경로나 명령은 없고 TUI는 브리핑의 명령을 실행하지 않는다(§31 I5). `ProofArtifact.command`는 `CommandSpec`이라 `[c]` 복사를 달고, `excerpt`는 `DisplayText`라 사람이 직접 골라 복사한다(U43).
 - **`trusted_base`(`U51` 보강):** 결과 요약 아래 "이 결과가 기대는 것" 블록이다. 필수 검사나 증거를 못 돌렸으면 "검사 못 돌림"이 붙는다(§27.8 규칙 15).
 - **`amendments`(`U54` 보강):** "요청과 달라진 점"이다. `weaken`은 "기준 약화 — 잠재 버그일 수 있음"으로 먼저 보인다(§27.14).
+- **`leftovers`(작업자가 남긴 말, 2026-12-26 설계, 아직 코드가 없다):** 엔진이 병합된 시도의 끝 기록(`attempts.end_mark`)에서 `remaining`과 `caution`을 읽어 비밀값을 가리고 만든다. 앞뒤 빈칸과 끝의 마침표를 빼면 비었거나 `없음`·`없습니다`·`none`·`n/a`·`-`인 글은 코드의 낱말 목록으로 뺀다. 정형 보고가 없는 시도와 사람이 직접 고친 시도에는 줄이 없다. 화면은 `f`를 누를 때 글이 아니라 `LeftoverRef`만 보내고, 엔진은 그것이 그 목표의 병합된 시도인지 확인한 뒤 저장한 글을 읽는다. 작업자 글은 계획 모델에 사람의 지시가 아니라 '작업자가 한 말' 자료 칸으로 간다(§10의 참고 자료 블록과 같다).
 - **`one_way`(`U57`, §30 X35):** 구동 증거 바로 다음에 보인다(§25.6). 항목마다 엔진 문구 키와 diff 사실로 만든 세 줄(무엇이 바뀌나 · 왜 되돌리기 어렵나 · 되돌리는 법)과, 있으면 판정자의 한 줄(`DisplayText`)이다. '중요한 것만 검토'에서는 이미 1키 확인을 거쳤고, Auto에서는 보통 게이트(§31 I1)로 병합된 것을 여기서 처음 보인다.
 - **`requirements` (2026-12-26 설계, 아직 코드가 없다. 지금은 늘 `None`):** 엔진이 브리핑을 만들 때 모델을 부르지 않고 기록으로 정한다. 요구사항마다 맡은 카드의 `shown_by`(§3.1)를 하나씩 본다.
   - **시험의 통과:** 그 시험을 통과시켜야 하는 build 카드(종단 수락 카드의 시험이면 그 카드)의 병합이 되돌려지지 않고 남아 있을 때다. 그 시험은 병합 전 검사에서 통과했고(§8.1 3번), 뒤의 병합은 통과하던 시험을 깨뜨리지 못한다(§8.1 4번).
@@ -4538,6 +4550,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 화면 5 구동 증거(`U51`) | `Briefing.proof`, `ProofBundle`, `ProofArtifact`, `ProofKind`, `MetricValue`, `proof_ready`, `proof_open`, `proof_text`, `VerifyShare` | `s5_proof_web`(스크린샷 + 상태 차트), `s5_proof_cli`, `s5_proof_ml`(`metric` + `limit_check`) |
 | 화면 5 믿는 범위·달라진 점(`U50`, `U51`, `U54`) | `Briefing.trusted_base`(`TrustedBase`, "검사 못 돌림" 포함), `Briefing.amendments`(`SpecAmendment`), `Briefing.idle_rules`, `ProofArtifact.flaky` | `s5_trusted_base` |
 | 실수 구조화 제안(`U50`) | `Briefing.lessons`, `LessonCandidate`(`source`), `GuardKind`, `lesson_suggested`, `lesson_accept`, `lesson_dismiss` | `s5_lesson_suggest` |
+| 화면 5 작업자가 남긴 말, 반영되지 않은 작업에 쓴 양(§27.10, §12, 아직 코드가 없다) | `Briefing.leftovers`(`Leftover`), `BriefStats.unmerged`(`UnmergedSpend`) | 아직 없는 시나리오: `s5_leftovers`(남은 일과 주의, 이미 의견으로 보낸 줄, 비율과 재지 못한 시도 수), `s5_unmerged_unknown`(재지 못한 시도가 더 많아 모름, 남긴 말은 없음) |
 | 화면 5 고쳐 줘(§27.5, 아직 코드가 없다) | `RemarkIn`, `RemarkRow`, `remarks_submit`, `remark_check`, `receipt`, `goal_phase` | 아직 없는 시나리오: `s5_remarks`(의견 둘을 보냄 → 계획하는 동안 `landed` 그대로 → 카드가 접수되며 `running` → 새 브리핑에서 하나는 병합됨, 하나는 고치지 않음, 확인함 표시, 착지 메뉴가 다시 뜸), `s5_remarks_kept`(카드가 하나도 접수되지 않아 목표와 착지 메뉴가 그대로), `s5_remarks_place`(둘째 판: 줄이 옮겨진 의견과 줄이 바뀐 의견) |
 | `[b]` 지난 요약 | `Briefing(away/morning)` | `brief_away`, `brief_morning` |
 | `q` 모달, 복구 배너 | `EngineHealth.lease`, `RecoveryBanner`, `exit_choice`, `recovery_resume` | `exit_foreground_busy`, `recovery_lease_lost`, `recovery_restart`, `s6_auto_resume_lease`(임대 끊김으로 멈춘 목표 둘을 묻지 않고 재개, 30분이 안 돼도 자리 비움 요약 배너, 보류는 그대로) |
