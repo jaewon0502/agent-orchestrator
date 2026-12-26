@@ -176,7 +176,7 @@ pub(super) fn of_change(
 }
 
 /// The files of `tree`, by their path.
-fn files_of<'a>(
+pub(super) fn files_of<'a>(
     git: &'a Canonical,
     tree: &str,
 ) -> Result<impl Fn(&str) -> Option<Vec<u8>> + 'a, CanonicalError> {

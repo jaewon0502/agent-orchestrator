@@ -2,7 +2,7 @@
 //! templates a new one starts with, the tools an existing one has set up already, and whether a
 //! change of their settings lets pass what they stopped before. Nothing is run here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use orch_contract::{
     ArtifactForm, Blueprint, Check, CommandSpec, Ecosystem, EnvVar, GuardrailCheck, GuardrailKind,
@@ -203,6 +203,49 @@ pub fn projects(read: Read<'_>) -> Vec<String> {
         }
         left.extend(more.into_iter().rev());
         seen.push(path);
+    }
+    found
+}
+
+/// The files that the settings in `from` take more settings from, whatever their names are: what
+/// they extend, and the projects they point to.
+#[must_use]
+pub fn taken_in(from: Vec<String>, read: Read<'_>) -> Vec<String> {
+    let names = |doc: &Value| -> Vec<String> {
+        let one_or_all = |v: &Value| match v {
+            Value::Array(all) => all.clone(),
+            one => vec![one.clone()],
+        };
+        let extended = [
+            "extends",
+            "extend",
+            "tool.ruff.extend",
+            "tool.pyright.extends",
+        ]
+        .iter()
+        .filter_map(|key| at(doc, key))
+        .flat_map(one_or_all);
+        let projects = doc["references"].as_array().into_iter().flatten();
+        let all = extended.chain(projects.map(|r| r["path"].clone()));
+        all.filter_map(|v| v.as_str().map(str::to_owned)).collect()
+    };
+    let mut seen: BTreeSet<String> = from.iter().cloned().collect();
+    let mut left = from;
+    let mut found = Vec::new();
+    while let Some(path) = left.pop() {
+        let Some(doc) = read(&path).and_then(|data| settings(&path, &data)) else {
+            continue;
+        };
+        for to in names(&doc).iter().filter_map(|to| relative(&path, to)) {
+            // The end of a name may be left out.
+            for file in [format!("{to}.json"), format!("{to}/tsconfig.json"), to] {
+                if !seen.contains(&file) && read(&file).is_some() {
+                    seen.insert(file.clone());
+                    left.push(file.clone());
+                    found.push(file);
+                }
+            }
+        }
     }
     found
 }

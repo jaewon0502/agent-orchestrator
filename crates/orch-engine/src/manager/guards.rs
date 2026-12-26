@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::engine::Result;
-use super::gate_weakening::{Broken, listed};
+use super::gate_weakening::{Broken, files_of, listed};
 use super::local::{Hit, Local, Problem};
 use super::planning::{confirmed, milestone_of};
 use super::ports::Check;
@@ -389,13 +389,26 @@ fn base_of(job: &Check<'_>) -> std::result::Result<String, CanonicalError> {
     if job.card.spec.kind != CardKind::Plan {
         return Ok(job.from_tree.to_owned());
     }
-    let settings = [
-        protected::TEST_CONFIG_GLOBS,
-        &["pyproject.toml", "package.json", "tsconfig.json"],
-    ]
-    .concat();
+    let mut settings: Vec<String> = protected::TEST_CONFIG_GLOBS
+        .iter()
+        .chain(&SETTINGS)
+        .map(|glob| (*glob).to_owned())
+        .collect();
+    let entries = job.git.ls_tree(job.tree)?;
+    let named = entries.keys().map(|path| glob_text(path).into_owned());
+    let named = named.filter(|path| protected::matches_any(path, &settings, false));
+    let read = files_of(job.git, job.tree)?;
+    settings.extend(guardrails::taken_in(named.collect(), &read));
     job.git.overlay(job.from_tree, job.tree, &settings)
 }
+
+/// The settings that are no test configuration, since any card may change how a project builds.
+const SETTINGS: [&str; 4] = [
+    "**/pyproject.toml",
+    "**/package.json",
+    "**/tsconfig*.json",
+    "**/jsconfig*.json",
+];
 
 /// The guardrail checks of a design.
 pub(super) fn of_design(checks: &[Verification]) -> impl Iterator<Item = &GuardrailCheck> {
@@ -709,6 +722,44 @@ mod tests {
         };
         assert!(planned.is_ok());
         assert!(ratchet(CardKind::Chore, &[], trees).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_plan_card_may_tighten_a_setting_wherever_the_tool_reads_it() {
+        let points = r#"{"files": [], "references": [{"path": "./tsconfig.app.json"}]}"#;
+        let base = [
+            ("tsconfig.json", points),
+            (
+                "tsconfig.app.json",
+                r#"{"extends": ["./conf/base"], "on": "F401"}"#,
+            ),
+            ("conf/base.json", r#"{"on": "F401"}"#),
+            ("ruff.toml", "extend = 'conf/lint.toml'"),
+            ("conf/lint.toml", "on = 'F401'"),
+            ("web/pyproject.toml", "on = 'F401'"),
+            ("a.py", "x = 1  # E501\n"),
+        ];
+        for path in [
+            "tsconfig.app.json",
+            "conf/base.json",
+            "conf/lint.toml",
+            "web/pyproject.toml",
+        ] {
+            let tighter: Vec<_> = base
+                .iter()
+                .map(|(name, text)| (*name, text.replace("F401", "E501"), *text))
+                .map(|(name, new, old)| (name, if name == path { new } else { old.to_owned() }))
+                .collect();
+            let after: Vec<_> = tighter.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            let Some(planned) = ratchet(CardKind::Plan, &[], [&base, &after]) else {
+                return;
+            };
+            assert!(planned.is_ok(), "{path}");
+            // What the card itself adds is its doing all the same.
+            let more = [&after[..], &[("b.py", "y = 1  # E501\n")]].concat();
+            let added = ratchet(CardKind::Plan, &[], [&base, &more]).unwrap();
+            assert_eq!(added.unwrap_err()[0].path, "b.py", "{path}");
+        }
     }
 
     #[test]
