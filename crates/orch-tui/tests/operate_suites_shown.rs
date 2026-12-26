@@ -322,7 +322,7 @@ fn the_checks_stay_those_of_the_finish_when_the_goal_lands() {
 
 /// The contract refuses control characters in a folder, but not those that turn the text around
 /// or that nobody sees, and a runner may be any text. Both stay on their line, no such character
-/// is drawn, and beside the command that they belong to the page marks where one is.
+/// is drawn, and a design, which a person confirms, marks where one is.
 #[test]
 fn the_names_of_a_folder_and_a_runner_cannot_break_the_page() {
     const FOLDER: &str = "leg\u{202e}acy\u{200b}x";
@@ -343,13 +343,15 @@ fn the_names_of_a_folder_and_a_runner_cannot_break_the_page() {
         let mut r = page(&data, width);
         let shown = r.draw();
         drawn(&shown);
-        says(&shown, &["제외됨 1 · jest[31m (legacyx)"], width);
+        let name = r"je ⏎ st\u{1b}[31m (leg\u{202e}acy\u{200b}x)";
+        says(&shown, &[&format!("제외됨 1 · {name}")], width);
         r.key('s');
         r.settle();
         let shown = r.draw();
         drawn(&shown);
-        let command = r"je ⏎ st\u{1b}[31m (leg\u{202e}acy\u{200b}x) · npx jest";
-        says(&shown, &["react (legacyx), vite", command], width);
+        let command = format!("{name} · npx jest");
+        let package = r"react (leg\u{202e}acy\u{200b}x), vite";
+        says(&shown, &[package, &command], width);
 
         let mut data = still("s5_requirements", Locale::Ko);
         let mut list = three();
@@ -365,6 +367,24 @@ fn the_names_of_a_folder_and_a_runner_cannot_break_the_page() {
         let shown = r.draw();
         drawn(&shown);
         says(&shown, &["[작업자] legacyx · jest[31m"], width);
+    }
+}
+
+/// Two folders whose names look the same are two folders, also before the details are open.
+#[test]
+fn a_folder_with_an_unseen_character_does_not_read_as_another_one() {
+    for locale in [Locale::Ko, Locale::En] {
+        for width in WIDTHS {
+            let mut data = parts(locale);
+            let contracts = &mut data["snapshot"]["phase0"][0]["blueprint"]["contracts"];
+            let checks = &mut contracts["verification"]["checks"];
+            for (n, folder) in [(1, "web"), (2, "web\u{200b}")] {
+                checks[n]["runner"] = json!("vitest");
+                checks[n]["cwd"] = json!(folder);
+            }
+            let shown = page(&data, width).draw();
+            says(&shown, &[r"vitest (web), vitest (web\u{200b})"], width);
+        }
     }
 }
 

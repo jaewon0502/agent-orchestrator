@@ -605,7 +605,7 @@ impl Operate {
         for c in tests(spec).filter(shown).filter(|_| parts) {
             let same = |old: &Blueprint| tests(&old.contracts.verification).any(|o| o == c);
             let mark = new_part(before.map(same));
-            let name = one_line(&in_folder(&c.runner, &c.cwd));
+            let name = in_folder(&c.runner, &c.cwd);
             let mut text = format!("    {mark}{name} · {}", one_line(&typed(&c.argv)));
             if taken_out(spec).any(|off| off == c) {
                 text = format!("{text} · {}", T::SuiteTakenOut.text(l));

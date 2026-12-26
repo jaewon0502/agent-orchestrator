@@ -199,11 +199,12 @@ fn route_wait(l: Locale, wait: &PlanningWait, out: &mut Vec<Line<'static>>) {
 /// The top of the repository, which needs no name.
 const TOP: &str = ".";
 
-/// `name` with the folder it is in, when that is not the top (§25.2).
+/// `name` with the folder it is in, when that is not the top (§25.2). A person confirms both, so
+/// what they could not see in them is marked.
 pub(super) fn in_folder(name: &str, cwd: &str) -> String {
     match cwd {
-        TOP => name.to_owned(),
-        folder => format!("{name} ({folder})"),
+        TOP => one_line(name),
+        folder => one_line(&format!("{name} ({folder})")),
     }
 }
 
