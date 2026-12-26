@@ -641,3 +641,116 @@ fn a_company_without_a_route_is_whole_in_both_languages_and_at_every_width() {
         }
     }
 }
+
+/// [`blocked`] by an engine that names the company of each route it passes over, with these
+/// reasons in turn.
+fn blocked_for(company: &str, reasons: &[&str]) -> Value {
+    let mut data = blocked(company);
+    let mut turn = reasons.iter().cycle();
+    let roles = &mut data["snapshot"]["orchestration"]["roles"];
+    for role in roles.as_array_mut().unwrap() {
+        for skip in role["skipped"].as_array_mut().unwrap() {
+            skip["vendor"] = company.into();
+            skip["reason"]["key"] = (*turn.next().unwrap()).into();
+        }
+    }
+    data
+}
+
+const LIMIT_AND_LOGIN: [&str; 2] = ["route.skip.limit_exhausted", "route.skip.login_needed"];
+
+/// Asked for on #489: each reason of the company once, and only its own.
+#[test]
+fn a_company_without_a_route_says_each_of_its_reasons_once() {
+    let mut data = blocked_for("google", &LIMIT_AND_LOGIN);
+    let roles = data["snapshot"]["orchestration"]["roles"]
+        .as_array()
+        .unwrap();
+    let passed = roles.iter().map(|r| r["skipped"].as_array().unwrap().len());
+    assert!(passed.sum::<usize>() > 2, "a reason has to come twice");
+    // A route of a company that has others which work, and one that the engine does not know.
+    let skipped = &mut data["snapshot"]["orchestration"]["roles"][0]["skipped"];
+    for (id, vendor) in [("claude-other", json!("anthropic")), ("lost", Value::Null)] {
+        let why = json!({"key": "route.skip.adapter_off", "args": {}});
+        let skip = json!({"offering_id": id, "reason": why, "vendor": vendor});
+        skipped.as_array_mut().unwrap().push(skip);
+    }
+    let mut r = models_page(&data);
+    let line = company(&mut r, "Google").unwrap_or_else(|| panic!("{}", r.draw()));
+    let line = line.trim_end_matches([' ', '│']);
+    assert!(
+        line.ends_with("[x] Google · 사용 한도 소진 · 로그인 필요"),
+        "{line}"
+    );
+    let line = company(&mut r, "Anthropic").unwrap();
+    assert!(!line.contains('·'), "{line}");
+    assert!(!r.draw().contains(NO_ROUTE), "{}", r.draw());
+}
+
+/// Its routes can run on the subscription of another company, so the settings need not name it.
+#[test]
+fn a_company_that_only_its_passed_over_routes_name_is_there() {
+    let mut data = blocked_for("google", &LIMIT_AND_LOGIN[..1]);
+    let roles = &mut data["snapshot"]["orchestration"]["roles"];
+    for skip in roles[0]["skipped"].as_array_mut().unwrap() {
+        skip["vendor"] = "openai".into();
+    }
+    let mut r = models_page(&data);
+    let line = company(&mut r, "OpenAI").unwrap_or_else(|| panic!("{}", r.draw()));
+    assert!(line.contains("[x] OpenAI · 사용 한도 소진"), "{line}");
+}
+
+/// A pin with a used-up limit whose role has no other route either: only the company tells that
+/// it is let go.
+#[test]
+fn a_used_up_pin_is_let_go_with_its_company_when_no_other_route_works() {
+    for (vendor, let_go) in [(json!("anthropic"), true), (Value::Null, false)] {
+        let mut r = plan();
+        judged_by(&r, |judges| {
+            judges["active"] = json!([]);
+            judges["models"] = json!([]);
+            let used_up = json!({"key": "route.skip.limit_exhausted", "args": {}});
+            judges["skipped"] = json!([
+                {"offering_id": "agy-verify", "reason": used_up},
+                {"offering_id": "claude-verify", "reason": used_up, "vendor": vendor}]);
+        });
+        r.key('w');
+        r.until_shown(ko(T::RoleBuild));
+        r.settle();
+        assert!(!r.draw().contains(ko(T::SettingsPinLetGo)), "{}", r.draw());
+        go(&mut r, "[x] Anthropic");
+        r.key(' ');
+        r.settle();
+        assert!(picked(&mut r).contains("[ ] Anthropic"), "{}", r.draw());
+        let shown = r.draw();
+        assert_eq!(shown.contains(ko(T::SettingsPinLetGo)), let_go, "{shown}");
+        assert_eq!(kept(&mut r), None, "{shown}");
+    }
+}
+
+#[test]
+fn the_reasons_of_a_company_are_whole_in_both_languages_and_at_every_width() {
+    let bare = |text: &str| text.replace([' ', '\n', '│', '┃'], "");
+    for (code, l) in [("ko", Locale::Ko), ("en", Locale::En)] {
+        let says = match l {
+            Locale::Ko => ["사용 한도 소진", "로그인 필요"],
+            _ => ["Usage limit reached", "Sign-in required"],
+        };
+        for width in [48, 80, 100, 160] {
+            let mut data = blocked_for("google", &LIMIT_AND_LOGIN);
+            data["snapshot"]["modes"]["locale"] = code.into();
+            let mut r = Rig::start(&data, 10.0, OPERATE);
+            r.size = (width, 60);
+            r.settle();
+            judged_by(&r, |_| {});
+            r.key('w');
+            r.settle();
+            let line = format!("[x] Google · {}", says.join(" · "));
+            let shown = r.draw();
+            assert!(
+                bare(&shown).contains(&bare(&line)),
+                "{code} {width}:\n{shown}"
+            );
+        }
+    }
+}

@@ -303,6 +303,13 @@ fn pinned(draft: &Draft, role: &RoleRouteView, id: &str) -> Pinned {
     let Some(skip) = role.skipped.iter().find(|s| s.offering_id == id) else {
         return Pinned::Unsaid;
     };
+    // An engine that names the company of the route leaves nothing to conclude from the others.
+    let known = |v: &&String| VENDORS.contains(&v.as_str());
+    if let (Some(models), Some(company)) = (models, skip.vendor.as_ref().filter(known))
+        && !models.enabled_vendors.contains(company)
+    {
+        return Pinned::LetGo;
+    }
     let other = !role.active.is_empty();
     let named = role.active.len() + role.skipped.len();
     let all_on = |m: &GoalModelOverride| m.enabled_vendors.len() == VENDORS.len();
@@ -393,7 +400,7 @@ fn known(s: &Snapshot) -> Vec<(&String, &ModelInfo)> {
     roles.flat_map(|r| r.active.iter().zip(&r.models)).collect()
 }
 
-/// Whether this company certainly has no route that can work now. A route that cannot work is
+/// Whether this company certainly has no route that can work now. A route that cannot work can be
 /// named without its company, so this needs every route of every role to be accounted for.
 fn no_route(s: &Snapshot, vendor: &str) -> bool {
     let roles = &s.orchestration.roles;
@@ -408,12 +415,32 @@ fn no_route(s: &Snapshot, vendor: &str) -> bool {
         && !known(s).iter().any(|(_, m)| m.vendor == vendor)
 }
 
+/// The routes of this company that cannot work now. An older engine names none.
+fn passed_over<'a>(s: &'a Snapshot, vendor: &str) -> impl Iterator<Item = &'a MessageRef> {
+    let skipped = s.orchestration.roles.iter().flat_map(|r| &r.skipped);
+    let own = skipped.filter(move |skip| skip.vendor.as_deref() == Some(vendor));
+    own.map(|skip| &skip.reason)
+}
+
+/// Each reason why the routes of this company cannot work, once.
+fn reasons(l: Locale, s: &Snapshot, vendor: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    for reason in passed_over(s, vendor) {
+        let text = notice(l, reason);
+        if !all.contains(&text) {
+            all.push(text);
+        }
+    }
+    all
+}
+
 /// `companies`: those that the settings name. One of them without a route that can work is there
 /// to be turned off too. Where every route can work, one without a route takes no part at all.
 fn choices(s: &Snapshot, companies: &[String]) -> Vec<Choice> {
     let known = known(s);
     let blocked = s.orchestration.roles.iter().any(|r| !r.skipped.is_empty());
-    let named = |v: &str| blocked && companies.iter().any(|c| c == v);
+    let named =
+        |v: &str| blocked && companies.iter().any(|c| c == v) || passed_over(s, v).next().is_some();
     let mut all: Vec<Choice> = ModelPreset::ALL.into_iter().map(Choice::Preset).collect();
     let vendors = VENDORS.into_iter();
     let vendors = vendors.filter(|v| named(v) || known.iter().any(|(_, m)| m.vendor == *v));
@@ -547,7 +574,12 @@ pub(super) fn goal_sheet(v: &Side, goal: &str, draft: &Draft, seen: &[String]) -
             Choice::Vendor(id) => {
                 let mut name = vendor(l, id);
                 if no_route(s, id) {
-                    name = format!("{name} · {}", word(l, MessageKey::OnboardCheckNoRoute));
+                    let why = match reasons(l, s, id) {
+                        // Without the company nobody can tell which reason is its own.
+                        none if none.is_empty() => word(l, MessageKey::OnboardCheckNoRoute),
+                        all => all.join(" · "),
+                    };
+                    name = format!("{name} · {why}");
                 }
                 (T::ModelsVendors.text(l).into(), name, "")
             }
