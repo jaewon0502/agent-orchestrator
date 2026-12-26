@@ -835,7 +835,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             unwatched: false,
             undo_landing_retry_after,
             unrecovered: (!intact).then_some(left),
-            look_at: None,
+            look_at: (!intact).then_some(0.0),
             source_guard,
             seen_at: 0.0,
             jobs_seen: None,
@@ -1717,7 +1717,12 @@ impl<'a, P: Pool> Resident<'a, P> {
                 Step::Draining
             });
         }
-        let repository_changed = crate::control::repository_changed(&self.conn)?;
+        let mut repository_changed = crate::control::repository_changed(&self.conn)?;
+        if !repository_changed && self.look_at.take().is_some() {
+            // A person resumed. What a resume cannot accept, such as a `main` that is gone, stops
+            // the queue again before anything uses the repository.
+            repository_changed = !integrity::intact(&mut self.conn, &self.git, &self.repo, now)?;
+        }
         if !repository_changed
             && orch_store::user_version(&self.conn)? >= 4
             && (!work::get_committing(&self.conn, Some(&self.repo))?.is_empty()
@@ -1775,7 +1780,6 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
             return Ok(if changed { Step::Progress } else { Step::Idle });
         }
-        self.look_at = None;
         if let Some(left) = &self.unrecovered {
             recover_left(
                 &mut self.conn,
@@ -3989,6 +3993,65 @@ pub(super) mod tests {
         assert!(hook.is_file());
         assert_eq!(checks(), 2);
         assert_eq!(resident.pool.binds, 0);
+        Ok(())
+    }
+
+    /// A resume accepts no `main` that is gone. Nothing uses the repository then: whether an
+    /// interrupted merge is on `main` can only be told once that is back.
+    #[test]
+    fn a_resume_while_main_is_gone_stops_again_before_a_merge_is_settled() -> Test {
+        for stepped in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let (paths, mut db) = startable(tmp.path())?;
+            let git = runtime::registered(&paths, &db, "R1")?;
+            let old = git.rev_parse(MAIN_REF)?;
+            commit_main(&git, "a.txt", "merged\n")?;
+            let new = git.rev_parse(MAIN_REF)?;
+            orch_store::write(&mut db, |tx| {
+                crate::phase0::seed::remember_main(tx, "R1", &[Some(old.clone())], 1.0)?;
+                tx.execute(
+                    "INSERT INTO merges (id, card_id, repo_id, candidate_sha, expected_old_sha,
+                             status, enqueued_at, updated_at)
+                         VALUES ('M1', 'C00002', 'R1', ?1, ?2, 'committing', 1, 1)",
+                    (&new, &old),
+                )?;
+                tx.execute("UPDATE cards SET state = 'merging' WHERE id = 'C00002'", [])?;
+                Ok(())
+            })?;
+            let status = |db: &Connection| -> Test<String> {
+                Ok(db.query_row("SELECT status FROM merges", [], |r| r.get(0))?)
+            };
+            let resume = |db: &mut Connection| {
+                orch_store::write(db, |tx| {
+                    crate::control::resume(tx, "repo", Some("R1"), 2.0).expect("resume");
+                    Ok(())
+                })
+            };
+            git.delete_ref(MAIN_REF, Some(&new))?;
+
+            let python = PathBuf::from("/usr/bin/python3");
+            let mut measure = roomy;
+            let mut resident =
+                Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+            let mut judge = Nothing::default();
+            if stepped {
+                resident.step(&mut judge)?;
+            }
+            for _ in 0..2 {
+                assert!(crate::control::repository_changed(&db)?);
+                resume(&mut db)?;
+                let step = resident.step(&mut judge);
+                assert_eq!(status(&db)?, "committing", "stepped: {stepped}");
+                step?;
+            }
+            assert!(crate::control::repository_changed(&db)?);
+
+            git.set_ref(MAIN_REF, &new)?;
+            resume(&mut db)?;
+            resident.step(&mut judge)?;
+            assert!(!crate::control::repository_changed(&db)?);
+            assert_eq!(status(&db)?, "merged");
+        }
         Ok(())
     }
 

@@ -93,13 +93,14 @@ use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
 use crate::phase0::folder::{
-    FolderGuard, begin_repository, dirty_files, has_branch, inspect_soon as inspect_folder,
-    make_repository, make_subfolder,
+    FolderGuard, begin_repository, dirty_files, inspect_soon as inspect_folder, make_repository,
+    make_subfolder,
 };
 use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
     parse_artifact_id, proof_picture, valid_id as valid_proof_id,
 };
+use crate::phase0::seed::ever_had_main;
 use crate::phase0::session::{
     LaunchMode, SessionError, StartSessionRequest, answer_question, cancel_session,
     finish_questions, launch_goal, open_draft, plan_design_version, prepare_back_to_blueprint,
@@ -1846,7 +1847,7 @@ impl Board {
             }
             (FolderKind::Plain, "subdir") => {
                 // The canonical `main` of a repository that has one came from this folder.
-                if has_branch(Path::new(&repo.canonical_path), "main") {
+                if ever_had_main(conn, &repo).map_err(drop)? {
                     return Ok(refused(req));
                 }
                 let repos = orch_store::work::list_repos(conn).map_err(drop)?;
