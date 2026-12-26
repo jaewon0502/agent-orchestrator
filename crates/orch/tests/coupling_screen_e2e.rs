@@ -1362,7 +1362,11 @@ fn a_worker_whose_manager_was_killed_ends_by_itself() {
             .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r).ok())
             .find(|r| r["reason"] == reason)
     };
-    let running = report("running").expect("a worker under its own deadline");
+    // Its deadline process says so only once it started the CLI, which may log its call first.
+    home.sees("a worker under its own deadline", || {
+        report("running").is_some()
+    });
+    let running = report("running").unwrap();
     let group: libc::pid_t = running["wrapper_pid"].to_string().parse().unwrap();
     home.kill_manager();
     drop(orch);
