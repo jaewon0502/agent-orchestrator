@@ -240,7 +240,8 @@ impl Guards {
         Ok(Guarded::Passed(noted))
     }
 
-    /// Whether the tool of `check` gave an answer for `project` before the change.
+    /// Whether the tool of `check` gave an answer for `project` before the change. For one that the
+    /// change adds, or gives its first files, it had none to give.
     fn answered(
         &self,
         look: &Look<'_>,
@@ -248,6 +249,14 @@ impl Guards {
         check: &GuardrailCheck,
         project: &str,
     ) -> std::result::Result<bool, CanonicalError> {
+        let read = |a: Answer| {
+            let of = |p: &&str| a.projects.iter().any(|known| known == p);
+            let known = [project, ""].into_iter().find(of);
+            known.is_some_and(|p| !a.empty.iter().any(|empty| empty == p))
+        };
+        if !project.is_empty() && !look.at(job.from_tree, check).is_ok_and(read) {
+            return Ok(false);
+        }
         Ok(look.project(&base_of(job)?, check, project).is_ok()
             || !self.ratchet && look.project(job.from_tree, check, project).is_ok())
     }
@@ -1388,6 +1397,74 @@ mod tests {
             assert!(told.contains("tsconfig.node.json"), "{told}");
             let both = says(&[("a.ts", one)], &[("a.ts", two), built]).unwrap();
             assert_eq!(paths(&both.unwrap_err()), ["a.ts"]);
+        }
+    }
+
+    /// A project that a change adds, or that has its first file by it, had no answer to lose.
+    #[test]
+    fn a_project_that_gives_no_answer_at_its_start_is_told() {
+        let references = |all: &[&str]| {
+            let all: Vec<_> = all.iter().map(|p| json!({"path": p})).collect();
+            json!({"files": [], "references": all}).to_string()
+        };
+        let two = references(&["./a.json", "./b.json"]);
+        let three = references(&["./a.json", "./b.json", "./c.json"]);
+        let project = |file: &str, needs: &str| {
+            json!({"include": [file], "on": "TS2322", "needs": [needs]}).to_string()
+        };
+        let (a, b, c) = (
+            project("a.ts", "a.ts"),
+            project("b.ts", "out"),
+            project("c.ts", "out"),
+        );
+        let files = [
+            ("a.json", &*a),
+            ("a.ts", "a();\n"),
+            ("b.json", &b),
+            ("b.ts", "b();\n"),
+        ];
+        let with = |more: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            let all = files.iter().chain(more);
+            all.map(|(name, text)| (*name, (*text).to_owned()))
+                .collect()
+        };
+        let source = ("c.ts", "c();\n");
+        let (old, new) = (("tsconfig.json", &*two), ("tsconfig.json", &*three));
+        for kind in [CardKind::Chore, CardKind::Plan] {
+            for (what, base, after, passes) in [
+                (
+                    "added",
+                    with(&[old]),
+                    with(&[new, ("c.json", &c), source]),
+                    true,
+                ),
+                (
+                    "its first file",
+                    with(&[new, ("c.json", &c)]),
+                    with(&[new, ("c.json", &c), source]),
+                    true,
+                ),
+                (
+                    "ended",
+                    with(&[new, ("c.json", &project("c.ts", "a.ts")), source]),
+                    with(&[new, ("c.json", &c), source]),
+                    // A plan card may take a tool away where the project brought its own.
+                    kind == CardKind::Plan,
+                ),
+            ] {
+                let [base, after] = [&base, &after].map(|files| -> Vec<(&str, &str)> {
+                    files.iter().map(|(name, text)| (*name, &**text)).collect()
+                });
+                let Some(end) = judged_by("tsc", kind, &[], [&base, &after], true, None) else {
+                    return;
+                };
+                let told = |end: std::result::Result<Noted, _>| end.map(|n| n.not_run.len());
+                assert_eq!(
+                    told(end),
+                    if passes { Ok(2) } else { Err(vec![]) },
+                    "{what} {kind:?}"
+                );
+            }
         }
     }
 

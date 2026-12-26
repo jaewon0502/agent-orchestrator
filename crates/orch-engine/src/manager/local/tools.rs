@@ -45,6 +45,8 @@ pub(in crate::manager) struct Answer {
     pub silent: Vec<String>,
     /// Those of which only a part was read: the hits in them kept the tool from the rest.
     pub cut: Vec<String>,
+    /// Those without a file to read.
+    pub empty: Vec<String>,
 }
 
 impl Answer {
@@ -73,6 +75,8 @@ struct Said {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reach {
     All,
+    /// There is no file yet.
+    Nothing,
     /// What it found kept it from the rest.
     Part,
 }
@@ -155,6 +159,7 @@ impl Local {
                     answer.hits.append(&mut hits);
                     match read {
                         Reach::All => {}
+                        Reach::Nothing => answer.empty.push(name.clone()),
                         Reach::Part => answer.cut.push(name.clone()),
                     }
                 }
@@ -365,7 +370,8 @@ fn read(tool: &str, work: &Path, output: &Output) -> Option<Said> {
             }
             // "errors prevented further checking"
             read = match output.exit {
-                2 if !empty => Reach::Part,
+                2 if empty => Reach::Nothing,
+                2 => Reach::Part,
                 _ => Reach::All,
             };
             found
@@ -383,7 +389,9 @@ fn read(tool: &str, work: &Path, output: &Output) -> Option<Said> {
             if nothing || text.contains("error TS6305:") {
                 return None;
             }
-            if !empty && !types_checked(&text) {
+            if empty {
+                read = Reach::Nothing;
+            } else if !types_checked(&text) {
                 read = Reach::Part;
                 // Those without a place stop it too.
                 let bare = text.lines().filter_map(|l| l.strip_prefix("error "));
@@ -487,7 +495,7 @@ mod tests {
         let none = "error TS18003: No inputs were found in config file.\n";
         for (tool, exit, text, reach, hits) in [
             ("tsc", 0, String::new(), Reach::All, 0),
-            ("tsc", 2, none.to_owned(), Reach::All, 0),
+            ("tsc", 2, none.to_owned(), Reach::Nothing, 0),
             ("tsc", 1, syntax.to_owned(), Reach::Part, 1),
             ("tsc", 2, option.to_owned(), Reach::Part, 1),
             ("tsc", 2, script.to_owned(), Reach::Part, 1),
