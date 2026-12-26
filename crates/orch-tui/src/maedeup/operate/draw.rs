@@ -205,15 +205,32 @@ fn repo_of<'a>(all: &'a Snapshot, s: &Phase0Session) -> Option<&'a str> {
     Some(&goal.repo_id)
 }
 
-/// Whether the preparation stands still until a person accepts its repository. The engine ends
-/// one that still runs, and starts none while the stop is there.
-fn repo_stands(all: &Snapshot, s: &Phase0Session) -> bool {
+/// A full stop. The engine calls itself paused then too, and only the stop tells them apart.
+fn all_stopped(all: &Snapshot) -> bool {
+    all.engine.state == EngineState::Stopped || all.engine.stops.iter().any(|s| s.scope == "all")
+}
+
+/// What keeps a preparation from going on that the engine does not work on (§27.7 `running`).
+#[derive(Clone, Copy, PartialEq)]
+enum Rest {
+    /// Its repository, until a person accepts it.
+    Repo,
+    /// A pause or a full stop. Whether it had begun is not known.
+    Engine,
+}
+
+/// The engine lets a preparation at work end in a pause, and ends it for a stop. It starts none
+/// before a person resumes.
+fn rest(all: &Snapshot, s: &Phase0Session) -> Option<Rest> {
+    if s.phase != Phase::Preparing || s.failure.is_some() || s.running.is_some() {
+        return None;
+    }
     let mut stops = all.engine.stops.iter().filter(|stop| stop.scope == "repo");
-    s.phase == Phase::Preparing
-        && s.failure.is_none()
-        && s.running.is_none()
-        && repo_of(all, s)
-            .is_some_and(|repo| stops.any(|stop| stop.targets.iter().any(|t| t == repo)))
+    let repo = repo_of(all, s);
+    if repo.is_some_and(|repo| stops.any(|stop| stop.targets.iter().any(|t| t == repo))) {
+        return Some(Rest::Repo);
+    }
+    (all.engine.state == EngineState::Paused || all_stopped(all)).then_some(Rest::Engine)
 }
 
 /// The steps without one at work: the engine leaves the last one as it was, and begins again.
@@ -653,7 +670,7 @@ impl Operate {
             route_wait(l, wait, &mut lines);
         }
         let mut focus = None;
-        let stands = self.snapshot().is_some_and(|all| repo_stands(all, s));
+        let rest = self.snapshot().and_then(|all| rest(all, s));
         if matches!(s.phase, Phase::Intake | Phase::Questioning) {
             self.guess(l, s, &mut lines);
         }
@@ -704,7 +721,9 @@ impl Operate {
                 match s.phase {
                     _ if s.failure.is_some() => {}
                     Phase::Planning => lines.push(self.waiting(l, s, T::MakingPlan)),
-                    Phase::Preparing if stands => self.standing(l, s, &mut lines),
+                    Phase::Preparing if rest == Some(Rest::Repo) => self.standing(l, s, &mut lines),
+                    // The line above the page says what holds everything.
+                    Phase::Preparing if rest.is_some() => {}
                     Phase::Preparing => lines.push(self.waiting(l, s, T::MakingReady)),
                     _ => {}
                 }
@@ -712,7 +731,7 @@ impl Operate {
                     lines.push(Line::from(span(T::CardsKept.text(l), GOLD)));
                 }
                 let limits = self.snapshot().map_or(&[][..], |s| &s.limits);
-                if stands {
+                if rest.is_some() {
                     progress(l, &at_rest(s), limits, self.details, &mut lines);
                 } else {
                     progress(l, s, limits, self.details, &mut lines);
@@ -822,10 +841,10 @@ impl Operate {
     fn warning(&self, l: Locale) -> Option<(String, Color)> {
         let s = self.snapshot()?;
         let mut parts = Vec::new();
-        match s.engine.state {
-            EngineState::Stopped => parts.push(T::Stopped.text(l)),
-            EngineState::Paused => parts.push(T::Paused.text(l)),
-            _ => {}
+        if all_stopped(s) {
+            parts.push(T::Stopped.text(l));
+        } else if s.engine.state == EngineState::Paused {
+            parts.push(T::Paused.text(l));
         }
         if s.modes.run_mode == RunMode::Foreground
             && matches!(s.engine.lease, LeaseState::Lost | LeaseState::Released)
