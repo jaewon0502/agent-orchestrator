@@ -318,8 +318,8 @@ pub struct Operate {
     reading: RefCell<Option<Reading>>,
     /// The next drawing goes on where the reading of the row stopped.
     read_on: Cell<bool>,
-    /// The first line and the end of what a design says of its folders. Its Enter waits for them
-    /// as for such a row.
+    /// The first line and the end of what a design or a plan says of its folders. The keys that
+    /// confirm or start it wait for them as for such a row.
     folders_at: Cell<Option<(usize, usize)>>,
     /// The questions of each goal as they last came, without their recorded answers.
     last_questions: HashMap<String, Vec<Question>>,
@@ -1668,8 +1668,16 @@ impl Operate {
             }
             return false;
         }
-        if self.dialog.is_some() {
+        if let Some(dialog) = &self.dialog {
+            // Another width folded the folders again since the question came.
+            let unread = !self.row_read.get();
+            let starts = matches!(dialog.request.params, P::LaunchSeedOnly {});
             match key.code {
+                Enter if modifiers.is_empty() && starts && unread => {
+                    self.dialog = None;
+                    self.repaint(now);
+                    self.tell(T::RowUnread);
+                }
                 Enter if modifiers.is_empty() && self.ready(now) => {
                     match self.dialog.take().map(|dialog| dialog.request) {
                         // The link takes a full stop only as the one of `!`.
@@ -2427,6 +2435,8 @@ impl Operate {
                     self.send(P::BlueprintCancel {}, None, false, now);
                 }
             }
+            // Auto may have confirmed the design, but here a person starts it (§25.4).
+            (Phase::Launching, Enter | Char('c')) if !self.row_read.get() => self.read_on(now),
             (Phase::Launching, Enter) => {
                 if self.ready(now) {
                     self.send(P::LaunchNow {}, None, false, now);
