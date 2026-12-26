@@ -370,7 +370,7 @@ fn changed() -> Result<(TodoItem, DisplayText), Reply> {
         for problem in problems {
             said += &format!("  {}", worded(&problem.message));
             // Empty for the whole file, else a key or "line 5".
-            let field = problem.field_path.replace(char::is_control, "");
+            let field = light::legible(&problem.field_path);
             if !field.is_empty() {
                 said += &format!(" \u{b7} {field}");
             }

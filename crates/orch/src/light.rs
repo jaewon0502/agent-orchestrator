@@ -526,7 +526,7 @@ fn once(
 }
 
 pub(crate) fn unknown_vendor(name: &str) -> Reply {
-    let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    let name = typed(name);
     let args = [("name", name.as_str())];
     Reply::err(2, line(locale(), Msg::ActUnknownVendor, &args))
 }
@@ -574,6 +574,13 @@ pub(crate) fn shows(s: &str) -> bool {
 pub(crate) fn legible(s: &str) -> String {
     let shown = |c: char| shows(c.encode_utf8(&mut [0; 4]));
     s.chars().map(|c| if shown(c) { c } else { '?' }).collect()
+}
+
+/// A mistyped `word`, shown again: the first of a long one, marked as cut.
+pub(crate) fn typed(word: &str) -> String {
+    let start: String = word.chars().take(40).collect();
+    let more = if start == word { "" } else { "\u{2026}" };
+    legible(&start) + more
 }
 
 /// Whether `s` is plainly an id or a wire name. It has no greatest length: a cut one is no name.

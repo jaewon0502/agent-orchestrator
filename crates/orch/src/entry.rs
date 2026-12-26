@@ -1044,7 +1044,7 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
     let text = text.trim();
     let bare = !text.contains(char::is_whitespace) && text.is_ascii();
     if bare || text.starts_with('-') {
-        let word: String = text.chars().filter(|c| !c.is_control()).take(40).collect();
+        let word = light::typed(text);
         return Reply::err(2, line(locale(), Msg::SayUnknown, &[("word", &word)]));
     }
     if !at_terminal() {
@@ -1145,17 +1145,15 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
 /// A report line in the words of the screens.
 pub(crate) fn worded(message: &MessageRef) -> String {
     let parts = i18n::message(locale(), message).unwrap_or_default();
-    parts
+    let text: String = parts
         .iter()
         .map(|part| match part {
             Part::Literal(text) => (*text).to_owned(),
             Part::Value(value) => i18n::format_value(value).into_owned(),
-            Part::Text(text) => text.text.clone(),
+            Part::Text(text) => light::short(text),
         })
-        .collect::<String>()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect()
+        .collect();
+    light::legible(&text.replace('\n', " "))
 }
 
 /// `orch login agy|codex` (§6.3): the CLI's own login in its managed folder `number`, or,
@@ -1321,6 +1319,22 @@ mod tests {
         let lines = costs(&spent);
         assert!(lines[0].contains("93%"), "{lines:?}");
         assert!(lines[1].contains("1.2M"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_cut_text_in_a_report_line_is_marked() {
+        let line = |truncated: bool| {
+            let file = serde_json::json!({"text": "po\nlicy", "origin": "human",
+                "tainted": false, "truncated": truncated});
+            worded(
+                &serde_json::from_value(serde_json::json!({"key": "violation.control_file",
+                    "args": {"code": "toml_syntax"}, "text_args": {"file": file}}))
+                .unwrap(),
+            )
+        };
+        assert!(line(false).contains("po licy"), "{}", line(false));
+        assert!(!line(false).contains('\u{2026}'));
+        assert!(line(true).contains("po licy\u{2026}"), "{}", line(true));
     }
 
     #[test]

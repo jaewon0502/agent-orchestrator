@@ -1119,6 +1119,25 @@ fn the_question_about_a_changed_repository_names_every_kind_of_change() {
     }
 }
 
+/// A mistyped word is only shown again, so it may be cut, but not without a sign.
+#[test]
+fn a_long_mistyped_word_is_marked_where_it_is_cut() {
+    let word = "x".repeat(41);
+    let cut = "x".repeat(40) + "\u{2026}";
+    let root = Root::new();
+    for (args, text) in [
+        (&[&*word][..], ko("say_unknown", &[("word", &cut)])),
+        (
+            &["stop", "--vendor", &word],
+            ko("act_unknown_vendor", &[("name", &cut)]),
+        ),
+    ] {
+        let out = root.command(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(said(out.stderr), text + "\n");
+    }
+}
+
 #[test]
 fn the_changed_settings_files_are_shown_with_what_is_wrong_in_them() {
     let review = scenario(include_str!(
