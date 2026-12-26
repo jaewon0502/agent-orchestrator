@@ -484,6 +484,8 @@ impl Stall<'_> {
             | T::StallCheck
             | T::StallWorker
             | T::StallNoBuild
+            | T::StallPicked
+            | T::StallJudge
             | T::StallUnreadable
             | T::CardEnv => true,
             _ => false,
@@ -626,7 +628,12 @@ fn told<'a>(
         ("order", "undo_checks") => T::StallUndoChecks,
         ("card", "no_build") => T::StallNoBuild,
         ("card", "unreadable") => T::StallUnreadable,
-        ("environment", "no_route") => T::StallNoRoute,
+        ("environment", "no_route") => match card.activity.as_ref() {
+            // The model that would judge is what is missing, not the one that works (§25.4).
+            Some(line) if line.verb == ActivityVerb::Judging => T::StallJudge,
+            Some(line) if line.stage.as_ref().is_some_and(names_a_route) => T::StallPicked,
+            _ => T::StallNoRoute,
+        },
         // Not a person's pause. How it ends depends on more than this card (a goal that was
         // under way needs `recovery_resume`), so the recovery row says that, not the reason.
         ("environment", "lease_lost") => T::StallLease,
@@ -642,6 +649,12 @@ fn told<'a>(
     };
     // None of these takes an argument.
     on.is_none().then(|| plainly(known))
+}
+
+/// Whether this says why a route cannot take work: the one that a person picked.
+fn names_a_route(stage: &MessageRef) -> bool {
+    let key = stage.key.as_str();
+    key.starts_with("route.skip.") || key.starts_with("route.off.")
 }
 
 /// The seconds until a retry, by the clock of the snapshot. A time that has passed says only

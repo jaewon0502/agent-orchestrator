@@ -8,6 +8,7 @@ use super::{
     design::{self, Fold},
     estimate, find, first_page,
     intake::{Compose, PLAYBOOKS, draft},
+    models,
     mouse::cells,
     running,
     summaries::ago,
@@ -271,10 +272,13 @@ fn progress(
         for card in &plan.cards {
             // What the engine noticed about a card may need the person.
             let notes = card.notes.as_deref().unwrap_or_default();
-            let title = vec![
+            let mut title = vec![
                 span(format!("{}  ", card.milestone.as_str()), GEMINI),
                 span(labelled(l, &card.title), TEXT),
             ];
+            if let Some(how) = card.difficulty {
+                title.push(span(format!(" · {}", models::difficulty(l, how)), MUTED));
+            }
             fold.push(!notes.is_empty(), title);
             for note in notes {
                 fold.push(true, span(format!("      {}", notice(l, note)), GOLD));

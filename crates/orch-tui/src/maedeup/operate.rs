@@ -22,6 +22,7 @@ mod intake;
 mod known;
 mod leave;
 mod makeup;
+mod models;
 mod mouse;
 mod over;
 mod page;
@@ -59,7 +60,7 @@ use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::Position,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -173,6 +174,10 @@ impl Content {
 
 enum Reply {
     Json(Receiver<Result<Value, LinkError>>),
+    Models {
+        settings: Receiver<Result<Value, LinkError>>,
+        view: Receiver<Result<Value, LinkError>>,
+    },
     Diagnosis(Receiver<Result<Diagnosis, LinkError>>),
 }
 
@@ -180,6 +185,10 @@ impl Reply {
     fn start(watch: &ForegroundWatch, look: &Look) -> Option<Self> {
         match look {
             Look::Query(name, args) => watch.query(name, args.clone()).ok().map(Self::Json),
+            Look::Models(args) => Some(Self::Models {
+                settings: watch.query("settings", json!({})).ok()?,
+                view: watch.query("orchestration", args.clone()).ok()?,
+            }),
             Look::Diagnosis(item) => watch.diagnosis(item).ok().map(Self::Diagnosis),
         }
     }
@@ -195,6 +204,14 @@ impl Reply {
         }
         match self {
             Self::Json(reply) => take(reply).map(|a| a.map(Found::Json)),
+            // The lookups run one after another, so the first has its answer when the second has.
+            Self::Models { settings, view } => {
+                let (view, settings) = (take(view)?, take(settings)?);
+                Some(view.and_then(|view| {
+                    let settings = settings?;
+                    Ok(Found::Json(json!({ "view": view, "settings": settings })))
+                }))
+            }
             Self::Diagnosis(reply) => take(reply).map(|a| a.map(|d| Found::Diagnosis(Arc::new(d)))),
         }
     }
@@ -1445,6 +1462,12 @@ impl Operate {
                     _ => T::Done,
                 };
                 self.report(text, about.clone());
+                if let Some(over) = self.over.last_mut().filter(|_| here)
+                    && let over::Page::GoalModels(_, draft) = &mut over.page
+                {
+                    // The page goes on with what the engine has.
+                    *draft = None;
+                }
                 // Another goal or item can be on the page by now, and this says nothing about it.
                 self.result = response.result.filter(|_| here);
                 self.open_result();
@@ -2399,6 +2422,14 @@ impl Operate {
                     self.notice = None;
                     self.repaint(now);
                 }
+            }
+            (phase, Char('w')) if models::open(phase) => {
+                let page = over::Page::GoalModels(s.goal_id.clone(), None);
+                self.open_over(page, now);
+            }
+            (Phase::Launching, Char(' ')) => {
+                let page = over::Page::PlanModels(s.goal_id.clone());
+                self.open_over(page, now);
             }
             (Phase::Blueprint, Char('r')) => self.open_rules(now),
             (Phase::Blueprint | Phase::Launching, Char('s')) => {
