@@ -1,0 +1,317 @@
+//! Which parts of a repository with several languages are checked, and which are not and why
+//! (DESIGN.md §25.2, §25.3, §25.6). Every folder is read from its own field.
+#[path = "support/operate.rs"]
+mod rig;
+
+use orch_contract::Locale;
+use orch_tui::i18n::ScreenText as T;
+use rig::*;
+use serde_json::{Value, json};
+
+const WIDTHS: [u16; 4] = [48, 80, 100, 160];
+
+fn still(name: &str, locale: Locale) -> Value {
+    let mut data = scenario(name);
+    data["script"] = json!([]);
+    data["snapshot"]["modes"]["locale"] = json!(locale);
+    data
+}
+
+fn page(data: &Value, width: u16) -> Rig {
+    let mut r = Rig::home(data);
+    r.size = (width, 90);
+    r.settle();
+    r.draw_goal();
+    r.settle();
+    r
+}
+
+/// A line may be wrapped anywhere on a narrow screen.
+fn joined(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+fn says(shown: &str, texts: &[&str], width: u16) {
+    for text in texts {
+        assert!(
+            joined(shown).contains(&joined(text)),
+            "{width} {text}\n{shown}"
+        );
+    }
+}
+
+fn never(shown: &str, texts: &[&str], width: u16) {
+    for text in texts {
+        assert!(
+            !joined(shown).contains(&joined(text)),
+            "{width} {text}\n{shown}"
+        );
+    }
+}
+
+/// The last list that the engine sends while it prepares: one suite for each reason.
+fn three() -> Value {
+    let data = scenario("s2_suites_left_out");
+    let mut steps = data["script"].as_array().unwrap().iter().rev();
+    let last = steps.find(|s| s["event"]["suites_left_out"].is_array());
+    last.unwrap()["event"]["suites_left_out"].clone()
+}
+
+const REASONS: [(Locale, [&str; 3]); 2] = [
+    (
+        Locale::Ko,
+        [
+            "[작업자] legacy · jest · 다시 넣기 전까지 제외됨",
+            "[작업자] worker · go · go 도구가 없어 이번 검사에서 뺐어요.",
+            "[작업자] tools · pytest · [작업자] tools의 테스트를 불러오지 못해 이번 검사에서 뺐어요.",
+        ],
+    ),
+    (
+        Locale::En,
+        [
+            "[Worker] legacy · jest · Left out until you put it back",
+            "[Worker] worker · go · go is not installed",
+            "[Worker] tools · pytest · The tests of [Worker] tools could not be loaded",
+        ],
+    ),
+];
+
+#[test]
+fn the_preparation_names_every_suite_left_out_with_its_own_reason() {
+    for (locale, reasons) in REASONS {
+        for width in WIDTHS {
+            let mut data = still("s2_suites_left_out", locale);
+            let list = three();
+            let prepare = &mut data["snapshot"]["phase0"][0]["prepare"];
+            let other = scenario("s2_suites_after_reconnect");
+            *prepare = other["snapshot"]["phase0"][0]["prepare"].clone();
+            prepare["skipped_detail"] = list[2]["detail"].clone();
+            prepare["suites_left_out"] = list;
+            let shown = page(&data, width).draw();
+            says(&shown, &reasons, width);
+            // The last reason is said once, beside its suite.
+            let [_, _, last] = reasons;
+            let last = joined(last.rsplit(" · ").next().unwrap());
+            assert_eq!(joined(&shown).matches(&last).count(), 1, "{width}\n{shown}");
+        }
+    }
+}
+
+/// Not known is not none, and the one reason that is known is still said.
+#[test]
+fn a_list_that_is_not_known_is_not_an_empty_one() {
+    let mut data = still("s2_suites_after_reconnect", Locale::Ko);
+    let prepare = &mut data["snapshot"]["phase0"][0]["prepare"];
+    prepare.as_object_mut().unwrap().remove("suites_left_out");
+    let shown = page(&data, 160).draw();
+    says(&shown, &["잠금 파일([작업자] api/uv.lock)이 없어"], 160);
+    never(&shown, &["· pytest ·", "검사 못 돌림", "제외됨"], 160);
+}
+
+#[test]
+fn a_plan_that_waits_to_start_names_them_while_it_is_folded() {
+    let short = [
+        (
+            Locale::Ko,
+            [
+                "[작업자] worker · go, tools · pytest · 검사 못 돌림",
+                "[작업자] legacy · jest · 다시 넣기 전까지 제외됨",
+            ],
+        ),
+        (
+            Locale::En,
+            [
+                "[Worker] worker · go, tools · pytest · could not run",
+                "[Worker] legacy · jest · Left out until you put it back",
+            ],
+        ),
+    ];
+    for ((locale, short), (_, reasons)) in short.into_iter().zip(REASONS) {
+        for width in WIDTHS {
+            let mut data = still("s3_plan_facts", locale);
+            let session = scenario("s3_plan_facts")["script"][0]["event"]["session"].take();
+            data["snapshot"]["goals"][0]["phase"] = session["phase"].clone();
+            data["snapshot"]["phase0"][0] = session;
+            data["snapshot"]["phase0"][0]["prepare"]["suites_left_out"] = three();
+            let mut r = page(&data, width);
+            let shown = r.draw();
+            says(&shown, &short, width);
+            never(&shown, &reasons[1..], width);
+            r.key('s');
+            r.settle();
+            let shown = r.draw();
+            says(&shown, &reasons, width);
+            never(&shown, &short[..1], width);
+            assert!(r.none_sent());
+        }
+    }
+}
+
+#[test]
+fn the_briefing_and_the_landing_say_what_was_not_checked() {
+    let texts = [
+        (
+            Locale::Ko,
+            [
+                "[작업자] worker · go · go 도구가 없어",
+                "[작업자] legacy · jest · 다시 넣기 전까지 제외됨",
+                "[작업자] worker · go · 검사 못 돌림",
+            ],
+        ),
+        (
+            Locale::En,
+            [
+                "[Worker] worker · go · go is not installed",
+                "[Worker] legacy · jest · Left out until you put it back",
+                "[Worker] worker · go · could not run",
+            ],
+        ),
+    ];
+    for (locale, [why, off, short]) in texts {
+        for width in WIDTHS {
+            let data = still("s5_requirements", locale);
+            let mut r = page(&data, width);
+            says(&r.draw(), &[why, off], width);
+            r.key('2');
+            r.settle();
+            let shown = r.draw();
+            says(&shown, &[short, off], width);
+            never(&shown, &[why], width);
+            assert!(r.none_sent());
+        }
+    }
+}
+
+/// The design of `s1_web` with four suites, of which one is off, and a package in a folder.
+fn parts(locale: Locale) -> Value {
+    let mut data = still("s1_web", locale);
+    let mut session = scenario("s1_web")["script"][0]["event"]["session"].take();
+    let from = scenario("s2_suites_left_out");
+    let from = &from["snapshot"]["phase0"][0]["blueprint"]["contracts"]["verification"];
+    let contracts = &mut session["blueprint"]["contracts"];
+    contracts["verification"] = from.clone();
+    contracts["environment"]["packages"] = json!([
+        {"ecosystem": "npm", "name": "react", "version_spec": null, "source": "npm",
+         "approved_by": "blueprint", "request_id": null, "cwd": "web/admin"},
+        {"ecosystem": "npm", "name": "vite", "version_spec": null, "source": "npm",
+         "approved_by": "blueprint", "request_id": null}
+    ]);
+    data["snapshot"]["phase0"][0] = session;
+    data
+}
+
+#[test]
+fn a_design_shows_the_folder_of_each_package_and_check_and_what_is_off() {
+    for (locale, off) in [
+        (Locale::Ko, "다시 넣기 전까지 제외됨"),
+        (Locale::En, "Left out until you put it back"),
+    ] {
+        for width in WIDTHS {
+            let mut r = page(&parts(locale), width);
+            let count = format!("{off} 1 · jest (legacy)");
+            let shown = r.draw();
+            says(&shown, &[&count], width);
+            never(&shown, &["npx vitest run"], width);
+            r.key('s');
+            r.settle();
+            let checks = format!("3 · vitest (web), go (worker), pytest (tools) · {count}");
+            let legacy = format!("jest (legacy) · npx jest · {off}");
+            let shown = r.draw();
+            says(
+                &shown,
+                &[
+                    "react (web/admin), vite",
+                    &checks,
+                    "vitest (web) · npx vitest run",
+                    "go (worker) · go test ./...",
+                    &legacy,
+                ],
+                width,
+            );
+            never(&shown, &["full_test:"], width);
+            assert!(r.none_sent());
+        }
+    }
+}
+
+/// Two checks of one folder are one folder, whatever took them out.
+#[test]
+fn what_is_counted_while_folded_are_the_folders() {
+    for (locale, three_of_four, one_of_two) in [
+        (
+            Locale::Ko,
+            "빠진 검사가 있는 폴더 3개",
+            "빠진 검사가 있는 폴더 1개",
+        ),
+        (
+            Locale::En,
+            "Folders with a check left out: 3",
+            "Folders with a check left out: 1",
+        ),
+    ] {
+        for width in WIDTHS {
+            // The plan that waits: a second suite of `worker`, which the person took out.
+            let mut list = three();
+            let mut more = list[0].clone();
+            more["check_id"] = json!("full_test:pytest@worker");
+            more["runner"] = json!("pytest");
+            more["cwd"] = json!("worker");
+            list.as_array_mut().unwrap().push(more);
+            let mut data = still("s3_plan_facts", locale);
+            let session = scenario("s3_plan_facts")["script"][0]["event"]["session"].take();
+            data["snapshot"]["goals"][0]["phase"] = session["phase"].clone();
+            data["snapshot"]["phase0"][0] = session;
+            data["snapshot"]["phase0"][0]["prepare"]["suites_left_out"] = list;
+            says(&page(&data, width).draw(), &[three_of_four], width);
+
+            // The design: both suites of `legacy` are off.
+            let mut data = parts(locale);
+            let spec = &mut data["snapshot"]["phase0"][0]["blueprint"]["contracts"]["verification"];
+            let mut more = spec["checks"][3].clone();
+            more["check_id"] = json!("full_test:mocha@legacy");
+            more["runner"] = json!("mocha");
+            spec["checks"].as_array_mut().unwrap().push(more);
+            let mut r = page(&data, width);
+            says(&r.draw(), &[one_of_two], width);
+            // Open, the checks that run and those that do not are counted apart.
+            r.key('s');
+            r.settle();
+            let two = ["3 · vitest (web)", "2 · jest (legacy), mocha (legacy)"];
+            says(&r.draw(), &two, width);
+        }
+    }
+}
+
+/// The list is that of the finish. What landed may be another commit, for more than one reason,
+/// so no line gives the checks the commit of the landing or says that main has moved on.
+#[test]
+fn the_checks_stay_those_of_the_finish_when_the_goal_lands() {
+    const LANDED: &str = "77aa001";
+    for (locale, count) in [
+        (Locale::Ko, "빠진 검사가 있는 폴더 2개"),
+        (Locale::En, "Folders with a check left out: 2"),
+    ] {
+        for width in WIDTHS {
+            let mut data = still("s5_requirements", locale);
+            // Before: the names stand under the title of the finish.
+            let mut r = page(&data, width);
+            r.key('2');
+            r.settle();
+            let under = format!("{} {count}", T::Finish.text(locale));
+            says(&r.draw(), &[&under], width);
+
+            // After, with a commit of its own.
+            let briefing = &mut data["queries"]["briefing"];
+            assert_ne!(briefing["proof"]["sha"], LANDED);
+            briefing["landing"] = json!({"target": "branch", "state": "landed",
+                "ref": "orch/G3", "sha_short": LANDED, "at": 1_765_400_050.0});
+            data["snapshot"]["goals"][0]["phase"] = json!("landed");
+            let shown = page(&data, width).draw();
+            let (checks, own) = shown.split_once(T::MyRepo.text(locale)).unwrap();
+            assert!(own.contains(LANDED), "{width}\n{shown}");
+            assert!(!checks.contains(LANDED), "{width}\n{shown}");
+            says(checks, &["worker · go", "legacy · jest"], width);
+            says(checks, &[T::Finish.text(locale)], width);
+        }
+    }
+}

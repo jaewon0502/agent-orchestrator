@@ -23,9 +23,9 @@ use crate::{
 };
 use orch_contract::{
     ActionKind, AnswerChoice, ApprovalMode, Briefing, DisplayText, EngineState, FolderKind,
-    GoalPhase as Phase, LeaseState, LimitRow, Locale, MessageKey, MessageRef, OneWayFlag,
-    OneWayKind, Phase0Session, PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode,
-    Scalar, StepStatus, Violation,
+    GoalPhase as Phase, LeaseState, LeftOutReason, LimitRow, Locale, MessageKey, MessageRef,
+    OneWayFlag, OneWayKind, Phase0Session, PlainMessageRef, PlanningWait, PrepareStep, Question,
+    RunMode, Scalar, StepStatus, SuiteLeftOut, TextOrigin, Violation,
 };
 use ratatui::{
     buffer::Buffer,
@@ -34,7 +34,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -193,6 +196,70 @@ fn route_wait(l: Locale, wait: &PlanningWait, out: &mut Vec<Line<'static>>) {
     }
 }
 
+/// The top of the repository, which needs no name.
+const TOP: &str = ".";
+
+/// `name` with the folder it is in, when that is not the top (§25.2).
+pub(super) fn in_folder(name: &str, cwd: &str) -> String {
+    match cwd {
+        TOP => name.to_owned(),
+        folder => format!("{name} ({folder})"),
+    }
+}
+
+/// The folder and the runner of a suite, never read out of its id (§27.7).
+fn suite(s: &SuiteLeftOut) -> String {
+    match s.cwd.as_str() {
+        TOP => s.runner.clone(),
+        folder => format!("{folder} · {}", s.runner),
+    }
+}
+
+/// Every full test that does not run, each with its own reason (§25.3, §25.6). Nothing is said
+/// of a list that is not known.
+pub(super) fn left_out(l: Locale, suites: Option<&[SuiteLeftOut]>, out: &mut Vec<Line<'static>>) {
+    for s in suites.unwrap_or_default() {
+        let name = labelled(l, &DisplayText::new(suite(s), TextOrigin::Worker));
+        let why = match &s.detail {
+            Some(detail) => notice(l, detail),
+            None if s.reason == LeftOutReason::Person => T::SuiteTakenOut.text(l).to_owned(),
+            None => T::ProofNotRun.text(l).to_owned(),
+        };
+        out.push(Line::from(span(format!("  {name} · {why}"), GOLD)));
+    }
+}
+
+/// In how many folders a check is left out. Two checks of one folder count once (§25.2).
+pub(super) fn folders<'a>(l: Locale, all: impl Iterator<Item = &'a String>) -> String {
+    let n = all.collect::<BTreeSet<_>>().len().to_string();
+    T::SuiteFolders.fill(l, &[("n", &n)])
+}
+
+/// The same suites and in how many folders they are, where there is no room for the reasons:
+/// those that could not run, then those the person took out.
+pub(super) fn left_out_names(l: Locale, suites: Option<&[SuiteLeftOut]>) -> Vec<Line<'static>> {
+    let suites = suites.unwrap_or_default();
+    if suites.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![Line::from(span(
+        folders(l, suites.iter().map(|s| &s.cwd)),
+        GOLD,
+    ))];
+    let (off, kept): (Vec<_>, Vec<_>) =
+        (suites.iter()).partition(|s| s.reason == LeftOutReason::Person);
+    let rows = [(kept, T::ProofNotRun), (off, T::SuiteTakenOut)]
+        .into_iter()
+        .filter(|(suites, _)| !suites.is_empty())
+        .map(|(suites, state)| {
+            let names = list(suites.into_iter().map(suite), "");
+            let names = labelled(l, &DisplayText::new(names, TextOrigin::Worker));
+            Line::from(span(format!("  {names} · {}", state.text(l)), GOLD))
+        });
+    out.extend(rows);
+    out
+}
+
 /// What was made ready for the goal, step by step.
 fn prepared(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
     let Some(prepare) = &s.prepare else { return };
@@ -218,9 +285,15 @@ fn prepared(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
     if let Some(detail) = &prepare.failed_detail {
         out.push(Line::from(span(notice(l, detail), RED)));
     }
-    if let Some(detail) = &prepare.skipped_detail {
+    let suites = prepare.suites_left_out.as_deref();
+    // The last reason is in the list too, beside the suite it is about.
+    let listed = |detail| suites.is_some_and(|all| all.iter().any(|s| s.detail.as_ref() == detail));
+    if let Some(detail) = &prepare.skipped_detail
+        && !listed(Some(detail))
+    {
         out.push(Line::from(span(notice(l, detail), MUTED)));
     }
+    left_out(l, suites, out);
     for row in &prepare.log_tail {
         block(l, row, out);
     }
@@ -289,6 +362,15 @@ fn progress(
                 .prepare
                 .as_ref()
                 .is_some_and(|p| p.failed_detail.is_some());
+            if !details && !failed {
+                let suites = s
+                    .prepare
+                    .as_ref()
+                    .and_then(|p| p.suites_left_out.as_deref());
+                for line in left_out_names(l, suites) {
+                    fold.push(true, line);
+                }
+            }
             let mut done = Vec::new();
             prepared(l, s, &mut done);
             done.into_iter().for_each(|line| fold.push(failed, line));

@@ -3,7 +3,7 @@
 //! closes the rest.
 use super::{
     Operate, P, T,
-    draw::{block, labelled, list, one_line, one_ways, violations},
+    draw::{block, folders, in_folder, labelled, list, one_line, one_ways, violations},
     estimate,
 };
 use crate::maedeup::{
@@ -11,8 +11,9 @@ use crate::maedeup::{
     theme::*,
 };
 use orch_contract::{
-    ApprovalMode, ArtifactForm, Blueprint, FieldOrigin, GoalPhase as Phase, LandingTarget,
-    LimitPreset, Locale, Phase0Session, Scalar, Snapshot,
+    ApprovalMode, ArtifactForm, Blueprint, Check, CheckScope, FieldOrigin, GoalPhase as Phase,
+    JUnitCheck, LandingTarget, LimitPreset, Locale, Phase0Session, Scalar, Snapshot,
+    VerificationSpec,
 };
 use ratatui::{style::Color, text::Line};
 use std::{collections::HashMap, time::Instant};
@@ -215,6 +216,38 @@ fn landing(l: Locale, target: LandingTarget) -> &'static str {
     }
 }
 
+/// The full tests of the repository, one for each part of it.
+fn suites(spec: &VerificationSpec) -> impl Iterator<Item = &JUnitCheck> {
+    spec.checks.iter().filter_map(|c| match c {
+        Check::JUnitCheck(c) if c.scope == CheckScope::Full => Some(c),
+        _ => None,
+    })
+}
+
+/// Those the person took out (§27.8): they are still among the checks, and nothing runs them.
+fn taken_out(spec: &VerificationSpec) -> impl Iterator<Item = &JUnitCheck> {
+    suites(spec).filter(|c| !spec.full_test.contains(&c.check_id))
+}
+
+/// A command as one line. An argument with a space in it has to read as one.
+fn typed(argv: &[String]) -> String {
+    let whole = |arg: &String| !arg.is_empty() && !arg.contains(char::is_whitespace);
+    let args = argv.iter().map(|arg| match whole(arg) {
+        true => arg.clone(),
+        false => format!("'{arg}'"),
+    });
+    args.collect::<Vec<_>>().join(" ")
+}
+
+/// How many full tests the person took out, and which.
+fn off(l: Locale, spec: &VerificationSpec) -> Option<String> {
+    let names: Vec<_> = taken_out(spec)
+        .map(|c| in_folder(&c.runner, &c.cwd))
+        .collect();
+    let state = T::SuiteTakenOut.text(l);
+    (!names.is_empty()).then(|| format!("{state} {} · {}", names.len(), list(names, "")))
+}
+
 fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec<Fact> {
     let none = T::None.text(l);
     let mut f = Facts {
@@ -236,7 +269,7 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
         list(tools, none),
     );
     f.hard_to_undo(!env.toolchains.is_empty());
-    let packages = env.packages.iter().map(|p| p.name.clone());
+    let packages = env.packages.iter().map(|p| in_folder(&p.name, &p.cwd));
     f.add(
         T::Packages,
         "contracts.environment.packages",
@@ -275,10 +308,16 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
     let spec = &bp.contracts.verification;
     let mut checks: Vec<String> = Vec::new();
     for id in spec.m1_checks.iter().chain(&spec.full_test) {
-        let name = check(l, id);
+        let part = suites(spec).find(|c| c.check_id == *id && c.cwd != ".");
+        let name = part.map_or_else(|| check(l, id), |c| in_folder(&c.runner, &c.cwd));
         if !checks.contains(&name) {
             checks.push(name);
         }
+    }
+    let count = spec.checks.len() - taken_out(spec).count();
+    let mut run = format!("{count} · {}", list(checks, none));
+    if let Some(off) = off(l, spec) {
+        run = format!("{run} · {off}");
     }
     f.add(
         T::Checks,
@@ -287,7 +326,7 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
             let spec = &b.contracts.verification;
             (&spec.checks, &spec.m1_checks, &spec.full_test)
         },
-        format!("{} · {}", spec.checks.len(), list(checks, none)),
+        run,
     );
     let mut proofs: Vec<String> = Vec::new();
     for proof in &spec.proofs {
@@ -487,6 +526,11 @@ impl Operate {
             let text = format!("v{} → v{} · {changed}", before.version, bp.version);
             fold.push(true, say(format!("● {title}"), text, GOLD));
         }
+        if let Some(off) = off(l, &bp.contracts.verification).filter(|_| !self.details) {
+            let parts = taken_out(&bp.contracts.verification).map(|c| &c.cwd);
+            let off = format!("{} · {off}", folders(l, parts));
+            fold.push(true, say(T::Checks.text(l).into(), off, TEXT));
+        }
         one_ways(l, bp.one_way.as_deref(), fold.out);
         let goals = self.snapshot().into_iter().flat_map(|s| &s.goals);
         if let Some(goal) = goals.into_iter().find(|g| g.goal_id == bp.goal_id) {
@@ -519,6 +563,23 @@ impl Operate {
             fold.push(f.hard || f.changed || f.title == T::Arena, spans);
         }
 
+        // With parts, the page has to say what runs where. What is off runs nothing.
+        let mut commands = 0;
+        let spec = &bp.contracts.verification;
+        let parts = suites(spec).any(|c| c.cwd != ".") || taken_out(spec).next().is_some();
+        for c in suites(spec).filter(|_| parts) {
+            let same = |old: &Blueprint| suites(&old.contracts.verification).any(|o| o == c);
+            let mark = new_part(before.map(same));
+            let mut text = format!("    {mark}{} · ", in_folder(&c.runner, &c.cwd));
+            text.push_str(&one_line(&typed(&c.argv)));
+            if !spec.full_test.contains(&c.check_id) {
+                text = format!("{text} · {}", T::SuiteTakenOut.text(l));
+            } else {
+                commands += usize::from(mark.is_empty());
+            }
+            let color = if mark.is_empty() { MUTED } else { GOLD };
+            fold.push(!mark.is_empty(), span(text, color));
+        }
         fold.push(false, "");
         let headline = labelled(l, &bp.summary.headline);
         fold.push(false, span(headline, WHITE));
@@ -531,7 +592,6 @@ impl Operate {
             body.into_iter()
                 .for_each(|line| fold.push(!mark.is_empty(), line));
         }
-        let mut commands = 0;
         let proofs = &bp.contracts.verification.proofs;
         let old_proofs = before.map(|b| &b.contracts.verification.proofs);
         for m in &work.milestones {
