@@ -430,7 +430,7 @@ fn once(
     agree: &impl Fn(&str) -> Result<(), Reply>,
 ) -> Result<Reply, Reply> {
     let l = locale();
-    let asked = question(&params);
+    let (op, asked) = (params.action(), question(&params));
     let done = line(l, words(&params).1, &names(&params));
     let not_stopped = match &params {
         ActionParams::Resume { target: None, .. } => Some(line(l, Msg::ActNothingStopped, &[])),
@@ -445,6 +445,15 @@ fn once(
         && reply.status == ActionStatus::NeedsConfirm
         && let Some(challenge) = &reply.challenge
     {
+        // The yes is to the action that was sent. An answer that asks about another one or says
+        // more than its question is not taken for it (§27.5).
+        if challenge.op != op
+            || challenge.challenge_id.trim().is_empty()
+            || reply.error.is_some()
+            || reply.result.is_some()
+        {
+            return Ok(Reply::err(1, line(l, Msg::ActUnclear, &[])));
+        }
         if let Err(reply) = agree(&asked) {
             return Ok(reply);
         }

@@ -882,6 +882,38 @@ fn what_a_person_confirms_is_not_done_without_a_terminal() {
     }
 }
 
+/// §27.5: a yes to one question is no yes to another, so an answer that asks about something else
+/// is not put to the person.
+#[test]
+fn a_question_about_something_else_is_not_asked() {
+    let question = |op: &str, id: &str| {
+        json!({"challenge_id": id, "op": op, "op_label": {"key": "action.control_apply.label"},
+            "human_only": true, "expires_at": 9.0})
+    };
+    let right = question("goal_cancel", "c1");
+    let error = json!({"code": "conflict", "message": {"key": "error.denied"}});
+    for (challenge, error, result) in [
+        (question("offering_disable", "c1"), None, None),
+        (question("confirm", "c1"), None, None),
+        (question("goal_cancel", " "), None, None),
+        (right.clone(), Some(error), None),
+        (right, None, Some(json!({"kind": "goal", "goal_id": "G3"}))),
+    ] {
+        let root = Root::new();
+        let asked = answering(&root, "operate", move |request| {
+            json!({"request_id": request["args"]["request_id"], "status": "needs_confirm",
+                "challenge": challenge, "error": error, "result": result})
+        });
+        let (code, written, ..) = on_a_terminal(root.command(&["goal", "cancel", "G3"]));
+        assert_eq!(said(written), ko("act_unclear", &[]) + "\r\n");
+        assert_eq!(code, Some(1));
+        // The cancel alone, and no confirm.
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["action"], "goal_cancel");
+    }
+}
+
 #[test]
 fn the_changed_settings_files_are_shown_with_what_is_wrong_in_them() {
     let review = scenario(include_str!(
