@@ -13,7 +13,7 @@ use toml::value::Datetime;
 use crate::cards::path_problem;
 use crate::gitops::{Canonical, CanonicalError, EXEC_MODE, FILE_MODE, glob_text};
 use crate::model::{CardKind, CardSpec};
-use crate::protected::{glob_covers, globs_may_overlap, matches_any};
+use crate::protected::{glob_takes_in, globs_may_overlap, matches_any};
 
 const DIR: &str = "docs/decisions/";
 const MAX_BYTES: u64 = 32 * 1024;
@@ -233,7 +233,7 @@ pub fn forbidding<'a>(applying: &'a [Decision], path: &str) -> Option<&'a Decisi
 pub fn leaving_nothing(applying: &[Decision], spec: &CardSpec) -> Option<String> {
     let mut numbers = BTreeSet::new();
     for own in &spec.owns_paths {
-        let covers = |d: &&Decision| d.forbid_paths.iter().any(|g| glob_covers(g, own, true));
+        let covers = |d: &&Decision| d.forbid_paths.iter().any(|g| glob_takes_in(g, own, true));
         numbers.insert(applying.iter().find(covers)?.number.as_str());
     }
     (!numbers.is_empty()).then(|| numbers.into_iter().collect::<Vec<_>>().join(", "))
@@ -384,5 +384,33 @@ mod tests {
         assert_eq!(left(&["a/x.py", "c.py"]), None);
         assert_eq!(left(&["**"]), None);
         assert_eq!(left(&[]), None);
+    }
+
+    #[test]
+    fn a_wildcard_within_a_forbidden_one_leaves_nothing() {
+        let left = |forbidden: &str, own: &str| {
+            let header = format!("scope = [\"**\"]\nforbid_paths = [\"{forbidden}\"]");
+            let found = loaded(&[("0001-a.md", &header)]).in_force(0.0);
+            leaving_nothing(&found, &card(CardKind::Chore, &[own])).is_none()
+        };
+        for (forbidden, own) in [
+            ("src/*.py", "src/old*.py"),
+            ("src/*.py", "src/Old?.PY"),
+            ("src/*old*", "src/*old*.py"),
+            ("**/test_*.py", "tests/**/test_store_*.py"),
+            ("src/a?.py", "src/a?.py"),
+        ] {
+            assert!(!left(forbidden, own), "{forbidden} {own}");
+        }
+        for (forbidden, own) in [
+            ("src/old*.py", "src/*.py"),
+            ("src/*.py", "src/old*"),
+            ("src/a?.py", "src/a*.py"),
+            ("src/a?*.py", "src/a*.py"),
+            ("src/*.py", "src/**"),
+            ("src/*.py", "src/*/old*.py"),
+        ] {
+            assert!(left(forbidden, own), "{forbidden} {own}");
+        }
     }
 }

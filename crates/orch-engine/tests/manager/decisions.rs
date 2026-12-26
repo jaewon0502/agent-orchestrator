@@ -278,6 +278,18 @@ fn an_attempt_is_held_to_the_records_that_held_when_it_started() {
 }
 
 #[test]
+fn a_card_whose_wildcard_a_rule_forbids_does_not_start() {
+    let mut spec = chore(CARD);
+    spec.owns_paths = vec!["src/old*.py".into()];
+    let mut f = Fixture::with_cards(&[(CARD, spec)]);
+    let header = "scope = [\"**\"]\nforbid_paths = [\"src/*.py\"]";
+    f.main_has(&with_record(&f.git, &f.base, "0001-src.md", header));
+    let hold = run_to_hold(&mut f.engine());
+    assert_eq!(hold.kind.as_deref(), Some("card_problem"));
+    assert!(f.worker.told.is_empty());
+}
+
+#[test]
 fn a_card_that_may_change_only_what_is_forbidden_waits_for_a_person() {
     let mut f = two_files();
     let header = |path| format!("scope = [\"**\"]\nforbid_paths = [\"{path}\"]");
@@ -305,6 +317,16 @@ fn a_card_that_may_change_only_what_is_forbidden_waits_for_a_person() {
     };
     assert_eq!(refused(&mut f, CardKind::Chore), 1);
     assert_eq!(refused(&mut f, CardKind::Plan), 0);
+
+    // Nor one whose wildcard lies within a forbidden one.
+    let mut spec = CardSpec::new("part", CardKind::Chore, "Part", "Write notes");
+    spec.owns_paths.push("not*.txt".into());
+    let hidden = with_record(&f.git, &decided, "0004-txt.md", &header("*.txt"));
+    f.main_has(&hidden);
+    let result = f.engine().add_cards("G1", &[spec]).unwrap();
+    let mut why = result.errors.into_iter().map(|e| e.why);
+    assert!(why.any(|why| matches!(why, Why::ForbiddenByDecision(n) if n == "0004")));
+    f.main_has(&decided);
 
     // What is no record is said once of each version of the file.
     let (level, payload) = event(&f, "source_repo");
