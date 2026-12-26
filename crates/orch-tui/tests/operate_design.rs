@@ -41,7 +41,8 @@ fn three_lines_begin_the_design_and_the_plan_and_s_opens_the_rest() {
     for (mut r, folded) in [
         (
             design,
-            vec![T::Guardrails, T::Proofs, T::Checks, T::Estimate],
+            // Its checks are in folders, which stay in view (`operate_suites_shown`).
+            vec![T::Guardrails, T::Proofs, T::Estimate],
         ),
         (plan, vec![T::ToDemo, T::ToDone]),
     ] {

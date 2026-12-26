@@ -336,6 +336,9 @@ pub struct Operate {
     reading: RefCell<Option<Reading>>,
     /// The next drawing goes on where the reading of the row stopped.
     read_on: Cell<bool>,
+    /// The first line and the end of what a design says of its folders. Its Enter waits for them
+    /// as for such a row.
+    folders_at: Cell<Option<(usize, usize)>>,
     /// The questions of each goal as they last came, without their recorded answers.
     last_questions: HashMap<String, Vec<Question>>,
     /// Answers whose number changed its meaning and that have not been on the screen since.
@@ -598,6 +601,7 @@ impl Operate {
             row_read: Cell::new(true),
             reading: RefCell::default(),
             read_on: Cell::new(false),
+            folders_at: Cell::new(None),
             last_questions: HashMap::new(),
             unseen: RefCell::default(),
             wanted: Cell::new(None),
@@ -2541,6 +2545,10 @@ impl Operate {
                 };
                 if !bp.violations.is_empty() {
                     return self.tell(T::Violations);
+                }
+                // Nobody confirms a folder that was not on the screen (§27.1).
+                if !self.row_read.get() {
+                    return self.read_on(now);
                 }
                 let displayed = BlueprintRef {
                     goal_id: bp.goal_id.clone(),
