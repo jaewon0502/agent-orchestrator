@@ -98,12 +98,9 @@ pub(crate) fn refuse(msg: Msg, args: &[(&str, &str)]) -> Reply {
     Reply::err(1, line(locale(), msg, args))
 }
 
-/// A path for the terminal: a control character in a name is not passed on.
+/// A path for the terminal: a character that it would act on or hide is not passed on.
 fn shown(path: &Path) -> String {
-    let text = path.display().to_string();
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+    light::legible(&path.display().to_string())
 }
 
 pub(crate) fn request_id() -> Option<String> {
@@ -334,6 +331,22 @@ impl Place {
         }
     }
 
+    /// The folder a yes given here is for: the repository's top in a folder inside one.
+    fn meant(&self) -> Result<PathBuf, Reply> {
+        install::meant(&self.paths, &self.cwd, &self.guard()).map_err(|e| failed(self, &e))
+    }
+
+    /// Whether a question can name the folders that a start makes and registers, `folder` among
+    /// them: a yes to a name that is shown as another one is a yes to nothing.
+    fn named(&self, folder: &Path) -> Result<(), Reply> {
+        let whole = |path: &Path| path.to_str().is_some_and(light::shows);
+        let mut paths = [folder, &self.cwd, &self.paths.root, self.config()].into_iter();
+        match paths.find(|path| !whole(path)) {
+            Some(path) => Err(refuse(Msg::OpenUnnamed, &[("folder", &shown(path))])),
+            None => Ok(()),
+        }
+    }
+
     /// The first-run page (§23.1). `None` where it cannot do the work: no route is missing,
     /// control files are there already, the screen cannot be drawn, or a question about an
     /// earlier installation comes first.
@@ -347,19 +360,26 @@ impl Place {
         if !new || !first::fits() {
             return None;
         }
-        let folder = match self.folder() {
-            Ok(folder) => folder,
+        let asked = || {
+            let folder = self.folder()?;
+            let meant = self.meant()?;
+            self.named(&meant)?;
+            Ok((folder, meant))
+        };
+        let (folder, meant) = match asked() {
+            Ok(folders) => folders,
             Err(reply) => return Some(Err(reply)),
         };
         let places = Places {
             state: shown(&self.paths.root),
             config: shown(self.config()),
-            folder: shown(&self.cwd),
+            folder: shown(&meant),
         };
         let setup = FirstRun {
             place: self,
             probe: self.probe(),
             folder,
+            meant,
             logged_in: Cell::new(false),
         };
         Some(match first::open(&setup, locale(), places) {
@@ -410,7 +430,8 @@ impl Place {
         {
             return Err(cancelled());
         }
-        let folder = shown(&self.cwd);
+        let meant = self.meant()?;
+        let folder = shown(&meant);
         let question = if let Some(found) = &found {
             let args = [
                 ("found", clis(&machine, Msg::OpenFound).join("\n")),
@@ -431,10 +452,11 @@ impl Place {
         } else {
             None
         };
-        if let Some(question) = question
-            && ask(&question).is_none_or(|answer| !answer.is_empty())
-        {
-            return Err(cancelled());
+        if let Some(question) = question {
+            self.named(&meant)?;
+            if ask(&question).is_none_or(|answer| !answer.is_empty()) {
+                return Err(cancelled());
+            }
         }
         // Only a person lifts a full stop, and Enter is the confirmation (§11.2, §26.6).
         let stopped = install::fully_stopped(&self.paths).map_err(install)?;
@@ -445,22 +467,29 @@ impl Place {
             self.offer(&probe, &machine.clis, ask);
         }
         tell(Msg::OpenStarting, &[]);
-        for note in self.make(&probe, found.as_ref(), stopped)? {
+        for note in self.make(&probe, &meant, found.as_ref(), stopped)? {
             let _ = note.emit();
         }
         Ok(())
     }
 
-    /// What the person agreed to: the folders, the first control files for `first` when nothing
-    /// was applied before, the pinned CLIs and the manager. Gives what is worth telling though
-    /// the manager started.
+    /// What the person agreed to: the folders, `meant` as the one to register, the first control
+    /// files for `first` when nothing was applied before, the pinned CLIs and the manager. Gives
+    /// what is worth telling though the manager started.
     fn make(
         &self,
         probe: &Probe,
+        meant: &Path,
         first: Option<&Found>,
         stopped: bool,
     ) -> Result<Vec<Reply>, Reply> {
         let install = |e: InstallError| failed(self, &e);
+        // A `git init` above this folder since the question makes it part of another one.
+        let changed = |now: &Path| refuse(Msg::OpenChanged, &[("folder", &shown(now))]);
+        let now = self.meant()?;
+        if now != meant {
+            return Err(changed(&now));
+        }
         let first = first.filter(|found| !found.harnesses().is_empty());
         // A manager that runs without a route shows new control files as a change to confirm.
         if matches!(answering(&self.paths.root), Ok(true)) {
@@ -516,8 +545,10 @@ impl Place {
         {
             return Err(note);
         }
-        let repo =
-            install::register(&self.paths, &self.cwd, &self.guard(), now()).map_err(install)?;
+        // The Python and the copies above took their time, in which the folder can change too.
+        let repo = install::register_shown(&self.paths, &self.cwd, meant, &self.guard(), now())
+            .map_err(install)?
+            .map_err(|now| changed(&now))?;
         self.spawn(&repo, &python)?;
         Ok(notes)
     }
@@ -714,6 +745,8 @@ struct FirstRun<'a> {
     place: &'a Place,
     probe: Probe,
     folder: FolderInfo,
+    /// The folder the page names.
+    meant: PathBuf,
     /// A CLI's own login was opened in a folder of orch, which stays.
     logged_in: Cell<bool>,
 }
@@ -753,9 +786,10 @@ impl first::Setup for FirstRun<'_> {
     }
 
     fn start(&self, (_, found): &Self::Found, left_out: &[String]) -> Self::Done {
+        let found = found.clone().without(left_out);
         let notes = self
             .place
-            .make(&self.probe, Some(&found.clone().without(left_out)), false)?;
+            .make(&self.probe, &self.meant, Some(&found), false)?;
         self.place.leave_out(left_out);
         Ok(notes)
     }
@@ -1035,7 +1069,7 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
     let text = text.trim();
     let bare = !text.contains(char::is_whitespace) && text.is_ascii();
     if bare || text.starts_with('-') {
-        let word: String = text.chars().filter(|c| !c.is_control()).take(40).collect();
+        let word = light::typed(text);
         return Reply::err(2, line(locale(), Msg::SayUnknown, &[("word", &word)]));
     }
     if !at_terminal() {
@@ -1056,7 +1090,11 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
     if inspect(&place.cwd.to_string_lossy(), &place.guard()).kind != FolderKind::Git {
         return refuse(Msg::SayNeedsGit, &[]);
     }
-    if let Err(reply) = agreed(&say(locale(), Msg::ActAskGoal, &[])) {
+    let folder = match place.meant().and_then(|f| place.named(&f).map(|()| f)) {
+        Ok(folder) => shown(&folder),
+        Err(reply) => return reply,
+    };
+    if let Err(reply) = agreed(&say(locale(), Msg::ActAskGoal, &[("folder", &folder)])) {
         return reply;
     }
     match orch_client::submit_goal(&place.paths.root, &repo, text) {
@@ -1111,7 +1149,7 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
     // The row says which state the person was shown.
     let run = |params, row: Option<&_>| light::act(params, row, |_| Ok(()));
     if !matches!(params, ActionParams::Resume { target: None, .. }) {
-        agreed(&light::question(&params))?;
+        agreed(&light::question(&params)?)?;
         return Ok(run(params, row.as_ref()));
     }
     let standing = orch_client::standing(root)
@@ -1119,7 +1157,8 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
     let mut said = None;
     for (params, row) in standing {
         let before = said.map_or_else(String::new, |reply: Reply| reply.out);
-        let reply = match agreed(&light::resume_question(&params, &row)) {
+        let asked = light::resume_question(&params, &row);
+        let reply = match asked.and_then(|asked| agreed(&asked)) {
             Ok(()) => run(params, Some(&row)),
             Err(reply) => reply,
         };
@@ -1133,19 +1172,17 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
 }
 
 /// A report line in the words of the screens.
-fn worded(message: &MessageRef) -> String {
+pub(crate) fn worded(message: &MessageRef) -> String {
     let parts = i18n::message(locale(), message).unwrap_or_default();
-    parts
+    let text: String = parts
         .iter()
         .map(|part| match part {
             Part::Literal(text) => (*text).to_owned(),
             Part::Value(value) => i18n::format_value(value).into_owned(),
-            Part::Text(text) => text.text.clone(),
+            Part::Text(text) => light::short(text),
         })
-        .collect::<String>()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect()
+        .collect();
+    light::legible(&text.replace('\n', " "))
 }
 
 /// `orch login agy|codex` (§6.3): the CLI's own login in its managed folder `number`, or,
@@ -1311,6 +1348,22 @@ mod tests {
         let lines = costs(&spent);
         assert!(lines[0].contains("93%"), "{lines:?}");
         assert!(lines[1].contains("1.2M"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_cut_text_in_a_report_line_is_marked() {
+        let line = |truncated: bool| {
+            let file = serde_json::json!({"text": "po\nlicy", "origin": "human",
+                "tainted": false, "truncated": truncated});
+            worded(
+                &serde_json::from_value(serde_json::json!({"key": "violation.control_file",
+                    "args": {"code": "toml_syntax"}, "text_args": {"file": file}}))
+                .unwrap(),
+            )
+        };
+        assert!(line(false).contains("po licy"), "{}", line(false));
+        assert!(!line(false).contains('\u{2026}'));
+        assert!(line(true).contains("po licy\u{2026}"), "{}", line(true));
     }
 
     #[test]
