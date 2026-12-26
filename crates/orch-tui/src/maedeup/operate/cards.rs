@@ -174,7 +174,9 @@ impl Operate {
             Err(TryRecvError::Disconnected) => None,
             Ok(answer) => answer.ok(),
         };
-        self.notice.take_if(|n| n.text == T::Loading);
+        // A key that was refused for another lookup is still to be told.
+        let refused = self.refused;
+        self.notice.take_if(|n| n.text == T::Loading && !refused);
         let Some((about, _)) = self.cards.asked.take() else {
             return;
         };

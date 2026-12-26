@@ -289,6 +289,8 @@ pub struct Operate {
     /// The name of the row to select again once the page can be read.
     picked: Option<String>,
     fetch: Option<Fetch>,
+    /// A key was refused because the page was still being looked up, and the screen says so.
+    refused: bool,
     /// What the engine returned with the last accepted request of this page.
     result: Option<ActionResult>,
     /// Which module draws a goal after launch.
@@ -563,6 +565,7 @@ impl Operate {
             open: Vec::new(),
             picked: None,
             fetch: None,
+            refused: false,
             result: None,
             modules: page::module,
             over: Vec::new(),
@@ -976,6 +979,10 @@ impl Operate {
         };
         let Some((want, base)) = wanted else {
             self.fetch = None;
+            // The person has left the page that the key was for.
+            if mem::take(&mut self.refused) {
+                self.notice.take_if(|n| n.text == T::Loading);
+            }
             return;
         };
         let old = self.fetch.take();
@@ -1009,6 +1016,7 @@ impl Operate {
             Some(Err(LinkError::Late)) if matches!(fetch.answer, Some(Ok(_))) => {
                 fetch.reply = None;
                 fetch.late = true;
+                self.refused = false;
                 self.notice.take_if(|n| n.text == T::Loading);
                 if self.notice.is_none() {
                     self.tell(T::LoadFailed);
@@ -1022,8 +1030,14 @@ impl Operate {
         if let Some(answer) = got {
             fetch.reply = None;
             let late = mem::take(&mut fetch.late);
-            self.notice
+            let refused = mem::take(&mut self.refused);
+            let was = self
+                .notice
                 .take_if(|n| n.text == T::Loading || late && n.text == T::LoadFailed);
+            if refused && was.is_some_and(|n| n.text == T::Loading) {
+                // The answer can come before the refusal was ever drawn.
+                self.tell(T::Changed);
+            }
             changed = fetch.answer.as_ref() != Some(&answer);
             self.fetch = Some(fetch);
             if changed && self.at_last_event() {
@@ -1050,6 +1064,13 @@ impl Operate {
         self.fetch
             .as_ref()
             .is_some_and(|f| f.reply.is_some() || f.again)
+    }
+
+    /// Refuse a key that came before the page was there. What came of it stays on the screen once
+    /// the page is there, since nothing else shows that the key did nothing.
+    fn refuse(&mut self) {
+        self.tell(T::Loading);
+        self.refused = true;
     }
 
     /// Run the open page's lookup again, unless one is on its way. Its answer would be dropped,
@@ -2035,10 +2056,16 @@ impl Operate {
             return false;
         }
         if self.fetch.as_ref().is_some_and(|f| f.late) {
+            // Over a line that is written, Enter is the key that reads an old page again.
+            let asks = !self.looking() && self.draft.get_mut().is_some();
             self.read_again();
+            if asks {
+                self.tell(T::Loading);
+                return false;
+            }
         }
         if self.looking() {
-            self.tell(T::Loading);
+            self.refuse();
             return false;
         }
         if self.cut.get() {
@@ -2614,6 +2641,7 @@ impl Operate {
     fn run_step(&mut self, step: Step, now: Instant) {
         match step {
             Step::Nothing => {}
+            Step::Tell(T::Loading) if self.looking() => self.refuse(),
             Step::Tell(text) => self.tell(text),
             Step::Copy(_) if !self.readable(None, now) => {}
             Step::CopyEntry(_, lines) if !self.readable(Some(lines), now) => {}
