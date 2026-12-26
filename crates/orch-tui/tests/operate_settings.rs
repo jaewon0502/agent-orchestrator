@@ -256,6 +256,50 @@ fn the_question_about_a_route_names_it() {
     assert!(rows[label.unwrap() + 1].contains("claude-a"), "{shown}");
 }
 
+#[test]
+fn the_limits_are_named_as_on_the_home() {
+    let mut data = scenario("settings_default");
+    let now = data["snapshot"]["at"].as_f64().unwrap();
+    data["quota"] = json!([{"account": "anthropic:subscription", "vendor": "anthropic",
+        "unobserved_source": "none", "concurrency_cap": null, "observations": [
+            {"account": "anthropic:subscription", "window": "seven_day", "used_frac": 0.42,
+             "resets_at": now + 86400.0, "observed_at": now - 180.0, "source": "passive"}]}]);
+    let mut r = opened(&data);
+    r.size = (160, 60);
+    r.until_shown(&format!("Claude {} 42%", ko(T::WindowWeek)));
+}
+
+/// The person matches a route to `routes.toml` here, so its id stands behind its name.
+#[test]
+fn a_route_has_its_name_and_its_id() {
+    let id = "claude.claude_plan.default.high";
+    let data = scenario("settings_weaken_human_only").to_string();
+    let mut data: Value = serde_json::from_str(&data.replace("claude-a", id)).unwrap();
+    setting(&mut data, "parser.pins")["map"] = json!({"build": id});
+    let ask = json!({"request_id": "", "status": "needs_confirm", "challenge": {
+        "challenge_id": "ch-1", "op": "offering_disable", "human_only": false,
+        "op_label": {"key": "action.offering_disable.label"},
+        "expires_at": data["snapshot"]["at"].as_f64().unwrap() + 60.0,
+    }});
+    data["responses"] = json!([{"match": {"action": "offering_disable"}, "response": ask}]);
+    let name = format!("claude · {} · high ({id})", ko(T::RouteDefault));
+    let mut r = opened(&data);
+    r.size = (160, 60);
+    select(&mut r, "고정한 모델 배치");
+    assert!(picked(&r.draw()).contains(&format!("build {name}")));
+    r.enter();
+    r.until_shown(&ko_with(T::StopRoute, &[("name", &name)]));
+    r.press(KeyCode::Esc);
+    r.settle();
+    select(&mut r, &format!("{name} ·"));
+    r.enter();
+    r.until_shown(ko(T::KeysDialog));
+    let shown = r.draw();
+    let asked = shown.split("실행 경로 끄기").nth(1).unwrap();
+    assert!(asked.contains(&name), "{shown}");
+    assert!(matches!(&r.sent()[0].params, P::OfferingDisable { offering_id } if offering_id == id));
+}
+
 /// Without spaces, so that no break of a line can split what is looked for.
 fn squash(text: &str) -> String {
     text.split_whitespace().collect()

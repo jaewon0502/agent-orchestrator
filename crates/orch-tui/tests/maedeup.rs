@@ -439,7 +439,9 @@ fn snapshots_keep_counts_and_progress_visible_and_local_samples_separate() {
     assert!(local.contains("실측") && local.contains("Worker 32.0 MiB"));
     press(&mut ui, Char('t'));
     let drill = screen(&ui, 100, 30);
-    assert!(drill.contains("호스트별") && drill.contains("32.0 MiB"));
+    assert!(
+        drill.contains("컴퓨터별") && drill.contains("이 컴퓨터") && drill.contains("32.0 MiB")
+    );
     ui.set_local_memory(vec![AgentMemory {
         label: "Worker".into(),
         bytes: None,

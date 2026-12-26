@@ -400,6 +400,106 @@ fn the_engine_names_a_lost_lease_and_a_persons_stop() {
 }
 
 #[test]
+fn the_stopped_scope_is_said_in_words() {
+    let mut data = scenario("home_stopped");
+    let since = data["snapshot"]["at"].clone();
+    let route = "claude.claude_plan.default.high";
+    let rows = [
+        ("all", None),
+        ("offering", Some(route)),
+        ("vendor", Some("anthropic")),
+        ("card", Some("C00024")),
+        ("repo", Some("R1")),
+        // Scopes of a newer engine.
+        ("harness", Some("claude")),
+        ("queue", None),
+    ];
+    data["snapshot"]["engine"]["stops"] = rows
+        .iter()
+        .map(|(scope, target)| {
+            json!({"scope": scope, "targets": Vec::from_iter(target), "since": since})
+        })
+        .collect();
+    let mut r = Rig::start(&data, 0.0);
+    r.size = (200, 80);
+    let shown = r.draw();
+    let head = format!("{}: ", ko(T::StopScope));
+    let stops: Vec<_> = shown.lines().filter_map(|l| l.split_once(&head)).collect();
+    let stops: Vec<_> = stops.iter().map(|(_, what)| what.trim()).collect();
+    let name = format!("claude · {} · high", ko(T::RouteDefault));
+    let route = ko(T::StopRoute).replace("{name}", &name);
+    let vendor = ko(T::StopVendor).replace("{name}", "Anthropic");
+    let repo = ko(T::StopRepo).replace("{name}", "R1");
+    assert_eq!(
+        stops,
+        [
+            ko(T::StopScopeAll),
+            &route,
+            &vendor,
+            "C00024",
+            &repo,
+            "harness claude",
+            "queue"
+        ]
+    );
+}
+
+#[test]
+fn the_row_of_a_stop_names_it_as_the_line_above_does() {
+    let route = "claude.claude_plan.default.high";
+    let name = format!("claude · {} · high", ko(T::RouteDefault));
+    for (scope, target, text, name) in [
+        ("offering", route, T::StopRoute, &*name),
+        ("vendor", "google", T::StopVendor, "Google"),
+    ] {
+        let mut data = scenario("home_stopped");
+        data["script"] = json!([]);
+        let stop = &mut data["snapshot"]["engine"]["stops"][0];
+        (stop["scope"], stop["targets"]) = (json!(scope), json!([target]));
+        let row = &mut data["snapshot"]["todo"]["decide_now"][0];
+        row["item_id"] = json!(format!("resume_scope:{target}"));
+        row["target"] = Value::Null;
+        let mut r = Rig::start(&data, 0.0);
+        r.size = (200, 80);
+        let shown = r.draw();
+        let name = ko(text).replace("{name}", name);
+        assert_eq!(shown.matches(&name).count(), 2, "{shown}");
+        assert!(!shown.contains(target), "{shown}");
+    }
+}
+
+#[test]
+fn a_hold_names_the_models_that_tried_and_the_routes_to_choose() {
+    let data = scenario("hold_three_strikes").to_string();
+    let data = data.replace("offering-a", "claude.claude_plan.default.high");
+    let data = data.replace("offering-b", "agy.google_plan.default.high");
+    let data = data.replace("offering-c", "claude.claude_plan.alt_tier.high");
+    let mut data: Value = serde_json::from_str(&data).unwrap();
+    let attempts = data["queries"]["diagnosis"]["attempts"].as_array_mut();
+    let attempts = attempts.unwrap();
+    for attempt in attempts.iter_mut() {
+        attempt["model"]["alias"] = json!("default");
+    }
+    let count = attempts.len();
+    let mut r = Rig::start(&data, 13.0);
+    r.size = (200, 80);
+    r.diagnose();
+    let shown = r.draw();
+    let tried = tries(&shown);
+    let named = tried.iter().filter(|line| line.contains("model-"));
+    assert_eq!(named.count(), count, "{tried:?}");
+    assert!(!tried.join("").contains("default"), "{tried:?}");
+    let (main, second) = (ko(T::RouteDefault), ko(T::RouteAltTier));
+    for name in [
+        format!("claude · {main} · high · Anthropic"),
+        format!("claude · {second} · high · Anthropic"),
+        format!("agy · {main} · high · Google"),
+    ] {
+        assert!(shown.contains(&name), "{name}\n{shown}");
+    }
+}
+
+#[test]
 fn a_retry_and_a_limit_are_told_apart_without_a_promise() {
     for (verb, text) in [
         ("retrying", T::DoRetry),

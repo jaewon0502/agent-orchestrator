@@ -9,6 +9,7 @@ use super::{
 use crate::{
     link::{ForegroundWatch, LinkError, LivePeek},
     maedeup::{
+        facts::window,
         mapping::{duration, model_name, plain},
         theme::*,
     },
@@ -255,6 +256,9 @@ fn entry(l: Locale, now: f64, e: &PeekEntry) -> Line<'static> {
         ("tool_result", _) => T::PeekResult.text(l).into(),
         ("error", _) => T::PeekError.text(l).into(),
         ("api_retry", _) => T::PeekRetry.text(l).into(),
+        ("rate_limit", Some(name)) => format!("{} {}", T::PeekLimit.text(l), window(l, name)),
+        ("rate_limit", None) => T::PeekLimit.text(l).into(),
+        ("compaction", _) => T::DoCompact.text(l).into(),
         (kind, _) => plain(kind),
     };
     let when = T::TimeAgo.fill(l, &[("time", &age(l, now - e.at))]);

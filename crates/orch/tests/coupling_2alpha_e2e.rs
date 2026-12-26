@@ -35,6 +35,9 @@
 //!      `Resident::step` dispatches the ready card without re-pausing.
 #![cfg(unix)]
 
+#[path = "../src/test_program.rs"]
+mod test_program;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
@@ -1439,8 +1442,7 @@ fi
 printf '\nVERSIONS 3.12.0 8.0.0\nROOT json re\nSRC\n'
 exit 1
 "#;
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::install(path, script);
 }
 
 #[test]

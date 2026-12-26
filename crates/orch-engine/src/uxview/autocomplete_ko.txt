@@ -1,0 +1,11 @@
+# What the input line offers in Korean (DESIGN.md §26.8), read as written by `intent.rs` of
+# orch-client: the action, then a sentence for it with `{}` in the place of its target.
+goal {}
+release {} 보류 해제
+resume {} 재개
+stop {} 멈춰
+stop_all 멈춰
+stop_all 전체 정지
+stop_all 모두 멈춰
+pause 일시정지
+resume_all 재개

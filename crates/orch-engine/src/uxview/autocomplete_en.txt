@@ -1,0 +1,11 @@
+# What the input line offers in English, as `autocomplete_ko.txt`.
+goal {}
+release {} release
+release release {}
+resume {} resume
+resume resume {}
+stop {} stop
+stop stop {}
+stop_all stop everything
+pause pause
+resume_all resume
