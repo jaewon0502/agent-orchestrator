@@ -94,9 +94,13 @@ fn held(mut data: Value, by: Held) -> Value {
 /// The page of the goal, as it is drawn and as words only: a narrow window breaks its lines.
 fn page(data: &Value, level: u8, size: (u16, u16)) -> (String, String) {
     let mut r = Rig::home_at(data, 0.0, level);
-    r.draw_goal();
+    // Questions may have opened it already, and `g` would leave it.
+    if r.screen.open_goal().is_none() {
+        r.draw_goal();
+    }
     r.size = size;
     let shown = r.draw();
+    assert!(r.screen.open_goal().is_some(), "no page:\n{shown}");
     (shown.split_whitespace().collect(), shown)
 }
 
