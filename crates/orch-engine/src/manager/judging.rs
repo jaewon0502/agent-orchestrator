@@ -374,26 +374,34 @@ impl Engine<'_> {
         Ok(line)
     }
 
-    /// What the checks of the text of this exact change say besides that it passed (§27.8 rules 14 and
-    /// 15): which guardrails held it, which could not run, and what they only tell.
+    /// What the checks of the text of this change say besides that it passed (§27.8 rules 14 and
+    /// 15): which guardrails held it, which could not run, and what they only tell. A change that
+    /// was joined with main is checked after its verdict. Until then there is what was found on
+    /// it before, and nothing is said to have passed.
     fn noted_lines(&self, c: &Card, a: &AttemptRow, t: &Target) -> Result<String> {
-        let report: Option<String> = self
-            .conn
-            .prepare(
-                "SELECT report FROM check_results WHERE repo_id=? AND card_id=?
+        let newest = |from: &str, tree: &str| -> Result<Option<String>> {
+            self.conn
+                .prepare(
+                    "SELECT report FROM check_results WHERE repo_id=? AND card_id=?
                      AND attempt_id=? AND from_tree=? AND tree=? AND purpose='attempt'
                      AND outcome IN ('pass', 'flaky')
                      ORDER BY checked_at DESC, id DESC LIMIT 1",
-            )
-            .and_then(|mut q| {
-                q.query_map((&c.repo_id, &c.id, &a.id, &t.from, &t.tree), |row| {
-                    row.get(0)
-                })?
-                .next()
-                .transpose()
-            })
-            .map_err(|_| Error::Invalid("cannot read local check evidence"))?;
-        Ok(report.map_or_else(String::new, |r| guards::told(&r)))
+                )
+                .and_then(|mut q| {
+                    q.query_map((&c.repo_id, &c.id, &a.id, from, tree), |row| row.get(0))?
+                        .next()
+                        .transpose()
+                })
+                .map_err(|_| Error::Invalid("cannot read local check evidence"))
+        };
+        if let Some(report) = newest(&t.from, &t.tree)? {
+            return Ok(guards::told(&report));
+        }
+        let before = match (&t.candidate, &a.result_tree) {
+            (Some(_), Some(tree)) => newest(&a.start_tree, tree)?,
+            _ => None,
+        };
+        Ok(before.map_or_else(String::new, |r| guards::told_before(&r)))
     }
 
     fn review(

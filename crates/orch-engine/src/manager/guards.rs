@@ -534,6 +534,19 @@ pub(super) fn told(report: &str) -> String {
     out + &noted(&report).lines()
 }
 
+/// The same of a change that was joined with main since: what was only told of it.
+pub(super) fn told_before(report: &str) -> String {
+    let report: Value = serde_json::from_str(report).unwrap_or_default();
+    let lines = noted(&report).lines();
+    if lines.is_empty() {
+        return lines;
+    }
+    format!(
+        "\n- From the check of this change before it was joined with main. Places may have moved \
+         since:{lines}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use orch_contract::{BasePolarity, CommandSpec};

@@ -426,6 +426,62 @@ fn a_judge_hears_of_the_last_check_and_not_of_one_before_it() {
     assert!(!judge.0.contains("Guardrail checks passed"), "{}", judge.0);
 }
 
+/// Passes each change, and keeps what it was told. Main moves while it reads the first.
+struct Passes {
+    newer: String,
+    heard: Vec<String>,
+}
+
+impl orch_engine::manager::ports::LiveJudge for Passes {
+    fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+        if self.heard.is_empty() {
+            job.git.set_ref(MAIN, &self.newer).unwrap();
+        }
+        self.heard.push(summary.to_owned());
+        Ok(Verdict::new(VerdictValue::Pass, Some("other-model".into())))
+    }
+}
+
+#[test]
+fn the_judge_of_a_change_that_was_joined_with_main_hears_what_its_check_only_told() {
+    let Some(m) = Machine::new(false) else { return };
+    let mut card = chore(CARD);
+    card.owns_paths = vec!["app.py".into()];
+    card.context_files = vec!["shared.txt".into()];
+    let mut f = Registered::with_card(card);
+    add_to_main(&f, &[("shared.txt", "original\n"), ("app.py", "x = 1\n")]);
+    f.conn
+        .execute("UPDATE r2_places SET preflight_ok = 0", [])
+        .unwrap();
+    design(&mut f, detected());
+    under_another_name(&f);
+    let python = m.python();
+    assert_eq!(change(&f, &python, "app.py", "x = 2\n"), Turn::Judging);
+    let before = f.git.rev_parse(MAIN).unwrap();
+    add_to_main(&f, &[("shared.txt", "parallel\n")]);
+    let newer = f.git.rev_parse(MAIN).unwrap();
+    f.git.set_ref(MAIN, &before).unwrap();
+    let mut judge = Passes {
+        newer,
+        heard: Vec::new(),
+    };
+    assert_eq!(
+        finish(&f, &python, CARD, &mut judge).unwrap(),
+        Turn::Judging
+    );
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
+    let [first, second] = &judge.heard[..] else {
+        panic!("{:?}", judge.heard);
+    };
+    assert!(first.contains(NOT_RUN), "{first}");
+    assert!(!first.contains("before it was joined"), "{first}");
+    assert!(second.contains(NOT_RUN), "{second}");
+    assert!(
+        second.contains("before it was joined with main"),
+        "{second}"
+    );
+}
+
 /// A later goal took in what a person committed, and the older one runs again after an undo.
 #[test]
 fn a_card_of_a_new_project_is_not_blamed_for_what_a_person_brought_to_main() {
