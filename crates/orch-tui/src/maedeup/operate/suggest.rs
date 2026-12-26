@@ -106,10 +106,15 @@ impl Operate {
     }
 
     /// The list, with the keys that act on it. It begins at the chosen one, which a narrow
-    /// window would cut off otherwise.
-    pub(super) fn suggestion_line(&self, l: Locale) -> Option<Line<'static>> {
+    /// window would cut off otherwise. In a single row of `room` columns the keys that choose
+    /// give way to it as well.
+    pub(super) fn suggestion_line(&self, l: Locale, room: Option<u16>) -> Option<Line<'static>> {
         let (all, chosen, _) = self.suggestions()?;
-        let keys = if all.len() > 1 {
+        let fits = |keys: T| {
+            let first = format!("{}  ▸ {}", keys.text(l), all[chosen].text);
+            room.is_none_or(|room| Line::from(first).width() <= usize::from(room))
+        };
+        let keys = if all.len() > 1 && fits(T::SuggestPick) {
             T::SuggestPick
         } else {
             T::SuggestFill

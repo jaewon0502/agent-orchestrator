@@ -377,7 +377,7 @@ impl Operate {
                 clipped(b, a, y, T::CanvasStarts.text(l), MUTED);
             }
             row(b, a, y + u16::from(title), self.starts(l, compose, started));
-        } else if let Some(line) = self.suggestion_line(l) {
+        } else if let Some(line) = self.suggestion_line(l, Some(a.width)) {
             row(b, a, y, line);
         }
         y += 1 + u16::from(title) + gaps[2];

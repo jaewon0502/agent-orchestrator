@@ -461,7 +461,7 @@ impl Operate {
         if let Some(compose) = &self.compose {
             self.frame.as_ref()?;
             let mut sheet = self.compose_sheet(l, compose);
-            sheet.lines.splice(0..0, self.suggestion_line(l));
+            sheet.lines.splice(0..0, self.suggestion_line(l, None));
             return Some(sheet);
         }
         if !self.over.is_empty() {
@@ -1248,10 +1248,14 @@ impl Operate {
             T::KeysPalette
         } else if self.picking || self.compose.as_ref().is_some_and(|c| c.choosing) {
             T::KeysPick
-        } else if self.compose.as_ref().is_some_and(|c| c.line.unasked) {
-            T::KeysCanvas
-        } else if self.compose.is_some() {
-            T::KeysGoal
+        } else if let Some(compose) = &self.compose {
+            // Tab is the quick start only while nothing is suggested (§26.8).
+            match (compose.line.unasked, self.ghost().is_some()) {
+                (true, false) => T::KeysCanvas,
+                (true, true) => T::KeysCanvasFill,
+                (false, false) => T::KeysGoal,
+                (false, true) => T::KeysGoalFill,
+            }
         } else if self.draft.borrow().is_some() {
             T::KeysText
         } else {
