@@ -34,18 +34,30 @@ pub(in crate::manager) struct Hit {
     pub line: usize,
     /// For an import: the layer it is in, and the one it may not reach.
     pub layers: Option<(String, String)>,
+    /// Which of [`Answer::projects`] it is in.
+    pub project: String,
+}
+
+/// What a tool said of one tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::manager) struct Answer {
+    pub hits: Vec<Hit>,
+    /// The projects it was asked about one by one, or one without a name for the whole tree.
+    pub projects: Vec<String>,
+    /// Those of them that gave no answer, while another one did.
+    pub silent: Vec<String>,
 }
 
 impl Local {
     /// What the tool of `check` finds in `tree`. [`Problem::NoRunner`] when it is neither among
     /// the packages of the project nor on this machine, and [`Problem::Failed`] when it ended
-    /// without an answer.
+    /// without an answer for any of its projects.
     pub(in crate::manager) fn findings(
         &self,
         git: &Canonical,
         tree: &str,
         check: &GuardrailCheck,
-    ) -> Result<Vec<Hit>, Problem> {
+    ) -> Result<Answer, Problem> {
         let dir = CopyDir::new()?;
         dir.export(git, tree)?;
         self.findings_in(&dir, check)
@@ -56,13 +68,13 @@ impl Local {
         &self,
         folder: &Path,
         check: &GuardrailCheck,
-    ) -> Result<Vec<Hit>, Problem> {
+    ) -> Result<Answer, Problem> {
         let mut dir = CopyDir::new()?;
         dir.work = folder.canonicalize()?;
         self.findings_in(&dir, check)
     }
 
-    fn findings_in(&self, dir: &CopyDir, check: &GuardrailCheck) -> Result<Vec<Hit>, Problem> {
+    fn findings_in(&self, dir: &CopyDir, check: &GuardrailCheck) -> Result<Answer, Problem> {
         let node = matches!(check.tool.as_str(), "eslint" | "tsc");
         let stack = if node { Stack::Vitest } else { Stack::Pytest };
         // A tool of this machine may do where the packages cannot be had.
@@ -84,11 +96,14 @@ impl Local {
             .or_else(|| self.tools.find(name))
             .ok_or(Problem::NoRunner)?;
         let read = |name: &str| std::fs::read(dir.work.join(name)).ok();
-        let projects = match check.tool.as_str() {
+        let mut projects = match check.tool.as_str() {
             "tsc" => guardrails::projects(&read),
             _ => Vec::new(),
         };
-        let run = |more: &[&str]| -> Result<Vec<Hit>, Problem> {
+        if projects.is_empty() {
+            projects.push(String::new());
+        }
+        let run = |name: &str| -> Result<Vec<Hit>, Problem> {
             let mut cmd = if node {
                 let mut cmd = dir.command(&self.tools.find("node").ok_or(Problem::NoRunner)?)?;
                 cmd.arg(&program);
@@ -96,68 +111,80 @@ impl Local {
             } else {
                 dir.command(&program)?
             };
-            cmd.args(&argv[1..]).args(more);
-            self.finds(cmd, dir, check, &project, python.as_deref())
+            cmd.args(&argv[1..]);
+            if !name.is_empty() {
+                cmd.args(["-p", name]);
+            }
+            let stopped = || self.interrupted();
+            ask(cmd, dir, check, &project, python.as_deref(), &stopped)
         };
-        if projects.is_empty() {
-            return run(&[]);
+        let mut answer = Answer::default();
+        for name in &projects {
+            match run(name) {
+                Ok(mut hits) => {
+                    hits.iter_mut().for_each(|h| h.project.clone_from(name));
+                    answer.hits.append(&mut hits);
+                }
+                // The others are read all the same.
+                Err(Problem::Failed) => answer.silent.push(name.clone()),
+                Err(problem) => return Err(problem),
+            }
         }
-        let mut found = Vec::new();
-        for project in &projects {
-            found.extend(run(&["-p", project])?);
+        if answer.silent.len() == projects.len() {
+            return Err(Problem::Failed);
         }
-        Ok(found)
+        answer.projects = projects;
+        Ok(answer)
     }
+}
 
-    /// The findings of one run of the tool of `check`.
-    fn finds(
-        &self,
-        mut cmd: Command,
-        dir: &CopyDir,
-        check: &GuardrailCheck,
-        project: &Project,
-        python: Option<&Path>,
-    ) -> Result<Vec<Hit>, Problem> {
-        let mut vars = project.vars(OsStr::new(""));
-        vars.retain(|(name, _)| name != "PATH");
-        let own = check.command.env.iter().map(|v| (&v.name, &v.value));
-        cmd.envs(vars)
-            .envs(own)
-            // One line for each finding, however long it is.
-            .env("NO_COLOR", "1")
-            .env("TERM", "dumb")
-            .env("COLUMNS", "10000");
-        match check.tool.as_str() {
-            "ruff" => {
-                cmd.arg("--output-format=json");
-            }
-            "mypy" => {
-                cmd.args(["--no-pretty", "--no-color-output", "--no-error-summary"])
-                    .args(["--show-error-codes", "--hide-error-context"]);
-                if let Some(python) = python {
-                    cmd.arg("--python-executable").arg(python);
-                }
-            }
-            "pyright" => {
-                cmd.arg("--outputjson");
-                if let Some(python) = python {
-                    cmd.arg("--pythonpath").arg(python);
-                }
-            }
-            "import-linter" => {}
-            "eslint" => {
-                cmd.arg("--format=json");
-            }
-            "tsc" => {
-                cmd.args(["--pretty", "false"]);
-            }
-            _ => return Err(Problem::Invalid),
+/// The findings of one run of the tool of `check`, which `cmd` starts.
+fn ask(
+    mut cmd: Command,
+    dir: &CopyDir,
+    check: &GuardrailCheck,
+    project: &Project,
+    python: Option<&Path>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<Hit>, Problem> {
+    let mut vars = project.vars(OsStr::new(""));
+    vars.retain(|(name, _)| name != "PATH");
+    let own = check.command.env.iter().map(|v| (&v.name, &v.value));
+    cmd.envs(vars)
+        .envs(own)
+        // One line for each finding, however long it is.
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .env("COLUMNS", "10000");
+    match check.tool.as_str() {
+        "ruff" => {
+            cmd.arg("--output-format=json");
         }
-        let timeout = Duration::from_secs(check.command.timeout_s);
-        let stopped = || self.interrupted();
-        let output = execute(cmd, timeout, ANSWER_MAX, check.tool == "mypy", &stopped)?;
-        read(&check.tool, &dir.work, &output).ok_or(Problem::Failed)
+        "mypy" => {
+            cmd.args(["--no-pretty", "--no-color-output", "--no-error-summary"])
+                .args(["--show-error-codes", "--hide-error-context"]);
+            if let Some(python) = python {
+                cmd.arg("--python-executable").arg(python);
+            }
+        }
+        "pyright" => {
+            cmd.arg("--outputjson");
+            if let Some(python) = python {
+                cmd.arg("--pythonpath").arg(python);
+            }
+        }
+        "import-linter" => {}
+        "eslint" => {
+            cmd.arg("--format=json");
+        }
+        "tsc" => {
+            cmd.args(["--pretty", "false"]);
+        }
+        _ => return Err(Problem::Invalid),
     }
+    let timeout = Duration::from_secs(check.command.timeout_s);
+    let output = execute(cmd, timeout, ANSWER_MAX, check.tool == "mypy", stopped)?;
+    read(&check.tool, &dir.work, &output).ok_or(Problem::Failed)
 }
 
 /// The findings in what `tool` printed. `None` when that is no answer.
@@ -179,6 +206,7 @@ fn read(tool: &str, work: &Path, output: &Output) -> Option<Vec<Hit>> {
             path: below(path.as_str()?),
             line,
             layers: None,
+            project: String::new(),
         })
     };
     let found: Vec<Hit> = match tool {
@@ -255,6 +283,7 @@ fn lines(
                 path: below(&m[path]),
                 line: m[line].parse().ok()?,
                 layers: None,
+                project: String::new(),
             })
         })
         .collect()
@@ -290,6 +319,7 @@ fn imports(text: &str, work: &Path, exit: i32) -> Option<Vec<Hit>> {
                 path: file(&m[1]),
                 line: m[2].parse().ok()?,
                 layers: Some(layers.clone()),
+                project: String::new(),
             });
         }
     }
@@ -397,8 +427,9 @@ mod tests {
         let checks = guardrails::checks(&rules);
         let check = crate::manager::guards::of_design(&checks).next().unwrap();
         let found = local.findings_at(dir.path(), check).unwrap();
-        let paths: Vec<_> = found.iter().map(|h| h.path.as_str()).collect();
+        let paths: Vec<_> = found.hits.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(paths, ["tsconfig.app.json", "tsconfig.node.json"]);
+        assert_eq!(found.projects, paths);
     }
 
     #[test]
@@ -418,6 +449,7 @@ mod tests {
                 path: "src/app/domain/orders.py".to_owned(),
                 line: 1,
                 layers: Some(("app.domain".to_owned(), "app.ui".to_owned())),
+                project: String::new(),
             }]
         );
     }

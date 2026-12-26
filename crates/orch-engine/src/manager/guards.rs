@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::engine::Result;
 use super::gate_weakening::{Broken, files_of, listed};
-use super::local::{Hit, Local, Problem};
+use super::local::{Answer, Hit, Local, Problem};
 use super::planning::{confirmed, milestone_of};
 use super::ports::Check;
 use crate::gitops::{Canonical, CanonicalError, glob_text};
@@ -191,14 +191,9 @@ impl Guards {
                     // the change. In a project that brought its own tools a plan card may take
                     // one away.
                     Err(Problem::Failed | Problem::TimedOut | Problem::Killed(_))
-                        if look.at(&base_of(job)?, check).is_ok()
-                            || !self.ratchet && look.at(job.from_tree, check).is_ok() =>
+                        if self.answered(&look, job, check, "")? =>
                     {
-                        let why = format!(
-                            "{} ended without an answer on this change; run `{}`",
-                            check.tool, check.command.display
-                        );
-                        return Ok(Guarded::Broken(stage, why, 1, Vec::new()));
+                        return Ok(ended(stage, check, &check.command.display));
                     }
                     Err(Problem::Failed) if self.ratchet => {
                         noted.not_run.push((stage.to_owned(), check.tool.clone()));
@@ -206,6 +201,18 @@ impl Guards {
                     }
                     Err(_) => return Ok(Guarded::Undecided),
                 };
+                // The same for one project of several, which says nothing of the others.
+                for project in &found.silent {
+                    if self.answered(&look, job, check, project)? {
+                        let run = format!("{} -p {project}", check.command.argv.join(" "));
+                        return Ok(ended(stage, check, &run));
+                    }
+                    if !self.ratchet {
+                        return Ok(Guarded::Undecided);
+                    }
+                    let tool = named(check, project);
+                    noted.not_run.push((stage.to_owned(), tool));
+                }
                 if let Some(ended) = self.held(&look, job, check, &found, &mut noted)? {
                     return Ok(ended);
                 }
@@ -215,6 +222,18 @@ impl Guards {
         Ok(Guarded::Passed(noted))
     }
 
+    /// Whether the tool of `check` gave an answer for `project` before the change.
+    fn answered(
+        &self,
+        look: &Look<'_>,
+        job: &Check<'_>,
+        check: &GuardrailCheck,
+        project: &str,
+    ) -> std::result::Result<bool, CanonicalError> {
+        Ok(look.project(&base_of(job)?, check, project).is_ok()
+            || !self.ratchet && look.project(job.from_tree, check, project).is_ok())
+    }
+
     /// Whether what `check` found ends the change. What a card may not change, its pinned tests,
     /// is told and never held against it, and so is what a rule only warns of so far.
     fn held(
@@ -222,14 +241,15 @@ impl Guards {
         look: &Look<'_>,
         job: &Check<'_>,
         check: &GuardrailCheck,
-        found: &[Hit],
+        found: &Answer,
         noted: &mut Noted,
     ) -> std::result::Result<Option<Guarded>, CanonicalError> {
         let pinned = |hit: &Hit| {
             job.pin
                 .is_some_and(|pin| protected::matches_any(&hit.path, &pin.paths, true))
         };
-        let (tests, mine): (Vec<Hit>, Vec<Hit>) = found.iter().cloned().partition(pinned);
+        let hits = found.hits.iter().cloned();
+        let (tests, mine): (Vec<Hit>, Vec<Hit>) = hits.partition(pinned);
         let mut of_tests = broken(check, &tests);
         for b in &mut of_tests {
             b.what
@@ -240,15 +260,29 @@ impl Guards {
             noted.tell(check, broken(check, &mine));
             return Ok(None);
         }
+        let mine = Answer {
+            hits: mine,
+            ..found.clone()
+        };
         if let Some(ended) = self.compared(look, job, check, &mine, noted)? {
             return Ok(Some(ended));
         }
-        let now = counted(&check.tool, found);
+        let now = counted(&check.tool, &found.hits);
         let own = format!("{} ", check.tool);
-        for ((rule, path), was) in &self.baseline {
-            let n = now.get(&(rule.clone(), path.clone())).copied().unwrap_or(0);
-            if rule.starts_with(&own) && n < *was {
-                noted.sunk.push((rule.clone(), path.clone(), n));
+        for (pair, was) in &self.baseline {
+            let n = now.get(pair).copied().unwrap_or(0);
+            if !pair.0.starts_with(&own) || n >= *was {
+                continue;
+            }
+            // The rest of what the baseline counts may be in a project that gave no answer.
+            let seen = || {
+                let before = look.at(job.from_tree, check).unwrap_or_default().hits;
+                let before = before.iter().filter(|h| !found.silent.contains(&h.project));
+                let of_pair = before.filter(|h| pair_of(&check.tool, h) == *pair);
+                i64::try_from(of_pair.count()).is_ok_and(|n| n >= *was)
+            };
+            if found.silent.is_empty() || seen() {
+                noted.sunk.push((pair.0.clone(), pair.1.clone(), n));
             }
         }
         Ok(None)
@@ -261,28 +295,11 @@ impl Guards {
         look: &Look<'_>,
         job: &Check<'_>,
         check: &GuardrailCheck,
-        found: &[Hit],
+        found: &Answer,
         noted: &mut Noted,
     ) -> std::result::Result<Option<Guarded>, CanonicalError> {
         let grown = match self.grown(look, job, check, found, noted)? {
             Ok(grown) => grown,
-            // The change repaired what kept the tool from an answer.
-            Err(Problem::Failed) => {
-                let what = format!(
-                    "is one of {} places that {} names. It gave no answer before this change, so \
-                     nothing says which of them are new",
-                    found.len(),
-                    check.tool
-                );
-                noted.facts.extend(found.first().map(|first| Broken {
-                    rule: check.rules.first().cloned().unwrap_or_default(),
-                    path: first.path.clone(),
-                    line: first.line,
-                    what,
-                    ..Broken::default()
-                }));
-                return Ok(None);
-            }
             Err(_) => return Ok(Some(Guarded::Undecided)),
         };
         if grown.is_empty() {
@@ -298,7 +315,7 @@ impl Guards {
         }
         let more = grown.iter().filter_map(|b| b.counts);
         let more = more.map(|(before, now)| now - before).sum();
-        let places = places(check, found, grown);
+        let places = places(check, &found.hits, grown);
         let why = format!(
             "{} found {more} more than before the change: {}. Run `{run}`",
             check.tool,
@@ -310,109 +327,235 @@ impl Guards {
 
     /// Where the rules of `check` are broken more often than the baseline says. What was on main
     /// before the card, by a person's own commit or an undo, is not its doing. What may come from
-    /// its settings alone is told.
+    /// its settings alone is told, and so is what a tool names that gave no answer before.
     fn grown(
         &self,
         look: &Look<'_>,
         job: &Check<'_>,
         check: &GuardrailCheck,
-        found: &[Hit],
+        found: &Answer,
         noted: &mut Noted,
     ) -> std::result::Result<std::result::Result<Vec<Broken>, Problem>, CanonicalError> {
         let rule = |h: &Hit| guardrails::rule_of(&check.rules, &check.tool, &h.code);
-        // The first place of each kind of finding in each file, with its rule.
-        let mut first: BTreeMap<(String, String), (&String, &Hit)> = BTreeMap::new();
-        for h in found {
-            if let Some(rule) = rule(h) {
-                first.entry(pair_of(&check.tool, h)).or_insert((rule, h));
-            }
-        }
-        let now = counted(&check.tool, found);
-        // The baseline of the repository may be that of a later goal, which found it as it was.
-        let baseline = self.ratchet.then_some(&self.baseline);
-        let before = |pair: &(String, String)| {
-            let counted = baseline.and_then(|b| b.get(pair));
+        let mut hits: Vec<&Hit> = found.hits.iter().filter(|h| rule(h).is_some()).collect();
+        // The baseline of the repository may be that of a later goal, which found it as it was. It
+        // counts all projects of a tool, so a part of them cannot be held against it.
+        let before = |all: bool, pair: &Pair| {
+            let counted = self.baseline.get(pair).filter(|_| all && self.ratchet);
             counted.copied().unwrap_or(0)
         };
-        let mut grown: Vec<_> = now
-            .iter()
-            .filter_map(|(pair, n)| Some((pair, *n, *first.get(pair)?)))
-            .filter(|(pair, n, _)| *n > before(pair))
-            .collect();
-        if grown.is_empty() {
+        let all = found.silent.is_empty();
+        let more = |(pair, n): (Pair, i64)| (n > before(all, &pair)).then_some(pair);
+        let now = counted(&check.tool, hits.iter().copied());
+        let more: BTreeSet<Pair> = now.into_iter().filter_map(more).collect();
+        if more.is_empty() {
             return Ok(Ok(Vec::new()));
         }
-        let (there, with_settings) = match start(look, job, check)? {
-            Ok(there) => there,
+        let files = Files::of(job)?;
+        let start = match start(look, job, check, found)? {
+            Ok(start) => start,
             Err(problem) => return Ok(Err(problem)),
         };
-        let was = |pair: &(String, String)| before(pair).max(there.get(pair).copied().unwrap_or(0));
-        // A file that moved takes what is wrong in it along.
-        let changes = job.git.changes::<&str>(job.from_tree, job.tree, &[])?;
-        let mut moved: BTreeMap<&str, i64> = BTreeMap::new();
-        let mut new = BTreeSet::new();
-        let mut touched = BTreeSet::new();
-        for change in &changes {
-            let path = glob_text(&change.path).into_owned();
-            touched.insert(path.clone());
-            if change.old_blob.is_none() {
-                new.insert(path);
-            } else if change.new_blob.is_none() {
-                for ((rule, _), n) in there.iter().filter(|((_, at), _)| *at == path) {
-                    *moved.entry(rule).or_default() += n;
-                }
-            }
-        }
-        grown.retain(|(pair, n, _)| {
-            let over = *n - was(pair);
-            if over <= 0 {
-                return false;
-            }
-            match moved.get_mut(pair.0.as_str()) {
-                Some(left) if new.contains(&pair.1) && *left >= over => {
-                    *left -= over;
-                    false
-                }
-                _ => true,
-            }
-        });
-        let count = |n: i64| usize::try_from(n).unwrap_or(0);
-        let broken = grown.into_iter().map(|(pair, n, (rule, first))| Broken {
-            rule: rule.clone(),
-            path: pair.1.clone(),
-            line: first.line,
-            what: pair.0.clone(),
-            layers: first.layers.clone(),
-            counts: Some((count(was(pair)), count(n))),
-        });
-        let (held, mut unsure): (Vec<_>, Vec<_>) =
-            broken.partition(|b| with_settings || touched.contains(&b.path));
-        for b in &mut unsure {
-            b.what.push_str(
-                " (in a file this change leaves as it is, so its new settings may be all that \
-                 finds it)",
+        // The change repaired what kept the tool from an answer.
+        for project in &start.silent {
+            let of: Vec<_> = hits.iter().filter(|h| h.project == *project).collect();
+            let what = format!(
+                "is one of {} places that {} names. It gave no answer before this change, so \
+                 nothing says which of them are new",
+                of.len(),
+                named(check, project)
             );
+            noted.facts.extend(of.first().map(|first| Broken {
+                rule: check.rules.first().cloned().unwrap_or_default(),
+                path: first.path.clone(),
+                line: first.line,
+                what,
+                ..Broken::default()
+            }));
+        }
+        hits.retain(|h| !start.silent.contains(&h.project));
+        let all = all && start.silent.is_empty();
+        let was = |pair: &Pair| {
+            let there = start.counts.get(pair).copied().unwrap_or(0);
+            before(all, pair).max(there)
+        };
+        // A file that moved takes what is wrong in it along.
+        let gone = |path: &str| files.gone.contains(path);
+        let mut moved = Moved::of(&start.counts, &gone);
+        let count = |n: i64| usize::try_from(n).unwrap_or(0);
+        let (mut held, mut unsure) = (Vec::new(), Vec::new());
+        for (pair, n) in counted(&check.tool, hits.iter().copied()) {
+            let was = was(&pair);
+            if n <= was || !more.contains(&pair) {
+                continue;
+            }
+            if files.new.contains(&pair.1) && moved.along(&pair.0, n - was) {
+                continue;
+            }
+            let of = hits.iter().copied();
+            let of: Vec<&Hit> = of.filter(|h| pair_of(&check.tool, h) == pair).collect();
+            let Some((first, rule)) = of.first().and_then(|h| Some((*h, rule(h)?))) else {
+                continue;
+            };
+            let mut broken = Broken {
+                rule: rule.clone(),
+                path: pair.1.clone(),
+                line: first.line,
+                what: pair.0.clone(),
+                layers: first.layers.clone(),
+                counts: Some((count(was), count(n))),
+            };
+            if of.iter().all(|h| start.sure(h)) || files.touched.contains(&pair.1) {
+                held.push(broken);
+            } else {
+                broken.what.push_str(
+                    " (in a file this change leaves as it is, so its new settings may be all that \
+                     finds it)",
+                );
+                unsure.push(broken);
+            }
         }
         noted.tell(check, unsure);
         Ok(Ok(held))
     }
 }
 
-/// What was counted, and whether that was with the settings of the card.
-type Started = std::result::Result<(Counts, bool), Problem>;
+/// The change ended the tool of `check`, which `run` shows.
+fn ended(stage: &'static str, check: &GuardrailCheck, run: &str) -> Guarded {
+    let why = format!(
+        "{} ended without an answer on this change; run `{run}`",
+        check.tool
+    );
+    Guarded::Broken(stage, why, 1, Vec::new())
+}
 
-/// What the tool of `check` counted before the card.
+/// The tool of `check`, and the project it was asked about where it has several.
+fn named(check: &GuardrailCheck, project: &str) -> String {
+    if project.is_empty() {
+        return check.tool.clone();
+    }
+    format!("{} -p {project}", check.tool)
+}
+
+/// What a tool finds, and the file.
+type Pair = (String, String);
+
+/// The findings in files that are gone, which may be in new ones now.
+struct Moved(BTreeMap<String, i64>);
+
+impl Moved {
+    fn of(before: &Counts, gone: &dyn Fn(&str) -> bool) -> Self {
+        let mut left = BTreeMap::new();
+        for ((what, path), n) in before {
+            if gone(path) {
+                *left.entry(what.clone()).or_default() += n;
+            }
+        }
+        Self(left)
+    }
+
+    /// Whether `n` more of `what` in a new file came with old ones.
+    fn along(&mut self, what: &str, n: i64) -> bool {
+        match self.0.get_mut(what) {
+            Some(left) if *left >= n => {
+                *left -= n;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The files a card changes.
+struct Files {
+    new: BTreeSet<String>,
+    gone: BTreeSet<String>,
+    touched: BTreeSet<String>,
+}
+
+impl Files {
+    fn of(job: &Check<'_>) -> std::result::Result<Self, CanonicalError> {
+        let mut files = Self {
+            new: BTreeSet::new(),
+            gone: BTreeSet::new(),
+            touched: BTreeSet::new(),
+        };
+        for change in job.git.changes::<&str>(job.from_tree, job.tree, &[])? {
+            let path = glob_text(&change.path).into_owned();
+            if change.old_blob.is_none() {
+                files.new.insert(path.clone());
+            } else if change.new_blob.is_none() {
+                files.gone.insert(path.clone());
+            }
+            files.touched.insert(path);
+        }
+        Ok(files)
+    }
+}
+
+/// How often a tool found each thing before the card.
+#[derive(Default)]
+struct Start {
+    counts: Counts,
+    /// The projects without an answer then.
+    silent: BTreeSet<String>,
+    /// The projects that could not be measured with the settings of the card.
+    unsure: BTreeSet<String>,
+}
+
+impl Start {
+    fn sure(&self, hit: &Hit) -> bool {
+        !self.unsure.contains(&hit.project)
+    }
+}
+
+type Outcome<T> = std::result::Result<std::result::Result<T, Problem>, CanonicalError>;
+
+/// What the tool of `check` counted before the card, in the projects that `found` has an answer
+/// for.
 fn start(
     look: &Look<'_>,
     job: &Check<'_>,
     check: &GuardrailCheck,
-) -> std::result::Result<Started, CanonicalError> {
+    found: &Answer,
+) -> Outcome<Start> {
     let base = base_of(job)?;
+    let mut projects: BTreeSet<String> = found.projects.iter().cloned().collect();
+    projects.extend(look.at(&base, check).unwrap_or_default().projects);
+    projects.retain(|p| !found.silent.contains(p));
+    let mut start = Start::default();
+    for project in projects {
+        match measured(look, job, check, &project, &base)? {
+            Ok((counts, with_settings)) => {
+                for (pair, n) in counts {
+                    *start.counts.entry(pair).or_default() += n;
+                }
+                if !with_settings {
+                    start.unsure.insert(project);
+                }
+            }
+            Err(Problem::Failed) => {
+                start.silent.insert(project);
+            }
+            Err(problem) => return Ok(Err(problem)),
+        }
+    }
+    Ok(Ok(start))
+}
+
+/// The same for one project, and whether that was with the settings of the card.
+fn measured(
+    look: &Look<'_>,
+    job: &Check<'_>,
+    check: &GuardrailCheck,
+    project: &str,
+    base: &str,
+) -> Outcome<(Counts, bool)> {
     let at = |tree: &str| {
-        look.at(tree, check)
-            .map(|found| counted(&check.tool, &found))
+        let hits = look.project(tree, check, project);
+        hits.map(|hits| counted(&check.tool, &hits))
     };
-    let mut there = match at(&base) {
+    let mut there = match at(base) {
         Ok(there) => there,
         // The settings may need what only comes with them, such as a package of a new layer.
         Err(Problem::Failed) => return Ok(at(job.from_tree).map(|there| (there, false))),
@@ -420,7 +563,7 @@ fn start(
     };
     // Settings can be code that is checked itself, such as `eslint.config.js`. What the card wrote
     // there was not there before it.
-    let taken = job.git.changes::<&str>(job.from_tree, &base, &[])?;
+    let taken = job.git.changes::<&str>(job.from_tree, base, &[])?;
     let taken: BTreeSet<_> = taken.iter().map(|c| glob_text(&c.path)).collect();
     if there.keys().any(|(_, path)| taken.contains(path.as_str())) {
         let before = match at(job.from_tree) {
@@ -471,7 +614,7 @@ pub(super) fn of_design(checks: &[Verification]) -> impl Iterator<Item = &Guardr
     })
 }
 
-type Found = std::result::Result<Vec<Hit>, Problem>;
+type Found = std::result::Result<Answer, Problem>;
 
 /// What each tool says of each tree, asked once: two checks can have one command.
 struct Look<'a> {
@@ -489,6 +632,21 @@ impl Look<'_> {
         let found = self.local.findings(self.git, tree, check);
         self.seen.borrow_mut().insert(key, found.clone());
         found
+    }
+
+    /// The same for one project. One that the tree does not have breaks nothing.
+    fn project(
+        &self,
+        tree: &str,
+        check: &GuardrailCheck,
+        project: &str,
+    ) -> std::result::Result<Vec<Hit>, Problem> {
+        let mut found = self.at(tree, check)?;
+        if found.silent.iter().any(|p| p == project) {
+            return Err(Problem::Failed);
+        }
+        found.hits.retain(|h| h.project == project);
+        Ok(found.hits)
     }
 }
 
@@ -536,7 +694,7 @@ fn pair_of(tool: &str, hit: &Hit) -> (String, String) {
 }
 
 /// How often the tool finds each thing in each file.
-pub(super) fn counted(tool: &str, found: &[Hit]) -> Counts {
+pub(super) fn counted<'a>(tool: &str, found: impl IntoIterator<Item = &'a Hit>) -> Counts {
     let mut counts = Counts::new();
     for hit in found {
         *counts.entry(pair_of(tool, hit)).or_default() += 1;
@@ -625,17 +783,38 @@ mod tests {
         for c in re.findall('# ([A-Z]+[0-9]+)', line) if c in on]\n\
         print(json.dumps(found))\nsys.exit(bool(found))\n";
 
-    fn check(kind: GuardrailKind) -> GuardrailCheck {
+    /// The same for `tsc`, whose projects name their files, what they find in them and what has to
+    /// be built before, and for `eslint`, whose settings are code that it reads too.
+    const SCRIPTS: &str = "import json, pathlib, re, sys\n\
+        tool, args = sys.argv[1], sys.argv[2:]\n\
+        text = lambda p: pathlib.Path(p).read_text() if pathlib.Path(p).is_file() else ''\n\
+        def look(files, on):\n    \
+        return [(p, n, c) for p in files for n, line in enumerate(text(p).splitlines(), 1)\n        \
+        for c in re.findall('// ([A-Z]+[0-9]+)', line) if c in on]\n\
+        if tool == 'tsc':\n    \
+        doc = json.loads(text(args[args.index('-p') + 1] if '-p' in args else 'tsconfig.json'))\n    \
+        for n in doc.get('needs', []):\n        \
+        if not text(n): sys.exit(print(f\"a.ts(1,1): error TS6305: '{n}' has not been built.\") or 2)\n    \
+        found = look(doc['include'], doc['on'])\n    \
+        for p, n, c in found: print(f'{p}({n},1): error {c}: no')\n    \
+        sys.exit(2 * bool(found))\n\
+        settings = [l for p in pathlib.Path('.').glob('eslint.config.*') for l in text(p).splitlines()]\n\
+        on = ' '.join(l for l in settings if l.startswith('rules'))\n\
+        found = look(sorted(str(p) for p in pathlib.Path('.').rglob('*.*js')), on)\n\
+        print(json.dumps([{'filePath': p, 'messages': [{'ruleId': c, 'severity': 2, 'line': n}]}\n    \
+        for p, n, c in found]))\nsys.exit(bool(found))\n";
+
+    fn check(kind: GuardrailKind, tool: &str) -> GuardrailCheck {
         GuardrailCheck {
             check_id: kind.as_str().to_owned(),
             guardrail_kind: kind,
-            tool: "ruff".to_owned(),
+            tool: tool.to_owned(),
             command: CommandSpec {
-                argv: vec!["ruff".to_owned()],
+                argv: vec![tool.to_owned()],
                 cwd: ".".to_owned(),
                 env: vec![],
                 timeout_s: 60,
-                display: "ruff".to_owned(),
+                display: tool.to_owned(),
             },
             rules: vec!["py.ruff.lint".to_owned()],
             warn_until: None,
@@ -659,6 +838,18 @@ mod tests {
     fn judged(
         kind: CardKind,
         baseline: &[(&str, &str, i64)],
+        trees: Trees<'_>,
+        ratchet: bool,
+        tests: Option<&str>,
+    ) -> Option<std::result::Result<Noted, Vec<Broken>>> {
+        judged_by("ruff", kind, baseline, trees, ratchet, tests)
+    }
+
+    /// The same with another tool.
+    fn judged_by(
+        tool: &str,
+        kind: CardKind,
+        baseline: &[(&str, &str, i64)],
         [base, after]: Trees<'_>,
         ratchet: bool,
         tests: Option<&str>,
@@ -671,7 +862,15 @@ mod tests {
         install(&at("python"), &format!("#!/bin/sh\nexec '{real}' \"$@\"\n"));
         let ruff = format!("#!/bin/sh\nexec '{real}' -I '{}'\n", linter.display());
         install(&at("ruff"), &ruff);
+        std::fs::write(at("scripts.py"), SCRIPTS).unwrap();
+        let scripts = at("scripts.py");
+        for name in ["tsc", "eslint"] {
+            let script = format!("exec '{real}' -I '{}' {name} \"$@\"\n", scripts.display());
+            install(&at(name), &script);
+        }
+        install(&at("node"), "#!/bin/sh\nexec /bin/sh \"$@\"\n");
         let local = Local::new(&at("python")).unwrap();
+        let local = local.with_tools(Tools::new(dir.path().into()));
 
         let git = Git::new(&at("gitconfig"), GitOptions::default()).unwrap();
         let repo = at("repo.git");
@@ -693,7 +892,7 @@ mod tests {
         let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Checking);
         let baseline = baseline.iter();
         let guards = Guards {
-            checks: vec![check(GuardrailKind::Typecheck)],
+            checks: vec![check(GuardrailKind::Typecheck, tool)],
             ratchet,
             baseline: baseline
                 .map(|(rule, path, n)| (((*rule).to_owned(), (*path).to_owned()), *n))
@@ -730,7 +929,8 @@ mod tests {
         Some(match guards.run(&local, &job, &|| {}).unwrap() {
             Guarded::Passed(noted) => Ok(noted),
             Guarded::Broken(stage, _, _, broken) => {
-                assert_eq!(stage, if ratchet { RATCHET } else { "typecheck" });
+                let regressed = ratchet && !broken.is_empty();
+                assert_eq!(stage, if regressed { RATCHET } else { "typecheck" });
                 Err(broken)
             }
             Guarded::Undecided => panic!("the tool gave no answer"),
@@ -857,6 +1057,68 @@ mod tests {
         }
     }
 
+    /// One project of `tsc` that gives no answer hides nothing of the others.
+    #[test]
+    fn a_project_that_gives_no_answer_hides_no_finding_of_another() {
+        const APP: &str = "./tsconfig.app.json";
+        const NODE: &str = "./tsconfig.node.json";
+        for order in [[APP, NODE], [NODE, APP]] {
+            let points = serde_json::json!({
+                "files": [], "references": [{"path": order[0]}, {"path": order[1]}],
+            });
+            let points = points.to_string();
+            let fixed = [
+                ("tsconfig.json", points.as_str()),
+                (
+                    "tsconfig.app.json",
+                    r#"{"include": ["a.ts", "both.ts"], "on": "TS2322"}"#,
+                ),
+                (
+                    "tsconfig.node.json",
+                    r#"{"include": ["n.ts", "both.ts"], "on": "TS2322", "needs": ["built.ts"]}"#,
+                ),
+                ("n.ts", "n(); // TS2322\n"),
+            ];
+            let built = ("built.ts", "b();\n");
+            let one = "a(); // TS2322\n";
+            let two = "a(); // TS2322\nb(); // TS2322\n";
+            let known = [("tsc TS2322", "a.ts", 1), ("tsc TS2322", "n.ts", 1)];
+            let says = |base: &[_], after: &[_]| {
+                let [base, after] = [base, after].map(|more| [&fixed[..], more].concat());
+                judged_by("tsc", CardKind::Chore, &known, [&base, &after], true, None)
+            };
+            let paths = |broken: &[Broken]| -> Vec<String> {
+                broken.iter().map(|b| b.path.clone()).collect()
+            };
+            let Some(worse) = says(&[("a.ts", one)], &[("a.ts", two)]) else {
+                return;
+            };
+            assert_eq!(paths(&worse.expect_err("a.ts got worse")), ["a.ts"]);
+            // The other project is told, and what nobody looked at does not lower the baseline.
+            let same = says(&[("a.ts", one)], &[("a.ts", one), ("b.ts", "b();\n")]);
+            let same = same.unwrap().unwrap();
+            let missing = "tsc -p tsconfig.node.json".to_owned();
+            assert_eq!(same.not_run, [("typecheck".to_owned(), missing)]);
+            assert_eq!(same.sunk, []);
+            let better = says(&[("a.ts", one)], &[("a.ts", "a();\n")])
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                better.sunk,
+                [("tsc TS2322".to_owned(), "a.ts".to_owned(), 0)]
+            );
+            // One that a change ended is its doing, and one that it repaired is told.
+            let ended = says(&[("a.ts", one), built], &[("a.ts", one)]).unwrap();
+            assert_eq!(ended.unwrap_err(), []);
+            let new = ("both.ts", "b(); // TS2322\n");
+            let repaired = says(&[("a.ts", one), new], &[("a.ts", one), built, new]);
+            let told = repaired.unwrap().unwrap().lines();
+            assert!(told.contains("tsconfig.node.json"), "{told}");
+            let both = says(&[("a.ts", one)], &[("a.ts", two), built]).unwrap();
+            assert_eq!(paths(&both.unwrap_err()), ["a.ts"]);
+        }
+    }
+
     #[test]
     fn a_plan_card_whose_settings_need_its_own_code_is_held_to_that_code() {
         let settings = ("ruff.toml", "F401");
@@ -950,10 +1212,10 @@ mod tests {
                 code: "arg-type".to_owned(),
                 path: "a.py".to_owned(),
                 line,
-                layers: None,
+                ..Hit::default()
             })
             .collect();
-        let mut warns = check(GuardrailKind::Typecheck);
+        let mut warns = check(GuardrailKind::Typecheck, "ruff");
         warns.warn_until = Some(Milestone::M2);
         let mut noted = Noted::default();
         noted.tell(&warns, broken(&warns, &hits));

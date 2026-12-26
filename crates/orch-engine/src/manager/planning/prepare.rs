@@ -262,11 +262,12 @@ impl Job {
                 .and_then(|l| l.findings_at(dir, check).ok());
             match found {
                 Some(found) if ratchet => {
-                    let counts = guards::counted(&check.tool, &found);
+                    let counts = guards::counted(&check.tool, &found.hits);
                     counted.counts.insert(check.tool.clone(), counts);
+                    counted.absent |= !found.silent.is_empty();
                 }
                 Some(found) => {
-                    let broken = guards::broken(check, &found);
+                    let broken = guards::broken(check, &found.hits);
                     if let Some(first) = broken.first().filter(|_| check.warn_until.is_none()) {
                         return Err(SeedError::GuardrailFailed {
                             kind: check.guardrail_kind,
