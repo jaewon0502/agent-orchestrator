@@ -1367,7 +1367,8 @@ fn the_models_of_a_goal_and_of_a_card_are_chosen_on_the_screen() {
     orch.goes("\u{1b}", "ui.operate.keys.blueprint");
 
     orch.goes("\r", "ui.operate.keys.launch");
-    orch.press("p");
+    // The goal starts by itself if this key was refused.
+    orch.goes("p", "ui.operate.launch_waits");
     let page = orch.goes(" ", "ui.operate.models.plan_about");
     assert!(page.contains("opus") && page.contains("sonnet"), "{page}");
     orch.press("\u{1b}[B");
