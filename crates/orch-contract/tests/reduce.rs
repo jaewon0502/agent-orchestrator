@@ -570,6 +570,7 @@ fn countdown_and_prepare_progress_land_in_the_phase0_session() {
         step,
         status,
         detail,
+        suites_left_out: None,
     };
     let b = ok(&a, step(PrepareStep::Canonical, StepStatus::Running, None));
     let b = ok(&b, step(PrepareStep::Canonical, StepStatus::Ok, None));
@@ -616,6 +617,45 @@ fn countdown_and_prepare_progress_land_in_the_phase0_session() {
         again.phase0[0].prepare.as_ref().unwrap().skipped_detail,
         p.skipped_detail
     );
+    // Another skipped step without a reason does not clear it.
+    let other = ok(
+        &again,
+        step(PrepareStep::SeedTree, StepStatus::Skipped, None),
+    );
+    assert_eq!(
+        other.phase0[0].prepare.as_ref().unwrap().skipped_detail,
+        p.skipped_detail
+    );
+
+    // The full tests that do not run come as a whole list, and stay while none comes.
+    let left = |ids: &[&str]| UxEventBody::PrepareProgress {
+        goal_id: "s".into(),
+        step: PrepareStep::Baseline,
+        status: StepStatus::Running,
+        detail: None,
+        suites_left_out: Some(
+            ids.iter()
+                .map(|id| SuiteLeftOut {
+                    check_id: (*id).into(),
+                    ..samples::suite_left_out()
+                })
+                .collect(),
+        ),
+    };
+    let known = |s: &Snapshot| -> Option<Vec<String>> {
+        let suites = s.phase0[0].prepare.as_ref()?.suites_left_out.as_ref()?;
+        Some(suites.iter().map(|s| s.check_id.clone()).collect())
+    };
+    assert_eq!(known(&other), None, "not known, which is not none");
+    let two = ok(&other, left(&["a", "b"]));
+    assert_eq!(known(&two).unwrap(), ["a", "b"]);
+    let kept = ok(
+        &two,
+        step(PrepareStep::FolderLand, StepStatus::Skipped, None),
+    );
+    assert_eq!(known(&kept).unwrap(), ["a", "b"]);
+    assert_eq!(known(&ok(&kept, left(&["b"]))).unwrap(), ["b"]);
+    assert_eq!(known(&ok(&kept, left(&[]))).unwrap(), [""; 0]);
 
     let gone = UxEventBody::Countdown {
         goal_id: "x".into(),

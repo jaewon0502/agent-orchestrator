@@ -162,7 +162,7 @@ fn contract_sources() -> Vec<(String, String)> {
 
 /// The fields added after the contract was fixed (§27.1), by source file and line: two of one
 /// name in one file are two entries.
-const ADDED_LATER: [(&str, &str); 55] = [
+const ADDED_LATER: [(&str, &str); 58] = [
     ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
     ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
     ("src/todo.rs", "pub covers: Option<Vec<String>>,"),
@@ -227,6 +227,18 @@ const ADDED_LATER: [(&str, &str); 55] = [
     ("src/action.rs", "put_back: Option<Vec<String>>,"),
     ("src/action.rs", "put_back_left_out: Option<i64>,"),
     ("src/action.rs", "moved_to: Option<String>,"),
+    (
+        "src/phase0.rs",
+        "pub suites_left_out: Option<Vec<SuiteLeftOut>>,",
+    ),
+    (
+        "src/event.rs",
+        "suites_left_out: Option<Vec<SuiteLeftOut>>,",
+    ),
+    (
+        "src/views.rs",
+        "pub suites_left_out: Option<Vec<SuiteLeftOut>>,",
+    ),
 ];
 
 /// The five of them the engine does not send to a screen: `orch status --json` has no peer, and
@@ -256,7 +268,9 @@ fn trimmed(name: &str, v: &Value) -> (Value, BTreeSet<String>) {
                 }
             }
             (Value::Array(o), Value::Array(n)) => {
-                assert_eq!(o.len(), n.len(), "{at}");
+                // The items of a briefing name its `suites_left_out` instead, here one.
+                let named = usize::from(at.ends_with("/items"));
+                assert_eq!(o.len() + named, n.len(), "{at}");
                 for (x, y) in o.iter().zip(n) {
                     gone(x, y, &format!("{at}/*"), out);
                 }
@@ -288,7 +302,7 @@ fn an_older_peer_gets_everything_but_the_fields_added_later() {
             workspace_path.as_object_mut().unwrap().extend(m);
         }
     }
-    let types: [(&str, Value, Sent); 19] = [
+    let types: [(&str, Value, Sent); 20] = [
         (
             "GoalRow",
             json(serde_json::to_value(samples::goal_row())),
@@ -329,6 +343,11 @@ fn an_older_peer_gets_everything_but_the_fields_added_later() {
                 ("snapshot", "/phase0/*/prepare"),
                 ("phase0_update", "/session/prepare"),
             ],
+        ),
+        (
+            "UxEventBody::PrepareProgress",
+            json!({"suites_left_out": [samples::suite_left_out()]}),
+            &[("prepare_progress", "")],
         ),
         (
             "PlanCard",
@@ -673,7 +692,9 @@ fn the_display_text_scan_sees_every_field() {
         samples::status_json().stalled.is_some(),
         "StatusJson sample"
     );
-    let (mut seen, mut later) = (0, 0);
+    // The other exception, the two folders added later: the top writes no key.
+    const SKIP_TOP: &str = r#"#[serde( default = "crate::defaults::top_folder", skip_serializing_if = "crate::json::is_top_folder", serialize_with = "crate::json::folder", deserialize_with = "crate::json::folder_from" )] pub cwd: String,"#;
+    let (mut seen, mut later, mut folders) = (0, 0, 0);
     for (path, text) in contract_sources() {
         let lines: Vec<&str> = text.lines().collect();
         for (line, attr) in serde_attributes(&text) {
@@ -690,6 +711,11 @@ fn the_display_text_scan_sees_every_field() {
                 later += 1;
                 continue;
             }
+            let with_field = lines[line - 1..].iter().take(attr.lines().count() + 1);
+            if with_field.map(|l| l.trim()).collect::<Vec<_>>().join(" ") == SKIP_TOP {
+                folders += 1;
+                continue;
+            }
             let off_wire = attr
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .find(|w| OFF_WIRE.contains(w));
@@ -701,6 +727,7 @@ fn the_display_text_scan_sees_every_field() {
         }
     }
     assert!(seen > 0, "the attribute scan found nothing");
+    assert_eq!(folders, 2, "`JUnitCheck.cwd` and `PackageSpec.cwd`");
     assert_eq!(
         later,
         ADDED_LATER.len(),

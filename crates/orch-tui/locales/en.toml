@@ -643,6 +643,9 @@ brief.landing.auto_failed = "The result of goal {goal_id} could not be applied b
 confirm.goal_set_auto = "Switch goal {goal_id} to Auto? It will confirm the design, install packages from public registries, merge hard-to-undo changes and apply the finished result without asking."
 undo.refused.main_moved = "Not undone: main has a commit that orch did not merge. Check the changed repository under ‘Decide now’."
 violation.no_success_proof = "Milestone {milestone} has no required proof that it works"
+prepare.detail.suite_left_out = "The tests of {path} could not be loaded, so they are left out of the checks this time. The next preparation tries again."
+prepare.detail.suite_no_tool = "{tool} is not installed, so these tests are left out of the checks this time. The next preparation tries again."
+prepare.detail.suite_no_lockfile = "The lockfile {file} is missing, so these tests are left out of the checks this time. The next preparation tries again."
 
 ui.doctor.no_report = "No diagnostic report yet. Run orch doctor in a terminal."
 ui.source.engine = "Engine"

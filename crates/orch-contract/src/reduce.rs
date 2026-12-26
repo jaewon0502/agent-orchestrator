@@ -280,6 +280,7 @@ fn apply(s: &mut Snapshot, body: &UxEventBody) -> Result<(), ReduceError> {
             step,
             status,
             detail,
+            suites_left_out,
         } => {
             let prepare = session(s, goal_id)?
                 .prepare
@@ -288,6 +289,7 @@ fn apply(s: &mut Snapshot, body: &UxEventBody) -> Result<(), ReduceError> {
                     failed_detail: None,
                     log_tail: Vec::new(),
                     skipped_detail: None,
+                    suites_left_out: None,
                 });
             match prepare.steps.iter_mut().find(|(st, _)| st == step) {
                 Some(entry) => entry.1 = *status,
@@ -295,8 +297,14 @@ fn apply(s: &mut Snapshot, body: &UxEventBody) -> Result<(), ReduceError> {
             }
             match status {
                 StepStatus::Failed => prepare.failed_detail.clone_from(detail),
-                StepStatus::Skipped => prepare.skipped_detail.clone_from(detail),
+                // Without a reason it says nothing new of the step that had one.
+                StepStatus::Skipped if detail.is_some() => {
+                    prepare.skipped_detail.clone_from(detail);
+                }
                 _ => {}
+            }
+            if suites_left_out.is_some() {
+                prepare.suites_left_out.clone_from(suites_left_out);
             }
         }
         UxEventBody::M1PreviewReady { goal_id, .. } => goal(s, goal_id)?.preview_ready = true,

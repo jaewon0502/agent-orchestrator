@@ -37,7 +37,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
-use orch_contract::{Check, CheckScope, CommandSpec, EnvVar, MockBoundary, VerificationSpec};
+use orch_contract::{
+    Check, CheckScope, CommandSpec, EnvVar, MockBoundary, TOP_FOLDER, VerificationSpec,
+};
 use orch_store::v4::{self, NewLanding, NewRevertMerge};
 use orch_store::work::issue_id;
 use orch_store::write::{IdKind, kv_set};
@@ -281,7 +283,8 @@ pub fn load_configured_undo_checks(
                         seen_ids.insert(j.check_id.clone());
                         let is_full_only =
                             j.scope == CheckScope::Full || full_ids.contains(j.check_id.as_str());
-                        let kind = if j.argv.is_empty() {
+                        // Undo runs a check at the top.
+                        let kind = if j.argv.is_empty() || j.cwd != TOP_FOLDER {
                             UndoCheckKind::Unsupported
                         } else {
                             UndoCheckKind::JUnit {
@@ -5109,6 +5112,17 @@ pub(super) mod tests {
         let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
         assert!(
             checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // 5. The same check in a folder does not run at the top instead -> fail.
+        let mut profile = v4::get_repo_profile(&f.conn, "R1").unwrap().unwrap();
+        profile.verification["checks"][1]["cwd"] = "web".into();
+        write_repo_profile_verification(&mut f.conn, profile.verification);
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            !checks
                 .run(wt.path(), RevertCheckScope::TreeChanged)
                 .unwrap()
         );

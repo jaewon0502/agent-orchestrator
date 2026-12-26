@@ -1573,6 +1573,23 @@ fn confirm_request(id: &str, bp: &Blueprint) -> ActionRequest {
     r
 }
 
+/// The full tests of a design by runner and folder, and whether `full_test` has them: one that it
+/// has not is one the person took out (§27.8 rule 6).
+fn full_tests(bp: &Blueprint) -> Vec<(&str, &str, bool)> {
+    let spec = &bp.contracts.verification;
+    spec.checks
+        .iter()
+        .filter_map(|c| match c {
+            Check::JUnitCheck(c) if c.scope == CheckScope::Full => Some((
+                c.runner.as_str(),
+                c.cwd.as_str(),
+                spec.full_test.contains(&c.check_id),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn s1_web_confirms_and_moves_to_preparation() {
     let mut mock = MockEngine::load("s1_web").unwrap();
@@ -1587,6 +1604,10 @@ fn s1_web_confirms_and_moves_to_preparation() {
         (ArtifactForm::WebApp, PlaybookKind::Prototype, true)
     );
     assert_eq!(bp.states, ["empty", "loading", "results", "error"]);
+    assert_eq!(
+        full_tests(&bp),
+        [("vitest", "web", true), ("pytest", "api", true)]
+    );
     let r = mock.act(&confirm_request("c", &bp)).unwrap();
     assert_eq!(r.status, ActionStatus::Accepted);
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
@@ -2026,6 +2047,76 @@ fn s2_progress_ok_runs_six_steps_in_order_then_plans() {
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Planning);
     assert!(session_of(&mock).failure.is_none());
     assert!(mock.requests().is_empty(), "nobody had to do anything");
+}
+
+/// The full tests that the preparation says do not run: folder, reason and the key of its line.
+fn left_out(mock: &mut MockEngine) -> Vec<(String, LeftOutReason, Option<MessageKey>)> {
+    // As a screen that connects again reads them.
+    let prepare = mock.snapshot().unwrap().phase0[0].prepare.clone().unwrap();
+    let suites = prepare.suites_left_out.unwrap_or_default();
+    let row = |s: SuiteLeftOut| (s.cwd, s.reason, s.detail.map(|d| d.key));
+    suites.into_iter().map(row).collect()
+}
+
+#[test]
+fn s2_suites_left_out_keeps_the_reason_of_each_folder_for_a_screen_that_connects_again() {
+    let mut mock = MockEngine::load("s2_suites_left_out").unwrap();
+    assert_eq!(
+        full_tests(&blueprint_of(&mock)),
+        [
+            ("vitest", "web", true),
+            ("go", "worker", true),
+            ("pytest", "tools", true),
+            ("jest", "legacy", false),
+        ]
+    );
+    let all = [
+        ("legacy".to_owned(), LeftOutReason::Person, None),
+        (
+            "worker".to_owned(),
+            LeftOutReason::Tool,
+            Some(MessageKey::PrepareDetailSuiteNoTool),
+        ),
+        (
+            "tools".to_owned(),
+            LeftOutReason::Collect,
+            Some(MessageKey::PrepareDetailSuiteLeftOut),
+        ),
+    ];
+    mock.advance(3.0).unwrap();
+    assert_eq!(left_out(&mut mock), all[..1]);
+    mock.advance(2.0).unwrap();
+    assert_eq!(left_out(&mut mock), all[..2]);
+    mock.advance(2.0).unwrap();
+    assert_eq!(
+        steps_of(&mock).last(),
+        Some(&(PrepareStep::Baseline, StepStatus::Ok)),
+        "the one that runs is enough"
+    );
+    assert_eq!(left_out(&mut mock), all);
+    mock.play_to_end().unwrap();
+    assert_eq!(left_out(&mut mock), all);
+    assert_eq!(
+        steps_of(&mock).last(),
+        Some(&(PrepareStep::FolderLand, StepStatus::Skipped))
+    );
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Planning);
+}
+
+#[test]
+fn s2_suites_after_reconnect_keeps_the_reason_when_later_steps_are_skipped_without_one() {
+    let mut mock = MockEngine::load("s2_suites_after_reconnect").unwrap();
+    let start = session_of(&mock).prepare.clone().unwrap();
+    let reason = start.skipped_detail.as_ref().map(|d| d.key);
+    assert_eq!(reason, Some(MessageKey::PrepareDetailSuiteNoLockfile));
+    let known = left_out(&mut mock);
+    assert_eq!(known.len(), 1);
+    mock.play_to_end().unwrap();
+    let skipped = |s: &&(PrepareStep, StepStatus)| s.1 == StepStatus::Skipped;
+    assert_eq!(steps_of(&mock).iter().filter(skipped).count(), 3);
+    let end = session_of(&mock).prepare.clone().unwrap();
+    assert_eq!(end.skipped_detail, start.skipped_detail);
+    assert_eq!(left_out(&mut mock), known);
 }
 
 #[test]
@@ -9177,6 +9268,11 @@ mod message_refs {
             &["prepare.detail.*"],
         ),
         field(
+            &["suites_left_out", "#", "detail"],
+            "SuiteLeftOut.detail",
+            &["prepare.detail.suite_*"],
+        ),
+        field(
             &["playbook_reason"],
             "Blueprint.playbook_reason",
             &["playbook.signal.*"],
@@ -11912,6 +12008,32 @@ mod final_contract {
             }
         }
         assert!(older >= 60 && newer >= 12, "{older} {newer}");
+    }
+
+    #[test]
+    fn an_older_screen_reads_in_s5_requirements_which_full_tests_did_not_run() {
+        // §27.1: the list goes, and `items` says it with a line every version has.
+        let mut mock = play("s5_requirements");
+        for name in ["briefing", "briefings"] {
+            let mut answer = mock.query(name, &json!({})).unwrap();
+            let one = |v: &Value| -> Briefing {
+                let v = if name == "briefings" { &v[0] } else { v };
+                serde_json::from_value(v.clone()).unwrap()
+            };
+            let now = one(&answer);
+            assert_eq!(now.suites_left_out.as_ref().map(Vec::len), Some(2));
+            assert!(trim_for_older(name, &mut answer));
+            let older = one(&answer);
+            assert_eq!(older.suites_left_out, None);
+            let said: Vec<&str> = older.items[now.items.len()..]
+                .iter()
+                .map(|i| {
+                    assert_eq!(i.message.key, MessageKey::ProofTitleNotRun);
+                    i.message.text_args["step"].text()
+                })
+                .collect();
+            assert_eq!(said, ["worker · go", "legacy · jest"]);
+        }
     }
 
     #[test]
