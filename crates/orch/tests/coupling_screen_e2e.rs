@@ -530,14 +530,157 @@ impl Drop for Screen<'_> {
     }
 }
 
-impl Screen<'_> {
-    fn bytes(&self) -> Vec<u8> {
-        fs::read(self.out.with_extension("out")).unwrap_or_default()
+/// What a person has before them: a page, and keys to press.
+trait Terminal {
+    fn page(&self) -> String;
+    fn types(&mut self, keys: &str);
+}
+
+/// Press a key until the page is `done`; the page it ended on is the error. A key that came while
+/// the page changed, or before the screen reached the manager, is refused with a line that says
+/// so, and a person then presses it again. One that came while the page looked something up is
+/// refused as well, but that line goes with the end of the lookup, at times before it was ever
+/// drawn. The person then sees the page as it was, and presses the key again too.
+///
+/// A person takes `read` before pressing again, and does it only when the page then still says no
+/// or still is as it was: one that moved on meanwhile has taken the key. `unseen` is how long a
+/// page stays as it was before the key counts as lost.
+fn press_until(
+    at: &mut impl Terminal,
+    key: &str,
+    done: impl Fn(&str) -> bool,
+    (read, unseen, wait): (Duration, Duration, Duration),
+) -> Result<String, String> {
+    const REFUSED: [&str; 7] = [
+        "ui.operate.result.changed",
+        "ui.operate.offline",
+        "ui.operate.loading",
+        "ui.operate.result.late",
+        // A key pressed again before its input line opened counts as text.
+        "ui.operate.result.typed_ahead",
+        // Only a part of the row stood on the page.
+        "ui.operate.result.row_hidden",
+        "ui.operate.result.row_unread",
+    ];
+    let words = |page: &str| -> String { page.chars().filter(|c| c.is_alphabetic()).collect() };
+    let refused = |page: &str| REFUSED.iter().any(|key| has(page, key));
+    let deadline = Instant::now() + wait;
+    thread::sleep(read);
+    let mut from = words(&at.page());
+    at.types(key);
+    let mut since = Instant::now();
+    loop {
+        let page = at.page();
+        if done(&page) {
+            return Ok(page);
+        }
+        if Instant::now() >= deadline {
+            return Err(page);
+        }
+        let said_no = refused(&page);
+        // Whatever takes a key says so on the page, at least that it is being sent.
+        if said_no || (since.elapsed() >= unseen && words(&page) == from) {
+            thread::sleep(read);
+            let page = at.page();
+            if !done(&page) {
+                if refused(&page) || words(&page) == from {
+                    at.types(key);
+                    since = Instant::now();
+                    from = words(&page);
+                } else if said_no && !has(&page, "ui.operate.sending") {
+                    // The line that said no went, and with it something else on the page. From
+                    // here on this is the page that a lost key leaves as it is.
+                    since = Instant::now();
+                    from = words(&page);
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50).min(read));
+    }
+}
+
+/// A screen that shows `pages` one after the other, each for as many looks as it says, and counts
+/// the keys. The last page stays, or gives way to `END` once a second key came.
+struct Pages {
+    pages: Vec<(String, usize)>,
+    looks: std::cell::Cell<usize>,
+    keys: usize,
+}
+
+const END: &str = "the next question";
+
+impl Terminal for Pages {
+    fn page(&self) -> String {
+        let mut look = self.looks.replace(self.looks.get() + 1);
+        if self.keys > 1 {
+            return END.to_owned();
+        }
+        for (page, looks) in &self.pages {
+            match look.checked_sub(*looks) {
+                Some(rest) => look = rest,
+                None => return page.clone(),
+            }
+        }
+        self.pages.last().unwrap().0.clone()
     }
 
+    fn types(&mut self, _: &str) {
+        self.keys += 1;
+    }
+}
+
+/// How often the key is pressed on these pages before the next question stands there.
+fn pressed(pages: &[(&str, usize)]) -> usize {
+    let mut at = Pages {
+        pages: pages.iter().map(|(p, n)| ((*p).to_owned(), *n)).collect(),
+        looks: std::cell::Cell::new(0),
+        keys: 0,
+    };
+    // Every look after the first counts as one that came late.
+    let times = (Duration::ZERO, Duration::ZERO, WAIT);
+    press_until(&mut at, "\r", |page| page == END, times).unwrap();
+    at.keys
+}
+
+#[test]
+fn a_key_is_pressed_again_only_on_a_page_that_did_not_take_it() {
+    let text = |key| fixed(include_str!("../../orch-tui/locales/ko.toml"), key);
+    let sending = text("ui.operate.sending");
+    let asks = "a question";
+    // The page moved on between the look that called the key lost and the next press.
+    assert_eq!(pressed(&[(asks, 2), (&sending, 3), (END, 1)]), 1);
+    assert_eq!(pressed(&[(asks, 9)]), 2);
+    // The same after a line that said no.
+    let loading = text("ui.operate.loading");
+    assert_eq!(
+        pressed(&[(asks, 1), (&loading, 1), (&sending, 3), (END, 1)]),
+        1
+    );
+    assert_eq!(pressed(&[(asks, 1), (&loading, 9)]), 2);
+    assert_eq!(pressed(&[(asks, 1), (&loading, 1), (asks, 9)]), 2);
+    // The line went, and the page is another one by now.
+    assert_eq!(
+        pressed(&[(asks, 1), (&loading, 1), ("a newer question", 9)]),
+        2
+    );
+}
+
+impl Terminal for Screen<'_> {
     /// What stands on the screen now.
     fn page(&self) -> String {
         drawn(&self.bytes())
+    }
+
+    fn types(&mut self, keys: &str) {
+        let to = self.keys.as_mut().unwrap();
+        to.write_all(keys.as_bytes()).unwrap();
+        to.flush().unwrap();
+    }
+}
+
+impl Screen<'_> {
+    fn bytes(&self) -> Vec<u8> {
+        fs::read(self.out.with_extension("out")).unwrap_or_default()
     }
 
     #[track_caller]
@@ -571,12 +714,6 @@ impl Screen<'_> {
     #[track_caller]
     fn shows(&self, key: &str) -> String {
         self.until(key, |page| has(page, key))
-    }
-
-    fn types(&mut self, keys: &str) {
-        let to = self.keys.as_mut().unwrap();
-        to.write_all(keys.as_bytes()).unwrap();
-        to.flush().unwrap();
     }
 
     /// Wait for the screen. One that first asks where the cursor is gets a terminal's answer.
@@ -614,52 +751,12 @@ impl Screen<'_> {
         self.presses("\r", &format!("end of {on}"), |page| !has(page, on))
     }
 
-    /// Press a key until the page is `done`. A key that came while the page changed, or before
-    /// the screen reached the manager, is refused with a line that says so, and a person then
-    /// presses it again. One that came while the page looked something up is refused as well, but
-    /// that line goes with the end of the lookup, at times before it was ever drawn. The person
-    /// then sees the page as it was, and presses the key again too.
+    /// Press a key until the page is `done`, as [`press_until`] does.
     #[track_caller]
     fn presses(&mut self, key: &str, what: &str, done: impl Fn(&str) -> bool) -> String {
-        const REFUSED: [&str; 7] = [
-            "ui.operate.result.changed",
-            "ui.operate.offline",
-            "ui.operate.loading",
-            "ui.operate.result.late",
-            // A key pressed again before its input line opened counts as text.
-            "ui.operate.result.typed_ahead",
-            // Only a part of the row stood on the page.
-            "ui.operate.result.row_hidden",
-            "ui.operate.result.row_unread",
-        ];
-        let words = |page: &str| -> String { page.chars().filter(|c| c.is_alphabetic()).collect() };
-        let deadline = Instant::now() + WAIT;
-        thread::sleep(READ);
-        let mut from = words(&self.page());
-        self.types(key);
-        let mut pressed = Instant::now();
-        loop {
-            let page = self.page();
-            if done(&page) {
-                return page;
-            }
-            if Instant::now() >= deadline {
-                self.fails(what, &page);
-            }
-            let refused = REFUSED.iter().any(|key| has(&page, key));
-            // Whatever takes a key says so on the page, at least that it is being sent.
-            let lost = pressed.elapsed() >= UNSEEN && words(&page) == from;
-            if refused || lost {
-                thread::sleep(READ);
-                let page = self.page();
-                // The key can have worked meanwhile, and the next page is not meant.
-                if !done(&page) {
-                    from = words(&page);
-                    self.types(key);
-                    pressed = Instant::now();
-                }
-            }
-            thread::sleep(Duration::from_millis(50));
+        match press_until(self, key, done, (READ, UNSEEN, WAIT)) {
+            Ok(page) => page,
+            Err(page) => self.fails(what, &page),
         }
     }
 
