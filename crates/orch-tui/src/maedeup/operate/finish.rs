@@ -4,7 +4,7 @@
 //! again whenever the goal changes or a menu opens, so a choice names what is true now.
 use super::{
     P, T,
-    draw::{labelled, list, one_line, one_way_changes},
+    draw::{labelled, left_out, left_out_names, list, one_line, one_way_changes},
     evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
 };
@@ -428,6 +428,13 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
     };
     match opened(v) {
         Open::Landing => {
+            // What the checks of the finish did not cover. They are not checks of what lands, which
+            // may be another commit by now.
+            let names = left_out_names(l, b.suites_left_out.as_deref());
+            if !names.is_empty() {
+                heading(l, T::Finish, out);
+                out.extend(names);
+            }
             landing_lines(v, out);
             none_left(l, landings(v).is_empty(), out);
             None
@@ -770,6 +777,7 @@ pub(super) fn results(l: Locale, b: &Briefing, undone: &[&str], out: &mut Lines)
             TEXT,
         )));
     }
+    left_out(l, b.suites_left_out.as_deref(), out);
 }
 
 fn outputs(l: Locale, b: &Briefing, out: &mut Lines) {

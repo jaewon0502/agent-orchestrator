@@ -327,6 +327,8 @@ screen_text! {
     ProofPass = "finish.proof.pass",
     ProofFail = "finish.proof.fail",
     ProofNotRun = "finish.proof.not_run",
+    SuiteTakenOut = "suite.taken_out",
+    SuiteFolders = "suite.folders",
     ProofFlaky = "finish.proof.flaky",
     ProofRequired = "finish.proof.required",
     Unexercised = "finish.proof.unexercised",
