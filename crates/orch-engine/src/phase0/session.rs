@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use crate::clean::strip_controls;
 use crate::hex;
-use crate::intake::{self, IntakeInput, IntakeResult, LineageInfo};
+use crate::intake::{self, Base, IntakeInput, IntakeResult, LineageInfo};
 use crate::manager::codec::{Unreadable, card_from_row, goal_from_row};
 use crate::model::{Card, CardSpec, Effect};
 use crate::redact::redact;
@@ -1411,7 +1411,7 @@ fn run_intake(
     goal: &read::GoalRow,
     specs: &[CardSpec],
     replaced: &[String],
-    base_paths: Option<&[String]>,
+    base: Option<&Base>,
     now: f64,
     issue: &mut dyn intake::IssueId,
 ) -> Result<intake::IntakeResult, StoreError> {
@@ -1424,7 +1424,7 @@ fn run_intake(
         existing_cards: &cards,
         lineages: &lineages,
         now,
-        base_paths,
+        base,
         // A plan launches once. Whatever comes after it is a repair ([`add_cards`]).
         repair: cards.iter().any(|c| c.goal_id == goal.id),
     };
@@ -1442,7 +1442,7 @@ pub(crate) fn try_intake(
     goal_id: &str,
     specs: &[CardSpec],
     replaced: &[String],
-    base_paths: Option<&[String]>,
+    base: Option<&Base>,
     now: f64,
 ) -> Result<IntakeResult, SessionError> {
     let mut goal = read::get_goal(conn, goal_id)?.ok_or(SessionError::NotFound)?;
@@ -1454,7 +1454,7 @@ pub(crate) fn try_intake(
     }
     // Far above any stored id, so that a trial id names nothing.
     let mut next = 1_i64 << 60;
-    run_intake(conn, &goal, specs, replaced, base_paths, now, &mut |kind| {
+    run_intake(conn, &goal, specs, replaced, base, now, &mut |kind| {
         next += 1;
         let letter = if kind == Kind::Card { 'C' } else { 'L' };
         format!("{letter}{next}")
@@ -1687,10 +1687,10 @@ struct ConfirmedBlueprintRow {
 }
 
 fn latest_confirmed_blueprint_row(
-    tx: &Transaction<'_>,
+    conn: &Connection,
     goal_id: &str,
 ) -> Result<Option<ConfirmedBlueprintRow>, StoreError> {
-    let mut stmt = tx.prepare(
+    let mut stmt = conn.prepare(
         "SELECT version, hash, contracts_json FROM blueprints \
          WHERE goal_id = ?1 \
            AND confirmed_at IS NOT NULL \
@@ -1707,6 +1707,19 @@ fn latest_confirmed_blueprint_row(
         })),
         None => Ok(None),
     }
+}
+
+/// The version of the confirmed design that the goal's plan was made from. A plan stored without
+/// it goes by the latest confirmed one, as its launch does.
+pub(crate) fn plan_design_version(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<i64>, StoreError> {
+    let recorded = read::kv_get(conn, &plan_bp_kv_key(goal_id))?;
+    if let Some(version) = recorded.and_then(|r| r["version"].as_i64()) {
+        return Ok(Some(version));
+    }
+    Ok(latest_confirmed_blueprint_row(conn, goal_id)?.map(|bp| bp.version))
 }
 
 /// Resolve `zone_id -> owns_paths` strictly from the goal's confirmed blueprint, rejecting

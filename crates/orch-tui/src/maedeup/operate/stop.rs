@@ -6,7 +6,10 @@ use super::{
     over::{Move, Side},
     page::{Lines, Request, Step},
 };
-use crate::maedeup::{mapping::plain, theme::*};
+use crate::maedeup::{
+    mapping::{plain, route, vendor},
+    theme::*,
+};
 use orch_contract::{CardState, Locale, Snapshot, TargetRef, ids::Kind};
 use ratatui::{crossterm::event::KeyCode, text::Line};
 use std::collections::BTreeSet;
@@ -18,9 +21,13 @@ struct Target {
     text: String,
 }
 
-/// The row of a card, as [`rows`] names it.
-pub(super) fn card_row(id: &str) -> String {
-    format!("card:{id}")
+/// The row of a card, as [`rows`] names it. The same number in another goal is another card.
+pub(super) fn card_row(goal: &str, id: &str) -> String {
+    format!("card:{goal}:{id}")
+}
+
+pub(super) fn is_card(row: &str) -> bool {
+    row.starts_with("card:")
 }
 
 /// What can still be stopped. A stop that is on has a row of its own that lifts it.
@@ -70,11 +77,15 @@ fn targets(s: &Snapshot, l: Locale) -> Vec<Target> {
             ],
         ),
     }));
+    let among: Vec<_> = groups[0].2.iter().copied().collect();
     for (scope, text, ids) in groups {
         all.extend(ids.into_iter().map(|id| Target {
             scope,
             id: id.into(),
-            text: text.fill(l, &[("name", &plain(id))]),
+            text: match scope {
+                "vendor" => text.fill(l, &[("name", &vendor(l, id))]),
+                _ => text.fill(l, &[("name", &route(l, id, &among))]),
+            },
         }));
     }
     all.retain(|t| t.scope == "all" || !stopped(t.scope, &t.id));
@@ -83,7 +94,11 @@ fn targets(s: &Snapshot, l: Locale) -> Vec<Target> {
 
 pub(super) fn rows(v: &Side) -> Vec<String> {
     let all = targets(v.s, v.l).into_iter();
-    all.map(|t| format!("{}:{}", t.scope, t.id)).collect()
+    let name = |t: Target| match v.s.cards.iter().find(|c| c.card_id == t.id) {
+        Some(card) if t.scope == "card" => card_row(&card.goal_id, &t.id),
+        _ => format!("{}:{}", t.scope, t.id),
+    };
+    all.map(name).collect()
 }
 
 pub(super) fn sheet(v: &Side) -> Sheet {
@@ -115,8 +130,12 @@ pub(super) fn sheet(v: &Side) -> Sheet {
 
 pub(super) fn key(v: &Side, code: KeyCode) -> Move {
     let target = targets(v.s, v.l).into_iter().nth(v.row);
-    let (KeyCode::Enter, Some(target)) = (code, target) else {
+    if code != KeyCode::Enter {
         return Move::Step(Step::Nothing);
+    }
+    // What was selected went with a loss of the connection.
+    let Some(target) = target else {
+        return Move::Step(Step::Tell(T::RowGone));
     };
     if target.scope == "all" {
         return Move::StopAll;

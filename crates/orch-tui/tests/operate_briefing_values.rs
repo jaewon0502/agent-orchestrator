@@ -139,18 +139,18 @@ fn a_small_rise_of_a_limit_is_not_zero() {
 fn two_accounts_of_one_vendor_are_told_apart() {
     let mut r = briefed(|b| {
         b["stats"]["limits"] = json!([
-            {"account": "codex:one", "vendor": "codex", "used_pct_delta": 4.0},
-            {"account": "codex:two", "vendor": "codex", "used_pct_delta": null},
-            {"account": "claude:main", "vendor": "claude", "used_pct_delta": 7.0},
+            {"account": "codex:one", "vendor": "openai", "used_pct_delta": 4.0},
+            {"account": "codex:two", "vendor": "openai", "used_pct_delta": null},
+            {"account": "anthropic:subscription", "vendor": "anthropic", "used_pct_delta": 7.0},
         ]);
     });
     let limits = fact(&mut r, T::LimitUse);
-    let unknown = format!("codex:two {}", ko(T::NotKnown));
+    let unknown = format!("Codex(codex:two) {}", ko(T::NotKnown));
     assert!(
-        limits.contains("codex:one 4%") && limits.contains(&unknown),
+        limits.contains("Codex(codex:one) 4%") && limits.contains(&unknown),
         "{limits}"
     );
-    assert!(limits.contains("claude 7%"), "{limits}");
+    assert!(limits.contains("Claude 7%"), "{limits}");
 }
 
 #[test]

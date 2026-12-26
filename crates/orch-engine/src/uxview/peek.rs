@@ -23,6 +23,7 @@ pub const MAX_PEEK_ENTRIES: usize = 200;
 /// Lines per `raw_log` page.
 pub const RAW_LOG_PAGE_LINES: usize = 80;
 /// Maximum raw log lines kept per attempt (50 pages x 80 lines), preserving stable page indices.
+/// One more line says that the rest was dropped.
 pub const MAX_RAW_LINES: usize = RAW_LOG_PAGE_LINES * 50;
 /// Maximum attempts retained in memory at once.
 pub const MAX_TRACKED_ATTEMPTS: usize = 64;
@@ -150,8 +151,9 @@ impl PeekStore {
 
     /// Record one parsed adapter [`Event`] into the attempt's timeline.
     ///
-    /// Ignores unknown attempts, non-finite timestamps, empty text chunks, and non-error
-    /// `ToolResult` / `Init` / `Result` / `Unknown` events.
+    /// Ignores unknown attempts, non-finite timestamps, empty text chunks, usage that is still
+    /// allowed (only an observation of the limit, §26.2), and non-error `ToolResult` / `Init` /
+    /// `Result` / `Unknown` events.
     pub fn record_event(&mut self, attempt_id: &str, at: f64, event: &Event) {
         self.record_body(attempt_id, at, &event.body);
     }
@@ -230,6 +232,7 @@ impl PeekStore {
                 let summary = display_capped(&text, TextOrigin::Worker, MAX_ENTRY_SUMMARY_CHARS);
                 trace.push_entry(at, "error", Some(kind_name.to_owned()), summary, true);
             }
+            EventBody::RateLimit(rl) if rl.status == RateStatus::Allowed => {}
             EventBody::RateLimit(rl) => {
                 let status = rate_status_label(rl.status);
                 let window = rl
@@ -428,12 +431,23 @@ impl AttemptTrace {
         i64::try_from(pages).unwrap_or(i64::MAX)
     }
 
+    /// Whether no more line is kept. The first one dropped leaves a line that says so.
+    fn raw_full(&mut self) -> bool {
+        let full = self.raw_lines.len() >= MAX_RAW_LINES;
+        if full && !self.raw_truncated {
+            self.raw_truncated = true;
+            let cut = format!("[log cut: only the first {MAX_RAW_LINES} lines are kept]");
+            self.raw_lines
+                .push(DisplayText::new(cut, TextOrigin::Worker));
+        }
+        full
+    }
+
     fn flush_pending_raw(&mut self, redactor: &Redactor) {
         let overflow = self.raw_pending_overflow;
         let line = std::mem::take(&mut self.raw_pending);
         self.raw_pending_overflow = false;
-        if self.raw_lines.len() >= MAX_RAW_LINES {
-            self.raw_truncated = true;
+        if self.raw_full() {
             return;
         }
         if overflow {
@@ -445,8 +459,7 @@ impl AttemptTrace {
         }
         let cleaned = sanitize_and_redact(&line, redactor);
         for sub in cleaned.split('\n') {
-            if self.raw_lines.len() >= MAX_RAW_LINES {
-                self.raw_truncated = true;
+            if self.raw_full() {
                 break;
             }
             self.raw_lines
@@ -635,6 +648,24 @@ mod tests {
     }
 
     #[test]
+    fn a_log_that_was_cut_says_so_in_one_last_line() {
+        let mut store = PeekStore::new();
+        assert!(store.start_attempt("A1", "C00001", None));
+        let last = |store: &PeekStore| {
+            let pages = store.raw_log_page("A1", 0).unwrap().pages;
+            let page = store.raw_log_page("A1", pages - 1).unwrap();
+            assert!(valid_raw_log_page(&page));
+            (pages, page.lines.last().unwrap().text.clone())
+        };
+        store.record_raw_chunk("A1", &"line\n".repeat(MAX_RAW_LINES));
+        assert_eq!(last(&store), (50, "line".to_owned()));
+        store.record_raw_chunk("A1", "one more\nand another\n");
+        let cut = "[log cut: only the first 4000 lines are kept]";
+        assert_eq!(last(&store), (51, cut.to_owned()));
+        assert_eq!(store.raw_log_page("A1", 50).unwrap().lines.len(), 1);
+    }
+
+    #[test]
     fn timeline_incremental_polling_and_raw_log_pagination_hold_contract_invariants() {
         let mut store = PeekStore::new();
         assert!(!store.start_attempt("bad", "C00001", None));
@@ -666,7 +697,20 @@ mod tests {
                 text: "Matching response shape to tests.\n".into(),
             })),
         );
-        // Non-error ToolResult does not clutter timeline.
+        // Neither the usage that the CLI reports at its start nor a non-error ToolResult
+        // clutters the timeline.
+        store.record_event(
+            "A31",
+            1_765_399_765.0,
+            &ev(EventBody::RateLimit(RateLimit {
+                status: RateStatus::Allowed,
+                window: Some("seven_day".into()),
+                resets_at: None,
+                utilization: Some(0.13),
+                overage_enabled: None,
+                using_overage: None,
+            })),
+        );
         store.record_event(
             "A31",
             1_765_399_770.0,

@@ -6,8 +6,10 @@
 //! sentence of either language.
 
 use orch_client::{ClientError, StatusReport, StopOutcome};
+use orch_contract::text::is_terminal_safe;
 use orch_contract::{
-    ActionParams, ActionResponse, ActionStatus, EngineState, Locale, StatusJson, TodoItem,
+    ActionParams, ActionResponse, ActionStatus, DisplayText, EngineState, Locale, StatusJson,
+    TodoItem,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -15,7 +17,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub(crate) const USAGE: &str = "orch [--mouse | --no-mouse]\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop [--card <id> | --offering <id> | --vendor <name>]\norch pause\norch resume [--card <id> | --offering <id> | --vendor <name>]";
+use crate::entry::worded;
+
+pub(crate) const USAGE: &str = "orch [--mouse | --no-mouse]\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop [--card <id> | --offering <id> | --vendor <name>]\norch pause\norch resume [--card <id> | --offering <id> | --vendor <name>]\norch goal list [--json]\norch goal show <goal> [--json]\norch goal cancel <goal>\norch events [-f] [--level warn|high] [--json]\norch log attempt <attempt>\norch offering enable|disable <id>\norch policy diff|apply";
 
 /// The language of what is said before any status is read: the system's, which is also what the
 /// settings start with (§32.2).
@@ -178,6 +182,27 @@ messages! {
     CredLoggedIn = "cred_logged_in",
     CredNoLogin = "cred_no_login",
     CredUnchecked = "cred_unchecked",
+    ActAskCancel = "act_ask_cancel",
+    ActAskEnable = "act_ask_enable",
+    ActAskDisable = "act_ask_disable",
+    ActAskApply = "act_ask_apply",
+    ActEnabled = "act_enabled",
+    ActDisabled = "act_disabled",
+    ActApplied = "act_applied",
+    ScriptForm = "script_form",
+    ReadAtTerminal = "read_at_terminal",
+    ReadFailed = "read_failed",
+    GoalRow = "goal_row",
+    GoalLeftOut = "goal_left_out",
+    GoalUnknown = "goal_unknown",
+    LogGone = "log_gone",
+    PolicySame = "policy_same",
+    PolicyNoPlan = "policy_no_plan",
+    PolicyCut = "policy_cut",
+    PolicyUnread = "policy_unread",
+    ActUnnamed = "act_unnamed",
+    OpenUnnamed = "open_unnamed",
+    OpenChanged = "open_changed",
 }
 
 type Catalog = BTreeMap<String, String>;
@@ -207,11 +232,19 @@ pub(crate) fn say(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
         .get(msg.key())
         .or_else(|| EN.get(msg.key()))
         .map_or(msg.key(), String::as_str);
-    let mut text = template.to_owned();
-    for (name, value) in args {
-        text = text.replace(&format!("{{{name}}}"), value);
+    // In one pass: a value may hold what reads as another placeholder.
+    let (mut text, mut rest) = (String::new(), template);
+    while let Some((before, after)) = rest.split_once('{') {
+        text.push_str(before);
+        let filled = after.split_once('}').and_then(|(name, after)| {
+            let (_, value) = args.iter().find(|(known, _)| *known == name)?;
+            Some((*value, after))
+        });
+        let (value, after) = filled.unwrap_or(("{", after));
+        text.push_str(value);
+        rest = after;
     }
-    text
+    text + rest
 }
 
 /// One line of `msg`, for a reply.
@@ -323,13 +356,18 @@ fn words(params: &ActionParams) -> (Msg, Msg) {
         P::Pause { .. } => (Msg::ActAskPause, Msg::ActPaused),
         P::Resume { target: None, .. } => (Msg::ActAskResumeAll, Msg::ActResumedAll),
         P::Resume { .. } => (Msg::ActAskResume, Msg::ActResumed),
-        // No sentence and no option names any other action than a release.
+        P::GoalCancel { .. } => (Msg::ActAskCancel, Msg::ActAccepted),
+        P::OfferingEnable { .. } => (Msg::ActAskEnable, Msg::ActEnabled),
+        P::OfferingDisable { .. } => (Msg::ActAskDisable, Msg::ActDisabled),
+        P::ControlApply { .. } => (Msg::ActAskApply, Msg::ActApplied),
+        // No sentence and no command names any other action than a release.
         _ => (Msg::ActAskRelease, Msg::ActReleased),
     }
 }
 
-/// What the words of an action name, as ids only.
-fn names(params: &ActionParams) -> [(&'static str, &str); 2] {
+/// What the words of an action name, as ids only. `None` when one of them cannot be shown whole:
+/// nobody could tell what they agree to.
+fn names(params: &ActionParams) -> Option<[(&'static str, &str); 2]> {
     use ActionParams as P;
     let (target, route) = match params {
         P::Stop { target, .. } | P::Resume { target, .. } => (target.as_deref(), None),
@@ -337,29 +375,55 @@ fn names(params: &ActionParams) -> [(&'static str, &str); 2] {
             card_id,
             offering_id,
         } => (Some(card_id.as_str()), Some(offering_id.as_str())),
-        _ => (None, None),
+        P::GoalCancel { goal_id: id }
+        | P::OfferingEnable { offering_id: id }
+        | P::OfferingDisable { offering_id: id } => (Some(id.as_str()), None),
+        P::Pause { target: None, .. } | P::ControlApply { .. } => (None, None),
+        _ => return None,
     };
-    [
-        ("target", target.map_or("", plain)),
-        ("route", route.map_or("", plain)),
-    ]
+    let whole = target.into_iter().chain(route).all(is_plain);
+    whole.then_some([
+        ("target", target.unwrap_or_default()),
+        ("route", route.unwrap_or_default()),
+    ])
 }
 
-/// The question that shows `params` to the person before they are sent (§18.1).
-pub(crate) fn question(params: &ActionParams) -> String {
-    say(locale(), words(params).0, &names(params))
+/// The answer to an action that [`names`] cannot name.
+fn unnamed() -> Reply {
+    Reply::err(1, line(locale(), Msg::ActUnnamed, &[]))
+}
+
+/// The question that shows `params` to the person before they are sent (§18.1), or what to
+/// answer instead of one that cannot say what it is about.
+pub(crate) fn question(params: &ActionParams) -> Result<String, Reply> {
+    let names = names(params).ok_or_else(unnamed)?;
+    Ok(say(locale(), words(params).0, &names))
+}
+
+/// `text`, on one line.
+pub(crate) fn short(text: &DisplayText) -> String {
+    let more = if text.truncated { "\u{2026}" } else { "" };
+    text.text.replace('\n', " ") + more
 }
 
 /// As [`question`] for a resume that lifts what `row` tells of: what changed in a repository is
-/// shown with it (§7.1).
-pub(crate) fn resume_question(params: &ActionParams, row: &TodoItem) -> String {
-    let asked = question(params);
-    let Some(detail) = row.detail.as_ref().filter(|_| row.repo_changes.is_some()) else {
-        return asked;
+/// shown with it (§7.1). The row names every kind of change, and the files only as far as its
+/// detail goes (§27.4).
+pub(crate) fn resume_question(params: &ActionParams, row: &TodoItem) -> Result<String, Reply> {
+    let asked = question(params)?;
+    let Some(kinds) = &row.repo_changes else {
+        return Ok(asked);
     };
-    let detail: String = detail.text.chars().filter(|c| !c.is_control()).collect();
+    let kinds: Vec<_> = kinds.iter().map(worded).collect();
+    let detail = match (kinds.join(", "), row.detail.as_ref().map(short)) {
+        // The repository is as it was before.
+        (kinds, None) if kinds.is_empty() => return Ok(asked),
+        (kinds, None) => kinds,
+        (kinds, Some(files)) if kinds.is_empty() => files,
+        (kinds, Some(files)) => format!("{kinds} ({files})"),
+    };
     let changed = say(locale(), Msg::ActPausedFor, &[("detail", &detail)]);
-    format!("{changed}\n{asked}")
+    Ok(format!("{changed}\n{asked}"))
 }
 
 /// As [`question`] for a full stop: it says how many attempts end (§18.1).
@@ -391,25 +455,29 @@ pub(crate) fn act(
         return first.unwrap_or_else(|nothing| nothing);
     };
     let said = first.map_or_else(|_| String::new(), |reply| reply.out);
-    let second = match agree(&resume_question(&params, &row)) {
+    let second = match resume_question(&params, &row).and_then(|asked| agree(&asked)) {
         Ok(()) => once(params, Some(&row), &|_: &str| Ok(())).unwrap_or_else(|gone| gone),
         Err(reply) => reply,
     };
     second.after(said)
 }
 
-/// One action. `Err` is the answer to a resume that found nothing to lift.
+/// One action, sent only when it can be named. `Err` is the answer to a resume that found nothing
+/// to lift.
 fn once(
     params: ActionParams,
     row: Option<&TodoItem>,
     agree: &impl Fn(&str) -> Result<(), Reply>,
 ) -> Result<Reply, Reply> {
     let l = locale();
-    let asked = question(&params);
-    let done = line(l, words(&params).1, &names(&params));
+    let Some(names) = names(&params) else {
+        return Ok(unnamed());
+    };
+    let (op, (ask, done)) = (params.action(), words(&params));
+    let (asked, done) = (say(l, ask, &names), line(l, done, &names));
     let not_stopped = match &params {
         ActionParams::Resume { target: None, .. } => Some(line(l, Msg::ActNothingStopped, &[])),
-        ActionParams::Resume { .. } => Some(line(l, Msg::ActNotStopped, &names(&params))),
+        ActionParams::Resume { .. } => Some(line(l, Msg::ActNotStopped, &names)),
         _ => None,
     };
     let send = |params, row| {
@@ -420,6 +488,15 @@ fn once(
         && reply.status == ActionStatus::NeedsConfirm
         && let Some(challenge) = &reply.challenge
     {
+        // The yes is to the action that was sent. An answer that asks about another one or says
+        // more than its question is not taken for it (§27.5).
+        if challenge.op != op
+            || challenge.challenge_id.trim().is_empty()
+            || reply.error.is_some()
+            || reply.result.is_some()
+        {
+            return Ok(Reply::err(1, line(l, Msg::ActUnclear, &[])));
+        }
         if let Err(reply) = agree(&asked) {
             return Ok(reply);
         }
@@ -443,18 +520,14 @@ fn once(
         // It was not sent, so nothing is left to check.
         Err(ClientError::Incompatible) => Reply::err(1, line(l, Msg::WhyVersion, &[])),
         Err(error) => {
-            let gone = matches!(error, ClientError::Offline(_)) && !error.is_busy();
             let why = say(l, why(&error), &[]);
-            Reply::err(
-                if gone { 3 } else { 1 },
-                line(l, Msg::ActFailed, &[("why", &why)]),
-            )
+            Reply::err(exit_code(&error), line(l, Msg::ActFailed, &[("why", &why)]))
         }
     })
 }
 
 pub(crate) fn unknown_vendor(name: &str) -> Reply {
-    let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    let name = typed(name);
     let args = [("name", name.as_str())];
     Reply::err(2, line(locale(), Msg::ActUnknownVendor, &args))
 }
@@ -477,6 +550,12 @@ fn answered(reply: &ActionResponse, done: String, said: [Msg; 3]) -> Reply {
     }
 }
 
+/// 3 when no manager answers, else 1.
+pub(crate) fn exit_code(error: &ClientError) -> u8 {
+    let gone = matches!(error, ClientError::Offline(_)) && !error.is_busy();
+    if gone { 3 } else { 1 }
+}
+
 pub(crate) fn why(error: &ClientError) -> Msg {
     match error {
         e if e.is_busy() => Msg::WhyBusy,
@@ -487,12 +566,34 @@ pub(crate) fn why(error: &ClientError) -> Msg {
     }
 }
 
-/// An id or wire name as received, or `?` when it is not plainly one.
+/// Whether a terminal shows every character of `s`, and on one line.
+pub(crate) fn shows(s: &str) -> bool {
+    !s.contains('\n') && is_terminal_safe(s)
+}
+
+/// `s` with `?` for each character that a terminal would act on or hide.
+pub(crate) fn legible(s: &str) -> String {
+    let shown = |c: char| shows(c.encode_utf8(&mut [0; 4]));
+    s.chars().map(|c| if shown(c) { c } else { '?' }).collect()
+}
+
+/// A mistyped `word`, shown again: the first of a long one, marked as cut.
+pub(crate) fn typed(word: &str) -> String {
+    let start: String = word.chars().take(40).collect();
+    let more = if start == word { "" } else { "\u{2026}" };
+    legible(&start) + more
+}
+
+/// Whether `s` is plainly an id or a wire name. It has no greatest length: a cut one is no name.
+fn is_plain(s: &str) -> bool {
+    let known = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':');
+    !s.is_empty() && s.bytes().all(known)
+}
+
+/// An id or wire name as received, or `?` when it is not plainly one. This is for lines that only
+/// tell something: what an action is about goes through [`names`].
 pub(crate) fn plain(s: &str) -> &str {
-    let ok = (1..=64).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'));
-    if ok { s } else { "?" }
+    if is_plain(s) { s } else { "?" }
 }
 
 /// The human `orch status`: counts, stops and the queue pause, goals and to-do
@@ -650,13 +751,17 @@ mod tests {
             target: Some("R1".into()),
         };
         let asked = |row: &serde_json::Value| {
-            resume_question(&params, &serde_json::from_value(row.clone()).unwrap())
+            resume_question(&params, &serde_json::from_value(row.clone()).unwrap()).unwrap()
         };
         let changed = asked(&row);
         assert!(changed.contains("main: moved") && !changed.contains('\u{1b}'));
-        assert!(changed.ends_with(&question(&params)));
+        assert!(changed.ends_with(&question(&params).unwrap()));
+        assert!(!changed.contains('\u{2026}'));
+        // The person is told that there is more than they see.
+        row["detail"]["truncated"] = json!(true);
+        assert!(asked(&row).contains("main: moved\u{2026}"));
         row["detail"] = json!(null);
-        assert_eq!(asked(&row), question(&params));
+        assert_eq!(asked(&row), question(&params).unwrap());
     }
 
     /// Hangul syllables and jamo, the letters R5 keeps out of source.
@@ -698,6 +803,24 @@ mod tests {
         );
         assert!(ko(Msg::StopRefused).contains("{code}"));
         assert!(!say(Locale::Ko, Msg::StopRefused, &[("code", "x")]).contains("{code}"));
+    }
+
+    /// A folder can be called as a placeholder is.
+    #[test]
+    fn a_value_is_not_read_as_part_of_the_message() {
+        let args = [("folder", "/work/{state}"), ("state", "/orch")];
+        let asked = say(Locale::En, Msg::OpenAdd, &args);
+        assert!(asked.contains("registered: /work/{state}\n"), "{asked}");
+        assert!(asked.contains("records in /orch."), "{asked}");
+    }
+
+    /// `orch resume` sends the person here for the name of what is stopped.
+    #[test]
+    fn the_summary_names_a_long_route_whole() {
+        let route = format!("claude.claude_plan.{}.high", "a".repeat(64));
+        let mut status = sample();
+        status.engine.stops[1].targets = vec![route.clone()];
+        assert!(summary(&status, true).contains(&format!(" {route}\n")));
     }
 
     #[test]
@@ -794,10 +917,10 @@ mod tests {
 
     #[test]
     fn plain_keeps_ids_and_wire_names_only() {
-        for ok in ["G1", "C00001", "decide_now", "a.b:c-d"] {
+        for ok in ["G1", "C00001", "decide_now", "a.b:c-d", &"x".repeat(200)] {
             assert_eq!(plain(ok), ok);
         }
-        for bad in ["", "two words", "\u{1b}[2J", "\u{c904}", &"x".repeat(65)] {
+        for bad in ["", "two words", "\u{1b}[2J", "\u{c904}"] {
             assert_eq!(plain(bad), "?");
         }
     }

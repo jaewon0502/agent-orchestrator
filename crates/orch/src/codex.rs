@@ -1034,8 +1034,7 @@ mod tests {
                     exec_ran.display()
                 )
             };
-            fs::write(&f.exe, script).unwrap();
-            fs::set_permissions(&f.exe, fs::Permissions::from_mode(0o700)).unwrap();
+            crate::test_program::install(&f.exe, &script);
 
             let group = Arc::new(Group::with_graces(
                 Duration::from_millis(50),

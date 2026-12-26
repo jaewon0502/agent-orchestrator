@@ -185,3 +185,62 @@ fn a_narrow_window_names_the_keys_of_the_row_or_refuses_them() {
         assert_eq!(seen, named, "{size:?}");
     }
 }
+
+#[test]
+fn a_selected_note_is_not_called_a_decision() {
+    let mut data = scenario("home_running");
+    data["script"] = json!([]);
+    let mut r = Rig::home(&data);
+    r.size = (148, 45);
+    r.settle();
+    assert!(r.draw().contains(ko(T::CueReason)), "{}", r.draw());
+    r.key('4');
+    assert!(r.draw().contains(ko(T::CueNote)), "{}", r.draw());
+    // Nothing waits for an answer once the decisions are gone, and the notes stay.
+    data["snapshot"]["todo"]["decide_now"] = json!([]);
+    let mut r = Rig::home(&data);
+    r.size = (148, 45);
+    r.settle();
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::HomeNoDecision)), "{shown}");
+    assert!(shown.contains(ko(T::CueNote)), "{shown}");
+    assert!(!shown.contains(ko(T::CueReason)), "{shown}");
+}
+
+/// The hint says what Enter does before anything else when it starts something.
+#[test]
+fn a_note_that_enter_acts_on_is_not_only_read() {
+    let mut data = scenario("home_notices");
+    data["script"] = json!([]);
+    let rows = data["snapshot"]["todo"]["fyi"].as_array_mut().unwrap();
+    let off = rows
+        .iter()
+        .position(|r| r["kind"] == "offering_off")
+        .unwrap();
+    let mut note = rows[off].clone();
+    note["item_id"] = json!("offering_off:other");
+    note["actions"] = json!([]);
+    let off = rows[off].clone();
+    let starts = |shown: &str| shown.contains(ko(T::CueStarts).split('{').next().unwrap());
+    for (row, acts) in [(off, true), (note, false)] {
+        data["snapshot"]["todo"] = json!({"decide_now": [], "fyi": [row]});
+        let mut r = Rig::home(&data);
+        r.size = (148, 45);
+        r.settle();
+        let shown = r.draw();
+        assert_eq!(
+            (starts(&shown), shown.contains(ko(T::CueNote))),
+            (acts, !acts),
+            "{shown}"
+        );
+        r.enter();
+        r.idle();
+        // The engine asks for a yes to the action, and the note only opens.
+        let sent = r.sent();
+        assert_eq!(sent.len(), usize::from(acts));
+        assert!(
+            sent.iter()
+                .all(|a| matches!(a.params, P::OfferingEnable { .. }))
+        );
+    }
+}

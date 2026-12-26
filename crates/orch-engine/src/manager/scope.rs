@@ -92,8 +92,16 @@ impl Rules {
         }
         let changes = job.git.changes::<&str>(job.start_tree, tree, &[]).ok()?;
         let collect = self.collect.as_ref()?;
-        let found =
-            nonexec::check(job.git, &changes, spec, &self.acceptance, collect, None).ok()?;
+        let found = nonexec::check(
+            job.git,
+            &changes,
+            spec,
+            &self.acceptance,
+            job.decisions,
+            collect,
+            None,
+        )
+        .ok()?;
         Some(
             found
                 .into_iter()

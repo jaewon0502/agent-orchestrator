@@ -125,3 +125,13 @@ fn another_answer_needs_no_reading_of_the_plan() {
     r.until_shown(ko(T::AskHint));
     assert!(r.none_sent());
 }
+
+/// The question speaks of the hold alone, and the warning may have left the window by then.
+#[test]
+fn the_question_repeats_that_the_new_plan_weakens_the_criteria() {
+    let mut r = diagnosis(12, "ko", (80, 24));
+    enter_until_sent(&mut r);
+    r.idle();
+    let shown = r.draw();
+    assert!(bare(&shown).contains(&bare(ko(T::Weakens))), "{shown}");
+}

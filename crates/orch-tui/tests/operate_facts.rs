@@ -211,6 +211,37 @@ fn w_shows_every_role_with_its_routes_and_what_it_passed_over() {
 }
 
 #[test]
+fn w_names_a_route_and_the_role_for_chores_in_words() {
+    let data = still("orch_mixed_models").to_string();
+    let data = data.replace("claude-build", "claude.claude_plan.default.high");
+    let data = data.replace("agy-build", "agy.google_plan.default.high");
+    let mut data: Value = serde_json::from_str(&data).unwrap();
+    let reason = json!({"key": "route.skip.login_needed", "args": {}, "text_args": {}});
+    let roles = data["snapshot"]["orchestration"]["roles"]
+        .as_array_mut()
+        .unwrap();
+    let mut chore = roles[2].clone();
+    chore["role"] = json!("chore");
+    chore["skipped"] =
+        json!([{"offering_id": "claude.anthropic_api.default.high", "reason": reason}]);
+    roles.push(chore);
+    let mut r = Rig::home(&data);
+    r.size = (140, 80);
+    r.key('w');
+    r.settle();
+    let shown = r.draw();
+    let model = ko(T::RouteDefault);
+    let build = format!("claude · {model} · high → agy · {model} · high");
+    // Two of the routes for chores differ only in what pays for them.
+    let chore = format!("claude · claude_plan · {model} · high → agy · {model} · high");
+    let skipped = format!("claude · anthropic_api · {model} · high:");
+    for text in [&*build, ko(T::FirstChore), &*chore, &*skipped] {
+        assert!(shown.contains(text), "{text}\n{shown}");
+    }
+    assert!(!shown.contains(".high"), "{shown}");
+}
+
+#[test]
 fn a_goal_shows_its_playbook_its_milestone_and_a_metric_that_is_not_isolated() {
     let mut r = Rig::home(&still("home_metric_isolation_weak"));
     r.size = (130, 50);

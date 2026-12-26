@@ -7,7 +7,7 @@ use crossterm::event::KeyCode;
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::atomic::Ordering::SeqCst, time::Duration};
 
 /// The home with the working card selected.
 fn on_card(data: &Value, card: &str) -> Rig {
@@ -271,11 +271,18 @@ fn the_page_that_was_read_is_found_again_when_the_last_reading_failed() {
     r.key('r');
     r.until_shown("line-2-19");
     unreadable(&r);
-    for _ in 0..3 {
-        r.settle();
-    }
+    // The link connects again after such an answer. The attempt ends before it can, so that the
+    // screen comes back to the end of it, and no other reading takes the connection away.
+    r.until("a reading that failed", |r| !r.screen.connected());
+    r.wire.down.store(true, SeqCst);
+    r.until("the engine to be away", |r| !r.screen.connected());
+    let shown = r.draw();
+    assert!(!shown.contains(ko(T::KeysLog)), "{shown}");
     r.advance(5.0);
+    r.wire.down.store(false, SeqCst);
+    r.until("a connection", |r| r.screen.connected());
     r.settle();
+    assert!(r.draw().contains(ko(T::KeysLog)), "{}", r.draw());
     r.press(KeyCode::Left);
     says_that_it_ended(&mut r);
     assert!(r.draw().contains("2/3"), "{}", r.draw());
@@ -496,4 +503,28 @@ fn a_wide_window_shows_the_work_beside_the_home() {
     r.enter();
     r.until_shown("npx vitest run");
     assert!(!r.draw().contains("C00012▸"), "{}", r.draw());
+}
+
+#[test]
+fn a_warning_of_a_limit_and_a_compaction_are_named_in_words() {
+    let mut data = scenario("peek_testing");
+    let entries = data["queries"]["peek"]["entries"].as_array_mut().unwrap();
+    for (row, (kind, name, text)) in entries.iter_mut().zip([
+        (
+            "rate_limit",
+            "seven_day",
+            "seven_day: allowed_warning (85%)",
+        ),
+        ("compaction", "auto", "compaction (auto, 120000 tokens)"),
+    ]) {
+        (row["kind"], row["name"]) = (json!(kind), json!(name));
+        row["summary"]["text"] = json!(text);
+    }
+    let mut r = on_card(&data, "C00012");
+    r.enter();
+    let limit = format!("{} {}", ko(T::PeekLimit), ko(T::WindowWeek));
+    r.until_shown(&limit);
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::DoCompact)), "{shown}");
+    assert!(!shown.contains("rate_limit"), "{shown}");
 }

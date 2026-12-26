@@ -26,6 +26,7 @@ use super::proofs::CardProofs;
 use super::snapshot::restart_seed;
 use super::stopped::KILLED;
 use super::{integrity, oneway, rules};
+use crate::decisions;
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
 use crate::mergeq::MAIN_REF;
@@ -215,26 +216,7 @@ impl Engine<'_> {
     /// overlapping paths, on a held lineage, or for want of an available route. It writes
     /// nothing, so [`Self::may_claim`] can ask it too.
     fn route(&self, cards: &[Card], card: &Card) -> Result<Option<Route>> {
-        if !self.due(&card.id)
-            || cards.iter().any(|c| {
-                // The state first: most cards are merged, and the glob test is not cheap.
-                matches!(
-                    c.state,
-                    CardState::Running
-                        | CardState::Checking
-                        | CardState::RedCheck
-                        | CardState::Judging
-                        | CardState::Queued
-                        | CardState::Merging
-                ) && (c.lineage_id == card.lineage_id
-                    || c.spec.owns_paths.iter().any(|p| {
-                        card.spec
-                            .owns_paths
-                            .iter()
-                            .any(|q| crate::protected::globs_may_overlap(p, q, true))
-                    }))
-            })
-        {
+        if !self.due(&card.id) || super::stall::in_the_way(card, cards).is_some() {
             return Ok(None);
         }
         let Some(lin) = read::get_lineage(self.conn, &card.lineage_id)? else {
@@ -373,6 +355,19 @@ impl Engine<'_> {
             )?;
             return Ok(Scheduled::Held);
         }
+        // What the attempt is told and what it is checked against: see `decisions::for_attempt`.
+        let now = self.now();
+        let records = decisions::load(self.git, &base)?;
+        self.note_broken_decisions(&records.broken, now)?;
+        let decisions = decisions::applying(&records.in_force(now), &c.spec);
+        if let Some(numbers) = decisions::leaving_nothing(&decisions, &c.spec) {
+            self.hold(
+                c,
+                HoldKind::CardProblem,
+                &format!("decision {numbers} forbids every path the card may change"),
+            )?;
+            return Ok(Scheduled::Held);
+        }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
         let full_test = read::kv_get(self.conn, &format!("repo:{}:full_test", self.repo))?
             .filter(Value::is_object)
@@ -399,7 +394,6 @@ impl Engine<'_> {
         if self.interrupted() || !bind(o) || self.interrupted() {
             return Ok(Scheduled::Idle);
         }
-        let now = self.now();
         let id = write(self.conn, |tx| {
             let id = work::issue_id(tx, IdKind::Attempt)?;
             work::insert_attempt(
@@ -454,6 +448,7 @@ impl Engine<'_> {
             mocks: crate::loopback::mocks(self.conn, self.repo)?,
             handoff,
             skills,
+            decisions,
             review: match &route.review {
                 Some((review, _)) => review.failed.clone(),
                 None => Vec::new(),
@@ -468,6 +463,44 @@ impl Engine<'_> {
             start_tree: start,
             seed_tree: seed,
         })))
+    }
+
+    /// Say once of each version of a file that it is no decision record, though it is named like
+    /// one: no worker is told of it (§10).
+    fn note_broken_decisions(&mut self, broken: &[(String, String)], now: f64) -> Result<()> {
+        const NAMED: usize = 10;
+        let key = format!("repo:{}:broken_decisions", self.repo);
+        let told = read::kv_get(self.conn, &key)?.unwrap_or_else(|| json!([]));
+        if told == json!(broken) {
+            return Ok(());
+        }
+        let new: Vec<_> = broken
+            .iter()
+            .filter(|file| {
+                !told
+                    .as_array()
+                    .is_some_and(|told| told.contains(&json!(file)))
+            })
+            .map(|(path, _)| path)
+            .collect();
+        write(self.conn, |tx| {
+            kv_set(tx, &key, &json!(broken), now)?;
+            if new.is_empty() {
+                return Ok(());
+            }
+            event(
+                tx,
+                "source_repo",
+                Level::Warn,
+                &[("repo", self.repo)],
+                json!({
+                    "about":"unreadable decision records", "count":new.len(),
+                    "paths":new.iter().take(NAMED).collect::<Vec<_>>(),
+                }),
+                now,
+            )
+        })?;
+        Ok(())
     }
 
     /// Only a still-current running attempt can consume a completion. An
@@ -744,14 +777,20 @@ impl Engine<'_> {
             .result_tree
             .as_deref()
             .ok_or(Error::Invalid("missing worker tree"))?;
+        let decisions = decisions::for_attempt(self.git, &a.base_sha, a.started_at, &c.spec)?;
         if let Some(checks) = local
             && checks.place.is_none()
         {
             let (paths, ids) = goal_inputs(c, cards);
             // A failed preliminary scan defers to the full check when a place is ready.
-            if let Ok(Some(fail)) =
-                checks.early_failure(self.git, &c.spec, (&a.start_tree, tree), &paths, &ids)
-                && !super::runtime::pending_stop(checks.paths)
+            if let Ok(Some(fail)) = checks.early_failure(
+                self.git,
+                &c.spec,
+                (&a.start_tree, tree),
+                &paths,
+                &ids,
+                &decisions,
+            ) && !super::runtime::pending_stop(checks.paths)
             {
                 let mark = EndMark::load(self.conn, &a.id)?;
                 self.checked(
@@ -770,8 +809,8 @@ impl Engine<'_> {
         }
         let pins = if c.spec.kind == CardKind::Build {
             match self.pins(c, cards) {
-                Ok(Some(pins)) => Some(pins),
-                Ok(None) => {
+                Ok(Some(pins)) if !self.tests_remade(c, cards, a, Some(&pins.1))? => Some(pins),
+                Ok(_) => {
                     write(self.conn, |tx| state(tx, c, "waiting", now))?;
                     return Ok(());
                 }
@@ -888,6 +927,7 @@ impl Engine<'_> {
             tree,
             recheck: false,
             acceptance_paths: &paths,
+            decisions: &decisions,
             test_ids: &ids,
             required_test_ids: &required,
             proofs: proofs.as_ref(),
@@ -1027,6 +1067,7 @@ impl Engine<'_> {
             .ok_or(Error::Invalid("missing result tree"))?;
         let from = (tree, a.base_sha.as_str());
         let proofs = CardProofs::of(self.conn, self.git, checks.paths, c, from, self.now())?;
+        let decisions = decisions::for_attempt(self.git, &a.base_sha, a.started_at, &c.spec)?;
         let job = Check {
             git: self.git,
             card: c,
@@ -1039,6 +1080,7 @@ impl Engine<'_> {
             tree,
             recheck: false,
             acceptance_paths: &paths,
+            decisions: &decisions,
             test_ids: &ids,
             required_test_ids: test_ids(c),
             proofs: proofs.as_ref(),

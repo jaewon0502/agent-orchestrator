@@ -16,16 +16,20 @@ use super::{
 use crate::{
     link::{Diagnosis, FeedbackState},
     maedeup::{
-        mapping::{ecosystem_label, left, model_name, notice, plain, skipped, stall, word},
+        mapping::{
+            ecosystem_label, left, model_name, notice, plain, route, skipped, stall, stopped,
+            vendor, word,
+        },
         theme::*,
     },
 };
 use orch_contract::{
     ActionKind, ActionResult, ActionSpec, ActivityVerb, ApprovalMode, AttemptMode, CardRow,
-    CardSize, CardState, CauseAsk, CauseAskState, ChoiceOption, DisplayText, EngineState, Expect,
-    FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey, MessageRef, Milestone,
-    Outcome, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle, ProofFailedRef, RouteOption,
-    RunMode, Scalar, SizeRaise, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
+    CardSize, CardState, CauseAsk, CauseAskState, ChoiceOption, DisplayText, Ecosystem,
+    EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey,
+    MessageRef, Milestone, Outcome, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle,
+    ProofFailedRef, RouteOption, RunMode, Scalar, SizeRaise, Snapshot, TextOrigin, TodoItem,
+    TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -1074,10 +1078,11 @@ fn heading(v: &View, row: &TodoItem) -> String {
         && row.repo_changes.is_none()
         && let Some(spec) = (row.actions.iter()).find(|a| a.action == Some(ActionKind::Resume))
         && let Some(P::Resume {
-            target: Some(id), ..
+            scope,
+            target: Some(id),
         }) = row_params(v.snapshot, row, spec)
     {
-        text.push_str(&format!(" · {}", plain(&id)));
+        text.push_str(&format!(" · {}", stopped(v.snapshot, &scope, &id)));
     }
     text
 }
@@ -1173,6 +1178,10 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                 if let Some(package) = &row.package {
                     let from = ecosystem_label(l, package.ecosystem);
                     out.push(Line::from(span(format!("  {from}"), TEXT)));
+                    if package.ecosystem == Ecosystem::System {
+                        let text = T::PackageBySelf.text(l);
+                        out.push(Line::from(span(format!("  {text}"), GOLD)));
+                    }
                     block(l, &package.reason, out);
                 }
                 if let Some(report) = &row.premise_report {
@@ -1218,12 +1227,16 @@ fn engine(v: &View, out: &mut Lines) {
         out.push(Line::from(span(text, GOLD)));
     }
     for stop in &engine.stops {
-        let text = format!(
-            "{}: {} {}",
-            T::StopScope.text(l),
-            plain(&stop.scope),
-            plain(&stop.targets.join(", "))
-        );
+        let what = if stop.scope == "all" {
+            T::StopScopeAll.text(l).to_owned()
+        } else if stop.targets.is_empty() {
+            plain(&stop.scope)
+        } else {
+            let targets = stop.targets.iter();
+            let targets = targets.map(|t| stopped(v.snapshot, &stop.scope, t));
+            targets.collect::<Vec<_>>().join(", ")
+        };
+        let text = format!("{}: {what}", T::StopScope.text(l));
         out.push(Line::from(span(text, GOLD)));
     }
 }
@@ -1558,6 +1571,7 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     }
     let (all, mut n, mut focus) = (answers(v, row, d), 0, None);
     let later = after_opening(d);
+    let routes: Vec<_> = d.routes.iter().map(|r| &*r.offering_id).collect();
     for spec in d.actions.iter().filter(|spec| Some(*spec) != later) {
         let mut runs = false;
         for answer in all.iter().filter(|a| Some(a.action) == spec.action) {
@@ -1569,14 +1583,15 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
                 let next = T::ThenDone.fill(l, &[("next", &label(l, &done.label))]);
                 text.push_str(&format!(" · {next}"));
             }
-            if let Some(route) = answer.route {
+            if let Some(to) = answer.route {
+                let name = route(l, &to.offering_id, &routes);
                 text.push_str(&format!(
                     " · {} · {}",
-                    notice(l, &route.label),
-                    plain(&route.vendor)
+                    T::StopRoute.fill(l, &[("name", &name)]),
+                    vendor(l, &to.vendor)
                 ));
                 let best = d.recommended_route.as_ref();
-                if best.is_some_and(|b| b.offering_id == route.offering_id) {
+                if best.is_some_and(|b| b.offering_id == to.offering_id) {
                     text.push_str(&format!(" · {}", T::Recommended.text(l)));
                     if let Some(why) = &d.recommended_reason {
                         text.push_str(&format!(" · {}", notice(l, why)));
@@ -1656,14 +1671,9 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     title(T::Tries, l, out);
     for (n, attempt) in d.attempts.iter().enumerate() {
         let model = &attempt.model;
-        let name = model
-            .alias
-            .as_ref()
-            .or(model.reported.as_ref())
-            .or(model.requested.as_ref())
-            .unwrap_or(&model.harness);
+        let name = model_name(model).unwrap_or_else(|| plain(&model.harness));
         let (mark, end, color) = ending(attempt.outcome);
-        let mut text = format!("  {mark} {}  {} · {}", n + 1, plain(name), end.text(l));
+        let mut text = format!("  {mark} {}  {name} · {}", n + 1, end.text(l));
         if attempt.mode == AttemptMode::PremiseReview {
             text.push_str(&format!(" · {}", T::PremiseReview.text(l)));
         }

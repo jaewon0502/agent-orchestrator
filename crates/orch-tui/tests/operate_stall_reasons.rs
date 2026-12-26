@@ -446,6 +446,7 @@ fn a_card_that_waits_for_its_review_or_its_merge_says_why_on_both_screens() {
             "environment:no_route",
             ko(T::StallNoRoute).into(),
         ),
+        ("queued", "person:one_way_review", ko(T::StallOneWay).into()),
         (
             "judging",
             "environment:admission",

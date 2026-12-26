@@ -58,6 +58,16 @@ fn built_in_questions_say_that_they_are_built_in() {
 }
 
 #[test]
+fn a_goal_that_waits_names_each_route_in_words() {
+    let data = scenario("s0_no_route_waits").to_string();
+    let data = data.replace("claude-plan", "claude.claude_plan.default.high");
+    let data = serde_json::from_str(&data).unwrap();
+    let route = format!("claude · {} · high", ko(T::RouteDefault));
+    let shown = Rig::start(&data, 10.0, OPERATE).draw_goal();
+    assert!(shown.contains(&format!("{route} · ")), "{shown}");
+}
+
+#[test]
 fn the_plan_shows_the_notes_of_a_card_under_it() {
     let mut r = Rig::load("s3_plan_facts", 10.0);
     r.size = (140, 60);

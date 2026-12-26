@@ -8,7 +8,7 @@ use orch_contract::{BasePolarity, VerdictValue};
 use orch_harness::event::Problem;
 
 use super::scope::Scope;
-use crate::{gitops::Canonical, model::Card, router::Offering};
+use crate::{decisions::Decision, gitops::Canonical, model::Card, router::Offering};
 
 #[derive(Clone, Copy)]
 pub struct Work<'a> {
@@ -22,6 +22,8 @@ pub struct Work<'a> {
     pub handoff: Option<&'a serde_json::Value>,
     /// The person's own skills for this card as text; empty for none (§24.4).
     pub skills: &'a str,
+    /// The decisions of the project the card has to keep to (§10).
+    pub decisions: &'a [Decision],
     /// A premise review (§25.5 U54): what the two attempts that failed at one gate left.
     /// Empty for every other attempt.
     pub review: &'a [serde_json::Value],
@@ -280,6 +282,8 @@ pub struct Check<'a> {
     /// False for an attempt (including a test card's red check), true before a merge.
     pub recheck: bool,
     pub acceptance_paths: &'a [String],
+    /// Those its attempt had to keep to, whatever `main` says by now (§10).
+    pub decisions: &'a [Decision],
     pub test_ids: &'a [String],
     pub required_test_ids: &'a [String],
     /// The driving proofs the card names, to be shown on `tree` once its tests pass.
@@ -312,6 +316,8 @@ pub struct Review<'a> {
     pub rubric: &'a str,
     /// The pinned acceptance tests of the card, which none of its workers may change.
     pub acceptance_paths: &'a [String],
+    /// The decisions that a worker who starts now has to keep to (§10).
+    pub decisions: &'a [Decision],
     /// Set when the one fix of a conditional pass is judged on what it changed.
     pub fix: Option<&'a FixDelta>,
 }

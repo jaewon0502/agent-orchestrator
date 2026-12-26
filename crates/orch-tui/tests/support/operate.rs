@@ -20,7 +20,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering::SeqCst},
     },
     thread,
     time::{Duration, Instant},
@@ -57,6 +57,10 @@ pub struct Wire {
     pub hellos: AtomicUsize,
     pub level: AtomicU8,
     pub polls: AtomicUsize,
+    /// The link has everything up to this event. It asked for what comes after it.
+    pub has: AtomicI64,
+    /// Calls that failed because of `down`.
+    pub refused: AtomicUsize,
     /// What a lookup answers from now on, in the place of the scenario's answer.
     pub answers: Mutex<BTreeMap<String, Value>>,
     /// The lookup whose answer comes too late.
@@ -73,6 +77,7 @@ pub struct Client {
 impl Client {
     pub fn mock(&self) -> Result<MutexGuard<'_, MockEngine>, ClientError> {
         if self.wire.down.load(SeqCst) {
+            self.wire.refused.fetch_add(1, SeqCst);
             return Err(ClientError::Offline("test".into()));
         }
         Ok(self.mock.lock().unwrap())
@@ -82,6 +87,7 @@ impl Client {
 impl EngineClient for Client {
     fn hello(&mut self) -> Result<String, ClientError> {
         self.wire.hellos.fetch_add(1, SeqCst);
+        self.wire.has.store(-1, SeqCst);
         self.mock()?.hello()
     }
     fn snapshot(&mut self) -> Result<Snapshot, ClientError> {
@@ -93,6 +99,7 @@ impl EngineClient for Client {
             return Ok(Vec::new());
         }
         let events = self.mock()?.events(seq);
+        self.wire.has.store(seq, SeqCst);
         self.wire.polls.fetch_add(1, SeqCst);
         events
     }
@@ -301,6 +308,44 @@ impl Rig {
         }
     }
 
+    /// Wait for the link without drawing: it reads the engine five times a second, and nothing on
+    /// the screen changes before that.
+    #[track_caller]
+    fn until_link(&self, what: &str, done: impl Fn(&Wire) -> bool) {
+        let end = Instant::now() + LIMIT;
+        while !done(&self.wire) {
+            assert!(Instant::now() < end, "no {what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Take in all that the engine has sent so far. The person's clock stands still.
+    #[track_caller]
+    pub fn take_news(&mut self) {
+        let last = self.mock.lock().unwrap().state().seq;
+        // The link asks for what comes after an event only once the screen can have it.
+        self.until_link("news", |wire| wire.has.load(SeqCst) >= last);
+        self.draw();
+    }
+
+    /// The engine goes away, and the screen notices.
+    #[track_caller]
+    pub fn lose(&mut self) {
+        let before = self.wire.refused.load(SeqCst);
+        self.wire.down.store(true, SeqCst);
+        self.until_link("loss", |wire| wire.refused.load(SeqCst) > before);
+        self.until("the loss", |r| !r.screen.connected());
+    }
+
+    /// The engine is there again, and the screen has tried once more.
+    #[track_caller]
+    pub fn reconnect(&mut self) {
+        self.wire.down.store(false, SeqCst);
+        // The screen waits a second before it tries.
+        self.now += Duration::from_secs(1);
+        self.until("a connection", |r| r.screen.connected());
+    }
+
     /// Wait until the engine's own question has left the screen. The link takes it back only
     /// after Esc, and until then another Esc would do the same again.
     pub fn question_gone(&mut self) {
@@ -364,6 +409,27 @@ impl Rig {
     pub fn advance(&mut self, seconds: f64) {
         self.mock.lock().unwrap().advance(seconds).unwrap();
     }
+}
+
+/// Run these cases, each with an engine of its own, and collect what went wrong in them. A case
+/// spends most of its time waiting for its link to read the engine again, so some of them wait
+/// side by side.
+pub fn side_by_side<C: Send>(cases: Vec<C>, run: impl Fn(C) -> Vec<String> + Sync) -> Vec<String> {
+    let cases = Mutex::new(cases.into_iter());
+    let next = || cases.lock().unwrap().next();
+    let work = || {
+        let mut wrong = Vec::new();
+        while let Some(case) = next() {
+            wrong.extend(run(case));
+        }
+        wrong
+    };
+    thread::scope(|all| {
+        let workers: Vec<_> = (0..8).map(|_| all.spawn(work)).collect();
+        let done = workers.into_iter().map(|w| w.join());
+        done.flat_map(|w| w.unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
 }
 
 pub fn ko(text: T) -> &'static str {

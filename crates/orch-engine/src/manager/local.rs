@@ -421,7 +421,7 @@ impl Pipe {
 }
 
 /// Poll child exit without reaping so the leader PID stays pinned until after `killpg`.
-fn child_exited(pid: u32) -> io::Result<bool> {
+pub(super) fn child_exited(pid: u32) -> io::Result<bool> {
     loop {
         // SAFETY: an all-zero siginfo_t is valid input to waitid; WNOWAIT leaves reaping to Child::wait.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
