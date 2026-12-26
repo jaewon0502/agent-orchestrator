@@ -355,3 +355,43 @@ fn a_page_that_nothing_changed_behind_delays_no_enter() {
     r.enter();
     assert!(opened(&mut r, FIRST), "{}", r.draw());
 }
+
+/// The screen starts on the page of a goal. The rows that the person then sees first have not
+/// changed, so Enter is meant for them at once, with a row and with cards alone.
+#[test]
+fn the_first_enter_after_starting_on_a_goal_is_taken() {
+    for rows in [true, false] {
+        let mut data = data();
+        data["script"] = json!([]);
+        if !rows {
+            data["snapshot"]["todo"]["decide_now"] = json!([]);
+        }
+        let mut r = Rig::start(&data, 0.0, OPERATE);
+        // A goal that waits for an answer opens by itself. This one is opened before the feed has
+        // given the home anything to show, which is the same for the home.
+        r.key('g');
+        assert!(r.screen.open_goal().is_some(), "{}", r.draw());
+        // Past the welcome of the home, as the terminal loop starts.
+        let enter = KeyCode::Enter.into();
+        assert!(!r.screen.home_mut().key(enter));
+        r.refresh();
+        r.draw();
+        r.now += millis(5000);
+        r.draw();
+        r.press(KeyCode::Esc);
+        let shown = r.draw();
+        assert!(r.screen.open_goal().is_none(), "{shown}");
+        assert_eq!(shown.contains(ko(T::HomeNoDecision)), !rows, "{shown}");
+        r.enter();
+        assert_ne!(r.screen.notice(), Some(T::Changed), "rows {rows}");
+        if rows {
+            // This row can only be read here, so Enter opens it for reading.
+            let now = r.draw();
+            assert!(now.contains("C00014") && now != shown, "{now}");
+            assert!(!now.contains(FIRST), "{now}");
+        } else {
+            assert!(opened(&mut r, FIRST), "{}", r.draw());
+        }
+        assert!(r.none_sent());
+    }
+}

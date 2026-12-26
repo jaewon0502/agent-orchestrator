@@ -4,7 +4,7 @@ use super::{
     stop,
 };
 use crate::link::ForegroundFrame;
-use crate::maedeup::mapping::decide_order;
+use crate::maedeup::{Source, mapping::decide_order};
 use orch_contract::{
     EngineState, GoalPhase, GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, Urgency, ids::Kind,
 };
@@ -229,7 +229,10 @@ impl Operate {
     /// nobody can read it, so the time counts from when the home is on the screen again.
     pub(super) fn see_rows(&mut self, now: Instant) {
         let shown = !self.goal_page && self.over.is_empty() && self.compose.is_none();
-        if shown && self.home.take_moved() {
+        // What the home shows first has not changed for anyone.
+        let first = !self.home_seen;
+        self.home_seen |= shown && self.home.source == Source::Snapshot;
+        if (shown || first) && self.home.take_moved() {
             self.row_since = Some(now);
         }
     }
