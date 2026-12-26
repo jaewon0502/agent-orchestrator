@@ -664,7 +664,8 @@ pub(super) fn check(
         }
         P::ControlApply { plan_hash } => {
             let (item, spec) = row.ok_or(invalid)?;
-            // Neither the detail text nor a choice parameter supplies the plan (§27.4).
+            // Neither the detail text nor a choice parameter supplies the plan (§27.4), and the
+            // hash stands for all of the changes, so nobody can take it for a part of them.
             item.kind == TodoKind::ControlApply
                 && decisions::actionable(s, item)
                 && !item.item_id.trim().is_empty()
@@ -674,7 +675,7 @@ pub(super) fn check(
                 && item
                     .detail
                     .as_ref()
-                    .is_some_and(|d| !d.text.trim().is_empty())
+                    .is_some_and(|d| !d.text.trim().is_empty() && !d.truncated)
                 && spec.key == "enter"
                 && spec.params.is_empty()
                 && spec.human_only

@@ -2907,7 +2907,7 @@ ML 목표의 구동 증거 블록 예:
 | `credential_missing`, `token_age`, `agy_login`, `offering_token` | 지금 결정 | `Enter` 연결 단계 | v4 `token_*`, `agy_login`, `offering_token` |
 | `no_cross_verifier`(판정할 다른 모델이 없음) | 지금 결정 | `Enter` 다른 CLI 연결(`cred_connect`). 목표 하나를 대상으로 한 행이면 `a` 모델 하나로 진행(`goal_accept_single_judge{goal_id}`, 보통 확인) | v4 알림 종류 |
 | `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
-| `control_apply`(손으로 고친 TOML) | 지금 결정 | 바뀐 내용을 보고 `Enter`로 행의 계획 해시를 보내 반영을 확인한다. 해시가 없으면 보기만 한다(§27.4). 파일이 규칙에 어긋나 반영할 수 없으면 동작 없이 고칠 곳(`violations`)만 보인다. | v4 `policy_apply` |
+| `control_apply`(손으로 고친 TOML) | 지금 결정 | 바뀐 내용을 보고 `Enter`로 행의 계획 해시를 보내 반영을 확인한다. 해시가 없으면 보기만 한다(§27.4). 바뀐 내용이 잘려 왔으면(`detail.truncated`) 보내지 않고, 전체를 보고 반영하는 `orch policy apply`를 안내한다. 파일이 규칙에 어긋나 반영할 수 없으면 동작 없이 고칠 곳(`violations`)만 보인다. | v4 `policy_apply` |
 | `commander_mass_action`, `decision_confirm`(P1b, P2) | 지금 결정 | 첫 판 TUI에는 없음. CLI(`orch veto`·`undo`·`decision confirm`)는 v4 그대로(결정 확정은 tty에서 `Enter` 사람 확인, §30 X25) | v4 지휘관 대량 조치 대기(§16.7)·`orch decision confirm` |
 | `daemon_missing`(무인 상주인데 데몬이 내려감) | 지금 결정 | `Enter` 다시 등록 | v4 `launchd` |
 | `state_root_instructions` | 지금 결정 | 제목이 할 일을 말함. `Enter` 찾은 지시 파일을 보여 주는 명령 복사 | v4 같음 |
