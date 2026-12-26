@@ -199,7 +199,7 @@ fn route_wait(l: Locale, wait: &PlanningWait, out: &mut Vec<Line<'static>>) {
     }
 }
 
-/// The repository of the goal that is made ready.
+/// The repository of the goal of this session.
 fn repo_of<'a>(all: &'a Snapshot, s: &Phase0Session) -> Option<&'a str> {
     let goal = all.goals.iter().find(|g| g.goal_id == s.goal_id)?;
     Some(&goal.repo_id)
@@ -210,19 +210,18 @@ pub(super) fn all_stopped(all: &Snapshot) -> bool {
     all.engine.state == EngineState::Stopped || all.engine.stops.iter().any(|s| s.scope == "all")
 }
 
-/// What keeps a preparation from going on that the engine does not work on (§27.7 `running`).
+/// What keeps a step from going on that the engine does not work on (§27.7 `running`).
 #[derive(Clone, Copy, PartialEq)]
 enum Rest {
     /// Its repository, until a person accepts it.
     Repo,
-    /// A pause or a full stop. Whether it had begun is not known.
+    /// A pause or a full stop.
     Engine,
 }
 
-/// The engine lets a preparation at work end in a pause, and ends it for a stop. It starts none
-/// before a person resumes.
+/// The engine may still end the step at work, but it starts none before a person resumes.
 fn rest(all: &Snapshot, s: &Phase0Session) -> Option<Rest> {
-    if s.phase != Phase::Preparing || s.failure.is_some() || s.running.is_some() {
+    if s.failure.is_some() || s.running.is_some() {
         return None;
     }
     let mut stops = all.engine.stops.iter().filter(|stop| stop.scope == "repo");
@@ -670,7 +669,6 @@ impl Operate {
             route_wait(l, wait, &mut lines);
         }
         let mut focus = None;
-        let rest = self.snapshot().and_then(|all| rest(all, s));
         if matches!(s.phase, Phase::Intake | Phase::Questioning) {
             self.guess(l, s, &mut lines);
         }
@@ -696,7 +694,7 @@ impl Operate {
                 lines.push(Line::from(span(T::NoGoalYet.text(l), GOLD)));
             }
             Phase::Questioning | Phase::Intake => {
-                lines.push(self.waiting(l, s, T::MakingQuestions));
+                self.making(l, s, T::MakingQuestions, &mut lines);
             }
             Phase::Blueprint => {
                 let failed = self.design_failed(s);
@@ -714,24 +712,21 @@ impl Operate {
                             lines.push(Line::from(span(T::HandKept.text(l), GOLD)));
                         }
                     }
-                    None => lines.push(self.waiting(l, s, T::MakingBlueprint)),
+                    None => self.making(l, s, T::MakingBlueprint, &mut lines),
                 }
             }
             _ => {
                 match s.phase {
                     _ if s.failure.is_some() => {}
-                    Phase::Planning => lines.push(self.waiting(l, s, T::MakingPlan)),
-                    Phase::Preparing if rest == Some(Rest::Repo) => self.standing(l, s, &mut lines),
-                    // The line above the page says what holds everything.
-                    Phase::Preparing if rest.is_some() => {}
-                    Phase::Preparing => lines.push(self.waiting(l, s, T::MakingReady)),
+                    Phase::Planning => self.making(l, s, T::MakingPlan, &mut lines),
+                    Phase::Preparing => self.making(l, s, T::MakingReady, &mut lines),
                     _ => {}
                 }
                 if self.cards.keeps(&About::Plan(s.goal_id.clone())) {
                     lines.push(Line::from(span(T::CardsKept.text(l), GOLD)));
                 }
                 let limits = self.snapshot().map_or(&[][..], |s| &s.limits);
-                if rest.is_some() {
+                if self.rest(s).is_some() {
                     progress(l, &at_rest(s), limits, self.details, &mut lines);
                 } else {
                     progress(l, s, limits, self.details, &mut lines);
@@ -753,8 +748,28 @@ impl Operate {
         }
     }
 
-    /// The preparation stands still because its repository changed outside orch (§25.3, §7.1):
-    /// what changed, and where a person lets it go on.
+    fn rest(&self, s: &Phase0Session) -> Option<Rest> {
+        self.snapshot().and_then(|all| rest(all, s))
+    }
+
+    /// That the engine makes this and for how long, or why it does not go on with it.
+    fn making(&self, l: Locale, s: &Phase0Session, what: T, out: &mut Vec<Line<'static>>) {
+        match self.rest(s) {
+            None => out.push(self.waiting(l, s, what)),
+            Some(rest) => {
+                let step = phase0_stage(s.phase).text(l);
+                let head = format!("{step} · {}", T::HomeHalted.text(l));
+                out.push(Line::from(span(head, RED)));
+                // The line above the page says what else holds everything.
+                if rest == Rest::Repo {
+                    self.standing(l, s, out);
+                }
+            }
+        }
+    }
+
+    /// The repository changed outside orch (§25.3, §7.1): what changed, and where a person lets
+    /// the step go on.
     fn standing(&self, l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
         let Some((all, repo)) = self
             .snapshot()
@@ -762,8 +777,6 @@ impl Operate {
         else {
             return;
         };
-        let head = format!("{} · {}", T::Prepare.text(l), T::HomeHalted.text(l));
-        out.push(Line::from(span(head, RED)));
         let row = all.todo.decide_now.iter().find(|row| {
             let target = row.target.as_ref();
             row.repo_changes.is_some()

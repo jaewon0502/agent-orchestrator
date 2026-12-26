@@ -151,7 +151,7 @@ fn told(l: Locale, page: &str, all: bool) -> bool {
     has(page, T::Stopped.text(l)) == all && has(page, T::Paused.text(l)) != all
 }
 
-/// Neither starts a preparation, so none is said to go on. Whether it had begun is not known.
+/// Neither starts a preparation, so it stands still, and none is said to go on.
 #[test]
 fn a_pause_and_a_full_stop_say_nothing_of_a_preparation_at_work() {
     for (l, name) in LOCALES {
@@ -164,9 +164,9 @@ fn a_pause_and_a_full_stop_say_nothing_of_a_preparation_at_work() {
                     let at = format!("{name} all {all} {level} {size:?}\n{}", r.draw());
                     assert!(told(l, &shown, all), "{at}");
                     let step = format!("· {}", T::StepCanonical.text(l));
-                    assert!(has(&shown, &step), "{at}");
+                    assert!(has(&shown, &step) && has(&shown, &head(l)), "{at}");
                     let wrong = [T::MakingReady.text(l), T::Elapsed.text(l), &at_work(l)];
-                    for text in wrong.into_iter().chain([&*head(l)]) {
+                    for text in wrong {
                         assert!(!has(&shown, text), "{text} {at}");
                     }
                 }
