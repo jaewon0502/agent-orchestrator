@@ -637,6 +637,123 @@ fn the_arrows_go_on_where_the_stopped_line_stood() {
     assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
 }
 
+/// Everything was stopped, so its line is not there and the first card stands on top. The card
+/// goes and the full stop is lifted, together or one after the other: the arrows start at a card
+/// that is left, and not at the line of the full stop that came back.
+#[test]
+fn the_full_stop_that_comes_back_takes_no_place() {
+    let lifted = || json!({"kind": "engine_health", "engine": data()["snapshot"]["engine"]});
+    let step = |after: f64, event: Value| json!({"after_s": after, "event": event});
+    let all = ko(T::StopEverything);
+    let mut wrong = Vec::new();
+    // The selected card, and the card of the first arrow where one is left.
+    for (cards, gone, first, id) in [
+        (&CARDS[..], "C00012", "C00015", "C00015"),
+        // The line that came back moves the place by one, still among the cards.
+        (&CARDS[..], "C00015", "C00012", "C00012"),
+        (&CARDS[..1], "C00012", all, "all"),
+    ] {
+        for order in ["together", "card first", "stop first"] {
+            for by in ["down", "up", "wheel", "wheel up"] {
+                let waits: &[u64] = match by {
+                    "down" | "up" => &[0, 749, 750],
+                    _ => &[750],
+                };
+                for &before in waits {
+                    // It came back before the card went, so the place is the right one.
+                    let (first, id) = match (gone, order) {
+                        ("C00015", "stop first") => ("C00016", "C00016"),
+                        _ => (first, id),
+                    };
+                    let mut data = data();
+                    let own = data["snapshot"]["cards"].as_array_mut().unwrap();
+                    own.retain(|c| cards.contains(&c["card_id"].as_str().unwrap()));
+                    data["snapshot"]["engine"] = stops("all", &[])["engine"].clone();
+                    let (one, two) = match order {
+                        "together" => (100.0, 100.0),
+                        "card first" => (100.0, 200.0),
+                        _ => (200.0, 100.0),
+                    };
+                    let mut script = vec![step(one, removed(gone)), step(two, lifted())];
+                    script.sort_by_key(|e| e["after_s"].as_f64().unwrap() as i64);
+                    data["script"] = json!(script);
+                    let mut r = Rig::home(&data);
+                    r.key('s');
+                    let shown = r.draw();
+                    assert!(!shown.contains(all), "{shown}");
+                    pick(&mut r, gone);
+                    r.settle();
+                    for _ in 0..if order == "together" { 1 } else { 2 } {
+                        news(&mut r);
+                        let polls = r.wire.polls.load(SeqCst);
+                        r.until("the rest", |r| r.wire.polls.load(SeqCst) > polls + 2);
+                    }
+                    r.settle();
+                    assert_eq!(lines(&mut r).1, None);
+                    assert!(lines(&mut r).0.iter().any(|l| l.contains(all)));
+                    match by {
+                        "down" => r.press(KeyCode::Down),
+                        "up" => r.press(KeyCode::Up),
+                        "wheel" => point(&mut r, K::ScrollDown, 5, 5),
+                        _ => point(&mut r, K::ScrollUp, 5, 5),
+                    }
+                    let stands = lines(&mut r).1.unwrap_or_default();
+                    wait(&mut r, before);
+                    r.enter();
+                    answered(&mut r);
+                    let sent = stopped(&r);
+                    let want: &[&str] = if before < 750 { &[] } else { &[id] };
+                    if !stands.contains(first) || sent != want {
+                        wrong.push(format!(
+                            "{} cards, {gone} {order} {by} +{before}: {} sent {sent:?}",
+                            cards.len(),
+                            stands.trim()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
+
+/// The person had selected the line of the full stop, and everything was stopped another way. Its
+/// line comes back later, and nothing leads there but the person's own way up.
+#[test]
+fn the_full_stop_that_went_and_came_back_is_not_selected() {
+    let mut data = data();
+    let lifted = json!({"kind": "engine_health", "engine": data["snapshot"]["engine"]});
+    data["script"] = json!([
+        {"after_s": 100.0, "event": stops("all", &[])},
+        {"after_s": 200.0, "event": lifted},
+    ]);
+    for back in [false, true] {
+        let mut r = Rig::home(&data);
+        r.key('s');
+        pick(&mut r, ko(T::StopEverything));
+        r.settle();
+        news(&mut r);
+        if back {
+            r.settle();
+            news(&mut r);
+        }
+        r.settle();
+        assert_eq!(lines(&mut r).1, None);
+        r.press(KeyCode::Down);
+        let line = lines(&mut r).1.unwrap();
+        assert!(line.contains("C00012"), "back {back}: {line}");
+        r.settle();
+        if back {
+            r.press(KeyCode::Up);
+            let line = lines(&mut r).1.unwrap();
+            assert!(line.contains(ko(T::StopEverything)), "{line}");
+        }
+        r.enter();
+        answered(&mut r);
+        assert_eq!(stopped(&r), [if back { "all" } else { "C00012" }]);
+    }
+}
+
 #[test]
 fn cards_can_be_stopped_one_after_another() {
     let mut data = data();

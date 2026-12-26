@@ -1064,7 +1064,8 @@ impl Operate {
     /// Where the arrows start while nothing is selected: at the place of the line that went, so
     /// that who stops one card after another meets the next one, and not the full stop.
     fn first_line(&self) -> usize {
-        self.gone_at.unwrap_or_else(|| {
+        // The top is no place to go on from: the line of the full stop can have come back there.
+        self.gone_at.filter(|at| *at > 0).unwrap_or_else(|| {
             let rows = self.over_rows().unwrap_or_default();
             let card = rows.iter().position(|name| stop::is_card(name));
             card.unwrap_or(0)
