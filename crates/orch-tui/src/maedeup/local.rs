@@ -195,6 +195,7 @@ impl Maedeup {
             }
             board.jobs.push(Job {
                 id: c.id.clone(),
+                goal: c.goal.clone(),
                 memory_key,
                 title: if board.partial {
                     match c.kind.as_str() {

@@ -820,10 +820,10 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
         let y = top + i as u16 * stride;
         ui.hits
             .borrow_mut()
-            .push((area(inner, 0, y, w, 1), Hit::Card(j.id.clone())));
+            .push((area(inner, 0, y, w, 1), Hit::Card(j.key())));
         let paint =
             |b: &mut Buffer, x, width, s: &str, c| clipped(b, area(inner, x, y, width, 1), 0, s, c);
-        let picked = focused && ui.card.as_ref() == Some(&j.id);
+        let picked = focused && ui.card.as_ref().is_some_and(|key| j.is(key));
         if picked {
             b.set_style(area(inner, 0, y, w, 1), Style::new().bg(SELECTED));
         }
