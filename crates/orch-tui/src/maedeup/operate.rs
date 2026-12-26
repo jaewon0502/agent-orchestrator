@@ -78,6 +78,8 @@ use std::{
 /// New content must have been on the screen this long before a key may act on it. It is also the
 /// shortest gap between two Enters, since many terminals report a held key as repeated presses.
 pub(super) const SETTLE: Duration = Duration::from_millis(750);
+/// The row of a page on which nothing is selected.
+const NO_ROW: usize = usize::MAX;
 const RETRY: Duration = Duration::from_secs(1);
 
 use cards::About;
@@ -335,6 +337,9 @@ pub struct Operate {
     /// The time of the turn that is drawn next.
     turn: Instant,
     shown_since: Instant,
+    /// A row that is gone leaves nothing selected on the page of what can be stopped: the frame
+    /// that is taken in is the first one after a loss or a restart, or the page is opened for it.
+    only: bool,
     /// When the feed of the home last put another row under the selection.
     row_since: Option<Instant>,
     /// Whether the rows or cards of the home were on the screen before.
@@ -585,6 +590,7 @@ impl Operate {
             turn: now,
             shown_since: now,
             row_since: None,
+            only: false,
             home_seen: false,
             last_enter: None,
             last_act: None,
@@ -1067,6 +1073,9 @@ impl Operate {
     /// the row that took its place.
     fn keep_row(&mut self, name: Option<String>, now: Instant) {
         let over = self.over_rows();
+        // Nothing is selected on the page of what can be stopped until the person selects it.
+        let stops = matches!(self.over.last(), Some(over) if over.page == over::Page::Stop);
+        let bare = stops && self.row == NO_ROW;
         if self.at_home() && over.is_none() {
             return;
         }
@@ -1086,6 +1095,18 @@ impl Operate {
             self.picked = name;
             return;
         };
+        if at.is_none() && (bare || stops && self.only && name.is_some() && rows > 0) {
+            // What was selected is gone. It counts again if it comes back.
+            self.row = NO_ROW;
+            self.picked = name;
+            if !bare {
+                self.repaint(now);
+                if self.notice.is_none() && !self.busy() {
+                    self.tell(T::RowGone);
+                }
+            }
+            return;
+        }
         self.row = at.unwrap_or(self.row.min(rows.saturating_sub(1)));
         if at.is_some() || name.is_none() {
             return;
@@ -1100,6 +1121,13 @@ impl Operate {
         if self.notice.is_none() && !self.busy() {
             self.tell(T::RowGone);
         }
+    }
+
+    /// The same for a row that nothing else may stand in for.
+    fn keep_row_only(&mut self, now: Instant) {
+        self.only = true;
+        self.keep_row(None, now);
+        self.only = false;
     }
 
     fn follow(&mut self, now: Instant) {
@@ -1185,6 +1213,7 @@ impl Operate {
         self.away = if stopped { T::StoppedAway } else { T::Offline };
         let run = &frame.snapshot.run_id;
         let restarted = self.run.as_ref().is_some_and(|old| old != run);
+        self.only = self.frame.is_none() || restarted;
         self.run = Some(run.clone());
         self.locale = frame.snapshot.modes.locale;
         self.history.follow(&frame.snapshot);
@@ -1286,6 +1315,7 @@ impl Operate {
         if arrived {
             self.settling = None;
         }
+        self.only = false;
         self.look_again();
     }
 
@@ -1847,7 +1877,9 @@ impl Operate {
                     _ => 0,
                 };
                 if rows > 0 && matches!(code, Up | Down) {
-                    self.row = if code == Up {
+                    self.row = if self.row == NO_ROW {
+                        0
+                    } else if code == Up {
                         self.row.saturating_sub(1)
                     } else {
                         (self.row + 1).min(rows - 1)
