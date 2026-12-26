@@ -15,9 +15,10 @@ asked for before the value may change. No type, field, key or message changes wi
 It lands with those screens or after them, never before. Alone it would let a person confirm
 folders that the page does not show.
 
-A design that Auto confirmed was read by nobody, as `20261226-part-folders.md` allows. Screen 3 does
-not name the folders of the checks that run, so its `launch_now` and `launch_seed_only` can start such
-a design without them on the screen.
+A design that Auto confirmed was read by nobody, as `20261226-part-folders.md` allows. Screen 3 names
+the folders of the checks that run as well, and a person's `launch_now` and `launch_seed_only` go out
+only after all of that row was on the screen. The automatic start, which nobody presses, does not wait
+for it.
 
 An engine that does not run folders yet still prepares no such design: its preparation fails, as
 before. This note does not change what an engine makes or runs.
