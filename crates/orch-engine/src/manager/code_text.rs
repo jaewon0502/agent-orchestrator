@@ -103,6 +103,25 @@ impl Test {
     }
 }
 
+/// A handler that says nothing of the error it takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Quiet {
+    /// It lets every error pass.
+    Every,
+    /// It has nothing in it, in a language where an error can also be a plain answer.
+    Empty,
+    /// All it does is to leave.
+    Leaves,
+}
+
+/// Its first and its last line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Handler {
+    pub from: usize,
+    pub to: usize,
+    pub quiet: Quiet,
+}
+
 /// Something that keeps a test from running, or all others.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Mark {
@@ -137,8 +156,7 @@ impl Mark {
 pub(super) struct Source {
     pub tests: Vec<Test>,
     pub marks: Vec<Mark>,
-    /// The first and the last line of each handler that lets every error pass in silence.
-    pub swallowed: Vec<(usize, usize)>,
+    pub quiet: Vec<Handler>,
     /// The comments, and in Rust the lines with attributes, each with its line.
     pub comments: Vec<(usize, String)>,
 }
@@ -354,6 +372,25 @@ impl Masked {
     /// Whether what stands before `at` has ended, so that it is no condition of it.
     fn starts_statement(&self, at: usize) -> bool {
         self.code[..at].trim_end().ends_with(['{', '}', ';'])
+    }
+
+    fn handler(&self, from: usize, open: usize, every: Quiet) -> Option<Handler> {
+        static LEAVES: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(?:return(?:\s+(?:null|undefined|false|nil))?|continue|break)\s*;?$")
+                .expect("ways to leave")
+        });
+        let end = self.close(open);
+        let inside = self.code.get(open + 1..end - 1)?.trim();
+        let quiet = match inside {
+            "" | ";" => every,
+            _ if LEAVES.is_match(inside) => Quiet::Leaves,
+            _ => return None,
+        };
+        Some(Handler {
+            from: line(&self.code, from),
+            to: line(&self.code, end - 1),
+            quiet,
+        })
     }
 
     /// How deep in brackets `at` is, counted from `from`.
@@ -574,9 +611,9 @@ fn js(text: &str, masked: &Masked) -> Source {
         LazyLock::new(|| Regex::new(r"\.\s*toBeCloseTo\s*\(").expect("tolerances"));
     static CATCH: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"\bcatch\s*(?:\([^()]*\)\s*)?\{\s*\}|\.\s*catch\s*\(\s*(?:\([^()]*\)|\w+)\s*=>\s*\{\s*\}\s*\)",
+            r"\bcatch\s*(?:\([^()]*\)\s*)?\{|\.\s*catch\s*\(\s*(?:async\s+)?(?:(?:\([^()]*\)|\w+)\s*=>|function\b\s*\w*\s*\([^()]*\))\s*\{",
         )
-        .expect("empty handlers")
+        .expect("handlers")
     });
     static SKIPS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b(?:t|ctx|context|this)\s*\.\s*skip\s*\(").expect("skips"));
@@ -752,8 +789,8 @@ fn js(text: &str, masked: &Masked) -> Source {
             groups.push((end, title));
         }
     }
-    let span = |m: Match<'_>| (line(code, m.start()), line(code, m.end()));
-    found.swallowed = CATCH.find_iter(code).map(span).collect();
+    let handler = |m: Match<'_>| masked.handler(m.start(), m.end() - 1, Quiet::Every);
+    found.quiet = CATCH.find_iter(code).filter_map(handler).collect();
     found
 }
 
@@ -780,8 +817,9 @@ fn go(text: &str, masked: &Masked) -> Source {
         LazyLock::new(|| Regex::new(r"^//(?:go:build|\s*\+build)\s+(.*)$").expect("Go build tags"));
     static RETURN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\breturn[ \t\r]*[;\n]").expect("returns"));
-    static EMPTY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\bif\s+(?:[^{};\n]*;\s*)?err\s*!=\s*nil\s*\{\s*\}").expect("Go handlers")
+    static ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bif\s+(?:[^{};\n]*;\s*)?(?:err\w*|\w*Err)\s*!=\s*nil\s*\{|\bif\s+\w+\s*:=\s*recover\(\)\s*;\s*\w+\s*!=\s*nil\s*\{")
+            .expect("Go handlers")
     });
 
     let code = &masked.code;
@@ -880,8 +918,8 @@ fn go(text: &str, masked: &Masked) -> Source {
             code: squeezed(&masked.plain[open..end]),
         });
     }
-    let span = |m: Match<'_>| (line(code, m.start()), line(code, m.end()));
-    found.swallowed = EMPTY.find_iter(code).map(span).collect();
+    let handler = |m: Match<'_>| masked.handler(m.start(), m.end() - 1, Quiet::Every);
+    found.quiet = ERROR.find_iter(code).filter_map(handler).collect();
     found
 }
 
@@ -931,6 +969,10 @@ fn rust(masked: &Masked) -> Source {
         LazyLock::new(|| Regex::new(r"\bassert_eq\s*!").expect("Rust exact asserts"));
     static RETURN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\breturn\s*;").expect("returns"));
+    static ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bif\s+let\s+Err\s*\(\s*(?:_|[a-z]\w*)\s*\)\s*=[^{};]*\{|\bErr\s*\(\s*(?:_|[a-z]\w*)\s*\)\s*=>\s*[{(]")
+            .expect("Rust handlers")
+    });
 
     let code = &masked.code;
     let mut found = Source::default();
@@ -981,6 +1023,8 @@ fn rust(masked: &Masked) -> Source {
     }
 
     let mut groups: Vec<(usize, String)> = Vec::new();
+    // Where the tests are, whose errors nobody has to hear of.
+    let mut tested: Vec<(usize, usize)> = Vec::new();
     for item in ITEM.captures_iter(code) {
         let kind = item.name("kind").expect("always there").start();
         let open = item.name("open").expect("always there").start();
@@ -992,12 +1036,19 @@ fn rust(masked: &Masked) -> Source {
         let attrs = item.name("attrs").expect("may be empty");
         if &item["kind"] == "mod" {
             found.marks.extend(marks(&name, attrs.start(), attrs.end()));
+            let words = attrs
+                .as_str()
+                .split(|c: char| !c.is_alphanumeric() && c != '_');
+            if words.clone().any(|w| w == "cfg") && words.clone().any(|w| w == "test") {
+                tested.push((open, end));
+            }
             groups.push((end, item["name"].to_owned()));
             continue;
         }
         if !IS_TEST.is_match(attrs.as_str()) {
             continue;
         }
+        tested.push((open, end));
         found.marks.extend(marks(&name, attrs.start(), attrs.end()));
         if let Some(from) = masked.returns_early(open, &RETURN, true) {
             found.marks.push(Mark {
@@ -1043,5 +1094,13 @@ fn rust(masked: &Masked) -> Source {
     let tests = &found.tests;
     let on_any = |m: &Mark| m.owner.is_empty() || tests.iter().any(|t| m.is_on(&t.name));
     found.marks.retain(|m| !tests.is_empty() && on_any(m));
+    let handlers = ERROR.find_iter(code).filter(|m| {
+        !tested
+            .iter()
+            .any(|(from, to)| (*from..*to).contains(&m.start()))
+    });
+    found.quiet = handlers
+        .filter_map(|m| masked.handler(m.start(), m.end() - 1, Quiet::Empty))
+        .collect();
     found
 }

@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::added::MAX_SCAN_CHARS;
-use super::code_text::{Mark, Source, Test, line};
+use super::added::{MAX_SCAN_CHARS, Touched};
+use super::code_text::{Mark, Quiet, Source, Test, line, squeezed};
 use super::worker_status::clean_text;
 use crate::gitops::{Canonical, CanonicalError, Change, EXEC_MODE, FILE_MODE, glob_text};
 use crate::guardrails;
@@ -98,14 +98,13 @@ struct File<'a> {
     test: bool,
     old: Option<Vec<u8>>,
     new: Option<Vec<u8>>,
-    /// The lines the change added, and `None` when the diff did not show them.
-    added: Option<&'a Vec<usize>>,
+    /// The lines the change touched, and `None` when the diff did not show them.
+    touched: Option<&'a Touched>,
 }
 
 impl File<'_> {
-    fn is_added(&self, from: usize, to: usize) -> bool {
-        self.added
-            .is_none_or(|lines| lines.iter().any(|l| (from..=to).contains(l)))
+    fn is_added(&self, line: usize) -> bool {
+        self.touched.is_none_or(|t| t.before(line).is_none())
     }
 
     fn text(data: Option<&Vec<u8>>) -> &str {
@@ -114,14 +113,14 @@ impl File<'_> {
     }
 }
 
-/// Look at `changes` of a card of `kind` from the tree `start` to `end`. `added` are the numbers
-/// of the lines the change added to each file.
+/// Look at `changes` of a card of `kind` from the tree `start` to `end`. `touched` are the lines
+/// of each file that the change wrote or took away.
 pub(super) fn of_change(
     git: &Canonical,
     kind: CardKind,
     (start, end): (&str, &str),
     changes: &[Change],
-    added: &BTreeMap<String, Vec<usize>>,
+    touched: &BTreeMap<String, Touched>,
     test_roots: &[String],
 ) -> Result<Weakening, CanonicalError> {
     let changes = || changes.iter().filter(|c| c.old_blob != c.new_blob);
@@ -148,7 +147,7 @@ pub(super) fn of_change(
             test: testfiles::is_test_file(&path, test_roots),
             old: read(&c.old_mode, &c.old_blob),
             new: read(&c.new_mode, &c.new_blob),
-            added: added.get(&path),
+            touched: touched.get(&path),
             path,
         });
     }
@@ -208,7 +207,7 @@ fn broken(rule: &str, file: &File<'_>, line: usize, what: String) -> Broken {
 
 /// The tests, the handlers and the comments of the source files that changed.
 fn code(files: &[File<'_>], tools: &[guardrails::Configured], found: &mut Weakening) {
-    let read: Vec<_> = files
+    let read: Vec<Read<'_>> = files
         .iter()
         .filter_map(|f| Some((f, f.lang?)))
         .map(|(f, lang)| {
@@ -292,22 +291,8 @@ fn code(files: &[File<'_>], tools: &[guardrails::Configured], found: &mut Weaken
         }
     }
 
-    // Code that only moved adds nothing.
-    let sum = |pick: &dyn Fn(&Source) -> usize, new: bool| -> usize {
-        let product = read.iter().filter(|(f, ..)| !f.test);
-        product
-            .map(|(_, _, o, n)| pick(if new { n } else { o }))
-            .sum()
-    };
-    let swallowed = |s: &Source| s.swallowed.len();
-    if sum(&swallowed, true) > sum(&swallowed, false) {
-        for (f, _, _, new) in read.iter().filter(|(f, ..)| !f.test) {
-            for (from, _) in new.swallowed.iter().filter(|(a, b)| f.is_added(*a, *b)) {
-                let what = "lets every error pass in silence".to_owned();
-                found.broken.push(broken(SWALLOW, f, *from, what));
-            }
-        }
-    }
+    let product: Vec<_> = read.iter().filter(|(f, ..)| !f.test).collect();
+    handlers(&product, found);
     suppressions(&read, tools, found);
 }
 
@@ -338,6 +323,194 @@ fn weaker(old: &Test, new: &Test) -> Option<(&'static str, bool)> {
     let wider = old[gone..].iter().zip(&new).find(|(old, new)| new > old);
     let wider = wider.map(|(_, new)| ("lets a larger difference pass", new.is_finite()));
     wider.or_else(|| less.map(|sure| ("may assert less exactly", sure)))
+}
+
+/// A source file of the change, its language, and what it held before and holds now.
+type Read<'a> = (&'a File<'a>, &'static str, Source, Source);
+
+/// A place that lets something pass, and the code it is about.
+struct Spot<'a> {
+    file: &'a File<'a>,
+    line: usize,
+    code: String,
+    /// The lines around it.
+    near: [String; 2],
+    /// What it lets pass.
+    lets: Lets,
+}
+
+/// How much a spot lets pass: how far it reaches, and the rules it names, or all.
+#[derive(Default)]
+struct Lets {
+    reach: u8,
+    rules: Option<BTreeSet<String>>,
+}
+
+/// The reach of a spot that holds for the whole file.
+const FILE: u8 = 2;
+
+impl Lets {
+    fn covers(&self, new: &Self) -> bool {
+        let named = |rule: &String, all: &BTreeSet<String>| {
+            // `F` names F401 too.
+            let digits = |rest: &str| rest.bytes().all(|b| b.is_ascii_digit());
+            let mut all = all.iter();
+            all.any(|r| rule.strip_prefix(r.as_str()).is_some_and(digits))
+        };
+        self.reach >= new.reach
+            && match (&self.rules, &new.rules) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(old), Some(new)) => new.iter().all(|r| named(r, old)),
+            }
+    }
+}
+
+/// The words of a code that say what it is about: those of the language say nothing, nor do the
+/// names every handler gives to its error.
+fn words(code: &str) -> BTreeSet<&str> {
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[^\W\d]\w+").expect("words of a code"));
+    const COMMON: &str = "Err Error Exception BaseException None Ok Self Some and as async await break case \
+         catch class console const continue contextlib def defer else err error ex exc except \
+         export extends false finally fn for from func function if impl import in interface \
+         is let match mod mut new nil not null or package pass pub raise range recover return \
+         self static str struct suppress switch this throw true try type undefined use var \
+         while with yield True False int string";
+    static KNOWN: LazyLock<BTreeSet<&str>> = LazyLock::new(|| COMMON.split_whitespace().collect());
+    let all = WORD.find_iter(code).map(|w| w.as_str());
+    all.filter(|w| !KNOWN.contains(w)).collect()
+}
+
+/// Those of `new` that are not among `old`, and whether each may be one of them on other code.
+/// One that only moved, with the code it is about, is not told, nor is one whose line was edited.
+fn come<'a>(mut old: Vec<Spot<'a>>, new: Vec<Spot<'a>>) -> Vec<(Spot<'a>, bool)> {
+    let one_file = |a: &Spot<'_>, b: &Spot<'_>| a.file.path == b.file.path;
+    let of_one = |a: &Spot<'_>, b: &Spot<'_>| !words(&a.code).is_disjoint(&words(&b.code));
+    let alike = |a: &Spot<'_>, b: &Spot<'_>| {
+        let near = |(a, b): (&String, &String)| !a.is_empty() && a == b;
+        of_one(a, b) || a.near.iter().zip(&b.near).any(near)
+    };
+    // The line stands where that of the old one stood.
+    let edited = |was: &Spot<'_>, now: &Spot<'_>| {
+        let Some(t) = now.file.touched.filter(|_| one_file(was, now)) else {
+            return false;
+        };
+        t.before(now.line).is_none() && t.kept_before(now.line) == t.kept_before_old(was.line)
+    };
+    let stays = |was: &Spot<'_>, now: &Spot<'_>| {
+        let before = now.file.touched.and_then(|t| t.before(now.line));
+        one_file(was, now) && before == Some(was.line)
+    };
+    let moved = |was: &Spot<'_>, now: &Spot<'_>| was.code == now.code;
+    // One for a whole file does not go into another that was there.
+    let may = |was: &Spot<'_>, now: &Spot<'_>| {
+        was.lets.covers(&now.lets)
+            && (one_file(was, now) || now.lets.reach < FILE || now.file.old.is_none())
+    };
+    let mut left = new;
+    let mut found = Vec::new();
+    // From the surest way to know one again to the least.
+    type Is<'f> = &'f dyn Fn(&Spot<'_>, &Spot<'_>) -> bool;
+    let ways: [(Is<'_>, bool); 6] = [
+        (&stays, false),
+        (&|a, b| one_file(a, b) && moved(a, b), false),
+        (&moved, false),
+        (&|a, b| edited(a, b) && of_one(a, b), false),
+        (&edited, true),
+        (&alike, true),
+    ];
+    for (is, told) in ways {
+        let mut rest = Vec::new();
+        for now in left {
+            let known = old.iter().position(|was| may(was, &now) && is(was, &now));
+            match known {
+                Some(at) => {
+                    old.swap_remove(at);
+                    found.extend(told.then_some((now, true)));
+                }
+                None => rest.push(now),
+            }
+        }
+        left = rest;
+    }
+    found.extend(left.into_iter().map(|now| (now, false)));
+    found
+}
+
+fn text_of(data: Option<&Vec<u8>>) -> String {
+    String::from_utf8_lossy(data.map_or(&[], Vec::as_slice)).into_owned()
+}
+
+/// The handlers of `read` that let errors pass now and did not before. A change can also empty
+/// one by taking lines away alone.
+fn handlers(read: &[&Read<'_>], found: &mut Weakening) {
+    let (mut old, mut new, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
+    for (file, _, was, now) in read {
+        let sides = [(&file.old, was, &mut old), (&file.new, now, &mut new)];
+        for (data, source, all) in sides {
+            let text = text_of(data.as_ref());
+            let lines: Vec<&str> = text.lines().collect();
+            for h in &source.quiet {
+                let own = lines.get(h.from - 1..h.to).unwrap_or_default().join(" ");
+                let mut before = lines.iter().take(h.from - 1).rev();
+                let before = before.find(|l| !l.trim().is_empty());
+                // What it is about stands in it, or before it.
+                let code = match before {
+                    Some(before) if words(&own).is_empty() => format!("{before} {own}"),
+                    _ => own,
+                };
+                all.push(Spot {
+                    file,
+                    line: h.from,
+                    code: squeezed(&code),
+                    near: Default::default(),
+                    lets: Lets::default(),
+                });
+            }
+        }
+        // Those that stand where they stood, and said something of the error there.
+        for h in &now.quiet {
+            let before = |line: usize| file.touched.and_then(|t| t.before(line));
+            let stood = before(h.from).filter(|was| {
+                // The line before it too, since a line like `} catch (e) {` can be of another.
+                h.from == 1 || *was > 1 && before(h.from - 1) == Some(was - 1)
+            });
+            let emptied = stood.is_some_and(|line| !was.quiet.iter().any(|h| h.from == line));
+            kinds.push((&file.path, h.from, h.quiet, emptied));
+        }
+    }
+    let kind = |spot: &Spot<'_>| {
+        let mut all = kinds.iter();
+        let here = |(path, line, ..): &&(&String, usize, Quiet, bool)| {
+            **path == spot.file.path && *line == spot.line
+        };
+        all.find(here)
+            .map(|(.., quiet, emptied)| (*quiet, *emptied))
+    };
+    let (gone, new): (Vec<_>, Vec<_>) = new
+        .into_iter()
+        .partition(|spot| kind(spot).is_some_and(|(_, emptied)| emptied));
+    let gone = gone.into_iter().map(|spot| (spot, false));
+    for (spot, perhaps) in come(old, new).into_iter().chain(gone) {
+        let Some((quiet, emptied)) = kind(&spot) else {
+            continue;
+        };
+        let (sure, what) = match quiet {
+            Quiet::Every | Quiet::Empty if emptied => (true, "lets every error pass in silence"),
+            Quiet::Every if !perhaps => (true, "lets every error pass in silence"),
+            Quiet::Empty if !perhaps => (false, "may let errors pass in silence"),
+            Quiet::Every | Quiet::Empty => (false, "may let errors of other code pass in silence"),
+            Quiet::Leaves if emptied => (false, "leaves without a word of the error now"),
+            Quiet::Leaves => continue,
+        };
+        let hit = broken(SWALLOW, spot.file, spot.line, what.to_owned());
+        if sure {
+            found.broken.push(hit);
+        } else {
+            found.facts.push(hit);
+        }
+    }
 }
 
 /// A comment, or an attribute in Rust, that turns a rule off where it stands.
@@ -396,11 +569,7 @@ const SWITCHES: [Switch; 9] = [
     },
 ];
 
-fn suppressions(
-    read: &[(&File<'_>, &'static str, Source, Source)],
-    tools: &[guardrails::Configured],
-    found: &mut Weakening,
-) {
+fn suppressions(read: &[Read<'_>], tools: &[guardrails::Configured], found: &mut Weakening) {
     static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         let compiled = SWITCHES.iter().map(|s| Regex::new(s.pattern));
         compiled.collect::<Result<_, _>>().expect("switches")
@@ -421,7 +590,7 @@ fn suppressions(
         if now.len() <= before {
             continue;
         }
-        for (file, (at, text)) in now.into_iter().filter(|(f, (at, _))| f.is_added(*at, *at)) {
+        for (file, (at, text)) in now.into_iter().filter(|(f, (at, _))| f.is_added(*at)) {
             let what = format!("turns a rule off ({})", clean_text(&text));
             let hit = broken(DISABLED, file, at, what);
             // The types of a test that comes before its code cannot be right yet.
@@ -618,7 +787,7 @@ mod tests {
         let diff = git.diff_text::<&str>(&old, &new, &[]).unwrap();
         let added = added::parse(&diff)
             .into_iter()
-            .filter_map(|(path, lines)| Some((path, lines.numbers?)))
+            .filter_map(|(path, lines)| Some((path, lines.touched()?)))
             .collect();
         of_change(&git, kind, (&old, &new), &changes, &added, &[]).unwrap()
     }
@@ -1071,6 +1240,112 @@ mod tests {
             Nothing => (vec![], vec![]),
         };
         assert_eq!(found_in(&before, &[(path, new)]), want, "{path}:\n{new}");
+    }
+
+    #[test]
+    fn a_handler_that_a_deletion_alone_empties_is_found() {
+        let rule = "exception_swallowed";
+        let js = "try {\n  go();\n} catch (e) {\n  report(e);\n}\n";
+        let chained = "load().catch((e) => {\n  report(e);\n});\n";
+        let named = "load().catch(function (e) {\n  report(e);\n});\n";
+        let last = "def load():\n    try:\n        return read()\n    except Exception:\n        \
+                    pass\n        report(e)\n    return 1\n";
+        let first = last.replace(
+            "        pass\n        report(e)\n",
+            "        report(e)\n        pass\n",
+        );
+        let go = "package a\n\nfunc f() {\n\tif err := g(); err != nil {\n\t\treport(e)\n\t}\n}\n";
+        let close = go
+            .replace("err :=", "closeErr :=")
+            .replace("err !=", "closeErr !=");
+        let recover = go
+            .replace("err := g()", "r := recover()")
+            .replace("err !=", "r !=");
+        let rust = "fn f() {\n    if let Err(e) = g() {\n        report(e);\n    }\n}\n";
+        let arm = "fn f() {\n    match g() {\n        Ok(n) => h(n),\n        Err(e) => {\n            \
+                   report(e);\n        }\n    }\n}\n";
+        for (path, old, line) in [
+            ("src/a.ts", js, 3),
+            ("src/a.ts", chained, 1),
+            ("src/a.ts", named, 1),
+            ("src/a.py", last, 4),
+            ("src/a.py", &first, 4),
+            ("a.go", go, 4),
+            ("a.go", &close, 4),
+            ("a.go", &recover, 4),
+            ("src/a.rs", rust, 2),
+            ("src/a.rs", arm, 4),
+        ] {
+            let without = |what: &str| -> String {
+                let lines = old.split_inclusive('\n');
+                lines.filter(|l| !l.contains(what)).collect()
+            };
+            let new = without("report(e)");
+            says(rule, path, old, &new, &Breaks(line));
+            // One that was silent already stays so, whatever is deleted beside it.
+            let more = format!("{old}{new}");
+            let less = more.replace("go();\n", "\n").replace("read()", "1");
+            if less != more {
+                says(rule, path, &more, &less, &Nothing);
+            }
+            // Another handler that speaks now does not make up for it.
+            let other = path.replace("a.", "b.");
+            let (places, _) = found_in(
+                &[(path, old), (&other, &new)],
+                &[(path, &new), (&other, old)],
+            );
+            assert_eq!(places, [(rule.to_owned(), path.to_owned(), line)], "{new}");
+        }
+        // One that only leaves now may do so on purpose.
+        for (path, old, line) in [
+            (
+                "src/a.py",
+                first.replace("        pass\n", "        return None\n"),
+                4,
+            ),
+            ("src/a.ts", js.replace("(e);\n", "(e);\n  return;\n"), 3),
+            ("a.go", go.replace("(e)\n", "(e)\n\t\treturn\n"), 4),
+        ] {
+            let new = old.replace("report(e);\n", "").replace("report(e)\n", "");
+            says(rule, path, &old, &new, &Tells(line));
+            says(rule, path, "", &new, &Nothing);
+        }
+        // Rust has errors that say nothing went wrong, so a new empty arm is for the judge.
+        let new = rust.replace("        report(e);\n", "");
+        says(rule, "src/a.rs", "", &new, &Tells(2));
+        let tested = format!("#[cfg(test)]\nmod tests {{\n{new}}}\n");
+        says(rule, "src/a.rs", "", &tested, &Nothing);
+    }
+
+    #[test]
+    fn a_silent_handler_that_moves_is_told_from_a_new_one() {
+        let rule = "exception_swallowed";
+        let code = |name: &str, does: &str, then: &str| {
+            format!(
+                "def {name}():\n    try:\n        {does}\n    except Exception:\n        {then}\n"
+            )
+        };
+        let (a, b) = ("src/a.py", "src/b.py");
+        let quiet = code("load", "read_config()", "pass");
+        let other = code("send", "post_message()", "log()");
+        let found = found_in(
+            &[(a, &quiet), (b, &other)],
+            &[(a, "X = 1\n"), (b, &(other.clone() + &quiet))],
+        );
+        assert_eq!(found, (vec![], vec![]));
+        // The code around it changed on the way.
+        let renamed = other.clone() + &code("load", "read_config(path)", "pass");
+        let found = found_in(
+            &[(a, &quiet), (b, &other)],
+            &[(a, "X = 1\n"), (b, &renamed)],
+        );
+        assert_eq!(found, (vec![], vec![(rule.to_owned(), b.to_owned(), 9)]));
+        // One is gone, and another hides the errors of other code.
+        let found = found_in(
+            &[(a, &quiet), (b, &other)],
+            &[(a, "X = 1\n"), (b, &code("send", "post_message()", "pass"))],
+        );
+        assert_eq!(found, (vec![(rule.to_owned(), b.to_owned(), 4)], vec![]));
     }
 
     #[test]

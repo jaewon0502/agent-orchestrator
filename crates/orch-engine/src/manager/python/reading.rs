@@ -15,7 +15,7 @@ use ruff_text_size::{Ranged, TextSize};
 use super::functions::collect;
 use super::{encoding, on_big_stack, source};
 use crate::manager::code_text::{
-    ANYTHING, Check, Mark, Source, Test, half_of_digit, line, squeezed,
+    ANYTHING, Check, Handler, Mark, Quiet, Source, Test, half_of_digit, line, squeezed,
 };
 
 pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
@@ -63,7 +63,7 @@ pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
             owner: String::new(),
             first: false,
             found: &mut found.marks,
-            swallowed: &mut found.swallowed,
+            quiet: &mut found.quiet,
             of_pytest: of_pytest(body),
             at: &at,
         };
@@ -427,7 +427,7 @@ struct Marks<'b> {
     /// The next statement is one of the function or the file itself, not of a branch in it.
     first: bool,
     found: &'b mut Vec<Mark>,
-    swallowed: &'b mut Vec<(usize, usize)>,
+    quiet: &'b mut Vec<Handler>,
     /// See [`of_pytest`].
     of_pytest: HashMap<String, String>,
     at: &'b dyn Fn(TextSize) -> usize,
@@ -525,6 +525,21 @@ fn any_error(e: Option<&Expr>) -> bool {
     }
 }
 
+/// What a handler with this body says of the error, if that is nothing.
+fn quiet(body: &[Stmt]) -> Option<Quiet> {
+    let leaves = |stmt: &Stmt| match stmt {
+        Stmt::Return(r) => r.value.as_deref().is_none_or(Expr::is_none_literal_expr),
+        Stmt::Continue(_) | Stmt::Break(_) => true,
+        _ => false,
+    };
+    if body.iter().all(does_nothing) {
+        Some(Quiet::Every)
+    } else {
+        let silent = body.iter().all(|s| does_nothing(s) || leaves(s));
+        silent.then_some(Quiet::Leaves)
+    }
+}
+
 fn does_nothing(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Pass(_) => true,
@@ -563,9 +578,14 @@ impl<'a> Visitor<'a> for Marks<'_> {
             }
             Stmt::Try(t) => {
                 for ExceptHandler::ExceptHandler(h) in &t.handlers {
-                    if any_error(h.type_.as_deref()) && h.body.iter().all(does_nothing) {
-                        self.swallowed
-                            .push(((self.at)(h.start()), (self.at)(h.end())));
+                    if any_error(h.type_.as_deref())
+                        && let Some(quiet) = quiet(&h.body)
+                    {
+                        self.quiet.push(Handler {
+                            from: (self.at)(h.start()),
+                            to: (self.at)(h.end()),
+                            quiet,
+                        });
                     }
                 }
             }
@@ -575,8 +595,12 @@ impl<'a> Visitor<'a> for Marks<'_> {
                         && dotted(&c.func).ends_with("suppress")
                         && c.arguments.args.iter().any(|e| any_error(Some(e)))
                     {
-                        let at = (self.at)(w.start());
-                        self.swallowed.push((at, at));
+                        let first = w.body.first().map_or(w.start(), |s| s.start());
+                        self.quiet.push(Handler {
+                            from: (self.at)(w.start()),
+                            to: (self.at)(first),
+                            quiet: Quiet::Every,
+                        });
                     }
                 }
             }

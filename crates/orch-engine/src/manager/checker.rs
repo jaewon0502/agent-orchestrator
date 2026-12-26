@@ -246,16 +246,16 @@ fn scan(
     }
     let lossless = changes.iter().all(|c| c.path.to_str().is_some());
     let mut patch = added::parse(&git.diff_text::<&str>(start, tree, &[])?);
-    let numbers = patch.iter();
-    let numbers = numbers
-        .filter_map(|(path, lines)| Some((path.clone(), lines.numbers.clone()?)))
+    let touched = patch.iter();
+    let touched = touched
+        .filter_map(|(path, lines)| Some((path.clone(), lines.touched()?)))
         .collect();
     let Weakening { broken, facts } = gate_weakening::of_change(
         git,
         spec.kind,
         (start, tree),
         &changes,
-        &numbers,
+        &touched,
         &collect.test_roots,
     )?;
     let mut omitted = Vec::new();
