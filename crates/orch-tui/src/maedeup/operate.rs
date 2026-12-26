@@ -846,7 +846,8 @@ impl Operate {
         goals.find(|g| g.goal_id == goal).map(|g| g.phase)
     }
 
-    /// The rows of `decide_now` that a page here can answer. Phase 0 answers on its own page.
+    /// The rows of `decide_now` that a page here can answer, or the home itself. Phase 0 answers
+    /// on its own page.
     fn choices(&self) -> HashSet<String> {
         use orch_contract::TodoKind::{Phase0Waiting, PlanFailed, PrepFailed};
         let Some(s) = self.snapshot().filter(|_| {
@@ -868,7 +869,7 @@ impl Operate {
                     .and_then(|t| find(s, &t.id))
                     .is_some_and(|session| waits(session).is_some());
             let on_page = views.iter().any(|(m, view)| (m.answers)(view, item));
-            phase0 || on_page || control::decidable(item)
+            phase0 || on_page || control::decidable(item) || running::lifts_repo_stop(s, item)
         };
         let rows = s.todo.decide_now.iter().filter(|item| answered(item));
         rows.map(|item| item.item_id.clone()).collect()
