@@ -16,13 +16,10 @@ use super::{CopyDir, Local, Output, Problem, execute};
 use crate::gitops::Canonical;
 use crate::guardrails;
 use crate::manager::envcache::Project;
-use crate::stacks::Stack;
+use crate::stacks::{Stack, Tools};
 
 /// The most a tool may print.
 const ANSWER_MAX: usize = 64 * 1024 * 1024;
-
-/// What mypy says, as an error, of a project without a file it reads.
-pub(in crate::manager) const NO_SOURCE: &str = "There are no .py[i] files";
 
 /// One thing a tool found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -138,6 +135,32 @@ impl Local {
     }
 }
 
+/// What the tool of `check` finds in the checkout `folder`, with the packages of `project` that
+/// are installed already, or else the programs of this machine.
+pub(in crate::manager) fn findings_with(
+    folder: &Path,
+    check: &GuardrailCheck,
+    project: &Project,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<Hit>, Problem> {
+    let mut dir = CopyDir::new()?;
+    dir.work = folder.canonicalize()?;
+    let argv = &check.command.argv;
+    let name = argv.first().ok_or(Problem::Invalid)?;
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let vars = project.vars(&path);
+    let search = vars.into_iter().find(|(name, _)| name == "PATH");
+    let tools = Tools::new(search.map_or(path, |(_, search)| search));
+    let program = match Path::new(name).is_absolute() {
+        true => PathBuf::from(name),
+        false => tools.find(name).ok_or(Problem::NoRunner)?,
+    };
+    let python = Some(project.program("python")).filter(|p| p.is_absolute());
+    let mut cmd = dir.command(&program)?;
+    cmd.args(&argv[1..]);
+    ask(cmd, &dir, check, project, python.as_deref(), stopped)
+}
+
 /// The findings of one run of the tool of `check`, which `cmd` starts.
 fn ask(
     mut cmd: Command,
@@ -185,6 +208,16 @@ fn ask(
     let timeout = Duration::from_secs(check.command.timeout_s);
     let output = execute(cmd, timeout, ANSWER_MAX, check.tool == "mypy", stopped)?;
     read(&check.tool, &dir.work, &output).ok_or(Problem::Failed)
+}
+
+/// Whether mypy says of a project that it has no file to read, and nothing else. That is how it
+/// ends then, and nothing is wrong.
+fn no_source(output: &Output, text: &str) -> bool {
+    let mut said = text.lines().filter(|l| !l.trim().is_empty());
+    let first = said.next();
+    output.exit == 2
+        && first.is_some_and(|l| l.starts_with("There are no .py[i] files in directory '"))
+        && said.next().is_none()
 }
 
 /// The findings in what `tool` printed. `None` when that is no answer.
@@ -244,8 +277,7 @@ fn read(tool: &str, work: &Path, output: &Output) -> Option<Vec<Hit>> {
                     .expect("mypy lines")
             });
             let found = lines(&LINE, &text, &below, (1, 2, 3));
-            // It also ends so when there is nothing to read yet.
-            if found.is_empty() && output.exit != 0 && !text.contains(NO_SOURCE) {
+            if found.is_empty() && output.exit != 0 && !no_source(output, &text) {
                 return None;
             }
             found
@@ -257,7 +289,9 @@ fn read(tool: &str, work: &Path, output: &Output) -> Option<Vec<Hit>> {
             let found = lines(&LINE, &text, &below, (1, 2, 3));
             // TS18003: the project has no file yet. TS6305: it was to be built first, and what it
             // finds without that is no fault of the code.
-            let nothing = found.is_empty() && output.exit != 0 && !text.contains("error TS18003:");
+            let mut errors = text.lines().filter(|l| l.contains("error TS")).peekable();
+            let empty = errors.peek().is_some() && errors.all(|l| l.contains("error TS18003:"));
+            let nothing = found.is_empty() && output.exit != 0 && !empty;
             if nothing || text.contains("error TS6305:") {
                 return None;
             }
@@ -371,6 +405,18 @@ mod tests {
             ("ruff", 2, ""),
             ("ruff", 2, "[]"),
             ("mypy", 2, "mypy: error: unrecognized arguments"),
+            (
+                "mypy",
+                2,
+                "There are no .py[i] files in directory '.'\nmypy: error: unrecognized arguments\n",
+            ),
+            ("ruff", 2, "There are no .py[i] files in directory '.'\n"),
+            (
+                "tsc",
+                2,
+                "error TS5023: Unknown compiler option 'x'.\n\
+                 error TS18003: No inputs were found in config file.\n",
+            ),
             ("pyright", 3, "{}"),
             ("eslint", 2, "Oops! Something went wrong!"),
             (
@@ -410,7 +456,7 @@ mod tests {
         };
         let bin = tempfile::tempdir().unwrap();
         install(&bin.path().join("node"), "#!/bin/sh\nexec /bin/sh \"$@\"\n");
-        let local = Local::clone(&local).with_tools(crate::stacks::Tools::new(bin.path().into()));
+        let local = Local::clone(&local).with_tools(Tools::new(bin.path().into()));
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         std::fs::create_dir_all(at("node_modules/.bin")).unwrap();

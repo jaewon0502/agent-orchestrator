@@ -38,7 +38,8 @@ use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
-    Check, CheckScope, CommandSpec, EnvVar, MockBoundary, TOP_FOLDER, VerificationSpec,
+    Check, CheckScope, CommandSpec, EnvVar, GuardrailCheck, MockBoundary, TOP_FOLDER,
+    VerificationSpec,
 };
 use orch_store::v4::{self, NewLanding, NewRevertMerge};
 use orch_store::work::issue_id;
@@ -47,7 +48,7 @@ use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
 use super::envcache::{Cache, Project};
-use super::{landing, local};
+use super::{guards, landing, local};
 use crate::criteria::{self, DoneCriterion};
 use crate::gitops::{CommitIdentity, TRANSPORT_ENV};
 use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
@@ -177,9 +178,7 @@ enum UndoCheckKind {
         stdout_contains: Vec<String>,
         stdout_json_keys: Vec<String>,
     },
-    Guardrail {
-        command: CommandSpec,
-    },
+    Guardrail(GuardrailCheck),
     /// Required check kind or malformed specification that cannot be verified locally; always fails
     /// closed rather than silently passing.
     Unsupported,
@@ -244,7 +243,17 @@ impl ConfiguredUndoChecks {
             return Ok(Some(selected[0].check_id.clone()));
         }
         for item in selected {
-            if !run_undo_check_item(worktree, &project, item, cancel)? {
+            let passed = match &item.kind {
+                UndoCheckKind::Guardrail(check) => {
+                    let stopped = || cancel.load(Ordering::Relaxed);
+                    guards::clean(
+                        check,
+                        local::findings_with(worktree, check, &project, &stopped),
+                    )
+                }
+                _ => run_undo_check_item(worktree, &project, item, cancel)?,
+            };
+            if !passed {
                 return Ok(Some(item.check_id.clone()));
             }
         }
@@ -332,7 +341,7 @@ pub fn load_configured_undo_checks(
                         let kind = if g.command.argv.is_empty() {
                             UndoCheckKind::Unsupported
                         } else {
-                            UndoCheckKind::Guardrail { command: g.command }
+                            UndoCheckKind::Guardrail(g.clone())
                         };
                         checks.push(UndoCheckItem {
                             check_id: g.check_id,
@@ -846,15 +855,8 @@ fn run_undo_check_item(
                 smoke_passed(&out, *expect_exit, stdout_contains, stdout_json_keys)
             }))
         }
-        UndoCheckKind::Guardrail { command } => {
-            let Some(out) = run_undo_check_command(worktree, project, command, None, cancel) else {
-                return Ok(false);
-            };
-            // A project whose first file is gone again has nothing wrong.
-            let printed = String::from_utf8_lossy(&out.stderr_tail);
-            Ok(out.exit_code == 0 || printed.contains(local::NO_SOURCE))
-        }
-        UndoCheckKind::Unsupported => Ok(false),
+        // The caller reads the first.
+        UndoCheckKind::Guardrail(_) | UndoCheckKind::Unsupported => Ok(false),
     }
 }
 
@@ -4832,25 +4834,44 @@ pub(super) mod tests {
     /// A repository R1 whose one check, `smoke`, runs `shell_cmd` and wants a JSON object with
     /// the key `ok` from it.
     pub(in crate::manager) fn smoke_profile(conn: &mut Connection, shell_cmd: &str) {
+        checks_profile(conn, shell_cmd, &[]);
+    }
+
+    /// The same with the guardrail `tool` of a new project, which `script` stands in for.
+    pub(in crate::manager) fn guarded_profile(conn: &mut Connection, tool: &str, script: &str) {
+        let check = serde_json::json!({
+            "kind": "guardrail", "check_id": format!("lint-{tool}"), "guardrail_kind": "lint",
+            "tool": tool, "rules": ["py.ruff.lint"], "warn_until": null,
+            "command": {
+                "argv": ["/bin/sh", "-c", script], "cwd": ".", "env": [], "timeout_s": 60,
+                "display": tool
+            }
+        });
+        checks_profile(conn, "printf '{\"ok\":true}'", &[check]);
+    }
+
+    fn checks_profile(conn: &mut Connection, shell_cmd: &str, more: &[serde_json::Value]) {
+        let mut checks = vec![serde_json::json!({
+            "kind": "smoke_cli",
+            "check_id": "smoke",
+            "command": {
+                "argv": ["/bin/sh", "-c", shell_cmd],
+                "cwd": ".",
+                "env": [],
+                "timeout_s": 5,
+                "display": "smoke"
+            },
+            "stdin": null,
+            "expect_exit": 0,
+            "stdout_contains": [],
+            "stdout_json_keys": ["ok"]
+        })];
+        checks.extend_from_slice(more);
         write_repo_profile_verification(
             conn,
             serde_json::json!({
                 "spec_version": 1,
-                "checks": [{
-                    "kind": "smoke_cli",
-                    "check_id": "smoke",
-                    "command": {
-                        "argv": ["/bin/sh", "-c", shell_cmd],
-                        "cwd": ".",
-                        "env": [],
-                        "timeout_s": 5,
-                        "display": "smoke"
-                    },
-                    "stdin": null,
-                    "expect_exit": 0,
-                    "stdout_contains": [],
-                    "stdout_json_keys": ["ok"]
-                }],
+                "checks": checks,
                 "seed_check": "smoke",
                 "full_test": [],
                 "m1_checks": ["smoke"],
@@ -5048,34 +5069,47 @@ pub(super) mod tests {
     }
 
     /// The seed of a new project can hold no file that mypy reads, and an undo can go back to it.
+    /// Only mypy says so, and nothing else with it.
     #[test]
     fn an_undo_back_to_a_project_without_source_passes_its_type_check() {
+        let mut f = RepoFixture::new();
         let wt = tempfile::tempdir().unwrap();
-        for (says, passes) in [
-            ("There are no .py[i] files in directory '.'", true),
-            ("mypy: error: unrecognized arguments", false),
+        let empty = "There are no .py[i] files in directory '.'";
+        for (tool, exit, says, passes) in [
+            ("mypy", 2, empty.to_owned(), true),
+            (
+                "mypy",
+                2,
+                "mypy: error: unrecognized arguments".to_owned(),
+                false,
+            ),
+            (
+                "mypy",
+                2,
+                format!("{empty}\nmypy: error: unrecognized arguments: --x"),
+                false,
+            ),
+            (
+                "mypy",
+                2,
+                format!("mypy: error: unrecognized arguments: --x\n{empty}"),
+                false,
+            ),
+            (
+                "mypy",
+                2,
+                format!("mypy: error: unrecognized arguments: {empty}"),
+                false,
+            ),
+            ("mypy", 1, empty.to_owned(), false),
+            ("ruff", 2, empty.to_owned(), false),
+            ("import-linter", 1, empty.to_owned(), false),
         ] {
-            let checks = ConfiguredUndoChecks {
-                checks: vec![UndoCheckItem {
-                    check_id: "typecheck-mypy".into(),
-                    is_full_only: false,
-                    kind: UndoCheckKind::Guardrail {
-                        command: CommandSpec {
-                            argv: ["/bin/sh", "-c", &format!("echo \"{says}\" >&2; exit 2")]
-                                .map(str::to_owned)
-                                .to_vec(),
-                            cwd: ".".into(),
-                            env: vec![],
-                            timeout_s: 5,
-                            display: "mypy".into(),
-                        },
-                    },
-                }],
-                cache: None,
-                mocks: vec![],
-            };
+            let script = format!("cat >&2 <<'END'\n{says}\nEND\nexit {exit}");
+            guarded_profile(&mut f.conn, tool, &script);
+            let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
             let passed = checks.run(wt.path(), RevertCheckScope::TreeChanged);
-            assert_eq!(passed.unwrap(), passes, "{says}");
+            assert_eq!(passed.unwrap(), passes, "{tool} {exit}: {says}");
         }
     }
 

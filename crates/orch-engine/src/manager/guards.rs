@@ -802,6 +802,11 @@ pub(super) fn counted<'a>(tool: &str, found: impl IntoIterator<Item = &'a Hit>) 
     counts
 }
 
+/// Whether what a tool `found` for `check` breaks none of its rules. No answer passes nothing.
+pub(super) fn clean(check: &GuardrailCheck, found: std::result::Result<Vec<Hit>, Problem>) -> bool {
+    found.is_ok_and(|hits| broken(check, &hits).is_empty())
+}
+
 /// Lower the baseline of `repo` to what the check of the tree that is on main now counted.
 pub(super) fn merged(
     tx: &orch_store::Transaction<'_>,
