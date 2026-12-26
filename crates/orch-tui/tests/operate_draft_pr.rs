@@ -158,6 +158,49 @@ fn the_menu_says_why_no_draft_pr_can_be_chosen() {
     }
 }
 
+/// A newer engine can have a reason that this screen has no words for.
+#[test]
+fn a_reason_without_words_is_not_shown_as_its_code() {
+    for code in ["draft_pr:from_tomorrow", "draft_pr:failed:from_tomorrow"] {
+        let mut data = scenario("s5_landing_branch");
+        landing_row(&mut data)["detail"] = json!({
+            "text": code, "origin": "engine", "tainted": false, "truncated": false,
+        });
+        assert!(!shows(&mut menu(&data), "from_tomorrow"), "{code}");
+        let mut home = Rig::home(&data);
+        home.size = (200, 60);
+        home.key('2');
+        home.settle();
+        assert!(!shows(&mut home, "from_tomorrow"), "{code}");
+    }
+}
+
+/// The engine refuses each of these in the settings of the folder (§25.6).
+#[test]
+fn the_words_about_the_folder_name_every_setting_that_is_refused() {
+    for l in [Locale::Ko, Locale::En] {
+        let said = T::DraftFolderConfig.text(l);
+        for name in [
+            "core.sshCommand",
+            "credential.helper",
+            "proxy",
+            "http.ssl*",
+            "http.curloptResolve",
+        ] {
+            assert!(said.contains(name), "{l:?} {name}");
+        }
+    }
+}
+
+/// The menu calls it what the question and the reasons call it.
+#[test]
+fn a_draft_pr_has_one_name_in_each_language() {
+    for (l, name) in [(Locale::Ko, "초안 PR"), (Locale::En, "Draft PR")] {
+        assert_eq!(T::LandDraft.text(l), name);
+        assert!(T::DraftNoGh.text(l).starts_with(name));
+    }
+}
+
 /// A branch that somebody else has on the remote is offered under the name the engine suggests.
 #[test]
 fn a_taken_branch_is_offered_under_another_name() {

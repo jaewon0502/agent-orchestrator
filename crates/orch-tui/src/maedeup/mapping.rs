@@ -325,6 +325,8 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     // one that was chosen is news here too.
     let said = item.detail.as_ref().and_then(|text| match draft_pr(item) {
         Some((why, failed)) => failed.then(|| why.text(l).to_owned()),
+        // A reason of a newer engine has no words here, and its code is none (§25.6).
+        None if item.kind == LandingPending && text.text.starts_with("draft_pr:") => None,
         None => Some(plain(&text.text)),
     });
     if let Some(text) = said {
