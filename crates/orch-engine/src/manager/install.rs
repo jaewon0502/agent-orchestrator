@@ -656,6 +656,21 @@ pub fn startable(folder: &Path, guard: &FolderGuard) -> Result<()> {
     start_branch(&source, kind, branch).map(drop)
 }
 
+/// The folder that [`register`] works on for `folder`, which a question about it names: the one
+/// of the repository it is known as, else the one a new row would hold. Nothing is made.
+///
+/// # Errors
+/// A refused folder, or a database failure.
+pub fn meant(paths: &StatePaths, folder: &Path, guard: &FolderGuard) -> Result<PathBuf> {
+    if paths.db().exists()
+        && let Some(id) = registered(paths, folder, guard)?
+        && let Some(known) = folder_of(paths, &id)?
+    {
+        return Ok(known);
+    }
+    source_of(folder, guard).map(|(source, ..)| source)
+}
+
 /// The repository already registered for `folder`. It takes no lock, so it also answers
 /// while a manager runs.
 ///
@@ -1522,9 +1537,13 @@ mod tests {
             registered(&p.paths, &repo, &p.guard).map_err(|e| format!("{e:?}"))?,
             None
         );
-        let id = register(&p.paths, &repo, &p.guard, 100.0).map_err(|e| format!("{e:?}"))?;
+        let sub = repo.join("sub");
+        let means = |folder| meant(&p.paths, folder, &p.guard).map_err(|e| format!("{e:?}"));
+        assert_eq!(means(&sub)?, repo);
+        let id = register(&p.paths, &sub, &p.guard, 100.0).map_err(|e| format!("{e:?}"))?;
         // A folder inside it is the same repository.
-        for folder in [&repo, &repo.join("sub")] {
+        for folder in [&repo, &sub] {
+            assert_eq!(means(folder)?, repo);
             assert_eq!(
                 register(&p.paths, folder, &p.guard, 101.0).map_err(|e| format!("{e:?}"))?,
                 id
