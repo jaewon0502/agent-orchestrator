@@ -233,8 +233,9 @@ fn stops_nothing(r: &mut Rig, told: T) {
         }
     }
     r.press(KeyCode::Down);
+    // The arrows start at a card, and not at the line that stops everything.
     let line = target(r).unwrap();
-    assert!(line.contains(ko(T::StopEverything)), "{line}");
+    assert!(line.contains(FIRST), "{line}");
 }
 
 /// The card is gone, or its number belongs to another goal now. Nothing is selected until the

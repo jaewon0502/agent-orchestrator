@@ -193,7 +193,7 @@ enum Hit {
     Card(CardKey),
 }
 
-/// A card by its goal and its number.
+/// A card by its goal and its number. A home from the status file can know no goal (`""`).
 type CardKey = (String, String);
 
 impl Job {
@@ -202,7 +202,8 @@ impl Job {
     }
 
     fn is(&self, (goal, id): &CardKey) -> bool {
-        self.goal == *goal && self.id == *id
+        let same = self.goal == *goal || self.goal.is_empty() || goal.is_empty();
+        same && self.id == *id
     }
 }
 
@@ -583,6 +584,12 @@ impl Maedeup {
         if self.card.is_none() && self.source == Source::Snapshot {
             self.card = self.board.jobs.first().map(Job::key);
         }
+        if self.card.as_ref().is_some_and(|(goal, _)| goal.is_empty())
+            && let Some(at) = self.card_index()
+        {
+            // Now its goal is known, and the same number in another goal is another card.
+            self.card = Some(self.board.jobs[at].key());
+        }
         self.celebration = None;
         self.selected = keep.or(newer).unwrap_or(0);
         self.moved |= self.selected_row() != prior.flatten().as_ref();
@@ -864,7 +871,7 @@ impl Maedeup {
                     && self.board.jobs.is_empty()
                     && !self.has_rows() => {}
             Tab if self.page == Home => {
-                self.on_cards = !self.cards_focused();
+                self.on_cards = self.has_cards() && !self.cards_focused();
                 if self.cards_focused() && self.card_index().is_none() {
                     self.move_card(0);
                 }

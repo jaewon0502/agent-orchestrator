@@ -232,7 +232,9 @@ impl Operate {
             self.tell(T::Changed);
         } else if row.is_some() {
             self.picked = row;
-            self.keep_row_only(now);
+            self.keep_row(None, now);
+            // It never stood on this page.
+            self.gone_at = None;
         }
     }
 

@@ -26,6 +26,10 @@ pub(super) fn card_row(goal: &str, id: &str) -> String {
     format!("card:{goal}:{id}")
 }
 
+pub(super) fn is_card(row: &str) -> bool {
+    row.starts_with("card:")
+}
+
 /// What can still be stopped. A stop that is on has a row of its own that lifts it.
 fn targets(s: &Snapshot, l: Locale) -> Vec<Target> {
     let stopped = |scope: &str, id: &str| {

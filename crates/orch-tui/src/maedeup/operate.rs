@@ -337,14 +337,16 @@ pub struct Operate {
     /// The time of the turn that is drawn next.
     turn: Instant,
     shown_since: Instant,
-    /// A row that is gone leaves nothing selected on the page of what can be stopped: the frame
-    /// that is taken in is the first one after a loss or a restart, or the page is opened for it.
-    only: bool,
     /// When the feed of the home last put another row under the selection.
     row_since: Option<Instant>,
     /// Whether the rows or cards of the home were on the screen before.
     home_seen: bool,
     last_enter: Option<Instant>,
+    /// Where the line stood that left the page of what can be stopped while it was selected.
+    gone_at: Option<usize>,
+    /// When the arrows put the selection on a line of that page while nothing was selected. The
+    /// line can be the one that stops everything.
+    landed: Option<Instant>,
     /// The last key that asked a page for something, to tell a held key from a new press.
     last_act: Option<(KeyCode, usize, Instant)>,
     ahead: Option<Ahead>,
@@ -590,12 +592,13 @@ impl Operate {
             turn: now,
             shown_since: now,
             row_since: None,
-            only: false,
             home_seen: false,
             last_enter: None,
             last_act: None,
             ahead: None,
             held: false,
+            gone_at: None,
+            landed: None,
             asker: None,
             asked: None,
             named: None,
@@ -1058,6 +1061,22 @@ impl Operate {
             && !matches!(self.over.last(), Some(over) if matches!(over.page, over::Page::Peek(..)))
     }
 
+    /// Where the arrows start while nothing is selected: at the place of the line that went, so
+    /// that who stops one card after another meets the next one, and not the full stop.
+    fn first_line(&self) -> usize {
+        self.gone_at.unwrap_or_else(|| {
+            let rows = self.over_rows().unwrap_or_default();
+            let card = rows.iter().position(|name| stop::is_card(name));
+            card.unwrap_or(0)
+        })
+    }
+
+    /// The page of what can be stopped is open. Its row never moves by itself: Enter there
+    /// stops something, and the goal that was open before goes on.
+    fn stopping(&self) -> bool {
+        matches!(self.over.last(), Some(over) if over.page == over::Page::Stop)
+    }
+
     fn row_name(&self) -> Option<String> {
         if let Some(rows) = self.over_rows() {
             return rows.get(self.row).cloned();
@@ -1073,9 +1092,6 @@ impl Operate {
     /// the row that took its place.
     fn keep_row(&mut self, name: Option<String>, now: Instant) {
         let over = self.over_rows();
-        // Nothing is selected on the page of what can be stopped until the person selects it.
-        let stops = matches!(self.over.last(), Some(over) if over.page == over::Page::Stop);
-        let bare = stops && self.row == NO_ROW;
         if self.at_home() && over.is_none() {
             return;
         }
@@ -1095,11 +1111,12 @@ impl Operate {
             self.picked = name;
             return;
         };
-        if at.is_none() && (bare || stops && self.only && name.is_some() && rows > 0) {
-            // What was selected is gone. It counts again if it comes back.
-            self.row = NO_ROW;
-            self.picked = name;
+        let bare = self.row == NO_ROW;
+        if self.stopping() && at.is_none() && (bare || name.is_some()) {
+            // What was selected is gone, and nothing is selected until the person selects it.
+            let at = mem::replace(&mut self.row, NO_ROW);
             if !bare {
+                self.gone_at = Some(at);
                 self.repaint(now);
                 if self.notice.is_none() && !self.busy() {
                     self.tell(T::RowGone);
@@ -1121,13 +1138,6 @@ impl Operate {
         if self.notice.is_none() && !self.busy() {
             self.tell(T::RowGone);
         }
-    }
-
-    /// The same for a row that nothing else may stand in for.
-    fn keep_row_only(&mut self, now: Instant) {
-        self.only = true;
-        self.keep_row(None, now);
-        self.only = false;
     }
 
     fn follow(&mut self, now: Instant) {
@@ -1213,7 +1223,6 @@ impl Operate {
         self.away = if stopped { T::StoppedAway } else { T::Offline };
         let run = &frame.snapshot.run_id;
         let restarted = self.run.as_ref().is_some_and(|old| old != run);
-        self.only = self.frame.is_none() || restarted;
         self.run = Some(run.clone());
         self.locale = frame.snapshot.modes.locale;
         self.history.follow(&frame.snapshot);
@@ -1254,7 +1263,9 @@ impl Operate {
         // A lost connection has no phase to compare; the same goal comes back as it was.
         if phase.is_some() && phase != self.phase() {
             self.open.clear();
-            (name, self.picked) = (None, None);
+            if !self.stopping() {
+                (name, self.picked) = (None, None);
+            }
         }
         if asks.is_some()
             && asks != asked
@@ -1278,7 +1289,7 @@ impl Operate {
             self.at_input = false;
             self.refusals.clear();
             self.scroll.set(0);
-            if let Some(s) = self.session() {
+            if let Some(s) = self.session().filter(|_| !self.stopping()) {
                 self.row = s
                     .questions
                     .iter()
@@ -1315,7 +1326,6 @@ impl Operate {
         if arrived {
             self.settling = None;
         }
-        self.only = false;
         self.look_again();
     }
 
@@ -1878,7 +1888,9 @@ impl Operate {
                 };
                 if rows > 0 && matches!(code, Up | Down) {
                     self.row = if self.row == NO_ROW {
-                        0
+                        self.landed = Some(now);
+                        self.repaint(now);
+                        self.first_line().min(rows - 1)
                     } else if code == Up {
                         self.row.saturating_sub(1)
                     } else {
