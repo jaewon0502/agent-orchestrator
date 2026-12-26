@@ -116,7 +116,7 @@ struct Ended {
 struct Counted {
     /// By tool.
     counts: BTreeMap<String, Counts>,
-    /// A tool it has set up is not on this machine, or gave no answer.
+    /// A tool it has set up is not on this machine, or gave no whole answer.
     absent: bool,
 }
 
@@ -264,7 +264,7 @@ impl Job {
                 Some(found) if ratchet => {
                     let counts = guards::counted(&check.tool, &found.hits);
                     counted.counts.insert(check.tool.clone(), counts);
-                    counted.absent |= !found.silent.is_empty();
+                    counted.absent |= !found.silent.is_empty() || !found.cut.is_empty();
                 }
                 Some(found) => {
                     let broken = guards::broken(check, &found.hits);

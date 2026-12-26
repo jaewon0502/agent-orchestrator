@@ -84,7 +84,8 @@ impl Noted {
         }
         for (check, tool) in &self.not_run {
             out.push_str(&format!(
-                "\n- The {check} check did not run: {tool} is not on this machine, or gave no answer"
+                "\n- The {check} check did not run, or not on all of the code: {tool} is not on this \
+                 machine, or gave no whole answer"
             ));
         }
         out
@@ -183,7 +184,7 @@ impl Guards {
                 .iter()
                 .filter(|c| c.guardrail_kind.as_str() == stage)
             {
-                let found = match look.at(job.tree, check) {
+                let mut found = match look.at(job.tree, check) {
                     Ok(found) => found,
                     Err(Problem::NoRunner) if self.ratchet => {
                         noted.not_run.push((stage.to_owned(), check.tool.clone()));
@@ -203,6 +204,9 @@ impl Guards {
                     }
                     Err(_) => return Ok(Guarded::Undecided),
                 };
+                if let Ok(before) = look.at(job.from_tree, check) {
+                    found.cut.retain(|p| !went_on(&found.hits, &before, p));
+                }
                 // The same for one project of several, which says nothing of the others.
                 for project in &found.silent {
                     if self.answered(&look, job, check, project)? {
@@ -217,6 +221,18 @@ impl Guards {
                 }
                 if let Some(ended) = self.held(&look, job, check, &found, &mut noted)? {
                     return Ok(ended);
+                }
+                for project in &found.cut {
+                    let tool = named(check, project);
+                    let first = found.hits.iter().find(|h| h.project == *project);
+                    noted.facts.extend(first.map(|h| Broken {
+                        rule: check.rules.first().cloned().unwrap_or_default(),
+                        path: h.path.clone(),
+                        line: h.line,
+                        what: format!("{} {} kept {tool} from the rest", check.tool, h.code),
+                        ..Broken::default()
+                    }));
+                    noted.not_run.push((stage.to_owned(), tool));
                 }
             }
             passed();
@@ -276,14 +292,14 @@ impl Guards {
             if !pair.0.starts_with(&own) || n >= *was {
                 continue;
             }
-            // The rest of what the baseline counts may be in a project that gave no answer.
+            // The rest of what the baseline counts may be where the tool did not look.
             let seen = || {
                 let before = look.at(job.from_tree, check).unwrap_or_default().hits;
-                let before = before.iter().filter(|h| !found.silent.contains(&h.project));
+                let before = before.iter().filter(|h| found.whole(&h.project));
                 let of_pair = before.filter(|h| pair_of(&check.tool, h) == *pair);
                 i64::try_from(of_pair.count()).is_ok_and(|n| n >= *was)
             };
-            if found.silent.is_empty() || seen() {
+            if found.silent.is_empty() && found.cut.is_empty() || seen() {
                 noted.sunk.push((pair.0.clone(), pair.1.clone(), n));
             }
         }
@@ -589,7 +605,23 @@ fn start(
     projects.retain(|p| !found.silent.contains(p));
     let mut start = Start::default();
     for project in projects {
-        match measured(look, job, check, &project, &base, files, asked)? {
+        if found.cut.contains(&project) {
+            // Whatever keeps the tool from the rest of the code, the settings of the card included,
+            // is new where it did not before.
+            match look.at(job.from_tree, check) {
+                Ok(there) if !there.silent.contains(&project) => {
+                    for (pair, n) in counted(&check.tool, &there.of(&project)) {
+                        *start.counts.entry(pair).or_default() += n;
+                    }
+                }
+                Ok(_) | Err(Problem::Failed) => {
+                    start.silent.insert(project);
+                }
+                Err(problem) => return Ok(Err(problem)),
+            }
+            continue;
+        }
+        match measured(look, job, check, (found, &project), &base, files, asked)? {
             Ok((counts, unsure)) => {
                 for (pair, n) in counts {
                     *start.counts.entry(pair).or_default() += n;
@@ -616,13 +648,13 @@ fn measured(
     look: &Look<'_>,
     job: &Check<'_>,
     check: &GuardrailCheck,
-    project: &str,
+    (found, project): (&Answer, &str),
     base: &str,
     files: &Files<'_>,
     asked: &BTreeSet<&str>,
 ) -> Outcome<(Counts, Option<BTreeSet<String>>)> {
     let at = |tree: &str| {
-        let hits = look.project(tree, check, project);
+        let hits = look.beside(tree, check, project, found);
         hits.map(|hits| counted(&check.tool, &hits))
     };
     let plan = job.card.spec.kind == CardKind::Plan;
@@ -741,20 +773,45 @@ impl Look<'_> {
         found
     }
 
-    /// The same for one project. One that the tree does not have breaks nothing.
+    /// The same for one project. One that the tree does not have breaks nothing, and one that was
+    /// only read in part gave no answer.
     fn project(
         &self,
         tree: &str,
         check: &GuardrailCheck,
         project: &str,
     ) -> std::result::Result<Vec<Hit>, Problem> {
-        let mut found = self.at(tree, check)?;
-        if found.silent.iter().any(|p| p == project) {
-            return Err(Problem::Failed);
-        }
-        found.hits.retain(|h| h.project == project);
-        Ok(found.hits)
+        let found = self.at(tree, check)?;
+        let whole = found.whole(project);
+        whole.then(|| found.of(project)).ok_or(Problem::Failed)
     }
+
+    /// [`Self::project`] to hold `found` against, which can show that it was read in whole.
+    fn beside(
+        &self,
+        tree: &str,
+        check: &GuardrailCheck,
+        project: &str,
+        found: &Answer,
+    ) -> std::result::Result<Vec<Hit>, Problem> {
+        let there = self.at(tree, check)?;
+        let silent = there.silent.iter().any(|p| p == project);
+        if !silent && went_on(&there.hits, found, project) {
+            return Ok(there.of(project));
+        }
+        self.project(tree, check, project)
+    }
+}
+
+/// Whether what a run `found` in `project` cannot have kept the tool from the rest of the code, since
+/// `other` has all of it and more, and was read in whole. Some codes of `tsc` come both ways.
+fn went_on(found: &[Hit], other: &Answer, project: &str) -> bool {
+    let of = found.iter().filter(|h| h.project == project);
+    let there = counted("", &other.of(project));
+    other.whole(project)
+        && counted("", of)
+            .iter()
+            .all(|(pair, n)| there.get(pair).is_some_and(|there| there >= n))
 }
 
 /// The findings of one check, under the ids of its rules. Those of another check with the same
@@ -1000,10 +1057,17 @@ mod tests {
         return [(p, n, c) for p in files for n, line in enumerate(text(p).splitlines(), 1)\n        \
         for c in re.findall('// ([A-Z]+[0-9]+)', line) if c in on]\n\
         if tool == 'tsc':\n    \
-        doc = json.loads(text(args[args.index('-p') + 1] if '-p' in args else 'tsconfig.json'))\n    \
+        name = args[args.index('-p') + 1] if '-p' in args else 'tsconfig.json'\n    \
+        doc = json.loads(text(name))\n    \
+        doc = {**json.loads(text(doc.get('extends', '')) or '{}'), **doc}\n    \
+        if (doc.get('module'), doc.get('resolution')) == ('node16', 'bundler'):\n        \
+        at = [n for n, l in enumerate(text(name).splitlines(), 1) if 'resolution' in l][0]\n        \
+        sys.exit(print(f'{name}({at},1): error TS5095: no') or 2)\n    \
+        if not any(map(text, doc['include'])): sys.exit(print('error TS18003: No inputs') or 2)\n    \
         for n in doc.get('needs', []):\n        \
         if not text(n): sys.exit(print(f\"a.ts(1,1): error TS6305: '{n}' has not been built.\") or 2)\n    \
         found = look(doc['include'], doc['on'])\n    \
+        found = [f for f in found if f[2] == 'TS1134'] or found\n    \
         for p, n, c in found: print(f'{p}({n},1): error {c}: no')\n    \
         sys.exit(2 * bool(found))\n\
         settings = [l for p in pathlib.Path('.').glob('eslint.config.*') for l in text(p).splitlines()]\n\
@@ -1327,6 +1391,52 @@ mod tests {
         }
     }
 
+    /// An error in the syntax of a file or in the options keeps `tsc` from all types.
+    #[test]
+    fn what_a_check_did_not_reach_is_no_pass() {
+        let settings = r#"{"include": ["a.ts", "b.ts"], "on": "TS1134 TS2322"}"#;
+        let settings = ("tsconfig.json", settings);
+        let cut = ("b.ts", "const = 1; // TS1134\n");
+        let good = ("b.ts", "b();\n");
+        let one = ("a.ts", "a(); // TS2322\n");
+        let clean = ("a.ts", "a();\n");
+        let known = [("tsc TS2322", "a.ts", 1)];
+        for ratchet in [true, false] {
+            let says = |base: &[(&str, &str)], after: &[(&str, &str)]| {
+                let [base, after] = [base, after].map(|more| [&[settings], more].concat());
+                judged_by(
+                    "tsc",
+                    CardKind::Build,
+                    &known,
+                    [&base, &after],
+                    ratchet,
+                    None,
+                )
+            };
+            let Some(same) = says(&[clean, cut], &[one, cut]) else {
+                return;
+            };
+            let same = same.unwrap();
+            assert_eq!(same.not_run, [("typecheck".to_owned(), "tsc".to_owned())]);
+            let told = same.lines();
+            assert!(
+                told.contains("b.ts:1 tsc TS1134 kept tsc from the rest"),
+                "{told}"
+            );
+            // Nobody saw that it is better.
+            assert_eq!(same.sunk, []);
+            // The change that does it answers for that, and one that repairs it for nothing old.
+            let broken = says(&[one, good], &[one, cut]).unwrap().unwrap_err();
+            assert_eq!(broken[0].path, "b.ts");
+            let two = ("a.ts", "a(); // TS2322\nb(); // TS2322\n");
+            let repaired = says(&[two, cut], &[two, good]).unwrap().unwrap().lines();
+            assert!(
+                repaired.contains("gave no answer before this change"),
+                "{repaired}"
+            );
+        }
+    }
+
     #[derive(Debug, PartialEq)]
     enum End {
         Passes,
@@ -1367,6 +1477,16 @@ mod tests {
         let ts_noted = "// why\na(); // TS6133\n";
         let ts_worse = "a(); // TS6133\nb(); // TS6133\n";
         let (ready_old, ready_worse) = (format!("READY\n{p_old}"), format!("READY\n{p_worse}"));
+        let opt = |module: &str| {
+            format!(
+                "{{\"include\": [\"a.ts\"], \"on\": \"TS2322\",\n\"module\": \"{module}\",\n\
+                 \"resolution\": \"bundler\"}}"
+            )
+        };
+        let (fits, clashes) = (opt("esnext"), opt("node16"));
+        let taken = "{\"extends\": \"conf/base.json\", \"include\": [\"a.ts\"],\n\
+                     \"on\": \"TS2322\", \"resolution\": \"bundler\"}";
+        let ts_new = "a(); // TS2322\n";
         let vite = "vite.config.js";
         let eslint = "eslint.config.js";
 
@@ -1601,6 +1721,29 @@ mod tests {
                 vec![loose, (vite, p_old)],
                 vec![needs, svc, (vite, p_noted)],
                 End::Passes,
+            ),
+            // Options that do not fit each other keep the tool from everything.
+            (
+                "options that clash",
+                "tsc",
+                vec![("tsconfig.json", &fits), ("a.ts", "a();\n")],
+                vec![("tsconfig.json", &clashes), ("a.ts", ts_new)],
+                fails("tsconfig.json"),
+            ),
+            (
+                "options that clash, in a file that is taken in",
+                "tsc",
+                vec![
+                    ("tsconfig.json", taken),
+                    ("conf/base.json", r#"{"module": "esnext"}"#),
+                    ("a.ts", "a();\n"),
+                ],
+                vec![
+                    ("tsconfig.json", taken),
+                    ("conf/base.json", r#"{"module": "node16"}"#),
+                    ("a.ts", ts_new),
+                ],
+                fails("tsconfig.json"),
             ),
             // They need an old file as the card made it, so nothing else can be measured with them.
             (

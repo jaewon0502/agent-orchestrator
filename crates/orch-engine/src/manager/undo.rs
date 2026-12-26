@@ -5203,6 +5203,21 @@ pub(super) mod tests {
         failed.unwrap().is_none()
     }
 
+    /// An error in the syntax of one file keeps mypy from all others, on main and after the undo.
+    #[test]
+    fn an_undo_passes_by_no_type_check_that_an_error_cut_short() {
+        let mut f = RepoFixture::new();
+        let script = "cat < said\nexit $(cat < exit)";
+        guarded_profile(&mut f.conn, "mypy", script);
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        let syntax = ("said", "theirs.py:1: error: Invalid syntax  [syntax]\n");
+        let types = ("said", "theirs.py:1: error: No attribute  [attr-defined]\n");
+        let (one, two) = (("exit", "1"), ("exit", "2"));
+        assert!(lets(&checks, &[types, one], &[types, one]));
+        assert!(!lets(&checks, &[syntax, two], &[syntax, two]));
+        assert!(!lets(&checks, &[types, one], &[syntax, two]));
+    }
+
     /// The packages of main are those of its own lock file, also with the settings of the undone
     /// tree, which are in the file that names the packages.
     #[test]

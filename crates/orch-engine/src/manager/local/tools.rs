@@ -43,6 +43,38 @@ pub(in crate::manager) struct Answer {
     pub projects: Vec<String>,
     /// Those of them that gave no answer, while another one did.
     pub silent: Vec<String>,
+    /// Those of which only a part was read: the hits in them kept the tool from the rest.
+    pub cut: Vec<String>,
+}
+
+impl Answer {
+    /// Whether all of `project` was read. The name of none asks for any.
+    pub fn whole(&self, project: &str) -> bool {
+        let read = |p: &str| !self.silent.iter().chain(&self.cut).any(|not| not == p);
+        match project {
+            "" => self.projects.iter().any(|p| read(p)),
+            _ => read(project) && read(""),
+        }
+    }
+
+    pub fn of(&self, project: &str) -> Vec<Hit> {
+        let of = self.hits.iter().filter(|h| h.project == project);
+        of.cloned().collect()
+    }
+}
+
+/// What one run of a tool said.
+struct Said {
+    hits: Vec<Hit>,
+    read: Reach,
+}
+
+/// How much of the code a run read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    All,
+    /// What it found kept it from the rest.
+    Part,
 }
 
 impl Local {
@@ -100,7 +132,7 @@ impl Local {
         if projects.is_empty() {
             projects.push(String::new());
         }
-        let run = |name: &str| -> Result<Vec<Hit>, Problem> {
+        let run = |name: &str| -> Result<Said, Problem> {
             let mut cmd = if node {
                 let mut cmd = dir.command(&self.tools.find("node").ok_or(Problem::NoRunner)?)?;
                 cmd.arg(&program);
@@ -118,9 +150,13 @@ impl Local {
         let mut answer = Answer::default();
         for name in &projects {
             match run(name) {
-                Ok(mut hits) => {
+                Ok(Said { mut hits, read }) => {
                     hits.iter_mut().for_each(|h| h.project.clone_from(name));
                     answer.hits.append(&mut hits);
+                    match read {
+                        Reach::All => {}
+                        Reach::Part => answer.cut.push(name.clone()),
+                    }
                 }
                 // The others are read all the same.
                 Err(Problem::Failed) => answer.silent.push(name.clone()),
@@ -136,7 +172,8 @@ impl Local {
 }
 
 /// What the tool of `check` finds in the checkout `folder`, with the packages of `project` that
-/// are installed already, or else the programs of this machine.
+/// are installed already, or else the programs of this machine. An answer for a part of the code is
+/// none here.
 pub(in crate::manager) fn findings_with(
     folder: &Path,
     check: &GuardrailCheck,
@@ -158,7 +195,11 @@ pub(in crate::manager) fn findings_with(
     let python = Some(project.program("python")).filter(|p| p.is_absolute());
     let mut cmd = dir.command(&program)?;
     cmd.args(&argv[1..]);
-    ask(cmd, &dir, check, project, python.as_deref(), stopped)
+    let said = ask(cmd, &dir, check, project, python.as_deref(), stopped)?;
+    match said.read {
+        Reach::Part => Err(Problem::Failed),
+        _ => Ok(said.hits),
+    }
 }
 
 /// The findings of one run of the tool of `check`, which `cmd` starts.
@@ -169,7 +210,7 @@ fn ask(
     project: &Project,
     python: Option<&Path>,
     stopped: &dyn Fn() -> bool,
-) -> Result<Vec<Hit>, Problem> {
+) -> Result<Said, Problem> {
     let mut vars = project.vars(OsStr::new(""));
     vars.retain(|(name, _)| name != "PATH");
     let own = check.command.env.iter().map(|v| (&v.name, &v.value));
@@ -220,8 +261,49 @@ fn no_source(output: &Output, text: &str) -> bool {
         && said.next().is_none()
 }
 
-/// The findings in what `tool` printed. `None` when that is no answer.
-fn read(tool: &str, work: &Path, output: &Output) -> Option<Vec<Hit>> {
+/// Whether `tsc` went on from what it says in `text` to the types. It does not after an error in the
+/// syntax of a file, in the options, or of a type that all code needs, and prints that alone. A
+/// setting it cannot read stops nothing.
+fn types_checked(text: &str) -> bool {
+    static ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(.+?)\(\d+,\d+\): )?error TS(\d+):").expect("tsc errors")
+    });
+    let mut stopped = false;
+    for m in text.lines().filter_map(|l| ERROR.captures(l)) {
+        let code = m[2].parse().unwrap_or(0);
+        if matches!(code, 5010 | 5023..=5025 | 5083 | 6046 | 6114 | 6258 | 17010 | 17018 | 18000..=18003)
+        {
+            continue;
+        }
+        let in_code = m
+            .get(1)
+            .is_some_and(|path| !path.as_str().ends_with(".json"));
+        if in_code && !of_syntax(code) {
+            return true;
+        }
+        stopped = true;
+    }
+    !stopped
+}
+
+/// Whether the scanner or the parser of `tsc` gives this code, in JavaScript included (6.0). Some
+/// of them come with the types too.
+fn of_syntax(code: u32) -> bool {
+    matches!(
+        code,
+        1002 | 1003 | 1005 | 1007 | 1010..=1012 | 1034 | 1068 | 1069 | 1084 | 1109 | 1110 | 1121
+            | 1124..=1132 | 1134..=1140 | 1142 | 1144..=1146 | 1160 | 1161 | 1177..=1181 | 1185
+            | 1198 | 1199 | 1209 | 1223 | 1228 | 1260 | 1351..=1353 | 1357 | 1359 | 1369 | 1381
+            | 1382 | 1385..=1390 | 1433..=1443 | 1453 | 1472 | 1477 | 1478 | 1487..=1490 | 2427
+            | 2457 | 2458 | 2657 | 2754 | 2809 | 2819 | 6188 | 6189 | 8002..=8017 | 8033 | 8034
+            | 8037..=8039 | 17002 | 17006..=17008 | 17014 | 17015 | 17021 | 18009 | 18016 | 18026
+            | 18029 | 18030
+    )
+}
+
+/// The findings in what `tool` printed, and how much it read. `None` when that is no answer.
+fn read(tool: &str, work: &Path, output: &Output) -> Option<Said> {
+    let mut read = Reach::All;
     let text = String::from_utf8_lossy(&output.stdout);
     let below = |path: &str| {
         let path = Path::new(path);
@@ -277,16 +359,22 @@ fn read(tool: &str, work: &Path, output: &Output) -> Option<Vec<Hit>> {
                     .expect("mypy lines")
             });
             let found = lines(&LINE, &text, &below, (1, 2, 3));
-            if found.is_empty() && output.exit != 0 && !no_source(output, &text) {
+            let empty = no_source(output, &text);
+            if found.is_empty() && output.exit != 0 && !empty {
                 return None;
             }
+            // "errors prevented further checking"
+            read = match output.exit {
+                2 if !empty => Reach::Part,
+                _ => Reach::All,
+            };
             found
         }
         "tsc" => {
             static LINE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r"^(.+?)\((\d+),\d+\): error (TS\d+):").expect("tsc lines")
             });
-            let found = lines(&LINE, &text, &below, (1, 2, 3));
+            let mut found = lines(&LINE, &text, &below, (1, 2, 3));
             // TS18003: the project has no file yet. TS6305: it was to be built first, and what it
             // finds without that is no fault of the code.
             let mut errors = text.lines().filter(|l| l.contains("error TS")).peekable();
@@ -295,12 +383,23 @@ fn read(tool: &str, work: &Path, output: &Output) -> Option<Vec<Hit>> {
             if nothing || text.contains("error TS6305:") {
                 return None;
             }
+            if !empty && !types_checked(&text) {
+                read = Reach::Part;
+                // Those without a place stop it too.
+                let bare = text.lines().filter_map(|l| l.strip_prefix("error "));
+                found.extend(bare.filter_map(|l| l.split_once(':')).map(|(code, _)| Hit {
+                    code: code.to_owned(),
+                    path: "tsconfig.json".to_owned(),
+                    ..Hit::default()
+                }));
+            }
             found
         }
         _ => imports(&text, work, output.exit)?,
     };
     // An answer without a finding of a tool that failed all the same is not one.
-    (output.exit <= 1 || !found.is_empty() || matches!(tool, "mypy" | "tsc")).then_some(found)
+    let answered = output.exit <= 1 || !found.is_empty() || matches!(tool, "mypy" | "tsc");
+    answered.then_some(Said { hits: found, read })
 }
 
 fn lines(
@@ -371,7 +470,60 @@ mod tests {
         };
         let found = read(tool, Path::new("/w"), &output)?;
         let short = |h: Hit| (h.code, h.path, h.line);
-        Some(found.into_iter().map(short).collect())
+        Some(found.hits.into_iter().map(short).collect())
+    }
+
+    /// The lines are those of tsc 5.9, 6.0 and 7.0, and mypy ends with 2 after an error that
+    /// "prevented further checking".
+    #[test]
+    fn an_answer_that_an_error_cut_short_is_known() {
+        let syntax = "b.ts(1,7): error TS1134: Variable declaration expected.\n";
+        let types = "a.ts(1,14): error TS2322: Type 'string' is not 'number'.\n";
+        let option = "tsconfig.json(4,21): error TS5095: Option 'bundler' can only be used.\n";
+        let unknown = "tsconfig.json(1,35): error TS5023: Unknown compiler option 'x'.\n";
+        let missing = "error TS2688: Cannot find type definition file for 'x'.\n";
+        let regex = "b.ts(1,20): error TS1005: ')' expected.\n";
+        let script = "b.js(1,8): error TS8010: Type annotations can only be used in TypeScript.\n";
+        let none = "error TS18003: No inputs were found in config file.\n";
+        for (tool, exit, text, reach, hits) in [
+            ("tsc", 0, String::new(), Reach::All, 0),
+            ("tsc", 2, none.to_owned(), Reach::All, 0),
+            ("tsc", 1, syntax.to_owned(), Reach::Part, 1),
+            ("tsc", 2, option.to_owned(), Reach::Part, 1),
+            ("tsc", 2, script.to_owned(), Reach::Part, 1),
+            ("tsc", 2, format!("{unknown}{syntax}"), Reach::Part, 2),
+            ("tsc", 2, format!("{unknown}{missing}"), Reach::Part, 2),
+            ("tsc", 2, types.to_owned(), Reach::All, 1),
+            ("tsc", 2, unknown.to_owned(), Reach::All, 1),
+            ("tsc", 2, format!("{unknown}{types}"), Reach::All, 2),
+            // One of these comes with the types too.
+            ("tsc", 2, format!("{types}{regex}"), Reach::All, 2),
+            (
+                "mypy",
+                1,
+                "a.py:1: error: No [attr-defined]\n".to_owned(),
+                Reach::All,
+                1,
+            ),
+            (
+                "mypy",
+                2,
+                "a.py:1: error: Invalid syntax  [syntax]\n".to_owned(),
+                Reach::Part,
+                1,
+            ),
+        ] {
+            let output = Output {
+                exit,
+                stdout: text.clone().into_bytes(),
+            };
+            let said = read(tool, Path::new("/w"), &output).unwrap();
+            assert_eq!(
+                (said.read, said.hits.len()),
+                (reach, hits),
+                "{tool}: {text}"
+            );
+        }
     }
 
     fn one(code: &str, path: &str, line: usize) -> Option<Vec<(String, String, usize)>> {
