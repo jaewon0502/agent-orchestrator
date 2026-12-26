@@ -153,7 +153,7 @@ pub const SETTINGS_CHANGED: &str = "settings_changed";
 /// A login-home file the CLI reads holds what would weaken the next launch: an MCP server,
 /// an allow rule, a hook, the API route (agy login homes, §6.3). Checked by content.
 pub const HOME_FILE_UNSAFE: &str = "home_file_unsafe";
-/// Another orch process (a paid P0 check, `orch-p0 agy-login`, the manager) holds the
+/// Another orch process (a paid P0 check, `orch login agy`, the manager) holds the
 /// launch's login home (`orch.homelock`): not started, tried again later (DN-20).
 pub const LOGIN_HOME_BUSY: &str = "login_home_busy";
 

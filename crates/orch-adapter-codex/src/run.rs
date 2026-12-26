@@ -1,10 +1,11 @@
 //! The status probe and one worker share the same exclusive login-home lease.
 use crate::{
     Failure, LaunchSpec, LoginLease, Report, RunFailure, UntrustedText,
-    launch::{Admission, Prepared},
+    launch::{Admission, Prepared, Role},
     output::Turn,
     rollout::Rollout,
 };
+use orch_harness::{Event, WorkerAdapter};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{
@@ -12,7 +13,7 @@ use rustix::process::{
 };
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -24,8 +25,9 @@ static TURN_SUPERVISOR: OnceLock<TurnSupervisor> = OnceLock::new();
 /// Install the host's process wrapper before starting any turns. The wrapper
 /// receives the prepared command and the time left after login. The worker must
 /// stay in the wrapper's process group so shutdown signals reach both of them.
-/// Login probes are never wrapped. Returns false if the host already installed
-/// a wrapper.
+/// Login probes are never wrapped. A wrapper that cannot start the command ends
+/// with status 125, which reports [`RunFailure::not_started`]. Returns false if
+/// the host already installed a wrapper.
 #[must_use]
 pub fn install_turn_supervisor(supervisor: TurnSupervisor) -> bool {
     TURN_SUPERVISOR.set(supervisor).is_ok()
@@ -81,6 +83,13 @@ impl Default for Stop {
             term_grace: Duration::from_secs(10),
         }
     }
+}
+
+/// What a planning turn is asked, and the inline JSON schema of its answer.
+#[derive(Clone, Copy)]
+pub struct PlanTurn<'a> {
+    pub prompt: &'a str,
+    pub schema: &'a str,
 }
 
 impl LaunchSpec<'_> {
@@ -155,7 +164,11 @@ impl LaunchSpec<'_> {
         observe: impl FnOnce(u32) -> G,
     ) -> Result<Report, RunFailure> {
         self.run_with_lease(
-            Admission::Worker { lease, schema },
+            Admission::Structured {
+                lease,
+                schema,
+                role: Role::WorkspaceWrite,
+            },
             prompt,
             timeout,
             &Cancel::default(),
@@ -210,10 +223,70 @@ impl LaunchSpec<'_> {
         )
     }
 
+    /// Run a reserved planning turn: read-only as a reviewer, but the answer follows
+    /// `plan.schema` instead of being free text. The schema file, the disabled features and
+    /// the temporary directory are those of [`Self::run_reserved_worker`], the cancellation
+    /// and the stop policy those of [`Self::run_reserved_controlled`]. A schema that is not
+    /// an inline JSON object, or a role other than [`Role::ReadOnly`], is refused as
+    /// [`Failure::InvalidLaunch`] before anything starts. The caller still has to check the
+    /// answer: this adapter passes the schema on and does not validate against it.
+    pub fn run_reserved_plan<G>(
+        &self,
+        lease: LoginLease,
+        plan: PlanTurn<'_>,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
+        self.run_with_lease(
+            Admission::Structured {
+                lease,
+                schema: plan.schema,
+                role: Role::ReadOnly,
+            },
+            plan.prompt,
+            timeout,
+            cancel,
+            stop,
+            observe,
+        )
+    }
+
     fn run_with_lease<G>(
         &self,
         admission: Admission<'_>,
         prompt: &str,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
+        let silent = &mut |_: &str| ();
+        self.run_heard(admission, (prompt, silent), timeout, cancel, stop, observe)
+    }
+
+    /// [`Self::run_reserved_controlled`] that also passes on what the worker prints while it
+    /// is still running: the activity line and the log of a card come from it.
+    pub fn run_reserved_live<G>(
+        &self,
+        lease: LoginLease,
+        turn: LiveTurn<'_>,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
+        let admission = Admission::Standalone(Some(lease));
+        let LiveTurn { prompt, heard } = turn;
+        let tell = &mut |line: &str| heard(line, crate::CodexAdapter.parse_stdout_line(line));
+        self.run_heard(admission, (prompt, tell), timeout, cancel, stop, observe)
+    }
+
+    fn run_heard<G>(
+        &self,
+        admission: Admission<'_>,
+        (prompt, heard): (&str, &mut dyn FnMut(&str)),
         timeout: Duration,
         cancel: &Cancel,
         stop: Stop,
@@ -251,7 +324,7 @@ impl LaunchSpec<'_> {
             if data.is_empty() && !eof {
                 launch.check_config()?;
             }
-            turn.feed(data, eof)?;
+            turn.feed_heard(data, eof, heard)?;
             if let Some(id) = turn.thread_id() {
                 rollout.observe(&launch, id, false)?;
             }
@@ -267,8 +340,24 @@ impl LaunchSpec<'_> {
         launch
             .check_config()
             .map_err(|reason| turn.refusal(reason))?;
+        let not_started = turn.thread_id().is_none() && exit.code() == Some(NOT_STARTED);
         turn.finish(exit.success(), &stderr, rollout)
+            .map_err(|refusal| RunFailure {
+                killed: refusal.reason == Failure::TaskFailed && killed(exit),
+                not_started,
+                ..refusal
+            })
     }
+}
+
+/// A prompt, and who hears the worker's lines while it runs.
+pub struct LiveTurn<'a> {
+    pub prompt: &'a str,
+    /// Called once for each JSON line the runner accepted, in order and without its line end,
+    /// with what `CodexAdapter` reads in it. A line the runner refuses ends the turn unheard.
+    /// The text is untrusted: scan and sanitize it before it is stored or shown. The call
+    /// holds up the turn's pipes, deadline and cancellation, so it must only hand the line on.
+    pub heard: &'a mut dyn FnMut(&str, Vec<Event>),
 }
 
 fn wrap_turn(
@@ -324,13 +413,30 @@ fn login(launch: &Prepared<'_>, until: Instant, cancel: &Cancel) -> Result<(), F
         && streams.contains(&expected)
         && streams.iter().all(|s| s.is_empty() || *s == expected)
     {
-        Ok(())
-    } else {
-        Err(Failure::LoginRequired)
+        return Ok(());
     }
+    // The probe also ends with an error for trouble that says nothing of the login.
+    let signed_out = streams
+        .iter()
+        .flat_map(|s| s.split(|b| *b == b'\n'))
+        .any(|line| line.trim_ascii() == b"Not logged in");
+    Err(if status.success() || signed_out {
+        Failure::LoginRequired
+    } else {
+        Failure::Transient
+    })
 }
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// The status of a turn supervisor that could not start the CLI.
+const NOT_STARTED: i32 = 125;
+
+/// By a SIGKILL, also one that a turn supervisor passes on as its exit status.
+fn killed(exit: ExitStatus) -> bool {
+    let signal = Signal::KILL.as_raw();
+    exit.signal() == Some(signal) || exit.code() == Some(128 + signal)
+}
 
 fn append(dest: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Failure> {
     if dest.len() + bytes.len() > OUTPUT_LIMIT {

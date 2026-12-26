@@ -31,13 +31,18 @@ pub(super) fn valid_context(briefing: &Briefing) -> bool {
         })
 }
 
+/// The briefing `id` from a raw reply, if it can be shown.
+pub(crate) fn decode(reply: &serde_json::Value, id: &str) -> Option<Briefing> {
+    let b = serde_json::from_value::<Briefing>(reply.clone()).ok()?;
+    (b.briefing_id == id && valid_context(&b)).then_some(b)
+}
+
 impl<C: EngineClient> EngineLink<C> {
     /// Fetch only the requested briefing, including when the link is read-only.
     pub fn briefing(&mut self, id: &str) -> Result<Briefing, LinkError> {
         super::require_id(id, Kind::Briefing)?;
         self.checked_query("briefing", &json!({"briefing_id": id}), |reply| {
-            let b = serde_json::from_value::<Briefing>(reply).ok()?;
-            (b.briefing_id == id && valid_context(&b)).then_some(b)
+            decode(&reply, id)
         })
     }
 
@@ -113,6 +118,7 @@ impl<C: EngineClient> EngineLink<C> {
             ActionParams::LandingApply {
                 goal_id: goal_id.to_owned(),
                 target,
+                branch: None,
             },
             Some(spec),
         )

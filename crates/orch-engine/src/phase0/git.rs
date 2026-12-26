@@ -52,6 +52,7 @@ pub(super) const REF: Limits = Limits {
 /// untracked path, from a walk of the whole work tree. The gitops limits of the same walk
 /// (`ls-files --others` while a work tree is collected) apply: [`LIST_TIMEOUT`] and
 /// [`MAX_LIST_BYTES`], room for about a million paths. Past either the dirty count is unknown.
+/// Seed lists paths under them too.
 pub(super) const STATUS: Limits = Limits {
     timeout: LIST_TIMEOUT,
     max_stdout: MAX_LIST_BYTES,
@@ -65,9 +66,9 @@ pub(super) const PLUMBING: Limits = Limits {
     max_stdout: SMALL_STDOUT,
 };
 
-/// Seed work on a whole repository (`fetch` and `clone` of its history, `checkout` and `add -A`
-/// of every file, `commit`); the gitops deadline of whole-repository operations. All of them
-/// print nothing on stdout.
+/// Seed work on a whole repository (`fetch` and `clone` of its history, `checkout` of every file,
+/// `add`, `commit`); the gitops deadline of whole-repository operations. All of them print
+/// nothing on stdout.
 pub(super) const WHOLE_REPO: Limits = Limits {
     timeout: SLOW_TIMEOUT,
     max_stdout: SMALL_STDOUT,
@@ -178,6 +179,8 @@ pub(super) mod testing {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use crate::test_program::install;
+
     thread_local! {
         pub(super) static DEADLINE_CAP: Cell<Option<Duration>> = const { Cell::new(None) };
     }
@@ -214,9 +217,9 @@ pub(super) mod testing {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let (fault, hang) = (dir.join("fault"), dir.join("hang"));
-        std::fs::write(
-            bin.join("git"),
-            format!(
+        install(
+            &bin.join("git"),
+            &format!(
                 "#!/bin/sh\n\
                  printf 'allow=[%s] lazy=[%s] %s\\n' \"${{GIT_ALLOW_PROTOCOL-unset}}\" \
                  \"${{GIT_NO_LAZY_FETCH-unset}}\" \"$*\" >> '{log}'\n\
@@ -233,9 +236,7 @@ pub(super) mod testing {
                 hang = hang.display(),
                 real = real.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut dirs = vec![bin];
         dirs.extend(std::env::split_paths(&path));
         std::env::join_paths(dirs).unwrap()
@@ -343,23 +344,21 @@ pub(super) mod testing {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::time::Instant;
 
     use super::*;
+    use crate::test_program::install;
 
     /// A git that answers `version` like a real one and runs `body` for any other command.
     fn fake_git(dir: &Path, body: &str) -> Git {
         let path = dir.join("git");
-        fs::write(
+        install(
             &path,
-            format!(
+            &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\
                  if [ \"$last\" = version ]; then echo 'git version 2.45.0'; exit 0; fi\n{body}\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let opts = GitOptions {
             binary: Some(path),
             ..GitOptions::default()

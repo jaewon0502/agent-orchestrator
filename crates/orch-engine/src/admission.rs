@@ -2,9 +2,9 @@
 //! `src/orch/admission.py`.
 //!
 //! Pure decisions over a window of recent measurement points and the running workers'
-//! reservations; the clock is always passed in. There is no fixed worker count anywhere
-//! (§7.4): a place takes one more worker when every check passes, and [`AdmissionGate`]
-//! paces the decisions.
+//! reservations; the clock is always passed in. No worker count is fixed here (§7.4): a
+//! place takes one more worker when every check passes, and [`AdmissionGate`] paces the
+//! decisions. A number the person set is the manager's to keep ([`ShedController::forecast`]).
 //!
 //! Inputs are small point records ([`MacPoint`], [`LinuxPoint`]) so tests can feed numbers
 //! directly. Memory sizes are bytes, rates bytes per second, swap growth bytes per minute,
@@ -17,6 +17,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use orch_contract::shared::CardKind;
+use serde_json::{Value, json};
 
 use crate::pystr::py_fsum;
 
@@ -204,6 +205,22 @@ impl Point {
         }
     }
 
+    /// A clock that ran ahead does not put a point in the future.
+    pub fn not_after(&mut self, now: f64) {
+        let ts = match self {
+            Self::Mac(p) => &mut p.ts,
+            Self::Linux(p) => &mut p.ts,
+        };
+        *ts = ts.min(now);
+    }
+
+    /// §17.3: the load is past the one that stops admission.
+    #[must_use]
+    pub fn cpu_busy(&self) -> bool {
+        let (load1, ncpu, ..) = self.cpu();
+        load_per_cpu(load1, ncpu, 0.0).is_some_and(|load| load >= LOAD_PER_CPU_ADMIT)
+    }
+
     fn cpu(&self) -> (Option<f64>, Option<i64>, Option<i64>, Option<i64>) {
         match self {
             Self::Mac(p) => (p.load1, p.ncpu, p.user_procs, p.proc_limit),
@@ -251,6 +268,76 @@ pub const NO_BASELINE: SwapBaseline = SwapBaseline {
     swapout_bps: 0.0,
     growth_per_min: 0.0,
 };
+
+/// What the Mac swaps while no worker of the orchestrator runs, learned for each hour of the
+/// day (§17.2): the person's own apps may swap already.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SwapHours([Option<(SwapBaseline, u32)>; 24]);
+
+/// Points that weigh in one hour's mean: about ten minutes, so that a new habit counts soon.
+const SWAP_LEARN_POINTS: u32 = 300;
+
+impl SwapHours {
+    /// Take in a point measured at `hour` without a worker. One without rates says nothing.
+    pub fn learn(&mut self, hour: usize, point: &MacPoint) {
+        let (Some(swapin), Some(swapout)) = (point.swapin_bps, point.swapout_bps) else {
+            return;
+        };
+        let (mean, n) = self.0[hour % 24].get_or_insert_default();
+        *n = (*n + 1).min(SWAP_LEARN_POINTS);
+        let near = |old: f64, new: f64| old + (new - old) / f64::from(*n);
+        mean.swapin_bps = near(mean.swapin_bps, swapin);
+        mean.swapout_bps = near(mean.swapout_bps, swapout);
+        let growth = point.swap_growth_per_min.unwrap_or(0.0).max(0.0);
+        mean.growth_per_min = near(mean.growth_per_min, growth);
+    }
+
+    /// The value of `hour`, or of the last hour before it that has one.
+    #[must_use]
+    pub fn at(&self, hour: usize) -> SwapBaseline {
+        (0..24)
+            .find_map(|back| self.0[(hour % 24 + 24 - back) % 24])
+            .map_or(NO_BASELINE, |(mean, _)| mean)
+    }
+
+    /// As it is stored: per hour the three rates in whole numbers and the weight, or null.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let hour = |known: &Option<(SwapBaseline, u32)>| {
+            known.map(|(b, n)| {
+                let rates = [b.swapin_bps, b.swapout_bps, b.growth_per_min];
+                json!([rates.map(|r| r.round() as i64), n])
+            })
+        };
+        self.0.iter().map(hour).collect()
+    }
+
+    /// What [`Self::to_json`] gave; an hour that does not read is one not learned yet.
+    #[must_use]
+    pub fn from_json(stored: &Value) -> Self {
+        let mut hours = Self::default();
+        for (hour, stored) in hours
+            .0
+            .iter_mut()
+            .zip(stored.as_array().into_iter().flatten())
+        {
+            let rate = |i: usize| stored[0][i].as_f64().filter(|r| *r >= 0.0);
+            let n = stored[1].as_u64().and_then(|n| u32::try_from(n).ok());
+            *hour = match (rate(0), rate(1), rate(2), n) {
+                (Some(swapin_bps), Some(swapout_bps), Some(growth_per_min), Some(n)) => {
+                    let mean = SwapBaseline {
+                        swapin_bps,
+                        swapout_bps,
+                        growth_per_min,
+                    };
+                    Some((mean, n))
+                }
+                _ => None,
+            };
+        }
+        hours
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Reservations
@@ -540,6 +627,12 @@ fn stale<P: Stamped>(
     None
 }
 
+/// The 1-minute load of one core with `more` added, where it was measured.
+fn load_per_cpu(load1: Option<f64>, ncpu: Option<i64>, more: f64) -> Option<f64> {
+    let ncpu = ncpu.filter(|n| *n != 0)?;
+    Some((load1? + more) / ncpu as f64)
+}
+
 fn check_cpu_procs(
     latest: &Point,
     reasons: &mut Vec<Why>,
@@ -548,10 +641,7 @@ fn check_cpu_procs(
     new_procs: i64,
 ) {
     let (load1, ncpu, user_procs, proc_limit) = latest.cpu();
-    if let (Some(load1), Some(ncpu)) = (load1, ncpu)
-        && ncpu != 0
-    {
-        let per_cpu = (load1 + new_cpu) / ncpu as f64;
+    if let Some(per_cpu) = load_per_cpu(load1, ncpu, new_cpu) {
         nums.set("load_per_cpu", per_cpu);
         if per_cpu >= LOAD_PER_CPU_ADMIT {
             reasons.push(Why::CpuBusy { per_cpu });
@@ -978,9 +1068,27 @@ pub struct ShedState {
     pub rest_until: Option<f64>,
     /// Average workers to hold back on re-admission after a shed, else 0.
     pub readmit_gap_workers: i64,
-    /// Under real pressure for the §5 timeout rule: a stage-3 signal or a stage-1 reason
-    /// other than the reservation margin alone.
+    /// The reference's word for real pressure: a stage-3 signal or a stage-1 reason other
+    /// than the reservation margin alone. [`Self::memory_pressed`] is the §5 rule.
     pub pressured: bool,
+}
+
+impl ShedState {
+    /// Whether the memory of the place is under real pressure (§5): neither the margin of
+    /// the reservations nor a full disk slows or kills what runs.
+    #[must_use]
+    pub fn memory_pressed(&self) -> bool {
+        self.pressured
+            && self.reasons.iter().any(|why| {
+                !matches!(
+                    why,
+                    Why::MemoryShort { .. }
+                        | Why::MacDiskShort { .. }
+                        | Why::LinuxDiskShort { .. }
+                        | Why::Resting { .. }
+                )
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1067,6 +1175,10 @@ pub struct ShedController {
     pub mode: Mode,
     pub baseline: SwapBaseline,
     pub period_s: Option<f64>,
+    /// Whether stage 1 sets aside what the running workers are expected to grow into. Off
+    /// while the person's own number says how many run (§7.4): then only what is measured
+    /// stops admission.
+    pub forecast: bool,
     window: VecDeque<Point>,
     stage1_since: Option<f64>,
     stage1_ref: Option<(f64, f64)>,
@@ -1093,6 +1205,7 @@ impl ShedController {
             mode,
             baseline,
             period_s,
+            forecast: true,
             window: VecDeque::new(),
             stage1_since: None,
             stage1_ref: None,
@@ -1165,6 +1278,7 @@ impl ShedController {
             new_procs: 0,
             full: false,
         };
+        let reservations = if self.forecast { reservations } else { &[] };
         match point {
             Point::Mac(_) => evaluate_mac(
                 &self.mac_window(),

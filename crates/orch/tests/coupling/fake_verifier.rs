@@ -30,6 +30,10 @@ fn main() -> io::Result<()> {
             "-c",
             r#"model_reasoning_effort="high""#,
             "--skip-git-repo-check",
+            "--disable",
+            "apps",
+            "--disable",
+            "memories",
             "-",
         ]
     );
@@ -68,6 +72,10 @@ fn main() -> io::Result<()> {
         assert!(!prompt.contains(hidden));
     }
 
+    // NOT_STARTED stands for a deadline process that could not start this CLI.
+    if prompt.contains("NOT_STARTED") {
+        std::process::exit(125);
+    }
     let home = PathBuf::from(env::var_os("CODEX_HOME").expect("temporary fixture"));
     let (mut log, thread) = rollout::start(&home, SystemTime::now())?;
     let model = if prompt.contains("DRIFT") {

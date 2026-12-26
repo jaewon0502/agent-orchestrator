@@ -87,7 +87,7 @@ fn reference_verify_share_actual(
             Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
                 verify_tokens = verify_tokens.saturating_add(tokens);
             }
-            Some("build" | "plan") => {
+            Some("build" | "test" | "chore" | "plan") => {
                 build_tokens = build_tokens.saturating_add(tokens);
             }
             _ => {}
@@ -165,12 +165,15 @@ fn reference_snapshot(
 ) -> Result<Snapshot, SnapshotError> {
     let stops = read::active_stops(conn)?;
     let pause_info = pause_info(conn, facts)?;
-    let engine_health = engine(facts, &stops, pause_info);
+    let engine_health = engine(facts, &stops, None, pause_info);
     // Project RecoveryBanner and `goal.interrupted` when a foreground lease-loss pause has been
     // durably recorded in `kv` and is not overridden by a full stop or human pause.
     let lease_lost_recovery = pause_info.is_some_and(|p| p.lease_lost)
         && engine_health.state == EngineState::Paused
         && engine_health.paused_reason.as_deref() == Some("lease_lost");
+    // A new manager goes on by itself with what the last one left (§26.6 U34); a stop or a
+    // pause has its own rows.
+    let resumed = engine_health.state == EngineState::Running;
     let has_v4 = orch_store::user_version(conn)? >= 4;
     let all = read::list_cards(conn, read::CardFilter::default())?;
     let cards: Vec<Card<'_>> = all.iter().filter_map(Card::of).collect();
@@ -213,11 +216,14 @@ fn reference_snapshot(
             meta.as_ref(),
             actual_verify_share,
             preview_ready,
-            lease_lost_recovery,
+            lease_lost_recovery || (resumed && facts.restarted_goals.contains(&g.id)),
             counts,
             facts,
             snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
         ));
+    }
+    if has_v4 {
+        drop_undone_previews(conn, &mut goal_rows)?;
     }
     let goal_playbooks: HashMap<&str, PlaybookKind> = goal_rows
         .iter()
@@ -248,6 +254,12 @@ fn reference_snapshot(
         }
     }
     let holds = holds(conn, &shown, &lineages, has_v4)?;
+    // Only a held card needs the log read.
+    let held_since = if lineages.is_empty() {
+        HashMap::new()
+    } else {
+        crate::events::held_since(conn)?
+    };
     let mut card_rows = Vec::with_capacity(shown.len());
     for c in &shown {
         let lineage = lineages
@@ -263,7 +275,11 @@ fn reference_snapshot(
         } else {
             CardV4Fields::default()
         };
-        card_rows.push(card_row(c, attempt, lineage, goal_pb, v4_card, now));
+        let mut card = card_row(c, attempt, lineage, goal_pb, v4_card, now);
+        if let Some(hold) = &mut card.hold {
+            hold.since = *held_since.get(&c.row.id).unwrap_or(&hold.since);
+        }
+        card_rows.push(card);
     }
 
     let notices = notices::list(conn)?;
@@ -304,16 +320,49 @@ fn reference_snapshot(
     }
     let pending_skills = crate::skills::pending_summary(conn)?;
     let human_paused_since = pause_info.filter(|p| !p.lease_lost).map(|p| p.since);
+    let phase0 = if has_v4 {
+        match crate::phase0::session::list_active_sessions(conn, |goal_id| {
+            crate::phase0::blueprint::load_blueprint(conn, goal_id, None)
+                .ok()
+                .flatten()
+        }) {
+            Ok(sessions) => sessions
+                .into_iter()
+                .filter(|s| listed.contains(s.goal_id.as_str()))
+                .map(|mut s| {
+                    // A draft has no mode of its own yet: it shows the one its goal row shows.
+                    if let Some(goal) = goal_rows.iter().find(|g| g.goal_id == s.goal_id) {
+                        s.approval_mode = goal.approval_mode;
+                    }
+                    s
+                })
+                .collect(),
+            Err(crate::phase0::session::SessionError::Store(e)) => return Err(e.into()),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let phase0_rows = todo::phase0_rows(conn, &phase0, &goal_rows)?;
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
+        repository: None,
         holds,
         notices: &notices,
         cards: &shown_ids,
         pending_apply: facts.pending_apply.as_ref(),
+        no_route_since: None,
         unread_briefings: unread_goal_briefings,
         pending_landings,
         pending_skills,
+        phase0: phase0_rows,
+        failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
+        previews: todo::m1_previews(conn, &goal_rows)?,
+        trouble: todo::trouble::rows(conn, None, now)?,
+        single_judge: BTreeMap::new(),
+        packages: crate::manager::packages::shown(conn)?,
+        one_way: Vec::new(),
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())
@@ -327,7 +376,7 @@ fn reference_snapshot(
         held: count(&[CardState::Held]),
         waiting_human: i64::try_from(todo.decide_now.len()).unwrap_or(i64::MAX),
     };
-    let recovery = if lease_lost_recovery {
+    let recovery = if lease_lost_recovery || resumed {
         let interrupted_goals: Vec<String> = goal_rows
             .iter()
             .filter(|g| g.interrupted)
@@ -350,29 +399,15 @@ fn reference_snapshot(
             Some(RecoveryBanner {
                 goal_ids: interrupted_goals,
                 cards_left,
-                cause: "lease_lost".to_owned(),
+                cause: if resumed { "restart" } else { "lease_lost" }.to_owned(),
             })
         }
     } else {
         None
     };
-    let phase0 = if has_v4 {
-        match crate::phase0::session::list_active_sessions(conn, |goal_id| {
-            crate::phase0::blueprint::load_blueprint(conn, goal_id, None)
-                .ok()
-                .flatten()
-        }) {
-            Ok(sessions) => sessions
-                .into_iter()
-                .filter(|s| listed.contains(s.goal_id.as_str()))
-                .collect(),
-            Err(crate::phase0::session::SessionError::Store(e)) => return Err(e.into()),
-            Err(_) => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-    let mut snap = Snapshot {
+    let mut banners = crate::uxview::briefing::unread_banners(&snap_briefings.unread);
+    banners.extend(crate::feedback::waiting_banners(conn)?);
+    let snap = Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
         run_id: facts.run_id.clone(),
         seq: facts.seq,
@@ -388,12 +423,10 @@ fn reference_snapshot(
         todo,
         phase0,
         recovery,
-        banners: crate::uxview::briefing::unread_banners(&snap_briefings.unread),
+        banners,
         unread_briefings: crate::uxview::briefing::unread_count(&snap_briefings.unread),
     };
-    fit_wire_limit(&mut snap)?;
-    todo::stamp_board(&mut snap.todo, versions);
-    Ok(snap)
+    finished(conn, snap, MAX_SNAPSHOT_BYTES, versions)
 }
 
 const T0: f64 = 1_765_400_000.0;
@@ -717,6 +750,8 @@ fn schema4_rows(conn: &mut Connection) {
         (Some("A5"), 5, 5, Some("premise")),
         (Some("A14"), 20, 10, Some("arena")),
         (Some("A23"), 40, 20, Some("build")),
+        (Some("A11"), 20, 10, Some("test")),
+        (Some("A11"), 10, 10, Some("chore")),
         (None, 1000, 1000, Some("verify")),
         (Some("A999"), 1000, 1000, Some("build")),
         (Some("A201"), 70, 0, Some("verify")),
@@ -726,6 +761,15 @@ fn schema4_rows(conn: &mut Connection) {
             "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, role_tag) \
              VALUES (1.0, ?1, 'claude-opus', ?2, ?3, ?4)",
             (attempt, tokens_in, tokens_out, role),
+        );
+    }
+    // Planning calls name their goal themselves; the unreadable goal's count nowhere.
+    for (goal, tokens) in [("G2", 150), ("G9", 1000)] {
+        exec!(
+            conn,
+            "INSERT INTO ledger (ts, goal_id, offering_id, tokens_in, tokens_out, role_tag) \
+             VALUES (1.0, ?1, 'claude-opus', ?2, 0, 'plan')",
+            (goal, tokens),
         );
     }
     // Proof bundles: latest by time, then by insertion; card-level and other milestones
@@ -804,7 +848,7 @@ fn schema4_rows(conn: &mut Connection) {
         ("G10", 5010.0),
     ] {
         assert!(
-            crate::uxview::briefing::generate_goal_done_briefing(conn, goal, 0.7, at)
+            crate::uxview::briefing::generate_goal_done_briefing(conn, None, goal, 0.7, at)
                 .unwrap()
                 .is_some(),
             "goal_done briefing of {goal}"
@@ -888,8 +932,8 @@ fn bulk_reads_encode_the_same_snapshot_as_per_goal_reads() {
         // to nothing positive and G9's rows are never read.
         let share = |id: &str| goal(id).verify_share.actual;
         assert_eq!(share("G1"), Some(1.0));
-        assert!((share("G2").unwrap() - 750.0 / 1050.0).abs() < 1e-12);
-        assert!((share("G3").unwrap() - 150.0 / 550.0).abs() < 1e-12);
+        assert!((share("G2").unwrap() - 750.0 / 1200.0).abs() < 1e-12);
+        assert!((share("G3").unwrap() - 150.0 / 600.0).abs() < 1e-12);
         assert_eq!(share("G4"), Some(0.0));
         assert_eq!(share("G5"), None);
         assert!((share("G6").unwrap() - 0.4).abs() < 1e-12);
@@ -1000,7 +1044,8 @@ fn bulk_reads_never_fail_on_rows_the_per_goal_reads_never_decode() {
         (
             "ledger rows of no listed goal's card",
             "UPDATE ledger SET role_tag = x'00' \
-             WHERE attempt_id IN ('A303', 'A999') OR attempt_id IS NULL; \
+             WHERE attempt_id IN ('A303', 'A999') \
+             OR (attempt_id IS NULL AND goal_id IS NOT 'G2'); \
              INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, role_tag) \
              VALUES (1.0, 'A8', 'o', 1.5, 0, x'00')",
         ),

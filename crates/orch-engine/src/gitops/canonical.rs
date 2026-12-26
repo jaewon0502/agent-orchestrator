@@ -777,6 +777,26 @@ impl Canonical {
         Ok(())
     }
 
+    /// Deletes every ref, their history and every object, so that the repository is as
+    /// [`Git::init_canonical`] made it. Its config and its integrity baseline stay. Caller
+    /// holds the lock and knows that nothing uses the repository.
+    ///
+    /// # Errors
+    /// Git failed. What is left is still a usable repository.
+    pub fn empty(&self) -> Result<()> {
+        for r in self.list_refs("refs")?.keys() {
+            self.delete_ref(r, None)?;
+        }
+        let slow = Run {
+            timeout: Some(SLOW_TIMEOUT),
+            ..Run::default()
+        };
+        self.run(&["reflog", "expire", "--expire=now", "--all"], slow.clone())?;
+        // `-a` drops the packs a fetch left, which `reclaim` alone would keep.
+        self.run(&["repack", "-a", "-d", "-q"], slow)?;
+        self.reclaim(&[], "now")
+    }
+
     /// `{ref name: object id}` for refs equal to or under `prefix`.
     ///
     /// # Errors
@@ -1053,6 +1073,29 @@ impl Canonical {
         tree_b: &str,
         exclude_globs: &[S],
     ) -> Result<Vec<u8>> {
+        self.patch(tree_a, tree_b, exclude_globs, "-U3")
+    }
+
+    /// [`Self::diff_text`] with the changed lines alone, for a reader with little room.
+    ///
+    /// # Errors
+    /// As [`Self::diff_text`].
+    pub fn bare_diff_text<S: AsRef<str>>(
+        &self,
+        tree_a: &str,
+        tree_b: &str,
+        exclude_globs: &[S],
+    ) -> Result<Vec<u8>> {
+        self.patch(tree_a, tree_b, exclude_globs, "-U0")
+    }
+
+    fn patch<S: AsRef<str>>(
+        &self,
+        tree_a: &str,
+        tree_b: &str,
+        exclude_globs: &[S],
+        context: &str,
+    ) -> Result<Vec<u8>> {
         let (a, b) = self.diff_pair(tree_a, tree_b, exclude_globs)?;
         let res = self.run(
             &[
@@ -1067,7 +1110,7 @@ impl Canonical {
                 "--no-color",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
-                "-U3",
+                context,
                 &a,
                 &b,
             ],
@@ -1552,7 +1595,14 @@ impl Canonical {
     /// # Errors
     /// As [`Self::integrity_baseline`], and a directory there that cannot be listed.
     pub fn check_integrity(&self, baseline: &Value) -> Result<Vec<String>> {
-        let now = self.integrity_baseline()?;
+        self.integrity_problems(baseline, &self.integrity_baseline()?)
+    }
+
+    /// As [`Self::check_integrity`], of the fingerprint `now` already taken.
+    ///
+    /// # Errors
+    /// A directory where git keeps its own files that cannot be listed.
+    pub fn integrity_problems(&self, baseline: &Value, now: &Value) -> Result<Vec<String>> {
         let mut problems = Vec::new();
         for key in INTEGRITY_FILES.iter().chain(INTEGRITY_DIRS) {
             let was = baseline.get(*key).unwrap_or(&Value::Null);
@@ -1621,6 +1671,44 @@ impl Canonical {
 }
 
 impl Git {
+    /// Makes an empty bare canonical repository at `canon` (an absolute path not there yet)
+    /// whose HEAD names `branch`: no template, mode 0700, reflogs on.
+    ///
+    /// # Errors
+    /// A missing parent directory, something at `canon`, or git failed.
+    pub fn init_canonical(&self, canon: &Path, branch: &str) -> Result<()> {
+        check_ref(&format!("refs/heads/{branch}"))?;
+        if canon.symlink_metadata().is_ok() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        }
+        let parent = canon.parent().unwrap_or(Path::new("/")).to_path_buf();
+        if !parent.is_dir() {
+            return Err(Invalid::ParentMissing(parent).into());
+        }
+        let initial = format!("--initial-branch={branch}");
+        self.run(
+            &[
+                OsStr::new("init"),
+                OsStr::new("-q"),
+                OsStr::new("--bare"),
+                OsStr::new("--template="),
+                OsStr::new(&initial),
+                canon.as_os_str(),
+            ],
+            &Run::default(),
+        )?;
+        fs::set_permissions(canon, fs::Permissions::from_mode(0o700))?;
+        // Reflogs for refs/heads and refs/remotes, to recover main (§2.1).
+        self.run(
+            &["config", "core.logAllRefUpdates", "true"],
+            &Run {
+                git_dir: Some(canon),
+                ..Run::default()
+            },
+        )?;
+        Ok(())
+    }
+
     /// Creates the manager's bare canonical repository once (§2.1).
     ///
     /// Not `clone --mirror`: a mirror's fetch rule would overwrite the local branch with the
@@ -1662,31 +1750,7 @@ impl Git {
                 .into());
             }
         } else {
-            let parent = canon.parent().unwrap_or(Path::new("/")).to_path_buf();
-            if !parent.is_dir() {
-                return Err(Invalid::ParentMissing(parent).into());
-            }
-            let initial = format!("--initial-branch={branch}");
-            self.run(
-                &[
-                    OsStr::new("init"),
-                    OsStr::new("-q"),
-                    OsStr::new("--bare"),
-                    OsStr::new("--template="),
-                    OsStr::new(&initial),
-                    canon.as_os_str(),
-                ],
-                &Run::default(),
-            )?;
-            fs::set_permissions(&canon, fs::Permissions::from_mode(0o700))?;
-            // Reflogs for refs/heads and refs/remotes, to recover main (§2.1).
-            self.run(
-                &["config", "core.logAllRefUpdates", "true"],
-                &Run {
-                    git_dir: Some(&canon),
-                    ..Run::default()
-                },
-            )?;
+            self.init_canonical(&canon, branch)?;
         }
         let repo = Canonical::new(self.clone(), &canon);
         if repo.ref_value(&head)?.is_none() {
@@ -1962,6 +2026,7 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_program::install;
 
     #[test]
     fn blob_bytes_gives_raw_content_and_none_past_the_limit() {
@@ -2012,16 +2077,14 @@ mod tests {
         let real = String::from_utf8(real.stdout).expect("utf8");
         let log = root.path().join("calls");
         let wrapper = root.path().join("git");
-        fs::write(
+        install(
             &wrapper,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
                 log.display(),
                 real.trim()
             ),
-        )
-        .expect("wrapper");
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let git = Git::new(
             &root.path().join("gitconfig"),
             GitOptions {
@@ -2063,6 +2126,49 @@ mod tests {
         repo.reclaim(&[], "now").expect("reclaim");
         assert!(repo.tree_of(&tree).is_err());
         assert!(repo.ls_tree(&tree).is_err());
+    }
+
+    /// On the disk of a Mac, git alone keeps the old name of the first file and lists the second
+    /// one again under its composed name.
+    #[test]
+    fn collection_goes_by_the_names_on_the_disk() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let repo = bare_canonical(root.path());
+        let source = root.path().join("work");
+        fs::create_dir_all(&source).expect("work tree");
+        let decomposed = "\u{1112}\u{1161}\u{11ab}.md";
+        fs::write(source.join("user.py"), "u = 1\n").expect("file");
+        fs::write(source.join(decomposed), "x\n").expect("file");
+        let names = |base: &str| {
+            let opts = CollectOpts {
+                base_tree: Some(base),
+                ..CollectOpts::default()
+            };
+            let tree = repo.collect_tree(&source, &opts).expect("tree");
+            let listing = repo.ls_tree(&tree).expect("listing");
+            listing.into_keys().collect::<Vec<_>>()
+        };
+        // A start tree with the names as they were written.
+        let blob = repo
+            .run(&["hash-object", "-w", "--stdin"], input(b"x\n"))
+            .expect("blob");
+        let blob = ascii_line(&blob.stdout);
+        let entries = format!("100644 blob {blob}\tuser.py\x00100644 blob {blob}\t{decomposed}\0");
+        let base = repo
+            .run(&["mktree", "-z"], input(entries.as_bytes()))
+            .expect("tree");
+        let base = ascii_line(&base.stdout);
+        assert_eq!(names(&base), ["user.py", decomposed]);
+
+        fs::rename(source.join("user.py"), source.join("User.py")).expect("rename");
+        assert_eq!(names(&base), ["User.py", decomposed]);
+    }
+
+    fn input(bytes: &[u8]) -> Run<'_> {
+        Run {
+            input: Some(bytes),
+            ..Run::default()
+        }
     }
 
     fn bare_canonical(root: &Path) -> Canonical {

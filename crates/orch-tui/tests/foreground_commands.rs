@@ -9,7 +9,11 @@ use orch_contract::{
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, LinkAccess, LinkError};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 // A bound on a missing answer, not a delay: every answer here is already due.
@@ -23,9 +27,20 @@ struct Client {
     sent: Arc<Mutex<Vec<String>>>,
     hold: Option<(usize, mpsc::Sender<()>, mpsc::Receiver<()>)>,
     polls_since_query: Option<usize>,
+    /// Once set, every call fails as if the connection had dropped.
+    cut: Arc<AtomicBool>,
+    /// The next lookup is answered too late.
+    late: Arc<AtomicBool>,
 }
 
 impl Client {
+    fn connected(&self) -> Result<(), ClientError> {
+        if self.cut.load(Ordering::SeqCst) {
+            return Err(ClientError::Offline("connection dropped".into()));
+        }
+        Ok(())
+    }
+
     fn record(&mut self, entry: String) {
         let count = {
             let mut log = self.sent.lock().unwrap();
@@ -43,24 +58,32 @@ impl Client {
 
 impl EngineClient for Client {
     fn hello(&mut self) -> Result<String, ClientError> {
+        self.connected()?;
         self.mock.hello()
     }
     fn snapshot(&mut self) -> Result<Snapshot, ClientError> {
+        self.connected()?;
         self.mock.snapshot()
     }
     fn events(&mut self, seq: i64) -> Result<Vec<UxEvent>, ClientError> {
+        self.connected()?;
         if let Some(n) = &mut self.polls_since_query {
             *n += 1;
         }
         self.mock.events(seq)
     }
     fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
+        self.connected()?;
         self.record(request.request_id.clone());
         self.mock.act(request)
     }
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+        self.connected()?;
         self.polls_since_query = Some(0);
         self.record(format!("?{name}"));
+        if self.late.swap(false, Ordering::SeqCst) {
+            return Err(ClientError::Offline("timed out".into()));
+        }
         self.mock.query(name, args)
     }
 }
@@ -68,6 +91,8 @@ impl EngineClient for Client {
 struct Started {
     watch: ForegroundWatch,
     sent: Arc<Mutex<Vec<String>>>,
+    cut: Arc<AtomicBool>,
+    late: Arc<AtomicBool>,
     /// The scenario clock, for confirmations.
     now: f64,
     entered: mpsc::Receiver<()>,
@@ -102,11 +127,15 @@ fn with_permissions(
     let (entered_tx, entered) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let sent = Arc::new(Mutex::new(Vec::new()));
+    let cut = Arc::new(AtomicBool::new(false));
+    let late = Arc::new(AtomicBool::new(false));
     let mut link = EngineLink::new(Client {
         mock: MockEngine::from_json(&data.to_string()).unwrap(),
         sent: Arc::clone(&sent),
         hold: hold.map(|at| (at, entered_tx, gate)),
         polls_since_query: None,
+        cut: Arc::clone(&cut),
+        late: Arc::clone(&late),
     })
     .with_access(access);
     link.connect().unwrap();
@@ -114,6 +143,8 @@ fn with_permissions(
     Started {
         watch: link.watch_foreground(|_| Ok(())).unwrap(),
         sent,
+        cut,
+        late,
         now,
         entered,
         release,
@@ -262,8 +293,9 @@ fn a_permission_downgrade_retires_the_dialog_even_if_access_returns() {
                 after_read::<false>
             },
         );
-        let s = h.watch.latest().unwrap();
-        let id = answer(h.watch.act(resume(&s, "resume")))
+        let before = h.watch.latest_frame().unwrap();
+        let s = before.snapshot.clone();
+        let id = answer(h.watch.act_from_frame(&before, resume(&s, "resume")))
             .unwrap()
             .challenge
             .unwrap()
@@ -277,6 +309,11 @@ fn a_permission_downgrade_retires_the_dialog_even_if_access_returns() {
         let restored = h.watch.latest_frame().unwrap();
         assert!(restored.writable());
         assert_eq!(restored.snapshot.seq, s.seq);
+        assert!(!before.input().writable() && !restricted.input().can_stop());
+        assert!(matches!(
+            h.watch.act_from_frame(&before, resume(&s, "old-grant")),
+            Err(LinkError::InvalidAction)
+        ));
         assert_eq!(
             answer(h.watch.confirm(&id, "old-enter".into(), h.now)),
             Err(LinkError::NoConfirmation)
@@ -398,6 +435,30 @@ fn a_transient_read_only_turn_keeps_stops_already_accepted() {
         answer(read).unwrap();
         answer(stop).unwrap();
         assert_eq!(h.sent(), ["?settings", "stop"]);
+    }
+}
+
+/// Nothing that waits behind a late lookup is dropped with it.
+#[test]
+fn a_stop_or_a_write_behind_a_late_lookup_still_goes_out() {
+    for stops in [true, false] {
+        let mut data = if stops { stopped_home() } else { base() };
+        data["queries"] = json!({"settings": {}});
+        let h = start(&data, true);
+        let s = h.watch.latest().unwrap();
+        h.late.store(true, Ordering::SeqCst);
+        let read = h.watch.query("settings", json!({}));
+        h.held();
+        let next = if stops {
+            h.watch.stop_all("next".into())
+        } else {
+            h.watch.act(resume(&s, "next"))
+        };
+        h.release.send(()).unwrap();
+        assert_eq!(answer(read), Err(LinkError::Late));
+        answer(next).unwrap();
+        assert_eq!(h.sent(), ["?settings", "next"]);
+        assert!(h.watch.latest().is_ok());
     }
 }
 
@@ -636,7 +697,8 @@ fn a_fresh_handshake_retires_queued_writes_even_when_the_cursor_is_reused() {
         }),
     );
     let h = start(&data, true);
-    let s = h.watch.latest().unwrap();
+    let frame = h.watch.latest_frame().unwrap();
+    let s = frame.snapshot.clone();
     let stale = h.watch.act(resume(&s, "first"));
     h.held();
     let queued = h.watch.act(resume(&s, "queued"));
@@ -646,6 +708,11 @@ fn a_fresh_handshake_retires_queued_writes_even_when_the_cursor_is_reused() {
     h.release.send(()).unwrap();
     assert_eq!(status(stale), ActionStatus::Stale);
     assert_eq!(h.watch.latest().unwrap().seq, s.seq);
+    assert!(!frame.writable());
+    assert!(matches!(
+        h.watch.act_from_frame(&frame, resume(&s, "old-screen")),
+        Err(LinkError::InvalidAction)
+    ));
     assert_eq!(answer(queued), Err(LinkError::InvalidAction));
     assert_eq!(answer(exit), Err(LinkError::InvalidAction));
     assert_eq!(
@@ -791,6 +858,37 @@ fn a_failed_call_takes_the_watch_offline_before_its_answer() {
         LinkError::Offline
     );
     assert_eq!(h.sent(), ["req-1"]);
+}
+
+#[test]
+fn a_dropped_connection_retires_the_dialog_and_never_sends_queued_writes() {
+    // Hold the second engine call: the read issued after the dialog opens.
+    let h = start_blocked_at(&base(), Some(2));
+    let s = h.watch.latest().unwrap();
+    let challenge = answer(h.watch.act(resume(&s, "resume")))
+        .unwrap()
+        .challenge
+        .unwrap();
+    let read = h.watch.query("settings", json!({}));
+    h.held();
+    let enter = h
+        .watch
+        .confirm(&challenge.challenge_id, "enter".into(), h.now);
+    let again = h.watch.act(resume(&s, "again"));
+    h.cut.store(true, Ordering::SeqCst);
+    h.release.send(()).unwrap();
+    // The read was already at the engine. The next poll finds the connection gone.
+    assert!(answer(read).is_ok());
+    assert_eq!(answer(enter), Err(LinkError::Offline));
+    assert_eq!(answer(again), Err(LinkError::Offline));
+    assert_eq!(h.watch.latest().unwrap_err(), LinkError::Offline);
+    assert_eq!(
+        h.watch
+            .confirm(&challenge.challenge_id, "late".into(), h.now)
+            .unwrap_err(),
+        LinkError::Offline
+    );
+    assert_eq!(h.sent(), ["resume", "?settings"]);
 }
 
 #[test]

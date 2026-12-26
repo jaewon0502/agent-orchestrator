@@ -1,28 +1,34 @@
 //! One managed subscription turn. The executable supplies adapter implementations.
 //! Worker threads receive neither a database handle nor a credential value.
 
+pub mod deadline;
 mod events;
 mod process;
 mod seat;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use orch_harness::{Credential, Launch, LaunchError, LaunchSpec, Role, Stdin, WorkerAdapter};
 
 use super::cli::{Adapter, Failure, Request, Response, Workspace, workspace_for};
+use super::envcache::{Cache, Project};
 use super::ports::WorkerFailure::{self, Drift, LoginRequired, Timeout, Transient};
 use super::{applied, pinned, runtime};
 use crate::router::Offering;
 use crate::state::StatePaths;
-use seat::Seat;
+pub(super) use seat::Seat;
+pub(crate) use watch::RUNAWAY;
+pub use watch::Watch;
 
 type Result<T> = std::result::Result<T, WorkerFailure>;
 type Observer<G> = fn(&Path, &str, &str, &Path, u32) -> Option<G>;
@@ -33,6 +39,7 @@ type Enter = Box<dyn Fn(u32) -> Option<Box<dyn Send>> + Send>;
 /// Tells the supervisor, once, that the turn's init event passed the adapter's
 /// init check: the §17.3 "stable" signal (schedule._on_attempt_init).
 type Initialized = Box<dyn Fn() + Send>;
+type Heard = Box<dyn Fn(super::live::Output) + Send>;
 
 const PROBE_BUDGET: Duration = Duration::from_secs(30);
 const USAGE: &[&str] = &["usage", "--output-format", "json"];
@@ -58,7 +65,11 @@ pub struct Google {
     pub usage_ready: fn(&str) -> bool,
     pub usage_auth_error: fn(&str) -> bool,
     pub quota_headroom: fn(&str, &str, Option<&str>) -> Option<bool>,
+    /// The windows of the model's quota group: name, used share and reset.
+    pub quota_windows: fn(&str, &str) -> Vec<Window>,
 }
+
+type Window = (String, f64, Option<f64>);
 
 /// Read the seat count exclusively from applied policy, never draft files.
 ///
@@ -84,21 +95,26 @@ pub fn google_seats(paths: &StatePaths) -> Result<u8> {
         .ok_or(Drift)
 }
 
-/// A trusted OS account or numbered Google subscription seats.
+/// A trusted OS account or numbered Google subscription seats, 1 to 8.
 pub enum Login {
     Claude,
-    Google { slots: u8, adapter: Google },
+    Google {
+        homes: std::ops::RangeInclusive<u8>,
+        adapter: Google,
+    },
 }
 
 struct Session<A> {
     paths: StatePaths,
     config: PathBuf,
     exe: PathBuf,
+    /// Keeps the copy `exe` in its place.
+    _copy: fs::File,
     identity: (u64, u64),
     account: PathBuf,
     offering: Offering,
     adapter: A,
-    live: crate::redact::Redactor,
+    live: std::sync::Arc<crate::redact::Redactor>,
 }
 
 pub struct Subscription<A, G> {
@@ -107,6 +123,7 @@ pub struct Subscription<A, G> {
     observe: Observer<G>,
     enter: Option<Enter>,
     initialized: Option<Initialized>,
+    output: Option<Heard>,
     google: Option<Reservation>,
     consumed: bool,
 }
@@ -116,6 +133,12 @@ struct Reservation {
     seat: Seat,
     remaining: std::ops::RangeInclusive<u8>,
     busy: bool,
+}
+
+/// Where macOS keeps the login of `account`, unless Claude keeps it in a file.
+fn keychains(account: &Path) -> Option<PathBuf> {
+    let dir = account.join("Library/Keychains");
+    (dir.is_dir() && !account.join(".claude/.credentials.json").exists()).then_some(dir)
 }
 
 // Match the manager's protected roots, including a non-default configuration
@@ -186,13 +209,15 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                     "anthropic",
                     "anthropic:subscription"
                 ) | (
-                    Login::Google { slots: 1..=8, .. },
+                    Login::Google { .. },
                     "agy",
                     "google_plan",
                     "anthropic" | "google",
                     "google:subscription"
                 )
             )
+            || matches!(&login, Login::Google { homes, .. }
+                if homes.is_empty() || !(1..=8).contains(homes.start()) || *homes.end() > 8)
         {
             return Err(Drift);
         }
@@ -202,16 +227,19 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             paths: paths.clone(),
             config: config_root(account)?,
             identity: file_id(&exe)?,
+            _copy: pinned::hold(&exe)?,
             exe,
             account: account.to_owned(),
             offering: o.clone(),
             adapter,
-            live: crate::redact::Redactor::new([], []).expect("no secrets"),
+            live: crate::redact::current(),
         };
         let google = match login {
             Login::Claude => None,
-            Login::Google { slots, adapter } => {
-                let mut remaining = 1..=slots;
+            Login::Google {
+                homes: mut remaining,
+                adapter,
+            } => {
                 let mut busy = false;
                 let Some(seat) = session.reserve(&mut remaining, &mut busy)? else {
                     return Ok(None);
@@ -230,9 +258,25 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             observe,
             enter: None,
             initialized: None,
+            output: None,
             google,
             consumed: false,
         }))
+    }
+
+    /// Whether a reserved Google seat is logged in, by the check each turn starts with. No
+    /// model is called. The operating system's Claude login has no such check: always `Ok`.
+    ///
+    /// # Errors
+    /// `LoginRequired` when no seat is logged in; a limit is a login without quota.
+    pub fn check_login(mut self) -> Result<()> {
+        match self.google.as_mut() {
+            Some(reserved) => self
+                .session
+                .authenticate(reserved, PROBE_BUDGET)
+                .map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     /// Call `enter` with each turn's leader right after it spawns. Its guard
@@ -249,11 +293,18 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         self
     }
 
-    /// Supply registered secrets for live output checks (DESIGN §6.4).
+    /// Hear each line of the turn once its own checks took it, on the turn's thread.
+    #[must_use]
+    pub fn with_output(mut self, heard: impl Fn(super::live::Output) + Send + 'static) -> Self {
+        self.output = Some(Box::new(heard));
+        self
+    }
+
+    /// Supply other registered secrets for live output checks than the process's (§6.4).
     /// Pattern-only matches in repository fixtures never abort a running turn.
     #[must_use]
     pub fn with_redactor(mut self, live: crate::redact::Redactor) -> Self {
-        self.session.live = live;
+        self.session.live = std::sync::Arc::new(live);
         self
     }
 
@@ -261,6 +312,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         &mut self,
         req: Request<'_>,
         role: Role,
+        schema: Option<&str>,
     ) -> std::result::Result<Response, Failure> {
         if std::mem::replace(&mut self.consumed, true) || req.offering != &self.session.offering {
             return Err(Failure::Infra(Drift));
@@ -269,21 +321,24 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         let started = Instant::now();
         let mut lease = self.google.take();
         if let Some(reserved) = &mut lease {
-            run.authenticate(reserved, req.timeout.min(PROBE_BUDGET))
+            let limits = run
+                .authenticate(reserved, req.timeout.min(PROBE_BUDGET))
                 .map_err(Failure::Infra)?;
+            if let Some(heard) = &self.output {
+                let harness = run.adapter.harness();
+                heard(super::live::Output::limits(harness, limits));
+            }
         }
         let google = lease.as_ref().map(|r| (r.provider, &r.seat));
         let temp = run.scratch().map_err(Failure::Infra)?;
         let launch = run
-            .launch(&req, role, temp.path(), google.map(|(_, s)| s))
+            .launch(&req, role, schema, temp.path(), google.map(|(_, s)| s))
             .map_err(Failure::Infra)?;
         let mut input = run.adapter.encode_user_message(req.prompt);
         if input.is_empty() || input.contains(['\r', '\n']) {
             return Err(Failure::Infra(Drift));
         }
         input.push('\n');
-        let mut cmd = run.command(&launch);
-        cmd.args(&launch.argv[1..]);
         let mut stream = events::Stream::new(role, req.timeout);
         let seen = Cell::new(false);
         let result = run.supervise(&launch, google, || {
@@ -291,10 +346,14 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             // handoff. Once spawned, drain this turn under its own deadline
             // unless the supervisor ends the group it entered.
             stop(&run.paths)?;
-            Ok(process::run(
+            let left = req.timeout.saturating_sub(started.elapsed());
+            let mut cmd = run.command(&launch);
+            cmd.args(&launch.argv[1..]);
+            let mut cmd = deadline::wrap(cmd, left).map_err(|_| Transient)?;
+            Ok(process::run_turn(
                 &mut cmd,
                 input.as_bytes(),
-                req.timeout.saturating_sub(started.elapsed()),
+                left,
                 |pid| {
                     let entered = self.enter.as_ref().and_then(|enter| enter(pid));
                     let observed = if role == Role::R1 {
@@ -310,10 +369,18 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                     };
                     (observed, entered)
                 },
-                |line| {
+                |line, late| {
+                    if late {
+                        stream.late(&run.adapter, line, &run.live);
+                        return Ok(());
+                    }
                     stream.line(&run.adapter, &launch, line, &run.live)?;
+                    if let Some(heard) = &self.output {
+                        let events = run.adapter.parse_stdout_line(line);
+                        heard(super::live::Output::now(line, events));
+                    }
                     // Only an init that passed its check sets this (a failed
-                    // or second one fails the turn); `seen` reports it once.
+                    // one fails the turn); `seen` reports it once.
                     if stream.initialized
                         && !seen.replace(true)
                         && let Some(initialized) = &self.initialized
@@ -331,37 +398,13 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                 },
             ))
         });
-        let (status, stderr) = match result {
-            Ok(Ok(done)) => done,
-            Ok(Err((error, stderr))) => {
-                if error != Drift && run.has_registered_secret(&stderr) {
-                    return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
-                }
-                return Err(stream.finish_error(&run.adapter, error, &stderr, || {
-                    let (provider, seat) = google?;
-                    run.quota_after_limit(provider, seat)
-                }));
-            }
-            Err(error) => return Err(stream.failure(error)),
-        };
-        if run.has_registered_secret(&stderr) {
-            return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
-        }
-        let response = stream.finish(
-            &run.adapter,
-            &launch,
-            &req.offering.model,
-            status,
-            &stderr,
-            || {
-                let (provider, seat) = google?;
-                run.quota_after_limit(provider, seat)
-            },
-        )?;
-        if run.has_registered_secret(&response.message) {
-            return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
-        }
-        Ok(response)
+        // A refused turn still used what its result says (§12).
+        let spent = stream.spent(&req.offering.model);
+        run.reply(&launch, google, stream, result)
+            .map_err(|refused| match spent {
+                Some(usage) => Failure::Spent(Box::new(refused), usage),
+                None => refused,
+            })
     }
 }
 
@@ -384,12 +427,24 @@ impl<A: WorkerAdapter, G> Adapter for Subscription<A, G> {
         workspace_for(&self.session.adapter, offering, guard)
     }
 
+    fn project(&self, workdir: &Path) -> Project {
+        Cache::of(&self.session.paths).project(workdir)
+    }
+
     fn invoke(&mut self, req: Request<'_>) -> std::result::Result<Response, Failure> {
-        self.invoke_role(req, Role::R1)
+        self.invoke_role(req, Role::R1, None)
     }
 
     fn invoke_verifier(&mut self, req: Request<'_>) -> std::result::Result<Response, Failure> {
-        self.invoke_role(req, Role::R0)
+        self.invoke_role(req, Role::R0, None)
+    }
+
+    fn invoke_plan(
+        &mut self,
+        req: Request<'_>,
+        schema: &str,
+    ) -> std::result::Result<Response, Failure> {
+        self.invoke_role(req, Role::R0, Some(schema))
     }
 }
 
@@ -444,6 +499,7 @@ impl<A: WorkerAdapter> Session<A> {
         &self,
         req: &Request<'_>,
         role: Role,
+        schema: Option<&str>,
         tmp: &Path,
         seat: Option<&Seat>,
     ) -> Result<Launch> {
@@ -477,13 +533,9 @@ impl<A: WorkerAdapter> Session<A> {
         spec.effort = req.effort.map(str::to_owned);
         spec.stream_input = true;
         spec.write_deny = req.write_deny.to_vec();
-        spec.json_schema = Some(events::schema(role));
-        let version = self
-            .exe
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|v| v.to_str())
-            .ok_or(Drift)?;
+        spec.json_schema = Some(schema.map_or_else(|| events::schema(role), str::to_owned));
+        let version =
+            pinned::version_at(&self.paths, self.adapter.harness(), &self.exe).ok_or(Drift)?;
         spec.allowed_cli_versions.insert(version.into());
         for (key, path) in [
             ("HOME", &self.account),
@@ -498,7 +550,23 @@ impl<A: WorkerAdapter> Session<A> {
                 spec.source_env.insert(key.into(), value);
             }
         }
-        let launch = self.adapter.build_launch(&spec).map_err(|_| Drift)?;
+        if seat.is_none()
+            && let Some(keychains) = keychains(&self.account)
+        {
+            // The CLI looks for the login's keychain under HOME.
+            let library = spec.home.join("Library");
+            fs::create_dir(&library)
+                .and_then(|()| symlink(&keychains, library.join("Keychains")))
+                .map_err(|_| Transient)?;
+            spec.source_env.insert(
+                "ORCH_LOGIN_KEYCHAINS".into(),
+                keychains.to_str().ok_or(Drift)?.into(),
+            );
+            if let Ok(user) = std::env::var("USER") {
+                spec.source_env.insert("USER".into(), user);
+            }
+        }
+        let mut launch = self.adapter.build_launch(&spec).map_err(|_| Drift)?;
         if launch.argv.first().map(Path::new) != Some(self.exe.as_path())
             || launch.cwd != req.workdir
             || launch.stdin != Stdin::Pipe
@@ -518,6 +586,17 @@ impl<A: WorkerAdapter> Session<A> {
             }
             create(path, text.as_bytes())?;
         }
+        if role == Role::R1 {
+            let search = launch.env.get("PATH").cloned().unwrap_or_default();
+            let vars = req.project.vars(OsStr::new(&search));
+            let tools = crate::stacks::toolchain_env().into_iter();
+            launch.env.extend(
+                tools
+                    .map(|(name, value)| (name.to_owned(), value))
+                    .chain(vars)
+                    .filter_map(|(name, value)| Some((name, value.into_string().ok()?))),
+            );
+        }
         Ok(launch)
     }
 
@@ -525,6 +604,45 @@ impl<A: WorkerAdapter> Session<A> {
         let mut cmd = Command::new(&self.exe);
         cmd.current_dir(&launch.cwd).env_clear().envs(&launch.env);
         cmd
+    }
+
+    /// What a turn that ran, or was refused before, comes to.
+    fn reply(
+        &self,
+        launch: &Launch,
+        google: Option<(Google, &Seat)>,
+        stream: events::Stream,
+        ended: Result<process::Ended>,
+    ) -> std::result::Result<Response, Failure> {
+        let headroom = || {
+            let (provider, seat) = google?;
+            self.quota_after_limit(provider, seat)
+        };
+        let (status, stderr) = match ended {
+            // A delivered answer counts, whatever ended a CLI that did not end by itself
+            // after it: the time limit, the watch, another signal or a later turn that failed.
+            Ok(Err((Timeout, stderr))) if stream.delivered() => (ExitStatus::default(), stderr),
+            Ok(Ok((status, stderr))) if stream.delivered_before(status) => {
+                (ExitStatus::default(), stderr)
+            }
+            Ok(Ok(done)) => done,
+            Ok(Err((error, stderr))) => {
+                if !error.is_drift() && self.has_registered_secret(&stderr) {
+                    return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
+                }
+                return Err(stream.finish_error(&self.adapter, error, &stderr, headroom));
+            }
+            Err(error) => return Err(stream.failure(error)),
+        };
+        if self.has_registered_secret(&stderr) {
+            return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
+        }
+        let model = &self.offering.model;
+        let response = stream.finish(&self.adapter, launch, model, status, &stderr, headroom)?;
+        if self.has_registered_secret(&response.message) {
+            return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
+        }
+        Ok(response)
     }
 
     fn has_registered_secret(&self, text: &str) -> bool {
@@ -549,9 +667,11 @@ impl<A: WorkerAdapter> Session<A> {
         run: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         stop(&self.paths)?;
-        if pinned::resolve(&self.paths, &self.adapter)? != self.exe
-            || file_id(&self.exe)? != self.identity
-        {
+        if pinned::resolve(&self.paths, &self.adapter)? != self.exe {
+            // Another version was taken since this one was chosen; the next turn runs it.
+            return Err(Transient);
+        }
+        if file_id(&self.exe)? != self.identity {
             return Err(Drift);
         }
         files_intact(launch)?;
@@ -586,20 +706,24 @@ impl<A: WorkerAdapter> Session<A> {
 
     // One budget across all candidate seats. A busy seat may still be
     // logged in, so never disable the route based on the other seats.
-    fn authenticate(&self, reserved: &mut Reservation, budget: Duration) -> Result<()> {
+    // Returns what the account has used.
+    fn authenticate(&self, reserved: &mut Reservation, budget: Duration) -> Result<Vec<Window>> {
         let started = Instant::now();
         let provider = reserved.provider;
         loop {
             let left = budget.checked_sub(started.elapsed()).ok_or(Transient)?;
             match self.probe(provider, &reserved.seat, USAGE, left) {
                 Ok(text) => {
-                    if (provider.quota_headroom)(&text, &self.offering.model, None) == Some(false) {
-                        return Err(WorkerFailure::LimitReached);
+                    let model = &self.offering.model;
+                    let windows = (provider.quota_windows)(&text, model);
+                    if (provider.quota_headroom)(&text, model, None) == Some(false) {
+                        return Err(super::live::used_up(&self.offering, &windows));
                     }
-                    return Ok(());
+                    return Ok(super::live::by_vendor(&self.offering, windows));
                 }
                 Err(LoginRequired) => (),
-                Err(Transient | Timeout) => reserved.busy = true,
+                // A probe that printed past a cap says nothing about the account.
+                Err(Transient | Timeout | WorkerFailure::OutputCap) => reserved.busy = true,
                 Err(e) => return Err(e),
             }
             reserved.seat = self
@@ -643,9 +767,10 @@ impl<A: WorkerAdapter> Session<A> {
             effort: self.offering.effort.as_deref(),
             prompt: "",
             write_deny: &[],
+            project: &Project::default(),
             timeout,
         };
-        let launch = self.launch(&req, Role::R0, temp.path(), Some(seat))?;
+        let launch = self.launch(&req, Role::R0, None, temp.path(), Some(seat))?;
         let mut cmd = self.command(&launch);
         cmd.args(args);
         let mut text = String::new();

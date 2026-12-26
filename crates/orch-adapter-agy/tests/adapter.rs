@@ -5,7 +5,8 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
 use orch_adapter_agy::{
-    AgyAdapter, Launch, finish_home, prepare_home, quota_headroom, usage_auth_error, usage_ready,
+    AgyAdapter, Launch, finish_home, prepare_home, quota_headroom, quota_windows, usage_auth_error,
+    usage_ready,
 };
 use orch_harness::{
     Credential, ErrorKind, EventBody, Init, LaunchSpec, Role, Stdin, WorkerAdapter,
@@ -864,6 +865,39 @@ fn failed_account_queries_need_authentication_evidence() {
     ] {
         assert!(!usage_auth_error(text));
     }
+}
+
+#[test]
+fn the_windows_of_a_models_quota_group_are_read_with_their_resets() {
+    let recorded = include_str!("../../../tests/fixtures/recorded/agy/agy-usage-shape.jsonl");
+    let reset = Some(4_102_444_800.0);
+    assert_eq!(
+        quota_windows(recorded, "gemini-4-neon"),
+        [
+            ("weekly".to_owned(), 0.5, reset),
+            ("five_hour".to_owned(), 0.5, reset)
+        ]
+    );
+    assert!(quota_windows(recorded, "another-model").is_empty());
+    let read = |bucket: serde_json::Value| {
+        let usage = json!({"command":{"name":"usage","data":{"groups":[
+            {"description":"Models within this group: Gemini Pro","buckets":[bucket]}
+        ]}}});
+        quota_windows(&usage.to_string(), "gemini-pro")
+    };
+    for (time, seconds) in [
+        ("2026-12-24T09:30:15Z", Some(1_798_104_615.0)),
+        ("2028-02-29T00:00:00.5Z", Some(1_835_395_200.0)),
+        ("2026-12-24T09:30:15+09:00", None),
+        ("soon", None),
+    ] {
+        assert_eq!(
+            read(json!({"window":"weekly","remaining_fraction":0,"reset_time":time})),
+            [("weekly".to_owned(), 1.0, seconds)]
+        );
+    }
+    assert!(read(json!({"window":"weekly","remaining_fraction":"1"})).is_empty());
+    assert!(read(json!({"remaining_fraction":1})).is_empty());
 }
 
 #[test]

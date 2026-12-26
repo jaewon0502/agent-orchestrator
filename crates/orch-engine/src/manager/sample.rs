@@ -1,31 +1,213 @@
-//! One local admission point (measure/mac.py, sample_mac with ps disabled).
-//! Rates need a previous point. Process and VM measurements need a ps view.
+//! One local admission point: of a Mac (measure/mac.py, sample_mac), or of Linux
+//! (measure/linux.py). A Mac's rates need a previous point, which this process keeps.
 //! The point is read from the kernel without starting a process (PORTING.md O2): `reading` gives
 //! the point `parse` got from the text `vm_stat` and `sysctl` print, and `parse` stays as the
 //! reference the tests compare it with.
 
+#[cfg(any(debug_assertions, test, target_os = "macos"))]
 use crate::admission::MacPoint;
+use crate::admission::Point;
 
 /// Fail closed when the host is unsupported or a required measurement is missing.
 #[must_use]
-pub fn local() -> Option<MacPoint> {
+pub fn local() -> Option<Point> {
+    #[cfg(debug_assertions)]
+    if let Some(idle) = pretended() {
+        return Some(Point::Mac(idle));
+    }
     #[cfg(target_os = "macos")]
     {
-        host::sample()
+        host::sample().map(Point::Mac)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::sample().map(Point::Linux)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
+    }
+}
+
+/// An idle machine for the tests that run the built `orch`: how busy the real one is, and
+/// whether it is a Mac, must not decide them. A release build has no such switch.
+#[cfg(debug_assertions)]
+fn pretended() -> Option<MacPoint> {
+    std::env::var_os("ORCH_TEST_IDLE_HOST")?;
+    let now = std::time::UNIX_EPOCH.elapsed().ok()?;
+    Some(MacPoint {
+        ts: now.as_secs_f64(),
+        h: 64 << 30,
+        pressure: "normal".to_owned(),
+        disk_free: Some(120 << 30),
+        ..MacPoint::default()
+    })
+}
+
+/// What Linux says of itself in files (measure/linux.py). A file that is missing or does not
+/// read leaves its value out, and admission skips that check, but for the memory.
+#[cfg(any(test, target_os = "linux"))]
+mod linux {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::admission::LinuxPoint;
+
+    fn read(root: &Path, file: &str) -> Option<String> {
+        let bytes = fs::read(root.join(file)).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The number of `name` among lines of `name: 12 kB` or `name 12`, a kB one in bytes.
+    fn number(text: &str, name: &str) -> Option<i64> {
+        let rest = text
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix([':', ' ']))?;
+        let mut words = rest.split_whitespace();
+        let n: i64 = words.next()?.parse().ok()?;
+        match words.next() {
+            Some("kB") => n.checked_mul(1024),
+            _ => Some(n),
+        }
+    }
+
+    /// The share of the last ten seconds in the `some` or `full` line of a pressure file.
+    fn pressure(text: &str, line: &str) -> Option<f64> {
+        let rest = text
+            .lines()
+            .find_map(|l| l.strip_prefix(line)?.strip_prefix(" avg10="))?;
+        let percent: f64 = rest.split(' ').next()?.parse().ok()?;
+        percent.is_finite().then_some(percent)
+    }
+
+    /// `MemAvailable`, which knows no cgroup. The manager and its workers may run in one with
+    /// a limit (a container, a service, a slice), or in one below it: what each of those
+    /// leaves counts too, with the file pages that go first when memory runs short.
+    fn available(root: &Path, meminfo: &str) -> Option<i64> {
+        let left = |group: &Path| {
+            let file = |name: &str| read(root, group.join(name).to_str()?);
+            // "max" is no limit.
+            let limit: i64 = file("memory.max")?.trim().parse().ok()?;
+            let used: i64 = file("memory.current")?.trim().parse().ok()?;
+            let cache = file("memory.stat").and_then(|stat| number(&stat, "inactive_file"));
+            Some((limit - used + cache.unwrap_or(0)).clamp(0, limit.max(0)))
+        };
+        let mount = Path::new("sys/fs/cgroup");
+        let own = read(root, "proc/self/cgroup").unwrap_or_default();
+        // A container's own group is the root of its mount. One outside it shows with "..".
+        let own = own
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+            .filter(|path| !path.split('/').any(|part| part == ".."))
+            .unwrap_or("");
+        mount
+            .join(own)
+            .ancestors()
+            .take_while(|group| group.starts_with(mount))
+            .filter_map(left)
+            .chain(number(meminfo, "MemAvailable"))
+            .min()
+    }
+
+    /// The threads of the processes of `uid`: the kernel's process limit counts those.
+    fn tasks(root: &Path, uid: u32) -> Option<i64> {
+        let mut tasks = 0;
+        for entry in fs::read_dir(root.join("proc")).ok()?.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().filter(|n| n.parse::<u32>().is_ok()) else {
+                continue;
+            };
+            if entry.metadata().is_ok_and(|m| m.uid() == uid)
+                && let Some(stat) = read(root, &format!("proc/{pid}/stat"))
+            {
+                // The program's name, in parentheses, may hold anything; num_threads is the
+                // eighteenth field after it.
+                let threads = stat
+                    .rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.split(' ').nth(17)?.parse::<i64>().ok());
+                tasks += threads.unwrap_or(1);
+            }
+        }
+        (tasks > 0).then_some(tasks)
+    }
+
+    /// The point that the files under `root` give.
+    pub(super) fn point(root: &Path, ts: f64, uid: u32) -> LinuxPoint {
+        let file = |name: &str| read(root, name).unwrap_or_default();
+        let (meminfo, stat) = (file("proc/meminfo"), file("proc/stat"));
+        let (memory, cpu) = (file("proc/pressure/memory"), file("proc/pressure/cpu"));
+        let cpus = stat
+            .lines()
+            .filter_map(|line| line.strip_prefix("cpu"))
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            .count();
+        let load1 = file("proc/loadavg")
+            .split(' ')
+            .next()
+            .and_then(|load| load.parse::<f64>().ok());
+        LinuxPoint {
+            ts,
+            mem_available: available(root, &meminfo),
+            mem_total: number(&meminfo, "MemTotal"),
+            swap_total: number(&meminfo, "SwapTotal"),
+            psi_mem_some: pressure(&memory, "some"),
+            psi_mem_full: pressure(&memory, "full"),
+            psi_cpu_some: pressure(&cpu, "some"),
+            oom_kill: number(&file("proc/vmstat"), "oom_kill"),
+            load1: load1.filter(|load| load.is_finite()),
+            ncpu: i64::try_from(cpus).ok().filter(|&n| n > 0),
+            user_procs: tasks(root, uid),
+            ..LinuxPoint::default()
+        }
+    }
+
+    /// The disk of the person's home, where the state directory is, and the process limit.
+    pub(super) fn sample() -> Option<LinuxPoint> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = home.filter(|h| h.is_absolute() && h.exists());
+        let home = home.unwrap_or_else(|| "/".into());
+        let home = std::ffi::CString::new(home.as_os_str().as_bytes()).ok()?;
+        // SAFETY: getuid has no preconditions, and all zero is a valid value of both structs.
+        let (uid, mut disk, mut limit) = unsafe {
+            (
+                libc::getuid(),
+                std::mem::zeroed::<libc::statvfs>(),
+                std::mem::zeroed::<libc::rlimit>(),
+            )
+        };
+        // SAFETY: the path is NUL terminated, and both calls write one struct of their type.
+        let (disk_read, limit_read) = unsafe {
+            (
+                libc::statvfs(home.as_ptr(), &raw mut disk) == 0,
+                libc::getrlimit(libc::RLIMIT_NPROC, &raw mut limit) == 0,
+            )
+        };
+        let free = u128::from(disk.f_bavail) * u128::from(disk.f_frsize);
+        let limited = limit_read && limit.rlim_cur != libc::RLIM_INFINITY;
+        Some(LinuxPoint {
+            disk_free: i64::try_from(free).ok().filter(|_| disk_read),
+            proc_limit: i64::try_from(limit.rlim_cur).ok().filter(|_| limited),
+            ..point(Path::new("/"), ts, uid)
+        })
     }
 }
 
 #[cfg(target_os = "macos")]
 mod host {
     use std::ffi::CStr;
+    use std::sync::{Mutex, PoisonError};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::MacPoint;
-    use super::reading::{self, Reading};
+    use super::reading::{self, Reading, Swapped};
 
     fn disk_free() -> Option<i64> {
         [c"/System/Volumes/Data", c"/"]
@@ -71,17 +253,63 @@ mod host {
             proc_limit: int(c"kern.maxprocperuid"),
             segments: uint(c"vm.compressor.segment.total"),
             segment_limit: uint(c"vm.compressor.segment.limit"),
+            swapins: vm.swapins,
+            swapouts: vm.swapouts,
             swap: swap.map(|s| (s.xsu_total, s.xsu_used)),
             load: load.map(|l| (l.ldavg[0], l.fscale)),
         })
     }
+
+    /// What one point keeps for the next.
+    struct Last {
+        swap: Swapped,
+        /// The machines inside this Mac, and when they were looked up: each path is a system
+        /// call, and there are hundreds.
+        vms: Vec<i32>,
+        looked_at: f64,
+    }
+    static LAST: Mutex<Option<Last>> = Mutex::new(None);
+    const LOOK_EVERY_S: f64 = 30.0;
 
     pub(super) fn sample() -> Option<MacPoint> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()?
             .as_secs_f64();
-        reading::point(ts, &read()?, disk_free())
+        let read = read()?;
+        let mut point = reading::point(ts, &read, disk_free())?;
+        let swap = Swapped {
+            ts,
+            pages_in: read.swapins,
+            pages_out: read.swapouts,
+            used: point.swap_used,
+        };
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(last) = &*last {
+            reading::rates(&last.swap, &swap, read.page, &mut point);
+        }
+        let pids = sys::own_processes();
+        point.user_procs = pids
+            .as_ref()
+            .and_then(|pids| i64::try_from(pids.len()).ok());
+        let (vms, looked_at) = match last.take() {
+            Some(last) if (0.0..LOOK_EVERY_S).contains(&(ts - last.looked_at)) => {
+                (last.vms, last.looked_at)
+            }
+            _ => {
+                let vm = |pid: &i32| sys::path(*pid).is_some_and(|path| reading::holds_vm(&path));
+                (pids.into_iter().flatten().filter(vm).collect(), ts)
+            }
+        };
+        point.vm_running = Some(!vms.is_empty());
+        let footprints: Vec<i64> = vms.iter().filter_map(|&pid| sys::footprint(pid)).collect();
+        point.vm_footprint = (!footprints.is_empty()).then(|| footprints.iter().sum());
+        *last = Some(Last {
+            swap,
+            vms,
+            looked_at,
+        });
+        Some(point)
     }
 
     /// Every unsafe call of the sampler, each behind a function that returns plain data.
@@ -194,6 +422,48 @@ mod host {
             unsafe { vm_kernel_page_size }
         }
 
+        /// The ids of the processes of this user, as `ps -U` lists them.
+        pub(super) fn own_processes() -> Option<Vec<i32>> {
+            /// <sys/proc_info.h>, not in libc.
+            const PROC_UID_ONLY: u32 = 4;
+            // SAFETY: geteuid has no preconditions. Without a buffer the kernel only says how
+            // many bytes it would fill, with room for some more processes.
+            let (uid, bytes) = unsafe {
+                let uid = libc::geteuid();
+                let none = std::ptr::null_mut();
+                (uid, libc::proc_listpids(PROC_UID_ONLY, uid, none, 0))
+            };
+            let mut pids = vec![0_i32; usize::try_from(bytes).ok()? / size_of::<i32>()];
+            let room = i32::try_from(size_of_val(pids.as_slice())).ok()?;
+            // SAFETY: the buffer is writable and holds `room` bytes.
+            let filled =
+                unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), room) };
+            let filled = usize::try_from(filled).ok().filter(|&n| n > 0)?;
+            pids.truncate(filled / size_of::<i32>());
+            Some(pids)
+        }
+
+        /// The executable of a process, `None` when it ended or is not this user's to see.
+        pub(super) fn path(pid: i32) -> Option<String> {
+            const MAX: usize = 4 * libc::MAXPATHLEN as usize;
+            let mut path = vec![0_u8; MAX];
+            // SAFETY: the buffer is writable and holds MAX bytes, the most the call takes.
+            let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), MAX as u32) };
+            path.truncate(usize::try_from(n).ok().filter(|&n| n > 0)?);
+            String::from_utf8(path).ok()
+        }
+
+        /// The memory a process holds, as the pressure of the Mac counts it.
+        pub(super) fn footprint(pid: i32) -> Option<i64> {
+            let mut info = MaybeUninit::<libc::rusage_info_v0>::zeroed();
+            // SAFETY: the buffer is a rusage_info_v0, which this flavor fills; all zero is valid.
+            let info = unsafe {
+                (libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, info.as_mut_ptr().cast()) == 0)
+                    .then(|| info.assume_init())
+            }?;
+            i64::try_from(info.ri_phys_footprint).ok()
+        }
+
         pub(super) fn statvfs(path: &CStr) -> Option<libc::statvfs> {
             let mut stat = MaybeUninit::<libc::statvfs>::uninit();
             // SAFETY: path is NUL terminated and stat is writable. Only success initializes the
@@ -237,6 +507,59 @@ mod reading {
         pub(super) swap: Option<(u64, u64)>,
         /// vm.loadavg ldavg[0] and fscale.
         pub(super) load: Option<(u32, i64)>,
+        /// vm_stat's "Swapins" and "Swapouts": pages since the Mac started.
+        pub(super) swapins: u64,
+        pub(super) swapouts: u64,
+    }
+
+    /// The swap counters of one point.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Swapped {
+        pub(super) ts: f64,
+        pub(super) pages_in: u64,
+        pub(super) pages_out: u64,
+        pub(super) used: Option<i64>,
+    }
+
+    /// Put into `point` how fast the Mac swapped from `before` to `now`. A counter that went
+    /// back says nothing.
+    pub(super) fn rates(before: &Swapped, now: &Swapped, page: usize, point: &mut MacPoint) {
+        let seconds = now.ts - before.ts;
+        if seconds <= 0.0 {
+            return;
+        }
+        let rate = |before: u64, now: u64| {
+            let pages = now.checked_sub(before)?;
+            Some(pages as f64 * page as f64 / seconds)
+        };
+        point.swapin_bps = rate(before.pages_in, now.pages_in);
+        point.swapout_bps = rate(before.pages_out, now.pages_out);
+        point.swap_growth_per_min = before
+            .used
+            .zip(now.used)
+            .map(|(before, now)| (now - before) as f64 / seconds * 60.0);
+    }
+
+    /// Whether a program holds the memory of a machine inside this Mac, or runs only while one
+    /// is up (measure/mac.py `_VM_NAMES`). Docker's other programs run while it sleeps.
+    pub(super) fn holds_vm(path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        name.starts_with("qemu-system-")
+            || matches!(
+                name.as_str(),
+                "com.docker.virtualization"
+                    | "com.docker.krun"
+                    | "com.docker.hyperkit"
+                    | "hyperkit"
+                    | "krunkit"
+                    | "vfkit"
+                    | "com.apple.virtualization.virtualmachine"
+                    | "orbstack helper"
+                    | "limactl"
+                    | "colima"
+                    | "prl_vm_app"
+                    | "vmware-vmx"
+            )
     }
 
     fn headroom(r: &Reading, total: i64) -> Option<i64> {
@@ -426,8 +749,9 @@ mod parse {
 
 #[cfg(test)]
 mod tests {
-    use super::reading::{self, Reading};
+    use super::reading::{self, Reading, Swapped};
     use super::{MacPoint, parse::point};
+    use crate::admission::LinuxPoint;
 
     // The same synthetic input as tests/test_measure_mac.py. Never inspect a live host.
     const VM: &str = include_str!("../../../../tests/fixtures/mac/vm_stat_warn.txt");
@@ -503,6 +827,7 @@ mod tests {
             segment_limit: Some(800_000),
             swap: Some((8192 << 20, 6144 << 20)),
             load: Some((6 << 11, 1 << 11)),
+            ..Default::default()
         };
         let disk = Some(101 << 30);
         assert_eq!(
@@ -532,6 +857,51 @@ mod tests {
             Reading { page: 0, ..warn },
         ] {
             assert_eq!(reading::point(1., &broken, None), None);
+        }
+    }
+
+    #[test]
+    fn swap_rates_come_from_two_points() {
+        let before = Swapped {
+            ts: 10.0,
+            pages_in: 1000,
+            pages_out: 500,
+            used: Some(1 << 30),
+        };
+        let now = Swapped {
+            ts: 12.0,
+            pages_in: 3000,
+            pages_out: 400,
+            used: Some((1 << 30) + (1 << 20)),
+        };
+        let mut point = MacPoint::default();
+        reading::rates(&before, &now, 16384, &mut point);
+        assert_eq!(point.swapin_bps, Some(2000.0 * 16384.0 / 2.0));
+        assert_eq!(point.swapout_bps, None, "the counter went back");
+        assert_eq!(point.swap_growth_per_min, Some(30.0 * f64::from(1 << 20)));
+        let mut same = MacPoint::default();
+        reading::rates(&now, &now, 16384, &mut same);
+        assert_eq!(same, MacPoint::default());
+    }
+
+    #[test]
+    fn a_machine_inside_the_mac_is_told_by_its_program() {
+        let service = "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices\
+            /com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS\
+            /com.apple.Virtualization.VirtualMachine";
+        for path in [
+            service,
+            "/opt/homebrew/bin/qemu-system-aarch64",
+            "/opt/x/limactl",
+        ] {
+            assert!(reading::holds_vm(path), "{path}");
+        }
+        // Docker's helpers run while its machine sleeps.
+        for path in [
+            "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
+            "/bin/zsh",
+        ] {
+            assert!(!reading::holds_vm(path), "{path}");
         }
     }
 
@@ -686,6 +1056,7 @@ mod tests {
                     let fscale = [2048, 2048, 1000, 0][r.below(4) as usize];
                     (r.below(1 << 20) as u32, fscale)
                 }),
+                ..Default::default()
             };
             let (vm, sc) = printed_by_tools(&r);
             let disk = rng.some(|r| (r.next() >> 1) as i64);
@@ -697,10 +1068,123 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    /// The trees of tests/test_measure_linux.py, written by hand after the kernel's documents.
+    fn linux_tree(name: &str) -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        root.join("../../tests/fixtures/linux").join(name)
+    }
+
     #[test]
-    fn unsupported_hosts_provide_no_local_point() {
-        assert_eq!(super::local(), None);
+    fn linux_files_give_the_values_of_the_reference() {
+        let k = 1024;
+        assert_eq!(
+            super::linux::point(&linux_tree("synthetic_k5_10"), 5.0, u32::MAX),
+            LinuxPoint {
+                ts: 5.0,
+                mem_available: Some(1_123_456 * k),
+                mem_total: Some(8_148_960 * k),
+                swap_total: Some(2_097_148 * k),
+                psi_mem_some: Some(6.2),
+                psi_mem_full: Some(0.8),
+                psi_cpu_some: Some(12.5),
+                oom_kill: Some(3),
+                load1: Some(2.85),
+                ncpu: Some(2),
+                ..LinuxPoint::default()
+            }
+        );
+        // A host's own cgroup root has no limit file; its workers' groups are below it.
+        let quiet = super::linux::point(&linux_tree("synthetic_k6_8"), 5.0, u32::MAX);
+        assert_eq!(quiet.swap_total, Some(0));
+        assert_eq!(quiet.ncpu, Some(4));
+        // Inside a container the files show the host, and its limit counts.
+        let inside = super::linux::point(&linux_tree("synthetic_container"), 5.0, u32::MAX);
+        let group = linux_tree("synthetic_container").join("sys/fs/cgroup/memory.stat");
+        let stat = std::fs::read_to_string(group).unwrap();
+        let cache: i64 = stat
+            .lines()
+            .find_map(|line| line.strip_prefix("inactive_file "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            inside.mem_available,
+            Some((4 << 30) - 3_758_096_384 + cache)
+        );
+        assert_eq!(inside.psi_mem_some, None);
+        let nothing = super::linux::point(&linux_tree("none"), 5.0, u32::MAX);
+        let only_time = LinuxPoint {
+            ts: 5.0,
+            ..LinuxPoint::default()
+        };
+        assert_eq!(nothing, only_time);
+    }
+
+    /// A service or a slice with a limit has no namespace of its own: its limit is not at the
+    /// root of the mount.
+    #[test]
+    fn linux_takes_the_smallest_limit_over_the_managers_own_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let left = || super::linux::point(tmp.path(), 1.0, u32::MAX).mem_available;
+        write("proc/meminfo", "MemAvailable: 8388608 kB\n");
+        let group = |dir: &str, limit: &str, used: i64, cache: i64| {
+            write(&format!("sys/fs/cgroup/{dir}/memory.max"), limit);
+            write(
+                &format!("sys/fs/cgroup/{dir}/memory.current"),
+                &format!("{used}\n"),
+            );
+            let stat = format!("anon 1\ninactive_file {cache}\n");
+            write(&format!("sys/fs/cgroup/{dir}/memory.stat"), &stat);
+        };
+        group("a.slice", "4294967296\n", 3 << 30, 1 << 29);
+        group("a.slice/orch.service", "max\n", 1 << 30, 0);
+        group("b.slice", "1000\n", 1000, 0);
+        assert_eq!(left(), Some(8 << 30), "no group is known");
+        write("proc/self/cgroup", "0::/a.slice/orch.service\n");
+        assert_eq!(left(), Some(3 << 29));
+        group("a.slice/orch.service", "1073741824\n", 1 << 29, 0);
+        assert_eq!(left(), Some(1 << 29));
+        // A group outside the namespace has no place under the mount.
+        write("proc/self/cgroup", "0::/../b.slice\n");
+        assert_eq!(left(), Some(8 << 30));
+    }
+
+    #[test]
+    fn linux_counts_the_threads_of_the_users_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (pid, name, threads) in [(7, "sh", 1), (8, "a) (b 1 2", 12)] {
+            let dir = tmp.path().join(format!("proc/{pid}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let before = "S 1 7 7 0 -1 4194304 1 0 0 0 0 0 0 0 20 0";
+            let stat = format!("{pid} ({name}) {before} {threads} 0 100 0 0\n");
+            std::fs::write(dir.join("stat"), stat).unwrap();
+        }
+        std::fs::create_dir(tmp.path().join("proc/sys")).unwrap();
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let count = |uid| super::linux::point(tmp.path(), 1.0, uid).user_procs;
+        assert_eq!(count(uid), Some(13));
+        assert_eq!(count(uid + 1), None);
+    }
+
+    #[test]
+    fn a_linux_sample_has_the_disk_of_the_home() {
+        let live = super::linux::sample().unwrap();
+        assert!(live.disk_free.is_some_and(|free| free > 0));
+        #[cfg(target_os = "linux")]
+        {
+            let total = live.mem_total.unwrap();
+            let free = live.mem_available.unwrap();
+            assert!((1..=total).contains(&free), "{free} of {total}");
+            assert!(live.ncpu.unwrap() > 0 && live.user_procs.unwrap() > 0);
+            assert!(live.load1.is_some() && live.oom_kill.is_some());
+            assert!(matches!(super::local(), Some(super::Point::Linux(_))));
+        }
     }
 
     /// Unlike the tests above, these read the live host: they compare the direct reading with the
@@ -852,6 +1336,22 @@ mod tests {
                 "direct reading disagrees with vm_stat and sysctl:\n{}",
                 off.join("\n")
             );
+        }
+
+        #[test]
+        fn a_sample_counts_the_users_processes_and_a_second_one_has_rates() {
+            let first = host::sample().unwrap();
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() }.to_string();
+            let ps = printed("/bin/ps", &["-A", "-o", "uid="]);
+            let ps = ps.lines().filter(|line| line.trim() == uid).count();
+            let counted = first.user_procs.unwrap();
+            // Others start and end meanwhile, on a busy Mac by the dozen.
+            assert!((counted - ps as i64).abs() <= 100, "{counted} and {ps}");
+            std::thread::sleep(Duration::from_millis(5));
+            let second = host::sample().unwrap();
+            assert!(second.swapin_bps.is_some_and(|rate| rate >= 0.0));
+            assert!(second.vm_running.is_some());
         }
 
         /// Rerun in a child that may not create processes (`ulimit -u 0`, then exec): if a sample

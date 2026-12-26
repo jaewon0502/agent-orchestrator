@@ -17,13 +17,13 @@ use serde_json::{Value, json};
 
 use super::codec::{self, card_from_row, goal_from_row, spec_to_value};
 use super::ports::{Checker, Clock, Judge, Ports, Worker};
-use super::{CommitError, rules};
+use super::{CommitError, holds, integrity, rules};
 use crate::acceptance::{self, Pin, PinError};
 use crate::events::{self, EmitError, Level};
 use crate::gitops::{Canonical, CanonicalError, glob_text};
 use crate::intake::{self, IntakeInput, IntakeResult, LineageInfo};
 use crate::mergeq::{CandidateError, MAIN_REF};
-use crate::model::{Card, CardKind, CardSpec, CardState, GoalState, kind_str};
+use crate::model::{Card, CardKind, CardSpec, CardState, GoalState, HoldKind, kind_str};
 use crate::router::Offering;
 
 pub(super) const LOCK: Duration = Duration::from_secs(2);
@@ -111,13 +111,18 @@ pub struct Engine<'a> {
     pub(super) places: Option<super::places::Places<'a>>,
     pub(super) admission: Option<&'a mut dyn super::places::Admission>,
     pub(super) worktrees: Option<&'a std::path::Path>,
+    /// The person's home, whose git config names them when a merge is committed.
+    pub(super) home: Option<&'a std::path::Path>,
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
-    unavailable: orch_store::routes::Unavailable,
+    pub(super) unavailable: orch_store::routes::Unavailable,
     pub(super) setup: super::setup::Setup,
     pub(super) recovered: bool,
     pub(super) git_failures: u32,
     pub(super) probe_after: Option<f64>,
+    pub(super) overlaps: super::merging::Overlaps,
+    /// See [`super::runtime::Delays`].
+    pub(super) no_login: Option<String>,
     /// A resident lends its own so that the read outlives this engine.
     pub(super) read_cards: CardCache,
 }
@@ -163,6 +168,7 @@ impl<'a> Engine<'a> {
             places: None,
             admission: None,
             worktrees: None,
+            home: None,
             retry_at: BTreeMap::new(),
             stops: Vec::new(),
             unavailable: Default::default(),
@@ -170,6 +176,8 @@ impl<'a> Engine<'a> {
             recovered: false,
             git_failures: 0,
             probe_after: None,
+            overlaps: super::merging::Overlaps::default(),
+            no_login: None,
             read_cards: CardCache::default(),
         }
     }
@@ -242,14 +250,12 @@ impl<'a> Engine<'a> {
     }
 
     pub(super) fn stopped(&self, scope: &str, id: &str) -> bool {
-        self.stops
-            .iter()
-            .any(|s| s.scope == "all" || (s.scope == scope && s.target.as_deref() == Some(id)))
+        stopped(&self.stops, scope, id)
     }
 
     pub(super) fn refresh_routes(&mut self) -> Result<()> {
         self.stops = read::active_stops(self.conn)?;
-        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
+        self.unavailable = super::applied::unavailable(self.conn, self.now())?;
         Ok(())
     }
 
@@ -259,15 +265,12 @@ impl<'a> Engine<'a> {
     }
 
     pub(super) fn available(&self, o: &Offering) -> bool {
-        !self.stopped("offering", &o.id)
-            && !self.stopped("vendor", &o.model_vendor)
-            && !self.unavailable.disabled.contains(&o.id)
-            && !self.unavailable.exhausted.contains(&o.limit_owner)
-            && !self
-                .unavailable
-                .models
-                .get(&o.limit_owner)
-                .is_some_and(|m| m.contains(&o.model))
+        offering_available(o, &self.stops, &self.unavailable)
+    }
+
+    /// Whether work on `o` would cost bought credits (§12): it comes after every other route.
+    pub(super) fn on_credits(&self, o: &Offering) -> bool {
+        self.unavailable.on_credits(&o.limit_owner, &o.model)
     }
 
     pub(super) fn due(&self, id: &str) -> bool {
@@ -315,6 +318,7 @@ impl<'a> Engine<'a> {
             lineages: &lineages,
             now,
             base_paths: base.as_deref(),
+            repair: false,
         };
         Ok(write(self.conn, |tx| {
             // Intake's id source is infallible. Discard all provisional ids on a
@@ -376,7 +380,7 @@ impl<'a> Engine<'a> {
         if !self.due(card) || crate::control::paused(self.conn)? {
             return Ok(false);
         }
-        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
+        self.unavailable = super::applied::unavailable(self.conn, self.now())?;
         let now = self.now();
         if let Some(places) = &mut self.places {
             places.sample(now, &[]);
@@ -407,13 +411,12 @@ impl<'a> Engine<'a> {
         }
         // A repo imported by the manager already has a baseline. For a newly
         // registered local canonical, take it before any worker has run.
-        let integrity = format!("repo:{}:integrity", self.repo);
-        if read::kv_get(self.conn, &integrity)?.is_none() {
-            let baseline = self.git.integrity_baseline()?;
-            let now = self.now();
-            write(self.conn, |tx| kv_set(tx, &integrity, &baseline, now))?;
+        let now = self.now();
+        integrity::first_baseline(self.conn, self.git, self.repo, now)?;
+        if !integrity::intact(self.conn, self.git, self.repo, now)? {
+            return Ok(progress);
         }
-        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
+        self.unavailable = super::applied::unavailable(self.conn, self.now())?;
         let pause = crate::control::paused(self.conn);
         let paused = pause.as_ref().copied().unwrap_or(true);
         let mut first = pause.err().map(Error::Store);
@@ -481,7 +484,7 @@ impl<'a> Engine<'a> {
             self.sweep_kept_worktrees(false)?;
         }
         let cards = self.cards()?;
-        let mut advanced = false;
+        let mut advanced = self.hold_orphans(target, &cards)?;
         for c in cards.iter().filter(|c| c.state == CardState::Waiting) {
             if target.is_none_or(|id| c.id == id)
                 && self.due(&c.id)
@@ -495,6 +498,56 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(advanced)
+    }
+
+    /// Hand a card that waits on a skipped card to the person: it would wait forever, and
+    /// what it should do without that work is not the manager's call (§25.5).
+    fn hold_orphans(&mut self, target: Option<&str>, cards: &[Card]) -> Result<bool> {
+        let mut held = false;
+        for c in cards {
+            if target.is_some_and(|id| c.id != id) {
+                continue;
+            }
+            let gone = match c.state {
+                CardState::Waiting | CardState::Ready => rules::cancelled_dependency(c, cards),
+                // Started before the dependency was undone and skipped. The merge queue asks
+                // only about `depends_on`, and would pass over it for good.
+                CardState::Queued => c.spec.depends_on.iter().map(String::as_str).find(|id| {
+                    cards
+                        .iter()
+                        .any(|dep| dep.id == *id && dep.state == CardState::Cancelled)
+                }),
+                _ => None,
+            };
+            let Some(gone) = gone else {
+                continue;
+            };
+            if read::get_goal(self.conn, &c.goal_id)?.is_none_or(|g| g.state != "active") {
+                continue;
+            }
+            let why = format!(
+                "depends on {gone}, which was skipped and will never merge; skip this card \
+                 too, or edit what it depends on"
+            );
+            let facts = json!({ "blocker": rules::DEPENDENCY_CANCELLED, "card": gone });
+            let now = self.now();
+            let queued = work::list_queued_merges(self.conn, self.repo)?;
+            write(self.conn, |tx| {
+                holds::hold(tx, c, HoldKind::Blocked, &why, None, Some(&facts), now)?;
+                // The queue is asked about one card at a time and would keep this row.
+                for row in queued.iter().filter(|m| m.card_id == c.id) {
+                    let left = work::MergeMove {
+                        status: "failed",
+                        reason: Some(rules::DEPENDENCY_CANCELLED),
+                        ..work::MergeMove::default()
+                    };
+                    work::set_merge_status(tx, &row.id, &left, now)?;
+                }
+                Ok(())
+            })?;
+            held = true;
+        }
+        Ok(held)
     }
 
     /// Return both AP(T) (excluded from patch identity) and the build's own
@@ -531,7 +584,7 @@ impl<'a> Engine<'a> {
     }
 }
 
-fn insert_batch(
+pub(crate) fn insert_batch(
     tx: &Transaction<'_>,
     result: &IntakeResult,
     repo: &str,
@@ -569,26 +622,45 @@ fn insert_batch(
         });
     }
     work::insert_cards(tx, &rows, now)?;
-    for a in result.cards.iter().filter(|a| a.blocked_by_hold) {
-        let reason = format!("overlaps held lineages: {}", a.held_lineages.join(", "));
-        work::hold_card(
+    for a in result.cards.iter().filter(|a| !a.notes.is_empty()) {
+        event(
             tx,
-            &a.card.id,
-            &reason,
-            &work::Hold {
-                kind: Some("overlap"),
-                ..Default::default()
-            },
-            now,
-        )?;
-        kv_set(
-            tx,
-            &key(&a.card, "hold_lineages"),
-            &json!(a.held_lineages),
+            "card_added",
+            Level::Info,
+            &[("goal", &a.card.goal_id), ("card", &a.card.id)],
+            json!({"notes": a.notes}),
             now,
         )?;
     }
+    for a in result.cards.iter().filter(|a| a.blocked_by_hold) {
+        hold_overlap(tx, a, now)?;
+    }
     Ok(())
+}
+
+/// Hold a card that overlaps held lineages until they are released (§3.1).
+pub(super) fn hold_overlap(
+    tx: &Transaction<'_>,
+    a: &intake::AcceptedCard,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let reason = format!("overlaps held lineages: {}", a.held_lineages.join(", "));
+    work::hold_card(
+        tx,
+        &a.card.id,
+        &reason,
+        &work::Hold {
+            kind: Some("overlap"),
+            ..Default::default()
+        },
+        now,
+    )?;
+    kv_set(
+        tx,
+        &key(&a.card, "hold_lineages"),
+        &json!(a.held_lineages),
+        now,
+    )
 }
 
 pub(super) fn key(card: &Card, name: &str) -> String {
@@ -632,6 +704,25 @@ pub(super) fn tree_paths(git: &Canonical, rev: &str) -> Result<Vec<String>> {
         .keys()
         .map(|s| glob_text(s).into_owned())
         .collect())
+}
+
+pub(super) fn stopped(stops: &[StopRow], scope: &str, id: &str) -> bool {
+    stops
+        .iter()
+        .any(|s| s.scope == "all" || (s.scope == scope && s.target.as_deref() == Some(id)))
+}
+
+/// Whether a route may take work: not stopped, off, resting or out of quota.
+pub(super) fn offering_available(
+    o: &Offering,
+    stops: &[StopRow],
+    off: &orch_store::routes::Unavailable,
+) -> bool {
+    !stopped(stops, "offering", &o.id)
+        && !stopped(stops, "vendor", &o.model_vendor)
+        && !off.disabled.contains(&o.id)
+        && (off.credits.contains(&o.limit_owner) || !off.used_up(&o.limit_owner, &o.model))
+        && off.rests(&o.harness, &o.route, &o.limit_owner).is_none()
 }
 
 pub(super) fn event(

@@ -21,7 +21,8 @@
 //! Python does not. When masking makes two keys of a JSON object equal, `redact_obj` keeps
 //! the value the map's key order keeps, not the one of Python's insertion order.
 
-use std::sync::LazyLock;
+use std::collections::BTreeSet;
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
@@ -646,6 +647,40 @@ impl std::fmt::Debug for Redactor {
 pub static DEFAULT: LazyLock<Redactor> =
     LazyLock::new(|| Redactor::new([], []).expect("no secrets"));
 
+/// What this process masks: the patterns and the person's kept values that [`register`] was
+/// given, with those values.
+static CURRENT: LazyLock<RwLock<(BTreeSet<String>, Arc<Redactor>)>> = LazyLock::new(|| {
+    let patterns = Redactor::new([], []).expect("no secrets");
+    RwLock::new((BTreeSet::new(), Arc::new(patterns)))
+});
+
+/// Mask `secrets` too from now on, in whatever this process writes or shows (§6.4), beside
+/// those registered before: a value that was replaced can still be valid. One too short to be
+/// told from ordinary text is left out.
+pub fn register<'a>(secrets: impl IntoIterator<Item = &'a str>) {
+    let mut current = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
+    let (kept, redactor) = &mut *current;
+    let before = kept.len();
+    kept.extend(
+        secrets
+            .into_iter()
+            .filter(|s| s.chars().count() >= MIN_SECRET_LEN)
+            .map(str::to_owned),
+    );
+    if kept.len() > before
+        && let Ok(all) = Redactor::new(kept.iter().map(String::as_str), [])
+    {
+        *redactor = Arc::new(all);
+    }
+}
+
+/// The redactor in force now.
+#[must_use]
+pub fn current() -> Arc<Redactor> {
+    let current = CURRENT.read().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(&current.1)
+}
+
 impl Redactor {
     /// A redactor that also masks `known_secrets` exactly and any match whose fingerprint is
     /// in `known_fingerprints`.
@@ -836,22 +871,22 @@ fn is_redaction_marker(s: &str) -> bool {
         .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
 }
 
-/// [`DEFAULT`]'s findings.
+/// The findings of the redactor in force.
 #[must_use]
 pub fn find(text: &str) -> Vec<Finding> {
-    DEFAULT.find(text)
+    current().find(text)
 }
 
-/// [`DEFAULT`]'s redaction.
+/// The redaction of the redactor in force.
 #[must_use]
 pub fn redact(text: &str) -> String {
-    DEFAULT.redact(text)
+    current().redact(text)
 }
 
-/// [`DEFAULT`]'s redaction of a JSON value.
+/// The redaction of a JSON value by the redactor in force.
 #[must_use]
 pub fn redact_obj(obj: &Value) -> Value {
-    DEFAULT.redact_obj(obj)
+    current().redact_obj(obj)
 }
 
 #[cfg(test)]
@@ -879,6 +914,31 @@ mod tests {
             "[REDACTED:aws_access_key_id]"
         );
         assert_eq!(redact("AKIAABCDEFGHIJKLMNOPQ"), "AKIAABCDEFGHIJKLMNOPQ");
+    }
+
+    /// The registered values are the process's, so no other test may use this one.
+    #[test]
+    fn a_registered_value_is_masked_wherever_text_is_cleaned() {
+        let kept = "https://hooks.example/T0/only-in-this-test";
+        assert!(find(kept).is_empty());
+        register([kept, "short"]);
+        assert_eq!(
+            redact(&format!("at {kept} now")),
+            "at [REDACTED:registered] now"
+        );
+        assert_eq!(redact("a short text"), "a short text");
+        assert!(!crate::clean::clean_text(kept).contains("only-in"));
+        let mut peek = crate::uxview::peek::PeekStore::new();
+        assert!(peek.start_attempt("A1", "C00001", None));
+        peek.record_raw_chunk("A1", &format!("{kept}\n"));
+        let raw = format!("{:?}", peek.raw_log_page("A1", 0));
+        assert!(
+            raw.contains("REDACTED") && !raw.contains("only-in"),
+            "{raw}"
+        );
+        // A look that could not read it takes nothing away.
+        register([]);
+        assert_eq!(redact(kept), "[REDACTED:registered]");
     }
 
     #[test]

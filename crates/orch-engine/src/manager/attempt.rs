@@ -1,10 +1,10 @@
 //! READY -> RUNNING -> CHECKING (or RED_CHECK) -> JUDGING.
 //! Hold blocked changes only after their checks and retain the snapshot for resume.
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
+use std::sync::{Arc, Mutex};
 
-use orch_contract::Outcome;
+use orch_contract::{AttemptMode, Outcome};
 use orch_store::read::{self, AttemptRow};
 use orch_store::work::{self, NewAttempt};
 use orch_store::write;
@@ -12,23 +12,29 @@ use orch_store::write::{IdKind, kv_set};
 use serde_json::{Value, json};
 
 use super::checker::{Checks, Evidence};
-use super::claim::{Claim, Inputs, StopKind};
+use super::claim::{self, Claim, Inputs, StopKind};
 use super::cli::Usage;
 use super::end_mark::{EndMark, Source};
 use super::engine::{
     Engine, Error, LOCK, Result, event, key, last_success, state, test_ids, tree_paths,
 };
 use super::holds::{hold, strike};
-use super::ports::{Check, CheckResult, Work, WorkResult, WorkerFailure};
-use super::rules;
+use super::judging::single::{self, Judged};
+use super::ports::{Check, CheckResult, Facts, Work, WorkResult, WorkerFailure};
+use super::premise::{self, Review};
+use super::proofs::CardProofs;
+use super::snapshot::restart_seed;
+use super::stopped::KILLED;
+use super::{integrity, oneway, rules};
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
 use crate::mergeq::MAIN_REF;
-use crate::model::{Card, CardKind, CardState, HoldKind, Size, kind_str};
+use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::pystr::py_prefix;
 use crate::redact::redact;
-use crate::router::{self, Offering};
-use crate::{acceptance, cards, intake, sizing};
+use crate::router::{self, Diversity, Offering};
+use crate::sizing::SizeAssessment;
+use crate::{acceptance, intake, sizing};
 
 pub(super) const INFRA_LIMIT: u32 = 5;
 
@@ -36,6 +42,14 @@ struct Completion<'a> {
     result: Result<CheckResult>,
     evidence: Option<Evidence>,
     paths: Option<&'a crate::state::StatePaths>,
+}
+
+/// What the scheduler gives a card that may start.
+struct Route {
+    offering: Offering,
+    effort: Option<String>,
+    /// The attempt is a premise review, by a model at least this far from both failures.
+    review: Option<(Review, Diversity)>,
 }
 
 enum Scheduled {
@@ -66,11 +80,17 @@ impl Engine<'_> {
         if let Some(places) = &mut self.places {
             places.gate.record_ended(job.attempt_id);
         }
-        if let Err(e) = self.finish(job, result) {
+        let (result, facts) = result.split();
+        if let Err(e) = self
+            .record_facts(job.card, job.attempt_id, &job.offering.id, &facts)
+            .and_then(|()| self.finish(job, result, &facts))
+        {
             // A failed store write may leave a live row even without a process restart.
             self.recovered = false;
             return Err(e);
         }
+        let now = self.now();
+        integrity::intact(self.conn, self.git, self.repo, now)?;
         Ok(true)
     }
 
@@ -90,23 +110,34 @@ impl Engine<'_> {
                 git: Arc::clone(git),
                 inputs,
                 stop: AtomicU8::new(0),
+                scope: Mutex::default(),
             }),
             Scheduled::Idle | Scheduled::Held => None,
         })
     }
 
-    /// Whether [`Self::claim_worker`] would take `card` as far as admission now. It asks the
-    /// claim's own questions, in the same code, and stops before the two steps that may
-    /// write: admission, which also needs a fresh measurement, and the attempt's
-    /// preparation, which may hold the card. A resident asks first, so that only a card
-    /// that may start pays for the integrity check and the measurement before its claim;
-    /// the claim then asks again. True promises nothing: admission, a hold or a busy seat
-    /// may still keep the card waiting.
-    pub(super) fn may_claim(&mut self, git: &Arc<Canonical>, card: &str) -> Result<bool> {
+    /// Whether [`Self::claim_worker`] would take `card` as far as admission now, and then
+    /// whether admission lets it in by the last measurement. It asks the claim's own
+    /// questions, in the same code, and stops before the attempt's preparation, which may
+    /// hold the card. A resident asks first, so that only a card that may start pays for the
+    /// integrity check and the measurement before its claim; the claim then asks again. True
+    /// promises nothing: a fresh measurement, a hold or a busy seat may still keep the card
+    /// waiting.
+    pub(super) fn may_claim(&mut self, git: &Arc<Canonical>, card: &str) -> Result<Option<bool>> {
         let Some((cards, index)) = self.claimable(git, card)? else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(self.route(&cards, &cards[index])?.is_some())
+        let Some(route) = self.route(&cards, &cards[index])? else {
+            return Ok(None);
+        };
+        self.admits(&cards[index], &route.offering).map(Some)
+    }
+
+    /// Whether admission lets in a worker on `card` with `route` now.
+    fn admits(&mut self, card: &Card, route: &Offering) -> Result<bool> {
+        let peak = super::peaks::expected(self.conn, &route.harness, card.spec.kind)?;
+        let alone = super::peaks::alone(peak, &route.harness, card.spec.kind);
+        self.may_start_worker(&card.id, peak, alone)
     }
 
     /// The claim's questions about `card` alone: the repository, the stops and the pause,
@@ -159,19 +190,19 @@ impl Engine<'_> {
             .collect();
         ready.sort_by(|(_, a), (_, b)| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
         for (index, card) in ready {
-            let Some((o, effort)) = self.route(&cards, card)? else {
+            let Some(route) = self.route(&cards, card)? else {
                 continue;
             };
+            let o = &route.offering;
             // The requested id is an assertion about the normal scheduler's
             // choice, never an override of policy, blocked routes or effort.
             if expected.is_some_and(|id| id != o.id) {
                 return Ok(Scheduled::Idle);
             }
-            let peak = crate::admission::prior_peak(&o.harness, card.spec.kind, None, None);
-            if !self.may_start_worker(peak)? {
+            if !self.admits(card, o)? {
                 break;
             }
-            match self.attempt(index, &cards, &o, effort.as_deref(), &mut bind)? {
+            match self.attempt(index, &cards, route, &mut bind)? {
                 Scheduled::Idle => continue,
                 issued => return Ok(issued),
             }
@@ -183,7 +214,7 @@ impl Engine<'_> {
     /// waits: on a retry delay or a stop of it, behind a busy card of its lineage or of
     /// overlapping paths, on a held lineage, or for want of an available route. It writes
     /// nothing, so [`Self::may_claim`] can ask it too.
-    fn route(&self, cards: &[Card], card: &Card) -> Result<Option<(Offering, Option<String>)>> {
+    fn route(&self, cards: &[Card], card: &Card) -> Result<Option<Route>> {
         if !self.due(&card.id)
             || cards.iter().any(|c| {
                 // The state first: most cards are merged, and the glob test is not cheap.
@@ -209,49 +240,73 @@ impl Engine<'_> {
         let Some(lin) = read::get_lineage(self.conn, &card.lineage_id)? else {
             return Ok(None);
         };
-        if lin.held {
+        if lin.held || premise::replanned(self.conn, &card.lineage_id)?.is_some() {
             return Ok(None);
         }
         let retry = work::get_card_retry(self.conn, &card.id)?.unwrap_or_default();
         if retry.not_before > self.now() {
             return Ok(None);
         }
-        let mut routes: Vec<_> =
-            self.offerings
-                .iter()
-                .filter(|o| {
-                    self.available(o)
-                        && !retry.blocked_vendors.contains(&o.model_vendor)
-                        && (card.spec.kind != CardKind::Build
-                            || self.verifiers.iter().any(|v| {
-                                self.available(v) && !router::same_model(&o.model, &v.model)
-                            }))
-                })
-                .cloned()
-                .collect();
-        if card.spec.kind == CardKind::Build
-            && let Some(a) = &card.spec.acceptance
-            && let Some(author) = last_success(self.conn, &a.card)?
-            && routes.iter().any(|o| o.id != author.offering_id)
-        {
-            routes.retain(|o| o.id != author.offering_id);
+        // The route a person picked for the card stands over the two preferences below.
+        let pin = claim::pinned(self.conn, card)?;
+        let mut routes = Vec::new();
+        for o in self.offerings {
+            if pin.as_ref().is_none_or(|id| *id == o.id)
+                && self.available(o)
+                && !retry.blocked_vendors.contains(&o.model_vendor)
+                && (card.spec.kind != CardKind::Build
+                    || self.judge_of(&card.goal_id, o)?.possible())
+            {
+                routes.push(o.clone());
+            }
+        }
+        let author = match &card.spec.acceptance {
+            Some(a) if card.spec.kind == CardKind::Build => last_success(self.conn, &a.card)?,
+            _ => None,
+        };
+        let wrote_tests = |o: &Offering| {
+            let author = author.as_ref();
+            author.is_some_and(|author| o.id == author.offering_id)
+        };
+        // For a review another vendor counts before those two preferences (§30 X31).
+        if let Some(review) = premise::due(self.conn, card)? {
+            let mut routes: Vec<_> = routes.iter().collect();
+            routes.sort_by_key(|o| (wrote_tests(o), retry.avoid.contains(&o.id)));
+            let found = router::select_verify(routes, &review.makers());
+            if let Some((o, rank)) = found.filter(|(_, rank)| *rank != Diversity::SameModelFresh) {
+                return Ok(Some(Route {
+                    offering: o.clone(),
+                    effort: o.effort.clone(),
+                    review: Some((review, rank)),
+                }));
+            }
+        }
+        if routes.iter().any(|o| !wrote_tests(o)) {
+            routes.retain(|o| !wrote_tests(o));
         }
         // When both preferences cannot hold, avoid the test author first.
         if routes.iter().any(|o| !retry.avoid.contains(&o.id)) {
             routes.retain(|o| !retry.avoid.contains(&o.id));
         }
-        if orch_store::user_version(self.conn)? >= 4
-            && let Some(pin_id) = orch_store::v4::get_card_v4_fields(self.conn, &card.id)?
-                .and_then(|f| f.pinned_offering)
-        {
-            if routes.iter().any(|o| o.id == pin_id) {
-                routes.retain(|o| o.id == pin_id);
-            } else {
-                return Ok(None);
-            }
-        }
         let ladder = router::effort_ladder(&routes, card.spec.size_planned);
-        Ok(router::ladder_step(&ladder, lin.strikes as usize).cloned())
+        let step = router::ladder_step(&ladder, lin.strikes as usize).cloned();
+        Ok(step.map(|(offering, effort)| Route {
+            offering,
+            effort,
+            review: None,
+        }))
+    }
+
+    /// Who could judge what this route builds for the goal (§8.4).
+    fn judge_of(&self, goal: &str, o: &Offering) -> Result<Judged> {
+        Ok(single::judged(
+            self.conn,
+            goal,
+            &[(&o.model_vendor, &o.model)],
+            self.verifiers,
+            &self.stops,
+            &self.unavailable,
+        )?)
     }
 
     #[cfg(test)]
@@ -260,22 +315,19 @@ impl Engine<'_> {
         cards: &[Card],
         card: &Card,
     ) -> Result<Option<(Offering, Option<String>)>> {
-        self.route(cards, card)
+        let route = self.route(cards, card)?;
+        Ok(route.map(|r| (r.offering, r.effort)))
     }
 
     fn attempt(
         &mut self,
         index: usize,
         cards: &Arc<[Card]>,
-        o: &Offering,
-        effort: Option<&str>,
+        route: Route,
         bind: &mut impl FnMut(&Offering) -> bool,
     ) -> Result<Scheduled> {
         let c = &cards[index];
-        if cards::placement_problem(&c.spec, cards::WORKER_RUNNERS).is_some() {
-            self.hold(c, HoldKind::CardProblem, "no supported worker placement")?;
-            return Ok(Scheduled::Held);
-        }
+        let (o, effort) = (&route.offering, route.effort.as_deref());
         let pins = if c.spec.kind == CardKind::Build {
             match self.pins(c, cards) {
                 Ok(Some((_, own))) => vec![own],
@@ -301,8 +353,7 @@ impl Engine<'_> {
                 acceptance::build_start_tree(self.git, &base, &pins, None)?
             };
             let seed = read::kv_get(self.conn, &key(c, "resume_seed"))?
-                .filter(|v| v["start_tree"] == start)
-                .and_then(|v| self.git.tree_of(v["tree"].as_str()?).ok());
+                .and_then(|seed| super::seed::tree(self.git, &seed, &start));
             (base, start, seed)
         };
         let problems = intake::base_tree_problems(&c.spec, &tree_paths(self.git, &start)?);
@@ -314,6 +365,14 @@ impl Engine<'_> {
             )?;
             return Ok(Scheduled::Held);
         }
+        if self.owns_only_ignored(c, &start) {
+            self.hold(
+                c,
+                HoldKind::CardProblem,
+                "git ignores every path the card may change, so its work could not be collected",
+            )?;
+            return Ok(Scheduled::Held);
+        }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
         let full_test = read::kv_get(self.conn, &format!("repo:{}:full_test", self.repo))?
             .filter(Value::is_object)
@@ -321,9 +380,22 @@ impl Engine<'_> {
             .map(super::codec::criterion)
             .transpose()
             .map_err(|_| Error::Invalid("invalid full test criterion"))?;
-        let handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
-        let e2e_after_build =
-            c.spec.end_to_end && self.red_base(c, cards, &base).ok().flatten().is_some();
+        let mut handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
+        let hint = crate::hold_actions::pending_hint(self.conn, &c.id)?;
+        if let Some(hint_text) = &hint {
+            match handoff.as_mut() {
+                Some(Value::Object(map)) => {
+                    map.insert("human_hint".to_owned(), Value::String(hint_text.clone()));
+                }
+                _ => {
+                    handoff = Some(json!({ "human_hint": hint_text }));
+                }
+            }
+        }
+        let test_after_build = c.spec.kind == CardKind::Test
+            && self.red_base(c, cards, &base).ok().flatten().is_some();
+        let on_base = super::planning::on_base(self.conn, c)?;
+        let (skills, skills_used) = crate::skills::of_card(self.conn, c)?;
         if self.interrupted() || !bind(o) || self.interrupted() {
             return Ok(Scheduled::Idle);
         }
@@ -345,33 +417,49 @@ impl Engine<'_> {
                     pgid: None,
                 },
             )?;
-            kv_set(
-                tx,
-                &format!("attempt:{id}:builder"),
-                &json!({"model_vendor":o.model_vendor, "model":o.model}),
-                now,
-            )?;
+            let mut builder = json!({"model_vendor":o.model_vendor, "model":o.model});
+            let mut started = json!({"effort":effort});
+            if let Some((_, rank)) = &route.review {
+                let mode = AttemptMode::PremiseReview.as_str();
+                orch_store::v4::set_attempt_mode(tx, &id, mode)?;
+                builder["review"] = json!(rank.as_str());
+                started["mode"] = json!(mode);
+            }
+            kv_set(tx, &format!("attempt:{id}:builder"), &builder, now)?;
+            if !skills_used.is_empty() {
+                orch_store::v4::set_attempt_skills(tx, &id, &skills_used)?;
+            }
+            if let Some(hint_text) = &hint {
+                crate::hold_actions::record_hint_carrier(tx, &c.id, hint_text, &id, now)?;
+            }
             state(tx, c, "running", now)?;
             event(
                 tx,
                 "attempt_started",
                 Level::Info,
                 &[("card", &c.id), ("attempt", &id)],
-                json!({"effort":effort}),
+                started,
                 now,
             )?;
             Ok(id)
         })?;
         if let Some(places) = &mut self.places {
-            places.gate.record_admit(&id, now);
+            places.started(&id, now);
         }
         Ok(Scheduled::Issued(Box::new(Inputs {
             cards: Arc::clone(cards),
             index,
-            goal_prompt: goal.prompt,
+            goal_prompt: super::planning::goal_brief(self.conn, &goal, &c.id)?,
             full_test,
+            mocks: crate::loopback::mocks(self.conn, self.repo)?,
             handoff,
-            e2e_after_build,
+            skills,
+            review: match &route.review {
+                Some((review, _)) => review.failed.clone(),
+                None => Vec::new(),
+            },
+            test_after_build,
+            on_base,
             attempt_id: id,
             started_at: now,
             offering: o.clone(),
@@ -416,24 +504,56 @@ impl Engine<'_> {
         {
             return Err(stale());
         }
+        let (result, facts) = result.split();
+        self.record_facts(card, &a.id, &job.offering.id, &facts)?;
         // A worker the manager ended may report the kill as a failure; it is never the
         // card's fault (§11.2, §17.5), as the reference treats an external stop.
         // Preserve critical/route failures (leaks, auth, drift, quota) that a stop
         // cannot manufacture and that already happened before the stop took effect.
+        let spent = facts.usage.as_ref();
         if let Some(kind) = claim.stop_kind() {
             match result {
                 WorkResult::Stopped { tree } => {
-                    return self.finish_stopped(card, &a.id, job.base_sha, tree, kind);
+                    return self.finish_stopped(
+                        card,
+                        &a.id,
+                        job.base_sha,
+                        tree,
+                        kind.into(),
+                        spent,
+                    );
                 }
                 WorkResult::Infra(
-                    WorkerFailure::Transient | WorkerFailure::Timeout | WorkerFailure::Snapshot,
+                    WorkerFailure::Transient
+                    | WorkerFailure::Killed
+                    | WorkerFailure::NotStarted
+                    | WorkerFailure::Timeout
+                    | WorkerFailure::Snapshot,
                 )
                 | WorkResult::Failed(_) => {
-                    return self.finish_stopped(card, &a.id, job.base_sha, None, kind);
+                    return self.finish_stopped(
+                        card,
+                        &a.id,
+                        job.base_sha,
+                        None,
+                        kind.into(),
+                        spent,
+                    );
                 }
                 _ => {}
             }
         }
+        // §5: the machine, and not the task, may have ended it.
+        let result = match result {
+            WorkResult::Failed(_) if facts.timed_out && facts.pressure.long() => {
+                WorkResult::Infra(WorkerFailure::Overloaded)
+            }
+            WorkResult::Infra(WorkerFailure::Killed) if facts.pressure.now => {
+                let tree = restart_seed(self.git, &a);
+                return self.finish_stopped(card, &a.id, job.base_sha, tree, KILLED, spent);
+            }
+            result => result,
+        };
         // The worker's immutable input may predate changes to siblings. Use
         // their current states when a strike could hold a whole lineage.
         self.finish(
@@ -443,10 +563,11 @@ impl Engine<'_> {
                 ..job
             },
             result,
+            &facts,
         )
     }
 
-    fn finish(&mut self, job: Work<'_>, result: WorkResult) -> Result<()> {
+    fn finish(&mut self, job: Work<'_>, result: WorkResult, facts: &Facts) -> Result<()> {
         let Work {
             card: c,
             cards,
@@ -456,21 +577,29 @@ impl Engine<'_> {
             offering,
             ..
         } = job;
-        let infra =
-            |engine: &mut Self, failure| engine.worker_failure(c, cards, id, offering, failure);
+        // What the run used: nothing when its CLI never started, zeros when it did not say.
+        let mut spent = facts.usage.clone();
+        let infra = |engine: &mut Self, failure, spent: Option<&Usage>| {
+            engine.worker_failure(c, cards, id, offering, failure, spent)
+        };
         let mut status = None;
         let mut claims = Value::Null;
         let mut blocked = None;
+        let mut package = None;
+        let mut premise = None;
         let mut failed = None;
-        let mut usage = Usage::default();
         let anchored = matches!(result, WorkResult::Collected(_));
         let tree = match result {
             WorkResult::Succeeded { tree, served_model } => {
-                usage.served_model = served_model;
+                spent = Some(Usage {
+                    served_model,
+                    ..Usage::default()
+                });
                 status = Some("done".to_owned());
                 Some(tree)
             }
             WorkResult::Blocked { tree, reason } => {
+                spent = Some(Usage::default());
                 status = Some("blocked".to_owned());
                 blocked = Some(redact(&reason));
                 tree
@@ -479,40 +608,50 @@ impl Engine<'_> {
                 failed = Some(redact(&reason));
                 None
             }
-            WorkResult::Infra(failure) => return infra(self, failure),
+            WorkResult::Infra(failure) => return infra(self, failure, spent.as_ref()),
+            WorkResult::Observed(..) => return Err(Error::Invalid("nested worker result")),
             WorkResult::Stopped { tree } => {
-                return self.finish_stopped(c, id, base, tree, StopKind::All);
+                return self.finish_stopped(
+                    c,
+                    id,
+                    base,
+                    tree,
+                    StopKind::All.into(),
+                    spent.as_ref(),
+                );
             }
             WorkResult::Collected(turn) => {
-                usage = turn.usage;
+                spent = Some(turn.usage);
                 if let Some(report) = turn.status {
+                    let report = match job.review {
+                        [] => report.of_no_review(),
+                        _ => report,
+                    };
                     status = Some(report.status);
                     claims = report.claims;
                     blocked = report.blocked_reason;
-                }
-                if turn.tree.is_none() {
-                    if self.worktrees.is_none_or(|root| {
-                        root.symlink_metadata().is_ok_and(|m| m.is_dir())
-                            && root.join(id).symlink_metadata().is_ok_and(|m| m.is_dir())
-                    }) {
-                        self.record_kept_worktree(c, id)?;
+                    package = report.missing_dependency;
+                    premise = report.premise_broken;
+                    if let Some(said) = &premise {
+                        failed = Some(format!("premise broken: {}", said.premise.text()));
                     }
-                    if blocked.is_none() {
-                        if turn.refused {
-                            failed = Some("worker tree refused".into());
-                        } else if status.is_none() {
-                            failed = Some("missing worker report".into());
-                        } else {
-                            return infra(self, WorkerFailure::Snapshot);
-                        }
+                }
+                if turn.tree.is_none() && blocked.is_none() && premise.is_none() {
+                    if turn.refused {
+                        failed = Some("worker tree refused".into());
+                    } else if status.is_none() {
+                        failed = Some("missing worker report".into());
+                    } else {
+                        return infra(self, WorkerFailure::Snapshot, spent.as_ref());
                     }
                 }
                 turn.tree
             }
         };
-        let Some(usage) = usage.ledger() else {
-            return infra(self, WorkerFailure::Drift);
-        };
+        let used = spent.as_ref().map(Usage::ledger);
+        if used == Some(None) {
+            return infra(self, WorkerFailure::Drift, spent.as_ref());
+        }
         // Anchor the snapshot so git gc cannot remove a pending check or resume seed.
         let snapshot = tree
             .map(|tree| {
@@ -530,11 +669,11 @@ impl Engine<'_> {
             })
             .transpose();
         let Ok(tree) = snapshot else {
-            return infra(self, WorkerFailure::Snapshot);
+            return infra(self, WorkerFailure::Snapshot, spent.as_ref());
         };
         let changed = tree.as_deref().is_some_and(|t| t != start);
         let mut reason = blocked.as_deref().map(|s| format!("worker blocked: {s}"));
-        if blocked.is_none() && tree.is_some() {
+        if blocked.is_none() && premise.is_none() && tree.is_some() {
             // DN-17(a): a clean turn without a valid report can only advance
             // on a visible change. Keep status absent in the durable mark.
             if status.is_none() {
@@ -544,7 +683,12 @@ impl Engine<'_> {
                     failed = Some("missing worker report".into());
                 }
             } else if !changed {
-                failed = Some("no change".into());
+                failed = Some(super::scope::no_change(facts));
+            }
+            if let Some(tree) = tree.as_deref().filter(|_| failed.is_none())
+                && self.fix_changed_nothing(c, start, tree)?
+            {
+                failed = Some("the fix left the judged change as it was".into());
             }
         }
         let now = self.now();
@@ -562,6 +706,8 @@ impl Engine<'_> {
             result_tree: tree,
             changed,
             claims,
+            package,
+            premise,
             at: now,
         };
         // DN-15: the mark must survive a rollback of the second transaction.
@@ -570,20 +716,8 @@ impl Engine<'_> {
         })?;
         let handoff = self.end_handoff(c, id, &mark, false)?;
         write(self.conn, |tx| {
-            mark.apply(tx, c, cards, id, Source::Worker(usage), handoff, now)
-        })?;
-        Ok(())
-    }
-
-    pub(super) fn record_kept_worktree(&mut self, card: &Card, id: &str) -> Result<()> {
-        use super::kept::KEPT;
-        let now = self.now();
-        write(self.conn, |tx| {
-            let mut entries = read::kv_get(tx, KEPT)?
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({}));
-            entries[id] = json!({"card":card.id,"at":now});
-            kv_set(tx, KEPT, &entries, now)
+            let source = Source::Worker(used.flatten());
+            mark.apply(tx, c, cards, id, source, handoff, now)
         })?;
         Ok(())
     }
@@ -671,13 +805,31 @@ impl Engine<'_> {
             },
             |(_, own)| own.paths.as_slice(),
         );
-        let size = actual_size(self.git, &a.start_tree, tree, size_globs).ok();
+        // Tests keep nothing that would be hard to undo.
+        let one_way = (c.spec.kind != CardKind::Test)
+            .then(|| oneway::of_change(self.git, &a.start_tree, tree, size_globs))
+            .transpose()?
+            .unwrap_or_default();
+        let size = actual_size(self.git, &a.start_tree, tree, size_globs)
+            .ok()
+            .map(|size| size.with_one_way(&one_way));
+        // A raise goes on the verdict record and on the card's row (§8.3).
+        let raise = size.as_ref().and_then(|size| {
+            sizing::raise_note(c.spec.size_planned, size, c.spec.untrusted_inputs)
+        });
+        let raised = key(c, "size_raised");
+        let was_raised = read::kv_get(self.conn, &raised)?.is_some_and(|v| !v.is_null());
         if local.is_some_and(|checks| super::runtime::pending_stop(checks.paths)) {
             return Ok(());
         }
         write(self.conn, |tx| {
             work::set_attempt_content_id(tx, &a.id, cid.as_deref())?;
-            work::set_attempt_size(tx, &a.id, size.map(Size::as_str))
+            work::set_attempt_size(tx, &a.id, size.as_ref().map(|s| s.size.as_str()))?;
+            oneway::store(tx, &a.id, one_way)?;
+            if raise.is_some() || was_raised {
+                kv_set(tx, &raised, &json!(raise.as_ref().map(|r| r.view())), now)?;
+            }
+            Ok(())
         })?;
         if blocked.is_none()
             && cid.is_some()
@@ -712,10 +864,17 @@ impl Engine<'_> {
         } else {
             test_ids(c).to_vec()
         };
-        let red_base = if c.spec.end_to_end {
+        let red_base = if matches!(c.spec.kind, CardKind::Test | CardKind::Chore) {
             self.red_base(c, cards, &a.base_sha)?
         } else {
             None
+        };
+        let proofs = match local {
+            Some(checks) => {
+                let from = (tree, a.base_sha.as_str());
+                CardProofs::of(self.conn, self.git, checks.paths, c, from, now)?
+            }
+            None => None,
         };
         let job = Check {
             git: self.git,
@@ -723,6 +882,7 @@ impl Engine<'_> {
             attempt_id: &a.id,
             base_tree: &self.git.tree_of(&a.base_sha)?,
             red_base_tree: red_base.as_deref(),
+            on_base: super::planning::on_base(self.conn, c)?,
             pin: pins.as_ref().map(|(_, own)| own),
             from_tree: &a.start_tree,
             tree,
@@ -730,6 +890,7 @@ impl Engine<'_> {
             acceptance_paths: &paths,
             test_ids: &ids,
             required_test_ids: &required,
+            proofs: proofs.as_ref(),
         };
         let (result, evidence) = if let Some(checks) = local {
             let Some(place) = checks.place.as_ref() else {
@@ -757,6 +918,9 @@ impl Engine<'_> {
                     .is_some_and(|policy| !super::runtime::policy_current(self.conn, policy))
             {
                 return Ok(());
+            }
+            if let Some(proofs) = &proofs {
+                proofs.store(self.conn)?;
             }
             match outcome {
                 Ok(None) | Err(Error::Pin(acceptance::PinError::Lock(LockError::Busy(_)))) => {
@@ -852,27 +1016,32 @@ impl Engine<'_> {
             None
         };
         let (paths, ids) = goal_inputs(c, cards);
-        let red_base = if c.spec.end_to_end {
+        let red_base = if c.spec.kind == CardKind::Test {
             self.red_base(c, cards, &a.base_sha)?
         } else {
             None
         };
+        let tree = a
+            .result_tree
+            .as_deref()
+            .ok_or(Error::Invalid("missing result tree"))?;
+        let from = (tree, a.base_sha.as_str());
+        let proofs = CardProofs::of(self.conn, self.git, checks.paths, c, from, self.now())?;
         let job = Check {
             git: self.git,
             card: c,
             attempt_id: &a.id,
             base_tree: &self.git.tree_of(&a.base_sha)?,
             red_base_tree: red_base.as_deref(),
+            on_base: super::planning::on_base(self.conn, c)?,
             pin: pins.as_ref().map(|(_, own)| own),
             from_tree: &a.start_tree,
-            tree: a
-                .result_tree
-                .as_deref()
-                .ok_or(Error::Invalid("missing result tree"))?,
+            tree,
             recheck: false,
             acceptance_paths: &paths,
             test_ids: &ids,
             required_test_ids: test_ids(c),
+            proofs: proofs.as_ref(),
         };
         let key = place.check_key(
             &job,
@@ -950,6 +1119,10 @@ impl Engine<'_> {
         } else {
             None
         };
+        let mut feedback = feedback;
+        if let (Some(h), Some(evidence)) = (feedback.as_mut(), &evidence) {
+            h.failing(&evidence.tests);
+        }
         let fp = problem.then(|| self.fingerprint(c, None)).transpose()?;
         write(self.conn, |tx| {
             // Handoff and fingerprint preparation can involve additional Git reads.
@@ -995,7 +1168,10 @@ impl Engine<'_> {
                     &[("card", &c.id), ("attempt", &a.id)],
                     evidence.as_ref().map_or_else(
                         || json!({"stage":checks,"infra":checks=="infra"}),
-                        |ev| json!({"stage":ev.stage,"infra":false,"failures":ev.failures}),
+                        |ev| {
+                            json!({"stage":ev.stage,"infra":false,"failures":ev.failures,
+                            "false_tests":ev.tests.false_tests})
+                        },
                     ),
                     now,
                 )?;
@@ -1033,6 +1209,9 @@ impl Engine<'_> {
                         Some(&facts),
                         now,
                     );
+                }
+                if mark.waits_for_package(tx, c, &a.id, now)? {
+                    return Ok(());
                 }
                 return hold(
                     tx,
@@ -1074,7 +1253,7 @@ pub(super) fn actual_size(
     from: &str,
     tree: &str,
     globs: &[String],
-) -> Result<Size> {
+) -> Result<SizeAssessment> {
     let stats: Vec<_> = git
         .numstat(from, tree, globs)?
         .into_iter()
@@ -1104,5 +1283,11 @@ pub(super) fn actual_size(
         }
         paths.push(path);
     }
-    Ok(sizing::actual_size(&stats, &paths, globs, &texts, &sizing::DEFAULT_THRESHOLDS).size)
+    Ok(sizing::actual_size(
+        &stats,
+        &paths,
+        globs,
+        &texts,
+        &sizing::DEFAULT_THRESHOLDS,
+    ))
 }

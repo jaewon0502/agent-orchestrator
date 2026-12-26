@@ -291,6 +291,51 @@ pub struct CauseExplain {
     pub suggested_hint: DisplayText,
 }
 
+/// DESIGN.md §27.14 `CauseAskState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum CauseAskState {
+    #[serde(rename = "asked")]
+    Asked,
+    #[serde(rename = "answered")]
+    Answered,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+impl CauseAskState {
+    pub const ALL: [CauseAskState; 3] = [
+        CauseAskState::Asked,
+        CauseAskState::Answered,
+        CauseAskState::Failed,
+    ];
+
+    /// The JSON value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CauseAskState::Asked => "asked",
+            CauseAskState::Answered => "answered",
+            CauseAskState::Failed => "failed",
+        }
+    }
+}
+
+/// DESIGN.md §27.14 `CauseAsk`: what became of the person's last `hold_ask_ai` on a held card.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CauseAsk {
+    pub state: CauseAskState,
+    #[serde(serialize_with = "crate::json::finite")]
+    pub asked_at: f64,
+    /// The answer, when `state` is `answered`. Its `suggested_hint` goes nowhere by itself: the
+    /// person sends it, changed or not, with `hold_retry_hint`.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub explain: Option<CauseExplain>,
+    /// A `cause_ask.*` line, when `state` is `failed`.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub failed: Option<MessageRef>,
+}
+
 /// DESIGN.md §27.14 `AttemptMode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]

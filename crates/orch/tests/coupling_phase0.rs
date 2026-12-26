@@ -24,7 +24,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use orch_client::{EngineClient as _, SocketAccess, SocketClient};
+use orch_client::{EngineClient as _, SocketAccess, SocketClient, read_snapshot};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResult, ActionSpec, ActionStatus, AnswerChoice,
     ApprovalMode, AttachmentIn, Blueprint, BlueprintRef, CardKind, CardState, DisplayText,
@@ -54,6 +54,13 @@ fn short_tmp(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("orch-p0-{tag}-{:08x}", n as u32));
     private_dir(&dir);
     dir
+}
+
+/// A person opens the screen in their project's folder, and a start checks the folder it is
+/// open in. The checkout these tests run in is no such folder: CI's is a shallow clone.
+fn open_in_an_empty_folder() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_current_dir(short_tmp("here")).unwrap());
 }
 
 fn run_git(dir: &Path, args: &[&str]) {
@@ -173,6 +180,8 @@ fn scenario_blueprint(goal_id: &str, version: i64, overlapping_zones: bool) -> B
         })
         .expect("scenario blueprint");
     bp.goal_id = goal_id.to_owned();
+    // It names no proof, as only the engine's own design may.
+    bp.origin = TextOrigin::Engine;
     bp.version = version;
     bp.created_at = NOW + 10.0;
     bp.confirmed = None;
@@ -226,6 +235,12 @@ fn sample_plan(playbook: PlaybookKind) -> PlanPreview {
                 depends_on: Vec::new(),
                 playbook,
                 arena: false,
+                requirement_ids: None,
+                difficulty: None,
+                route: None,
+                model: None,
+                skills: None,
+                notes: None,
             },
             PlanCard {
                 card_id: None,
@@ -237,6 +252,12 @@ fn sample_plan(playbook: PlaybookKind) -> PlanPreview {
                 depends_on: vec!["setup".to_owned()],
                 playbook,
                 arena: false,
+                requirement_ids: None,
+                difficulty: None,
+                route: None,
+                model: None,
+                skills: None,
+                notes: None,
             },
         ],
         review_rounds: 1,
@@ -244,6 +265,7 @@ fn sample_plan(playbook: PlaybookKind) -> PlanPreview {
         m1_eta: sample_eta("m1"),
         total_eta: sample_eta("total"),
         limit_safety: LimitSafety::Ok,
+        one_way: None,
     }
 }
 
@@ -255,6 +277,7 @@ fn sample_prep_failure() -> (PrepareProgress, FailureMenu) {
         ],
         failed_detail: None,
         log_tail: Vec::new(),
+        skipped_detail: None,
     };
     let failure = FailureMenu {
         menu: "prepare".to_owned(),
@@ -392,6 +415,7 @@ impl LiveEngine {
                                 ],
                                 failed_detail: None,
                                 log_tail: Vec::new(),
+                                skipped_detail: None,
                             };
                             update_prepare(&mut conn, &gid, &prog, None, now).unwrap();
                             desk.board().publish(&conn, &facts, now).unwrap();
@@ -436,6 +460,7 @@ impl LiveEngine {
     }
 
     fn connect(&self) -> Screen {
+        open_in_an_empty_folder();
         let client = SocketClient::foreground(self.sock.clone());
         let mut link = EngineLink::new(client).with_access(|c| match c.access() {
             Some(SocketAccess::Operate) => LinkAccess::Operate {
@@ -491,6 +516,26 @@ fn plain_req(request_id: &str, params: ActionParams) -> ActionRequest {
             merge_id: None,
         },
     }
+}
+
+/// `params` as the person chooses it on the to-do row `item_id`.
+fn row_req(
+    link: &mut Screen,
+    request_id: &str,
+    item_id: &str,
+    params: ActionParams,
+) -> ActionRequest {
+    let mut req = plain_req(request_id, params);
+    poll_until(link, |s| {
+        s.todo.decide_now.iter().any(|i| i.item_id == item_id)
+    });
+    let snap = link.snapshot().unwrap();
+    let rows = &snap.todo.decide_now;
+    let row = rows.iter().find(|i| i.item_id == item_id).unwrap();
+    req.item_id = Some(row.item_id.clone());
+    req.target.clone_from(&row.target);
+    req.expect.item_version = Some(row.version);
+    req
 }
 
 #[test]
@@ -669,9 +714,14 @@ fn phase0_end_to_end_screen0_through_launch_now() {
         })
     });
 
-    let retry_resp = link
-        .act(&plain_req("p0-prep-retry", ActionParams::PrepareRetry {}))
-        .unwrap();
+    let row = format!("prep_failed:{goal_id}");
+    let retry = row_req(
+        &mut link,
+        "p0-prep-retry",
+        &row,
+        ActionParams::PrepareRetry {},
+    );
+    let retry_resp = link.act(&retry).unwrap();
     assert_eq!(retry_resp.status, ActionStatus::Done);
     poll_until(&mut link, |s| {
         s.phase0
@@ -718,12 +768,19 @@ fn phase0_end_to_end_screen0_through_launch_now() {
                 .any(|g| g.goal_id == goal_id && g.phase == GoalPhase::Running)
             && s.cards.len() == 2
     });
+    let launched_cards = &link.snapshot().unwrap().cards;
+    assert_eq!(launched_cards.len(), 2);
     assert!(
-        link.snapshot()
-            .unwrap()
-            .cards
+        launched_cards
             .iter()
-            .all(|c| c.state == CardState::Ready)
+            .any(|c| c.title.text == "Create scaffold" && c.state == CardState::Ready),
+        "root card without dependencies must launch as Ready"
+    );
+    assert!(
+        launched_cards
+            .iter()
+            .any(|c| c.title.text == "Implement command" && c.state == CardState::Waiting),
+        "dependent card must launch as Waiting until prerequisite merges"
     );
 }
 
@@ -951,12 +1008,10 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
             .any(|p| p.goal_id == g1 && p.phase == GoalPhase::PrepFailed && p.failure.is_some())
     });
 
-    let back = link
-        .act(&plain_req(
-            "g1-back",
-            ActionParams::PrepareBackToBlueprint {},
-        ))
-        .unwrap();
+    let row = format!("prep_failed:{g1}");
+    let back = ActionParams::PrepareBackToBlueprint {};
+    let back = row_req(&mut link, "g1-back", &row, back);
+    let back = link.act(&back).unwrap();
     assert_eq!(back.status, ActionStatus::Done);
     poll_until(&mut link, |s| {
         s.phase0
@@ -964,15 +1019,7 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
             .any(|p| p.goal_id == g1 && p.phase == GoalPhase::Blueprint)
     });
 
-    // Save v2 so it is unconfirmed, confirm, prepare, plan, then LaunchHold.
-    let (tx, rx) = mpsc::channel();
-    eng.mgmt
-        .send(MgmtCmd::SaveBlueprint(
-            Box::new(scenario_blueprint(&g1, 2, false)),
-            tx,
-        ))
-        .unwrap();
-    let bp2 = rx.recv().unwrap();
+    // The confirmed design is open again as v2: confirm it, prepare, plan, then LaunchHold.
     poll_until(&mut link, |s| {
         s.phase0.iter().any(|p| {
             p.goal_id == g1
@@ -984,8 +1031,8 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
         "g1-confirm-2".into(),
         &BlueprintRef {
             goal_id: g1.clone(),
-            version: bp2.version,
-            hash: bp2.hash.clone(),
+            version: 2,
+            hash: bp1.hash.clone(),
         },
     )
     .unwrap();
@@ -1013,11 +1060,31 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
         .act(&plain_req("g1-hold", ActionParams::LaunchHold {}))
         .unwrap();
     assert_eq!(hold.status, ActionStatus::Done);
-    let (tx, rx) = mpsc::channel();
-    eng.mgmt.send(MgmtCmd::ListCards(g1.clone(), tx)).unwrap();
-    let g1_cards = rx.recv().unwrap();
+    let cards = || {
+        let (tx, rx) = mpsc::channel();
+        eng.mgmt.send(MgmtCmd::ListCards(g1.clone(), tx)).unwrap();
+        rx.recv().unwrap()
+    };
+    assert!(cards().is_empty(), "the plan waits for the person");
+    poll_until(&mut link, |s| {
+        s.phase0.iter().any(|p| {
+            p.goal_id == g1
+                && p.phase == GoalPhase::Launching
+                && p.plan.is_some()
+                && p.countdown_deadline.is_none()
+        }) && s
+            .todo
+            .decide_now
+            .iter()
+            .any(|i| i.item_id == format!("phase0_waiting:{g1}"))
+    });
+    let start = link
+        .act(&plain_req("g1-start-held", ActionParams::LaunchNow {}))
+        .unwrap();
+    assert_eq!(start.status, ActionStatus::Done);
+    let g1_cards = cards();
     assert_eq!(g1_cards.len(), 2);
-    assert!(g1_cards.iter().all(|(_, _, st)| st == "held"));
+    assert!(g1_cards.iter().all(|(_, _, st)| st != "held"));
 
     // Goal 2: LaunchSeedOnly creates 0 cards and transitions phase to SeedOnly.
     let r2 = link
@@ -1173,7 +1240,10 @@ fn stale_phase_and_ambiguous_target_follow_section_27_5_rules() {
                 && p.questions[1].answer.is_some()
         })
     });
-    let seq_before_stale = link.snapshot().unwrap().seq;
+    // The change of phase is one of several events of that action. The rest can still be on
+    // their way, so wait for all that the engine has published.
+    let seq_before_stale = read_snapshot(&eng.sock).unwrap().seq;
+    poll_until(&mut link, |s| s.seq == seq_before_stale);
 
     // 1. Re-sending Phase0QuestionsDone with explicit target after leaving Questioning must
     //    return STALE and leave phase & feed untouched.

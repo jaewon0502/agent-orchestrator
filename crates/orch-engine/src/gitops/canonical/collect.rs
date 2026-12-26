@@ -15,6 +15,7 @@ use super::super::check::{
     CommitIdentity, FIXED_DATE, WIP_PREFIX, check_attempt_id, check_ref, check_rev,
 };
 use super::super::runner::{Run, SLOW_TIMEOUT, absolute};
+use super::super::spelling;
 use super::super::stream::{GitPipe, Stream};
 use super::super::worktree::{
     CollectError, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_MAX_NEW_BYTES,
@@ -45,6 +46,8 @@ pub struct CollectOpts<'a> {
     /// `base_tree`) that is missing from the work tree keeps that tree's entry.
     pub keep_hidden: Option<PathFilter<'a>>,
     pub hidden_tree: Option<&'a str>,
+    /// New files that are not the worker's: they are left out of the tree.
+    pub leave_out: Option<PathFilter<'a>>,
     /// Dirs the worker's file tools may not read: a new or changed symlink into one of
     /// them, and not into the work tree, refuses the tree.
     pub refuse_links_into: &'a [PathBuf],
@@ -60,6 +63,7 @@ impl Default for CollectOpts<'_> {
             max_read_bytes: DEFAULT_MAX_READ_BYTES,
             keep_hidden: None,
             hidden_tree: None,
+            leave_out: None,
             refuse_links_into: &[],
         }
     }
@@ -495,28 +499,29 @@ impl Canonical {
             .filter(|(_, e)| e.mode == GITLINK_MODE)
             .map(|(p, e)| (p.clone(), e.clone()))
             .collect();
-        let mut candidates: BTreeSet<OsString> = tracked
+        let known: BTreeSet<OsString> = tracked
             .iter()
             .filter(|(_, e)| e.mode != GITLINK_MODE)
             .map(|(p, _)| p.clone())
             .chain(hidden.keys().cloned())
             .collect();
-        if candidates.len() > opts.max_files {
+        if known.len() > opts.max_files {
             return Err(CollectError::refused(format!(
                 "too many files to collect: {} > {}",
-                candidates.len(),
+                known.len(),
                 opts.max_files
             ))
             .into());
         }
-        if let Some(fifo) = blocking_ignore_file(root_fd.as_raw_fd(), &candidates) {
+        if let Some(fifo) = blocking_ignore_file(root_fd.as_raw_fd(), &known) {
             return Err(CollectError::refused(format!(
                 "{fifo} is not a regular file (git would block reading it)"
             ))
             .into());
         }
-        let more = self.untracked(&root, base.as_deref(), opts.max_files - candidates.len())?;
-        candidates.extend(more);
+        let mut more = self.untracked(&root, base.as_deref(), opts.max_files - known.len())?;
+        more.retain(|p| opts.leave_out.is_none_or(|out| !out(p)));
+        let candidates = spelling::respell(root_fd.as_raw_fd(), known, &hidden, more);
         let mut pass = Pass {
             root: &root,
             root_fd: root_fd.as_raw_fd(),

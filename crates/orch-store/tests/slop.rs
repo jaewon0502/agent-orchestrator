@@ -1,6 +1,6 @@
 //! The slop report reads where worker tokens went and changes nothing.
 
-use orch_store::slop::{Bucket, Spend, report};
+use orch_store::slop::{Bucket, Spend, cache_read_share, report};
 use orch_store::{Connection, StoreError, migrate, write};
 
 fn db() -> Result<Connection, StoreError> {
@@ -163,9 +163,9 @@ fn judge_runs_are_a_separate_total_from_the_ledger() -> Result<(), StoreError> {
     use orch_store::work::{LedgerRow, Usage, ledger_append};
     let mut db = db()?;
     write(&mut db, |tx| {
-        let judge = |tokens_in, ts| {
+        let call = |tokens_in, ts, attempt_id, role: Option<&str>| {
             let row = LedgerRow {
-                attempt_id: None,
+                attempt_id,
                 offering_id: "judge",
                 usage: Usage {
                     tokens_in,
@@ -177,10 +177,14 @@ fn judge_runs_are_a_separate_total_from_the_ledger() -> Result<(), StoreError> {
                 },
                 duration_s: Some(3.0),
             };
-            ledger_append(tx, &row, ts)
+            let id = ledger_append(tx, &row, ts)?;
+            orch_store::v4::set_ledger_role_tag(tx, id, role)
         };
-        judge(100, 10.0)?;
-        judge(40, 50.0)?;
+        call(100, 10.0, None, None)?;
+        call(40, 50.0, Some("A1"), Some("verify"))?;
+        // A worker's turn and a planner's are no judge's.
+        call(1000, 50.0, Some("A1"), Some("build"))?;
+        call(1000, 50.0, None, Some("plan"))?;
         Ok(())
     })?;
     let all = report(&db, None)?;
@@ -210,5 +214,52 @@ fn a_window_that_is_not_a_number_is_refused_not_reported_empty() -> Result<(), S
     ));
     assert_eq!(report(&db, Some(f64::NEG_INFINITY))?.total.attempts, 1);
     assert_eq!(report(&db, Some(f64::INFINITY))?.total.attempts, 0);
+    Ok(())
+}
+
+#[test]
+fn a_reverted_card_was_not_delivered() -> Result<(), StoreError> {
+    let mut db = db()?;
+    add(
+        &mut db,
+        &[
+            ("A1", "M1", "succeeded", 0, Some(90), 0, 0, 1.0, Some(2.0)),
+            ("A2", "M2", "succeeded", 0, Some(290), 0, 0, 1.0, Some(2.0)),
+        ],
+    )?;
+    let merge = |db: &Connection, id: &str, card: &str, of: Option<&str>| {
+        db.execute(
+            "INSERT INTO merges(id, card_id, repo_id, status, candidate_sha, \
+                 expected_old_sha, enqueued_at, updated_at, revert_of) \
+             VALUES (?1, ?2, 'R1', 'merged', ?1, 'o', 1, 1, ?3)",
+            rusqlite::params![id, card, of],
+        )
+        .map(drop)
+    };
+    merge(&db, "G1", "M1", None)?;
+    merge(&db, "G2", "M2", None)?;
+    merge(&db, "G3", "M2", Some("G2"))?;
+    let after = report(&db, None)?;
+    assert_eq!(after.merged_cards, 1);
+    assert_eq!(after.tokens_per_merged_card(), Some(100.0));
+    assert_eq!(after.waste_share(), Some(0.75));
+    // It was put back in another merge.
+    merge(&db, "G4", "M2", None)?;
+    assert_eq!(report(&db, None)?.merged_cards, 2);
+    Ok(())
+}
+
+#[test]
+fn the_cache_share_is_of_all_that_was_read() -> Result<(), StoreError> {
+    let db = db()?;
+    assert_eq!(cache_read_share(&db, 0.0)?, None);
+    for (ts, read, cached) in [(1.0, 900, 0), (10.0, 100, 800), (11.0, 0, 100)] {
+        db.execute(
+            "INSERT INTO ledger(ts, offering_id, tokens_in, tokens_out, cache_read_tokens) \
+             VALUES (?1, 'o', ?2, 5000, ?3)",
+            rusqlite::params![ts, read, cached],
+        )?;
+    }
+    assert_eq!(cache_read_share(&db, 10.0)?, Some(0.9));
     Ok(())
 }

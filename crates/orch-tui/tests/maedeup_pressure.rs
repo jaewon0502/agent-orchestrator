@@ -1,7 +1,7 @@
 //! Admission and worker readings across real Ratatui cell widths.
 use orch_contract::{ActivityVerb, CardState, MessageKey, Snapshot, TodoKind};
 use orch_mock::MockEngine;
-use orch_tui::maedeup::{Maedeup, metrics::AgentMemory};
+use orch_tui::maedeup::{Maedeup, Preferences, metrics::AgentMemory};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -59,7 +59,8 @@ fn the_largest_worker_survives_clipping_and_the_panel_retains_every_reading() {
         narrow.contains("X·C00016 1.50 GiB") && narrow.contains("+3 t"),
         "{narrow}"
     );
-    let wide = screen(&ui, 100, 30);
+    press(&mut ui, KeyCode::Char('h'));
+    let wide = screen(&ui, 100, 34);
     assert!(wide.contains("실측 3/4") && wide.contains("X·C00015 —"));
     assert!(wide.contains("병목 3건"));
     press(&mut ui, KeyCode::Char('t'));
@@ -296,9 +297,13 @@ fn concurrent_workers_keep_their_own_tree_total_and_blocker() {
     }
     let compact = screen(&ui, 48, 14);
     assert!(compact.contains("G·C00003·A3 65.0 MiB") && compact.contains("+2 t"));
-    press(&mut ui, KeyCode::Char('m'));
+    let shown = ui.preferences();
+    ui.set_preferences(Preferences {
+        memory: false,
+        ..shown
+    });
     assert!(!screen(&ui, 100, 30).contains("MiB"));
-    press(&mut ui, KeyCode::Char('m'));
+    ui.set_preferences(shown);
 
     let claude = &mut status.cards[1];
     claude.state = CardState::Held;

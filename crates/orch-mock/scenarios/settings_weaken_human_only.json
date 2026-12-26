@@ -1,7 +1,7 @@
 {
   "about": "Settings changes graded by the engine: turning premise review off is neutral and gets only the plain Enter modal, while switching the approval default to Auto and then, already in Auto, lowering the seed guardrails to light weaken, so each waits for the human-only Enter modal before anything changes, and Auto shows on the badge once confirmed; the save order, sent whole with settings_set_list, and a role pin, sent with settings_pin, are neutral and get the plain Enter modal titled with the row's name, and settings_set naming the pin map is refused as a bad request (DESIGN.md §23.3, §27.5, §27.10, §31 I2, §30 X8).",
   "snapshot": {
-    "contract_version": "2.0",
+    "contract_version": "current",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -710,16 +710,6 @@
               "entry": null
             },
             {
-              "value": "draft_pr",
-              "label": {
-                "key": "value.landing.draft_pr",
-                "args": {},
-                "text_args": {}
-              },
-              "security": "neutral",
-              "entry": null
-            },
-            {
               "value": "main",
               "label": {
                 "key": "value.landing.main",
@@ -983,6 +973,122 @@
                 "key": "value.percent",
                 "args": {
                   "value": 80
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
+        },
+        {
+          "key": "memory.max_workers",
+          "scope": null,
+          "value": "auto",
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "value.max_workers.auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 1,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 1
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 2,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 2
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 3,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 3
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 4,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 4
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 5,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 5
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 6,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 6
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 7,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 7
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": 8,
+              "label": {
+                "key": "value.max_workers.up_to",
+                "args": {
+                  "value": 8
                 },
                 "text_args": {}
               },

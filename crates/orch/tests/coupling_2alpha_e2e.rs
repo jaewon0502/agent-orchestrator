@@ -15,7 +15,7 @@
 //!      -> blind `Judge` -> merge queue -> canonical `refs/heads/main` commit -> goal `done`)
 //!    - M1 CLI proof preview (`phase0::proof::run_cli_proofs`, `proof`, `proof_text`,
 //!      `Snapshot.goals[..].preview_ready == true`)
-//!    - Screen 5 completion briefing (`generate_goal_done_briefing`, `briefing`,
+//!    - Screen 5 completion briefing (made by the last merge, `briefing`,
 //!      `briefing_mark_read`)
 //!    - Reversible landing (`landing_apply` -> source `orch/<goal_id>` branch)
 //!    - Reversible goal undo (`undo_goal` through plain `Board` running real
@@ -26,7 +26,7 @@
 //!    - Control settings (`settings`, `settings_set`) & `doctor` query.
 //!
 //! 2. `resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispatch`:
-//!    - Real `Resident::open` + `serve_humans_with_board(Board::reading(...).with_lease_ttl(80ms))`
+//!    - Real `Resident::open` + `serve_humans_with_board(Board::reading(...).with_lease_ttl(2s))`
 //!      + `set_run_mode(RunMode::Foreground)`
 //!    - Real `EngineLink<SocketClient>` takes a foreground screen lease and drops; lease expires
 //!      to `LeaseState::Lost` -> `Resident::step` durably pauses (`paused_reason = "lease_lost"`),
@@ -54,18 +54,19 @@ use orch_contract::{
     ApprovalMode, AttachmentIn, Blueprint, BlueprintRef, CardKind, CardState, Check, CliDetect,
     CommandSpec, DisplayText, DockerDetect, EngineState, EstimateTier, EtaEstimate, Expect,
     FolderInfo, FolderKind, GoalPhase, LandingTarget, LimitSafety, Locale, LoginState, Milestone,
-    PlanCard, PlanPreview, PlaybookKind, PrepareProgress, PrepareStep, ProofExpect, ProofKind,
-    ProofPath, ProofStep, Question, QuestionOption, QuestionTopic, QuotaSource, RunMode, Scalar,
-    SettingKey, SmokeCliCheck, StepStatus, TargetRef, TextOrigin, TodoKind, VerificationSpec,
-    WorkZone,
+    ModelConfidence, PlanCard, PlanPreview, PlaybookKind, PrepareProgress, PrepareStep,
+    ProofExpect, ProofKind, ProofPath, ProofStep, Question, QuestionOption, QuestionTopic,
+    QuotaSource, RunMode, Scalar, SettingKey, SmokeCliCheck, StepStatus, TargetRef, TextOrigin,
+    TodoKind, VerdictValue, VerificationSpec, WorkZone,
 };
-use orch_engine::admission::MacPoint;
+use orch_engine::admission::{MacPoint, Point};
 use orch_engine::gitops::{Canonical, CollectOpts, Git, GitOptions, Run};
 use orch_engine::human::handler::{Board, Desk};
 use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions, Stopper};
 use orch_engine::manager::Engine;
 use orch_engine::manager::apply;
 use orch_engine::manager::claim::Claim;
+use orch_engine::manager::live::Output;
 use orch_engine::manager::ports::{
     Check as EngineCheck, CheckResult, Checker, Clock, Judge, LiveJudge, Ports, Review, Verdict,
     Work, WorkResult, Worker, WorkerFailure,
@@ -79,17 +80,16 @@ use orch_engine::phase0::detect::{
 };
 use orch_engine::phase0::folder::FolderGuard;
 use orch_engine::phase0::proof::{CliProofRunRequest, run_cli_proofs};
-use orch_engine::phase0::seed::{SeedRequest, prepare_seed};
+use orch_engine::phase0::seed::{KnownMain, SeedError, SeedRequest, prepare_seed};
 use orch_engine::phase0::session::{set_plan_preview, set_questions, update_prepare};
 use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
 use orch_engine::uxview::EngineFacts;
-use orch_engine::uxview::briefing::generate_goal_done_briefing;
 use orch_engine::uxview::doctor::{DoctorInputs, doctor_report, save_last_report};
 use orch_engine::uxview::peek::PeekStore;
-use orch_store::v4;
+use orch_engine::uxview::peek::harness_event::{Event, EventBody};
 use orch_store::write::kv_set;
-use orch_tui::link::{EngineLink, LinkAccess, LinkError, ProofTarget, Sync};
+use orch_tui::link::{DiffTarget, EngineLink, LinkAccess, LinkError, ProofTarget, Sync};
 use serde_json::Value;
 
 const NOW: f64 = 1_765_500_000.0;
@@ -161,7 +161,8 @@ fn write_control_folder(dir: &Path) {
         [harness.codex.writer]\nmodel = 'test-model'\nvendor = 'openai'\n\
         [harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n\
         [harness.agy.other]\nmodel = 'other-model'\nvendor = 'google'\n";
-    let policy = "[run]\nmode = \"foreground\"\n[quota]\nhuman_reserve_pct = 20\n";
+    let policy = "[run]\nmode = \"foreground\"\n[quota]\nhuman_reserve_pct = 20\n\
+        [quality]\nverify_share_target = 0.57\n";
     for (name, text) in [
         ("routes.toml", routes),
         ("aliases.toml", aliases),
@@ -186,7 +187,15 @@ fn allow_all_opts() -> ServerOptions {
     }))
 }
 
+/// A person opens the screen in their project's folder, and a start checks the folder it is
+/// open in. The checkout these tests run in is no such folder: CI's is a shallow clone.
+fn open_in_an_empty_folder() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_current_dir(short_tmp("here")).unwrap());
+}
+
 fn connect_screen(sock: &Path, foreground: bool) -> Screen {
+    open_in_an_empty_folder();
     let client = if foreground {
         SocketClient::foreground(sock.to_path_buf())
     } else {
@@ -263,6 +272,8 @@ fn e2e_blueprint(goal_id: &str) -> Blueprint {
         })
         .expect("scenario blueprint");
     bp.goal_id = goal_id.to_owned();
+    // It names no proof, as only the engine's own design may.
+    bp.origin = TextOrigin::Engine;
     bp.version = 1;
     bp.hash = String::new();
     bp.created_at = NOW + 10.0;
@@ -332,12 +343,19 @@ fn e2e_plan() -> PlanPreview {
             depends_on: Vec::new(),
             playbook: PlaybookKind::Feature,
             arena: false,
+            requirement_ids: None,
+            difficulty: None,
+            route: None,
+            model: None,
+            skills: None,
+            notes: None,
         }],
         review_rounds: 1,
         violations: Vec::new(),
         m1_eta: eta.clone(),
         total_eta: eta,
         limit_safety: LimitSafety::Ok,
+        one_way: None,
     }
 }
 
@@ -440,10 +458,7 @@ impl Judge for PassingJudge {
             "unexpected diff passed to judge: {diff_text}"
         );
         self.reviewed += 1;
-        Verdict {
-            pass: true,
-            served_model: Some("fake-judge-model".to_owned()),
-        }
+        Verdict::new(VerdictValue::Pass, Some("fake-judge-model".to_owned()))
     }
 }
 
@@ -596,6 +611,7 @@ impl LiveHarness {
                     tick_now += 0.5;
                     ticket.answer(|req| desk.board().answer(&mut conn, &facts, req, 0, tick_now));
                 }
+                desk.board().settle_action(&mut conn, &facts, tick_now);
             }
             desk.close();
         });
@@ -664,6 +680,19 @@ fn plain_req(id: &str, params: ActionParams) -> ActionRequest {
             blueprint: None,
             merge_id: None,
         },
+    }
+}
+
+/// Stands in for the manager, which answers a preparation where canonical `main` may be.
+struct AnyMain;
+
+impl KnownMain for AnyMain {
+    fn knows(&mut self, _main: &str) -> Result<bool, SeedError> {
+        Ok(true)
+    }
+
+    fn record(&mut self, _mains: Vec<Option<String>>) -> Result<(), SeedError> {
+        Ok(())
     }
 }
 
@@ -817,7 +846,19 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
             manifests: &manifests,
             guard: &guard,
         };
-        let seed_out = prepare_seed(conn, &req, NOW + 8.0, |_| Ok(true)).unwrap();
+        let seed_out = prepare_seed(
+            &req,
+            NOW + 8.0,
+            |_| Ok(None),
+            |_| Ok(true),
+            |_| true,
+            &mut AnyMain,
+        )
+        .unwrap();
+        orch_store::write(conn, |tx| {
+            orch_store::v4::upsert_repo_profile(tx, &seed_out.profile)
+        })
+        .unwrap();
         assert!(!seed_out.seed_sha.is_empty());
         let planning = update_prepare(
             conn,
@@ -829,6 +870,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
                 ],
                 failed_detail: None,
                 log_tail: Vec::new(),
+                skipped_detail: None,
             },
             None,
             NOW + 8.5,
@@ -1044,6 +1086,9 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
                 sha: &proof_sha,
                 playbook: PlaybookKind::Feature,
                 steps: &[step],
+                setup: &[],
+                mocks: &[],
+                scores: &[],
                 now: NOW + 25.0,
             },
         )
@@ -1065,29 +1110,35 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
     // -------------------------------------------------------------------------
     // 6. Screen 5: Completion Briefing + MarkRead + LandingApply + UndoGoal
     // -------------------------------------------------------------------------
-    let gid_brief = goal_id.clone();
-    let brief_id_holder = Arc::new(Mutex::new(String::new()));
-    let brief_id_out = Arc::clone(&brief_id_holder);
-    eng.on_db(move |conn| {
-        orch_store::write(conn, |tx| {
-            v4::set_goal_phase(tx, &gid_brief, "briefing", NOW + 29.0)
-        })
-        .unwrap();
-        let brief = generate_goal_done_briefing(conn, &gid_brief, 0.25, NOW + 30.0)
-            .unwrap()
-            .expect("goal done briefing");
-        assert_eq!(brief.stats.cards_done, 1);
-        *brief_id_out.lock().unwrap() = brief.briefing_id;
-    });
+    // The last merge made the completion briefing on its own and moved the goal from
+    // `running` to `briefing` (DESIGN.md §25.0).
     poll_until(&mut link, |s| {
-        s.goals
-            .iter()
-            .any(|g| g.goal_id == goal_id && g.phase == GoalPhase::Briefing)
-            && s.unread_briefings > 0
+        s.goals.iter().any(|g| {
+            g.goal_id == goal_id && g.phase == GoalPhase::Briefing && g.briefing_id.is_some()
+        }) && s.unread_briefings > 0
     });
-    let brief_id = brief_id_holder.lock().unwrap().clone();
+    let brief_id = link
+        .snapshot()
+        .unwrap()
+        .goals
+        .iter()
+        .find(|g| g.goal_id == goal_id)
+        .and_then(|g| g.briefing_id.clone())
+        .unwrap();
     let brief = link.briefing(&brief_id).unwrap();
     assert_eq!(brief.goal_id.as_deref(), Some(goal_id.as_str()));
+    assert_eq!(brief.stats.cards_done, 1);
+    // The worker wrote one line in one new file, and the diff names its card.
+    let size = brief.stats.change_size.expect("how much changed");
+    assert_eq!((size.files, size.added, size.removed), (1, 1, 0));
+    let diff = link.diff(DiffTarget::Goal(&goal_id), None).unwrap();
+    let by: Vec<_> = diff.files.iter().map(|f| f.card_ids.as_deref()).collect();
+    assert_eq!(by, [Some(&[card_id.clone()][..])]);
+    // The stored target is the applied policy's, as the snapshot shows it, not the default.
+    assert_eq!(brief.verify_share.target, 0.57);
+    let shown = link.snapshot().unwrap();
+    let goal = shown.goals.iter().find(|g| g.goal_id == goal_id).unwrap();
+    assert_eq!(goal.verify_share.target, 0.57);
     assert_eq!(
         link.act(&plain_req(
             "e2e-brief-read",
@@ -1124,7 +1175,8 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         main_after_merge
     );
 
-    // UndoGoal through plain `Board` (runs real `repo_profiles.verification` check `smoke_readme`).
+    // UndoGoal through plain `Board` (runs real `repo_profiles.verification` check `smoke_readme`
+    // after it is accepted).
     let undo_resp = link
         .act(&ActionRequest {
             request_id: "e2e-undo-goal".to_owned(),
@@ -1151,7 +1203,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         link.confirm(&ch_undo.challenge_id, "e2e-undo-ok".into(), NOW + 35.0)
             .unwrap()
             .status,
-        ActionStatus::Done
+        ActionStatus::Accepted
     );
     poll_until(&mut link, |s| {
         s.goals
@@ -1195,7 +1247,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         )
         .unwrap();
     assert_eq!(ws_open.status, ActionStatus::Done);
-    let Some(ActionResult::WorkspacePath { path: ws_path }) = ws_open.result else {
+    let Some(ActionResult::WorkspacePath { path: ws_path, .. }) = ws_open.result else {
         panic!("expected WorkspacePath, got {:?}", ws_open.result);
     };
     assert_eq!(
@@ -1213,6 +1265,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
             &diag,
             ActionParams::HoldWorkspaceDone {
                 card_id: card_id.clone(),
+                note: None,
             },
         )
         .unwrap();
@@ -1223,7 +1276,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         link.confirm(&ch_ws.challenge_id, "e2e-ws-done-ok".into(), NOW + 38.0)
             .unwrap()
             .status,
-        ActionStatus::Done
+        ActionStatus::Accepted
     );
     poll_until(&mut link, |s| {
         s.cards
@@ -1237,7 +1290,14 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         .find(|a| a.offering_id == "human")
         .expect("human attempt");
     assert_eq!(human_attempt.offering_id, "human");
-    assert_eq!(human_attempt.outcome.as_deref(), Some("ok"));
+    assert_eq!(human_attempt.role, "chore");
+    assert_eq!(human_attempt.outcome.as_deref(), Some("succeeded"));
+    assert!(
+        orch_store::work::attempt_end_mark(&ro, &human_attempt.id)
+            .unwrap()
+            .is_some(),
+        "human workspace fix must persist EndMark"
+    );
     let human_tree = human_attempt.result_tree.as_deref().unwrap();
     assert_eq!(
         run_git(
@@ -1301,6 +1361,26 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
 #[derive(Default)]
 struct RecordingPool {
     started: Arc<Mutex<Vec<String>>>,
+    printed: Vec<(String, Output)>,
+}
+
+/// What a worker printed: the model it runs on, a tool call and its account's use of one limit.
+fn worker_output() -> Output {
+    let body = |v| Event::new("claude", serde_json::from_value::<EventBody>(v).unwrap());
+    Output {
+        at: NOW + 1.0,
+        line: "raw worker line".into(),
+        events: vec![
+            body(serde_json::json!({"event": "init", "model": "critic-model-2026"})),
+            body(serde_json::json!({
+                "event": "tool_use", "name": "Read", "input": {"file_path": "t.txt"},
+            })),
+            body(serde_json::json!({
+                "event": "rate_limit", "status": "allowed", "window": "five_hour",
+                "utilization": 0.4, "resets_at": NOW + 900.0,
+            })),
+        ],
+    }
 }
 
 impl Pool for RecordingPool {
@@ -1315,21 +1395,24 @@ impl Pool for RecordingPool {
             .lock()
             .unwrap()
             .push(claim.work().card.id.clone());
+        self.printed
+            .push((claim.work().attempt_id.to_owned(), worker_output()));
         Ok(())
     }
 
     fn try_join(&mut self) -> Option<Completion> {
         None
     }
+
+    fn heard(&mut self) -> Vec<(String, Output)> {
+        std::mem::take(&mut self.printed)
+    }
 }
 
 struct NoopJudge;
 impl LiveJudge for NoopJudge {
     fn try_judge(&mut self, _job: Review<'_>, _summary: &str) -> Result<Verdict, WorkerFailure> {
-        Ok(Verdict {
-            pass: true,
-            served_model: None,
-        })
+        Ok(Verdict::new(VerdictValue::Pass, None))
     }
 }
 
@@ -1426,6 +1509,7 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     let started = Arc::new(Mutex::new(Vec::new()));
     let pool = RecordingPool {
         started: Arc::clone(&started),
+        printed: Vec::new(),
     };
     let sock = paths.human_socket();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1439,20 +1523,20 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
         let handle = thread::spawn(move || {
             let clock = FixedClock(NOW + 1.0);
             let mut measure = || {
-                Some(MacPoint {
+                Some(Point::Mac(MacPoint {
                     ts: NOW + 1.0,
                     h: 64 << 30,
                     pressure: "normal".into(),
                     disk_free: Some(120 << 30),
                     ..MacPoint::default()
-                })
+                }))
             };
             let python = paths_mgr.root.join("fake-python");
             write_fake_pytest_python(&python);
             let mut resident =
                 Resident::open(&paths_mgr, "R1", &python, pool, &mut measure, &clock).unwrap();
             let board = Board::reading(ctrl_mgr, Some("en_US.UTF-8".to_owned()))
-                .with_lease_ttl(Duration::from_millis(250));
+                .with_lease_ttl(Duration::from_secs(2));
             resident
                 .serve_humans_with_board(allow_all_opts(), board)
                 .unwrap();
@@ -1471,13 +1555,14 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     };
 
     // 1. First foreground screen connects and holds the real screen lease, then stops renewing
-    //    (simulating a hung/frozen foreground TUI) so the 150ms lease TTL genuinely expires.
+    //    (simulating a hung/frozen foreground TUI) so the lease genuinely expires. The TTL is
+    //    longer than a client takes to connect again, as the real 15 s are.
     let mut link1 = connect_screen(&sock, true);
     assert!(link1.client_mut().has_lease());
 
-    // 2. Wait past the 250ms TTL so the foreground lease genuinely expires (`LeaseState::Lost`),
+    // 2. Wait past the TTL so the foreground lease genuinely expires (`LeaseState::Lost`),
     //    then enable `Resident::step` — Resident must auto-pause and block dispatching C00001.
-    thread::sleep(Duration::from_millis(340));
+    thread::sleep(Duration::from_millis(2100));
     step_gate.store(true, Ordering::Release);
     drop(link1);
 
@@ -1544,6 +1629,50 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     }
     let dispatched: BTreeSet<String> = started.lock().unwrap().iter().cloned().collect();
     assert!(dispatched.contains("C00001"));
+
+    // 4. What the worker prints reaches the screen: its activity, the model and the limit it
+    //    reports and the timeline and raw log of its attempt.
+    let shown_deadline = Instant::now() + Duration::from_secs(5);
+    let (attempt, model) = loop {
+        let _ = link3.poll().unwrap();
+        let _ = link3.client_mut().renew_lease();
+        if let Some(s) = link3.snapshot()
+            && let Some(card) = s.cards.iter().find(|c| c.card_id == "C00001")
+            && let Some(line) = &card.activity
+            && line.object.as_ref().is_some_and(|o| o.text == "t.txt")
+            && let Some(model) = &card.model
+            && model.reported.as_deref() == Some("critic-model-2026")
+            && s.limits
+                .iter()
+                .any(|l| l.account == "anthropic:subscription" && l.used_pct == Some(40.0))
+        {
+            assert_eq!(line.tool_calls, 1);
+            assert_eq!(model.requested.as_deref(), Some("critic-model"));
+            assert_eq!(model.confidence, ModelConfidence::CliReported);
+            let chore = s
+                .orchestration
+                .roles
+                .iter()
+                .find(|r| r.role == "chore")
+                .unwrap();
+            assert_eq!(chore.running_attempts, 1);
+            assert_eq!(chore.models, std::slice::from_ref(model));
+            break (card.attempt_id.clone().unwrap(), card.model.clone());
+        }
+        assert!(
+            Instant::now() < shown_deadline,
+            "the worker's output is not on the screen; latest={:?}",
+            link3.snapshot()
+        );
+        thread::sleep(Duration::from_millis(15));
+    };
+    let peek = link3.peek("C00001", &attempt, Instant::now()).unwrap();
+    assert_eq!(peek.view().entries.len(), 2);
+    assert_eq!(peek.view().model, model);
+    assert_eq!(
+        link3.raw_log(&peek, 0).unwrap().lines[0].text,
+        "raw worker line"
+    );
 
     stop_flag.store(true, Ordering::Relaxed);
     ready_tx.join().unwrap();

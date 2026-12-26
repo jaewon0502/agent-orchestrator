@@ -15,6 +15,10 @@
 //! whole path lists (the reference names three and counts the rest), sensitive labels are
 //! [`SensitiveLabel`] keys, and the raise note is a [`RaiseNote`] value.
 
+use std::collections::BTreeMap;
+
+use orch_contract::{CardSize, MessageKey, MessageRef, OneWayFlag, OneWayKind, Scalar, SizeRaise};
+
 use crate::casefold::casefold;
 use crate::protected::{self, parse_toml_v1_0, toml_py_eq};
 
@@ -77,6 +81,8 @@ pub const BINARY_SIZE: Size = Size::Standard;
 pub const SENSITIVE_SIZE: Size = Size::Large;
 /// §16.7: a card that takes advice from a tainted commander is judged at least standard.
 pub const UNTRUSTED_INPUTS_SIZE: Size = Size::Standard;
+/// A change that is hard to undo is judged at least standard (§25.5 U57).
+pub const ONE_WAY_SIZE: Size = Size::Standard;
 
 /// Dependency manifests and lock files, matched by file name anywhere (casefolded). The
 /// list is a P1a default; `pyproject.toml` counts only when its dependency tables change.
@@ -332,6 +338,8 @@ pub enum SensitiveLabel {
     /// A protected file, with its `protected` reason key.
     Protected(&'static str),
     Class(SensitiveClass),
+    /// Its change is hard to undo.
+    OneWay(OneWayKind),
 }
 
 /// One signal that set or raised the size.
@@ -362,6 +370,26 @@ pub struct SizeAssessment {
     pub public_api_paths: Vec<String>,
     /// In the order found.
     pub sensitive_paths: Vec<(String, SensitiveLabel)>,
+}
+
+impl SizeAssessment {
+    /// With what [`crate::oneway`] found in the same change.
+    #[must_use]
+    pub fn with_one_way(mut self, flags: &[OneWayFlag]) -> Self {
+        if self.size < ONE_WAY_SIZE && !flags.is_empty() {
+            self.size = ONE_WAY_SIZE;
+            let mut paths: Vec<(String, SensitiveLabel)> = Vec::new();
+            for flag in flags {
+                for path in &flag.paths {
+                    if !paths.iter().any(|(known, _)| known == path) {
+                        paths.push((path.clone(), SensitiveLabel::OneWay(flag.kind)));
+                    }
+                }
+            }
+            self.reasons.push(SizeReason::Sensitive(paths));
+        }
+        self
+    }
 }
 
 fn size_by(count: u64, trivial: u64, small: u64, standard: u64) -> Size {
@@ -533,6 +561,53 @@ pub struct RaiseNote {
     pub why: Vec<RaiseWhy>,
 }
 
+impl RaiseNote {
+    /// The note as the card row and the verdict record carry it (§27.3 `SizeRaise`).
+    #[must_use]
+    pub fn view(&self) -> SizeRaise {
+        use SizeReason as R;
+        let reason = |why: &RaiseWhy| {
+            let (key, count) = match why {
+                RaiseWhy::Signal(R::Files(n)) => (MessageKey::SizeFiles, Some(*n)),
+                RaiseWhy::Signal(R::Lines(n)) => (MessageKey::SizeLines, Some(*n)),
+                RaiseWhy::Signal(R::Binary(p)) => (MessageKey::SizeBinary, Some(p.len() as u64)),
+                RaiseWhy::Signal(R::PublicApi(p)) => {
+                    (MessageKey::SizePublicApi, Some(p.len() as u64))
+                }
+                RaiseWhy::Signal(R::Dependency(p)) => {
+                    (MessageKey::SizeDependency, Some(p.len() as u64))
+                }
+                RaiseWhy::Signal(R::Sensitive(p)) => {
+                    (MessageKey::SizeSensitive, Some(p.len() as u64))
+                }
+                RaiseWhy::UntrustedInputs => (MessageKey::SizeUntrustedInputs, None),
+            };
+            let count = count.map(|n| Scalar::Int(i64::try_from(n).unwrap_or(i64::MAX)));
+            MessageRef {
+                key,
+                args: count.map(|n| ("count".to_owned(), n)).into_iter().collect(),
+                text_args: BTreeMap::new(),
+            }
+        };
+        SizeRaise {
+            from: self.planned.into(),
+            to: self.final_size.into(),
+            reasons: self.why.iter().map(reason).collect(),
+        }
+    }
+}
+
+impl From<Size> for CardSize {
+    fn from(size: Size) -> Self {
+        match size {
+            Size::Trivial => Self::Trivial,
+            Size::Small => Self::Small,
+            Size::Standard => Self::Standard,
+            Size::Large => Self::Large,
+        }
+    }
+}
+
 /// The note when the size went up, else `None` (§8.3).
 #[must_use]
 pub fn raise_note(
@@ -567,6 +642,55 @@ pub fn raise_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_raise_names_each_signal_once_with_its_count() {
+        let paths = |n: usize| (0..n).map(|i| format!("src/{i}.py")).collect::<Vec<_>>();
+        let assessment = SizeAssessment {
+            size: Size::Standard,
+            sensitive: false,
+            reasons: vec![
+                SizeReason::Lines(214),
+                SizeReason::Dependency(paths(2)),
+                SizeReason::PublicApi(paths(1)),
+            ],
+            files: 3,
+            lines: 214,
+            binary_files: Vec::new(),
+            dependency_paths: Vec::new(),
+            public_api_paths: Vec::new(),
+            sensitive_paths: Vec::new(),
+        };
+        let view = |planned, untrusted| {
+            let raise = raise_note(planned, &assessment, untrusted)?.view();
+            let reasons: Vec<_> = raise
+                .reasons
+                .iter()
+                .map(|r| (r.key.as_str(), r.args.get("count").cloned()))
+                .collect();
+            Some((raise.from, raise.to, reasons))
+        };
+        let signals = vec![
+            ("size.lines", Some(Scalar::Int(214))),
+            ("size.dependency", Some(Scalar::Int(2))),
+            ("size.public_api", Some(Scalar::Int(1))),
+        ];
+        assert_eq!(
+            view(Size::Trivial, false),
+            Some((CardSize::Trivial, CardSize::Standard, signals.clone()))
+        );
+        assert_eq!(view(Size::Standard, true), None);
+        let small = SizeAssessment {
+            size: Size::Trivial,
+            reasons: Vec::new(),
+            ..assessment.clone()
+        };
+        let raise = raise_note(Size::Small, &small, true).unwrap().view();
+        assert_eq!(raise.to, CardSize::Standard);
+        assert_eq!(raise.reasons.len(), 1);
+        assert_eq!(raise.reasons[0].key, MessageKey::SizeUntrustedInputs);
+        assert!(raise.reasons[0].args.is_empty());
+    }
 
     #[test]
     fn tokens_split_like_the_reference() {

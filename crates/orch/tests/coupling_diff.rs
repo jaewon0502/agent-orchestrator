@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use orch_client::{SocketAccess, SocketClient};
+use orch_contract::CardKind;
 use orch_engine::gitops::WIP_PREFIX;
 use orch_engine::human::handler::{Board, Desk};
 use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions, Stopper};
@@ -167,6 +168,12 @@ impl LiveEngine {
             &canonical,
             &["update-ref", &format!("{WIP_PREFIX}A00005"), &c5_wip],
         );
+        // Card 6: the worker's attempt has a WIP ref, the person's own fix after it is a tree.
+        run_git(
+            &canonical,
+            &["update-ref", &format!("{WIP_PREFIX}A00006"), &c3_wip],
+        );
+        let own_fix = run_git(&canonical, &["rev-parse", &format!("{c5_wip}^{{tree}}")]);
 
         let db_path = root.join("orch.db");
         let socket = root.join("engine.sock");
@@ -198,10 +205,14 @@ impl LiveEngine {
                 },
                 NOW - 400.0,
             )?;
-            for lid in ["L1", "L2", "L3", "L4", "L5"] {
+            for lid in ["L1", "L2", "L3", "L4", "L5", "L6", "L7"] {
                 orch_store::work::insert_lineage(tx, lid, "R1", &[], &[], NOW - 400.0)?;
             }
             let spec = serde_json::json!({});
+            // The tests of this pinned card reach main with the build that names them.
+            let tests = serde_json::json!({"acceptance": {
+                "card": "C00007", "paths": ["src/lib.rs"], "test_ids": [],
+            }});
             let cards = [
                 orch_store::work::NewCard {
                     id: "C00001",
@@ -226,7 +237,7 @@ impl LiveEngine {
                     lineage_id: "L2",
                     slug: "wire-lib",
                     kind: "build",
-                    spec: &spec,
+                    spec: &tests,
                     depends_on: &[],
                     state: "merged",
                     acceptance_ref: None,
@@ -283,6 +294,38 @@ impl LiveEngine {
                     hold_kind: None,
                     created_at: Some(NOW - 80.0),
                 },
+                orch_store::work::NewCard {
+                    id: "C00006",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L6",
+                    slug: "fixed-by-hand",
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "queued",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 70.0),
+                },
+                orch_store::work::NewCard {
+                    id: "C00007",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L7",
+                    slug: "lib-tests",
+                    kind: "test",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "merged",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 70.0),
+                },
             ];
             orch_store::work::insert_cards(tx, &cards, NOW - 300.0)?;
             tx.execute(
@@ -296,6 +339,14 @@ impl LiveEngine {
                  enqueued_at, updated_at, merged_at) \
                  VALUES ('M2', 'R1', 'C00002', 'merged', ?1, ?2, ?3, ?3, ?3)",
                 (&c2, &c1, NOW - 150.0),
+            )?;
+            // Card 3 was merged once and undone, and has run again since.
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
+                 revert_of, enqueued_at, updated_at, merged_at) \
+                 VALUES ('M6', 'R1', 'C00003', 'merged', ?1, ?2, NULL, ?3, ?3, ?3), \
+                        ('M7', 'R1', 'C00003', 'merged', ?2, ?1, 'M6', ?4, ?4, ?4)",
+                (&c5_stale, &c2, NOW - 80.0, NOW - 70.0),
             )?;
             tx.execute(
                 "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
@@ -320,6 +371,13 @@ impl LiveEngine {
                  base_sha, start_tree, started_at, outcome) \
                  VALUES ('A00005', 'C00005', 'L5', 'build', 'offering-a', 'host-1', ?1, '', ?2, 'succeeded')",
                 (&c2, NOW - 40.0),
+            )?;
+            tx.execute(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
+                 base_sha, start_tree, started_at, outcome, result_tree) \
+                 VALUES ('A00006', 'C00006', 'L6', 'build', 'offering-a', 'host-1', ?1, '', ?2, 'task_fail', NULL), \
+                        ('A00007', 'C00006', 'L6', 'build', 'human', 'human', ?1, '', ?3, 'succeeded', ?4)",
+                (&c2, NOW - 40.0, NOW - 30.0, &own_fix),
             )?;
             Ok(())
         })
@@ -411,6 +469,14 @@ fn diff_queries_for_goal_card_rename_filter_and_wip_couple_over_real_socket() {
     assert_eq!(renamed.status, "renamed");
     assert_eq!(renamed.added, 1);
     assert_eq!(renamed.removed, 1);
+    // Each file names the cards whose merges changed it, and never one that was undone.
+    let by = |path: &str| {
+        let file = goal_diff.files.iter().find(|f| f.path == path).unwrap();
+        (file.card_ids.clone().unwrap(), file.card_kinds.clone())
+    };
+    let one = |id: &str, kind| (vec![id.to_owned()], Some(vec![kind]));
+    assert_eq!(by("src/renamed.rs"), one("C00001", CardKind::Build));
+    assert_eq!(by("src/lib.rs"), one("C00007", CardKind::Test));
 
     // 2. Single-path filter preserves rename detection over the full commit pair.
     let filtered = link
@@ -426,7 +492,8 @@ fn diff_queries_for_goal_card_rename_filter_and_wip_couple_over_real_socket() {
     assert_eq!(card1.files[0].path, "src/renamed.rs");
     assert_eq!(card1.files[0].status, "renamed");
 
-    // 4. Unmerged held card falls back to its latest attempt WIP ref (refs/orch/wip/A00001).
+    // 4. Unmerged held card falls back to its latest attempt WIP ref (refs/orch/wip/A00001),
+    //    never to the merge that was undone or to the undo itself.
     let card3 = link.diff(DiffTarget::Card("C00003"), None).unwrap();
     assert_eq!(card3.files.len(), 1);
     assert_eq!(card3.files[0].path, "src/wip.rs");
@@ -444,7 +511,12 @@ fn diff_queries_for_goal_card_rename_filter_and_wip_couple_over_real_socket() {
     assert_eq!(card5.files[0].path, "src/fresh_wip.rs");
     assert_eq!(card5.files[0].status, "added");
 
-    // 7. Missing goal returns UnknownQuery without disconnecting the live link.
+    // 7. A person's own fix is the change that merges, not the worker's attempt before it.
+    let card6 = link.diff(DiffTarget::Card("C00006"), None).unwrap();
+    assert_eq!(card6.files.len(), 1);
+    assert_eq!(card6.files[0].path, "src/fresh_wip.rs");
+
+    // 8. Missing goal returns UnknownQuery without disconnecting the live link.
     assert_eq!(
         link.diff(DiffTarget::Goal("G999"), None),
         Err(LinkError::UnknownQuery)

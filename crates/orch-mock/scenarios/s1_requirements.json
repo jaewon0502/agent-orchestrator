@@ -1,0 +1,1376 @@
+{
+  "about": "Screen 1 for a goal that continues a finished one (follows_goal): the blueprint lists the behaviours the goal has to show, one of them without a situation, and a revision drops one and adds one while the kept ones keep their id; Enter confirms the version that was on the screen (DESIGN.md §25.2, §27.7 Requirement). While the design is being made the session says since when and how long it takes (`Phase0Session.running`); `blueprint_set` with the field `limits.time_box_min` then gives the goal 90 minutes, which makes a new version of the blueprint.",
+  "snapshot": {
+    "contract_version": "current",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "할 일 목록 CLI를 만들어 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "landed",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": "cli",
+        "playbook": "feature",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765310000.0,
+        "updated_at": 1765320000.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      },
+      {
+        "goal_id": "G4",
+        "repo_id": "R1",
+        "title": {
+          "text": "할 일 목록 CLI에 마감일을 더해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "blueprint",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": null,
+        "playbook": "feature",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765399940.0,
+        "updated_at": 1765399940.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [
+      {
+        "goal_id": "G4",
+        "phase": "blueprint",
+        "input_text": {
+          "text": "할 일 목록 CLI에 마감일을 더해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "attachments": [],
+        "folder": {
+          "path_display": "~/work/demo",
+          "kind": "git",
+          "default_branch": "main",
+          "dirty_files": 0,
+          "manifests": [
+            "pyproject.toml"
+          ],
+          "languages": [
+            "python"
+          ]
+        },
+        "approval_mode": "review_important",
+        "questions": [],
+        "blueprint": null,
+        "prepare": null,
+        "plan": null,
+        "countdown_deadline": null,
+        "failure": null,
+        "running": {
+          "started_at": 1765399980.0,
+          "eta": {
+            "stage": "blueprint",
+            "elapsed_s": 20,
+            "min_s": 30,
+            "max_s": 180,
+            "tier": "short",
+            "provisional": false,
+            "overrun_reason": null,
+            "from_history": true
+          }
+        }
+      }
+    ],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 6,
+      "event": {
+        "kind": "phase0_update",
+        "session": {
+          "goal_id": "G4",
+          "phase": "blueprint",
+          "input_text": {
+            "text": "할 일 목록 CLI에 마감일을 더해 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "attachments": [],
+          "folder": {
+            "path_display": "~/work/demo",
+            "kind": "git",
+            "default_branch": "main",
+            "dirty_files": 0,
+            "manifests": [
+              "pyproject.toml"
+            ],
+            "languages": [
+              "python"
+            ]
+          },
+          "approval_mode": "review_important",
+          "questions": [],
+          "blueprint": {
+            "goal_id": "G4",
+            "version": 1,
+            "hash": "sha256:g4-v1",
+            "form": "cli",
+            "form_label": null,
+            "summary": {
+              "headline": {
+                "text": "마감일이 있는 할 일 목록",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "sections": [
+                {
+                  "title": {
+                    "text": "사용 예시",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "todo add '우유' · todo list",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "title": {
+                    "text": "입출력",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "홈 폴더의 JSON 파일",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ]
+            },
+            "contracts": {
+              "verification": {
+                "spec_version": 1,
+                "hash": "vs-g4-1",
+                "seed_check": "seed_smoke",
+                "checks": [
+                  {
+                    "kind": "junit",
+                    "check_id": "unit",
+                    "runner": "pytest",
+                    "argv": [
+                      "uv",
+                      "run",
+                      "pytest",
+                      "-q"
+                    ],
+                    "scope": "smoke",
+                    "expect": {
+                      "tests_min": 1,
+                      "failed": 0,
+                      "skipped": 0
+                    }
+                  }
+                ],
+                "m1_checks": [
+                  "unit"
+                ],
+                "full_test": [],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {
+                  "demo": "must_fail"
+                },
+                "feature_map_checks": {
+                  "areas": [],
+                  "format_blocking": true,
+                  "max_bytes": 65536,
+                  "stale_to_judge": true
+                },
+                "ratchet": null
+              },
+              "environment": {
+                "env_id": "env-g1",
+                "hash": "env-g4-1",
+                "toolchains": [
+                  {
+                    "lang": "python",
+                    "manager": "uv",
+                    "version": "3.12"
+                  }
+                ],
+                "packages": [],
+                "lockfiles": [],
+                "external_api_mocks": [],
+                "env_policy": {
+                  "allow": [],
+                  "deny_patterns": [],
+                  "passthrough": []
+                },
+                "network": {
+                  "checks": "none",
+                  "install_registries": []
+                },
+                "gpu": {
+                  "cuda": false,
+                  "mps": false
+                },
+                "local_env": null,
+                "metric_docker": null
+              },
+              "work": {
+                "zones": [],
+                "milestones": [
+                  {
+                    "milestone": "M1",
+                    "role": "demo",
+                    "goal": {
+                      "text": "M1 demo",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M2",
+                    "role": "extend",
+                    "goal": {
+                      "text": "M2 extend",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M3",
+                    "role": "accept_sweep",
+                    "goal": {
+                      "text": "M3 accept_sweep",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  }
+                ],
+                "landing": {
+                  "target": "branch",
+                  "available": [
+                    "branch"
+                  ],
+                  "branch": "orch/G4",
+                  "remote": null,
+                  "auto_apply": false
+                },
+                "limits": {
+                  "preset": "reserve_20",
+                  "human_reserve_pct": 20,
+                  "time_box_min": null,
+                  "allow_api_fallback": false
+                }
+              }
+            },
+            "skeleton": [],
+            "approval_mode": "review_important",
+            "playbook": "feature",
+            "playbook_reason": {
+              "key": "playbook.signal.none",
+              "args": {},
+              "text_args": {}
+            },
+            "playbook_auto": true,
+            "arena": null,
+            "guardrails": [],
+            "layers": [],
+            "states": [],
+            "transitions": [],
+            "origin": "model",
+            "made_by": null,
+            "created_at": 1765400006.0,
+            "confirmed": null,
+            "violations": [],
+            "field_origins": {
+              "form": "ai_decided",
+              "playbook": "ai_auto",
+              "contracts.verification.checks": "ai_auto",
+              "contracts.work.landing.target": "ai_auto"
+            },
+            "eta": {
+              "stage": "blueprint",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "medium",
+              "provisional": true,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "applied_skills": [],
+            "requirements": [
+              {
+                "id": "R1",
+                "when": {
+                  "text": "마감일을 적지 않고 할 일을 더하면",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "expect": {
+                  "text": "지금처럼 저장하고 목록 맨 아래에 보인다",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              },
+              {
+                "id": "R2",
+                "when": {
+                  "text": "없는 날짜를 적으면",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "expect": {
+                  "text": "저장하지 않고 오류 코드 2로 끝난다",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              },
+              {
+                "id": "R3",
+                "when": null,
+                "expect": {
+                  "text": "예전 버전이 저장한 파일을 그대로 읽는다",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
+            ],
+            "follows_goal": "G1"
+          },
+          "prepare": null,
+          "plan": null,
+          "countdown_deadline": null,
+          "failure": null
+        }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "match": {
+        "action": "blueprint_revise",
+        "params": {
+          "text": "없는 날짜는 신경 쓰지 말고, 목록은 마감일 순으로 보여 줘"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G4",
+            "phase": "blueprint",
+            "input_text": {
+              "text": "할 일 목록 CLI에 마감일을 더해 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "git",
+              "default_branch": "main",
+              "dirty_files": 0,
+              "manifests": [
+                "pyproject.toml"
+              ],
+              "languages": [
+                "python"
+              ]
+            },
+            "approval_mode": "review_important",
+            "questions": [],
+            "blueprint": {
+              "goal_id": "G4",
+              "version": 2,
+              "hash": "sha256:g4-v2",
+              "form": "cli",
+              "form_label": null,
+              "summary": {
+                "headline": {
+                  "text": "마감일이 있는 할 일 목록",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "sections": [
+                  {
+                    "title": {
+                      "text": "사용 예시",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "todo add '우유' · todo list",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "title": {
+                      "text": "입출력",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "홈 폴더의 JSON 파일",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              "contracts": {
+                "verification": {
+                  "spec_version": 1,
+                  "hash": "vs-g4-1",
+                  "seed_check": "seed_smoke",
+                  "checks": [
+                    {
+                      "kind": "junit",
+                      "check_id": "unit",
+                      "runner": "pytest",
+                      "argv": [
+                        "uv",
+                        "run",
+                        "pytest",
+                        "-q"
+                      ],
+                      "scope": "smoke",
+                      "expect": {
+                        "tests_min": 1,
+                        "failed": 0,
+                        "skipped": 0
+                      }
+                    }
+                  ],
+                  "m1_checks": [
+                    "unit"
+                  ],
+                  "full_test": [],
+                  "network": "none",
+                  "gpu": "none",
+                  "metric_scoring": "local",
+                  "proofs": [],
+                  "red_on_base": {
+                    "demo": "must_fail"
+                  },
+                  "feature_map_checks": {
+                    "areas": [],
+                    "format_blocking": true,
+                    "max_bytes": 65536,
+                    "stale_to_judge": true
+                  },
+                  "ratchet": null
+                },
+                "environment": {
+                  "env_id": "env-g1",
+                  "hash": "env-g4-1",
+                  "toolchains": [
+                    {
+                      "lang": "python",
+                      "manager": "uv",
+                      "version": "3.12"
+                    }
+                  ],
+                  "packages": [],
+                  "lockfiles": [],
+                  "external_api_mocks": [],
+                  "env_policy": {
+                    "allow": [],
+                    "deny_patterns": [],
+                    "passthrough": []
+                  },
+                  "network": {
+                    "checks": "none",
+                    "install_registries": []
+                  },
+                  "gpu": {
+                    "cuda": false,
+                    "mps": false
+                  },
+                  "local_env": null,
+                  "metric_docker": null
+                },
+                "work": {
+                  "zones": [],
+                  "milestones": [
+                    {
+                      "milestone": "M1",
+                      "role": "demo",
+                      "goal": {
+                        "text": "M1 demo",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M2",
+                      "role": "extend",
+                      "goal": {
+                        "text": "M2 extend",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M3",
+                      "role": "accept_sweep",
+                      "goal": {
+                        "text": "M3 accept_sweep",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    }
+                  ],
+                  "landing": {
+                    "target": "branch",
+                    "available": [
+                      "branch"
+                    ],
+                    "branch": "orch/G4",
+                    "remote": null,
+                    "auto_apply": false
+                  },
+                  "limits": {
+                    "preset": "reserve_20",
+                    "human_reserve_pct": 20,
+                    "time_box_min": null,
+                    "allow_api_fallback": false
+                  }
+                }
+              },
+              "skeleton": [],
+              "approval_mode": "review_important",
+              "playbook": "feature",
+              "playbook_reason": {
+                "key": "playbook.signal.none",
+                "args": {},
+                "text_args": {}
+              },
+              "playbook_auto": true,
+              "arena": null,
+              "guardrails": [],
+              "layers": [],
+              "states": [],
+              "transitions": [],
+              "origin": "model",
+              "made_by": null,
+              "created_at": 1765400020.0,
+              "confirmed": null,
+              "violations": [],
+              "field_origins": {
+                "form": "ai_decided",
+                "playbook": "ai_auto",
+                "contracts.verification.checks": "ai_auto",
+                "contracts.work.landing.target": "ai_auto"
+              },
+              "eta": {
+                "stage": "blueprint",
+                "elapsed_s": 0,
+                "min_s": null,
+                "max_s": null,
+                "tier": "medium",
+                "provisional": true,
+                "overrun_reason": null,
+                "from_history": false
+              },
+              "applied_skills": [],
+              "requirements": [
+                {
+                  "id": "R1",
+                  "when": {
+                    "text": "마감일을 적지 않고 할 일을 더하면",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "expect": {
+                    "text": "지금처럼 저장하고 목록 맨 아래에 보인다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "id": "R3",
+                  "when": null,
+                  "expect": {
+                    "text": "예전 버전이 저장한 파일을 그대로 읽는다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "id": "R4",
+                  "when": {
+                    "text": "목록을 볼 때",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "expect": {
+                    "text": "마감일이 가까운 것부터 보인다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ],
+              "follows_goal": "G1"
+            },
+            "prepare": null,
+            "plan": null,
+            "countdown_deadline": null,
+            "failure": null
+          }
+        }
+      ]
+    },
+    {
+      "match": {
+        "action": "blueprint_set",
+        "params": {
+          "field": "limits.time_box_min",
+          "value": 90
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done"
+      },
+      "events": [
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G4",
+            "phase": "blueprint",
+            "input_text": {
+              "text": "할 일 목록 CLI에 마감일을 더해 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "git",
+              "default_branch": "main",
+              "dirty_files": 0,
+              "manifests": [
+                "pyproject.toml"
+              ],
+              "languages": [
+                "python"
+              ]
+            },
+            "approval_mode": "review_important",
+            "questions": [],
+            "blueprint": {
+              "goal_id": "G4",
+              "version": 3,
+              "hash": "sha256:g4-v3",
+              "form": "cli",
+              "form_label": null,
+              "summary": {
+                "headline": {
+                  "text": "마감일이 있는 할 일 목록",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "sections": [
+                  {
+                    "title": {
+                      "text": "사용 예시",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "todo add '우유' · todo list",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "title": {
+                      "text": "입출력",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "홈 폴더의 JSON 파일",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              "contracts": {
+                "verification": {
+                  "spec_version": 1,
+                  "hash": "vs-g4-1",
+                  "seed_check": "seed_smoke",
+                  "checks": [
+                    {
+                      "kind": "junit",
+                      "check_id": "unit",
+                      "runner": "pytest",
+                      "argv": [
+                        "uv",
+                        "run",
+                        "pytest",
+                        "-q"
+                      ],
+                      "scope": "smoke",
+                      "expect": {
+                        "tests_min": 1,
+                        "failed": 0,
+                        "skipped": 0
+                      }
+                    }
+                  ],
+                  "m1_checks": [
+                    "unit"
+                  ],
+                  "full_test": [],
+                  "network": "none",
+                  "gpu": "none",
+                  "metric_scoring": "local",
+                  "proofs": [],
+                  "red_on_base": {
+                    "demo": "must_fail"
+                  },
+                  "feature_map_checks": {
+                    "areas": [],
+                    "format_blocking": true,
+                    "max_bytes": 65536,
+                    "stale_to_judge": true
+                  },
+                  "ratchet": null
+                },
+                "environment": {
+                  "env_id": "env-g1",
+                  "hash": "env-g4-1",
+                  "toolchains": [
+                    {
+                      "lang": "python",
+                      "manager": "uv",
+                      "version": "3.12"
+                    }
+                  ],
+                  "packages": [],
+                  "lockfiles": [],
+                  "external_api_mocks": [],
+                  "env_policy": {
+                    "allow": [],
+                    "deny_patterns": [],
+                    "passthrough": []
+                  },
+                  "network": {
+                    "checks": "none",
+                    "install_registries": []
+                  },
+                  "gpu": {
+                    "cuda": false,
+                    "mps": false
+                  },
+                  "local_env": null,
+                  "metric_docker": null
+                },
+                "work": {
+                  "zones": [],
+                  "milestones": [
+                    {
+                      "milestone": "M1",
+                      "role": "demo",
+                      "goal": {
+                        "text": "M1 demo",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M2",
+                      "role": "extend",
+                      "goal": {
+                        "text": "M2 extend",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M3",
+                      "role": "accept_sweep",
+                      "goal": {
+                        "text": "M3 accept_sweep",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    }
+                  ],
+                  "landing": {
+                    "target": "branch",
+                    "available": [
+                      "branch"
+                    ],
+                    "branch": "orch/G4",
+                    "remote": null,
+                    "auto_apply": false
+                  },
+                  "limits": {
+                    "preset": "reserve_20",
+                    "human_reserve_pct": 20,
+                    "time_box_min": 90,
+                    "allow_api_fallback": false
+                  }
+                }
+              },
+              "skeleton": [],
+              "approval_mode": "review_important",
+              "playbook": "feature",
+              "playbook_reason": {
+                "key": "playbook.signal.none",
+                "args": {},
+                "text_args": {}
+              },
+              "playbook_auto": true,
+              "arena": null,
+              "guardrails": [],
+              "layers": [],
+              "states": [],
+              "transitions": [],
+              "origin": "model",
+              "made_by": null,
+              "created_at": 1765400020.0,
+              "confirmed": null,
+              "violations": [],
+              "field_origins": {
+                "form": "ai_decided",
+                "playbook": "ai_auto",
+                "contracts.verification.checks": "ai_auto",
+                "contracts.work.landing.target": "ai_auto",
+                "contracts.work.limits.time_box_min": "human"
+              },
+              "eta": {
+                "stage": "blueprint",
+                "elapsed_s": 0,
+                "min_s": null,
+                "max_s": null,
+                "tier": "medium",
+                "provisional": true,
+                "overrun_reason": null,
+                "from_history": false
+              },
+              "applied_skills": [],
+              "requirements": [
+                {
+                  "id": "R1",
+                  "when": {
+                    "text": "마감일을 적지 않고 할 일을 더하면",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "expect": {
+                    "text": "지금처럼 저장하고 목록 맨 아래에 보인다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "id": "R3",
+                  "when": null,
+                  "expect": {
+                    "text": "예전 버전이 저장한 파일을 그대로 읽는다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "id": "R4",
+                  "when": {
+                    "text": "목록을 볼 때",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "expect": {
+                    "text": "마감일이 가까운 것부터 보인다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ],
+              "follows_goal": "G1"
+            },
+            "prepare": null,
+            "plan": null,
+            "countdown_deadline": null,
+            "failure": null
+          }
+        }
+      ]
+    },
+    {
+      "match": {
+        "action": "blueprint_confirm"
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G4",
+            "phase": "preparing",
+            "input_text": {
+              "text": "할 일 목록 CLI에 마감일을 더해 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "git",
+              "default_branch": "main",
+              "dirty_files": 0,
+              "manifests": [
+                "pyproject.toml"
+              ],
+              "languages": [
+                "python"
+              ]
+            },
+            "approval_mode": "review_important",
+            "questions": [],
+            "blueprint": {
+              "goal_id": "G4",
+              "version": 3,
+              "hash": "sha256:g4-v3",
+              "form": "cli",
+              "form_label": null,
+              "summary": {
+                "headline": {
+                  "text": "마감일이 있는 할 일 목록",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "sections": [
+                  {
+                    "title": {
+                      "text": "사용 예시",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "todo add '우유' · todo list",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "title": {
+                      "text": "입출력",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "홈 폴더의 JSON 파일",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              "contracts": {
+                "verification": {
+                  "spec_version": 1,
+                  "hash": "vs-g4-1",
+                  "seed_check": "seed_smoke",
+                  "checks": [
+                    {
+                      "kind": "junit",
+                      "check_id": "unit",
+                      "runner": "pytest",
+                      "argv": [
+                        "uv",
+                        "run",
+                        "pytest",
+                        "-q"
+                      ],
+                      "scope": "smoke",
+                      "expect": {
+                        "tests_min": 1,
+                        "failed": 0,
+                        "skipped": 0
+                      }
+                    }
+                  ],
+                  "m1_checks": [
+                    "unit"
+                  ],
+                  "full_test": [],
+                  "network": "none",
+                  "gpu": "none",
+                  "metric_scoring": "local",
+                  "proofs": [],
+                  "red_on_base": {
+                    "demo": "must_fail"
+                  },
+                  "feature_map_checks": {
+                    "areas": [],
+                    "format_blocking": true,
+                    "max_bytes": 65536,
+                    "stale_to_judge": true
+                  },
+                  "ratchet": null
+                },
+                "environment": {
+                  "env_id": "env-g1",
+                  "hash": "env-g4-1",
+                  "toolchains": [
+                    {
+                      "lang": "python",
+                      "manager": "uv",
+                      "version": "3.12"
+                    }
+                  ],
+                  "packages": [],
+                  "lockfiles": [],
+                  "external_api_mocks": [],
+                  "env_policy": {
+                    "allow": [],
+                    "deny_patterns": [],
+                    "passthrough": []
+                  },
+                  "network": {
+                    "checks": "none",
+                    "install_registries": []
+                  },
+                  "gpu": {
+                    "cuda": false,
+                    "mps": false
+                  },
+                  "local_env": null,
+                  "metric_docker": null
+                },
+                "work": {
+                  "zones": [],
+                  "milestones": [
+                    {
+                      "milestone": "M1",
+                      "role": "demo",
+                      "goal": {
+                        "text": "M1 demo",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M2",
+                      "role": "extend",
+                      "goal": {
+                        "text": "M2 extend",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M3",
+                      "role": "accept_sweep",
+                      "goal": {
+                        "text": "M3 accept_sweep",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    }
+                  ],
+                  "landing": {
+                    "target": "branch",
+                    "available": [
+                      "branch"
+                    ],
+                    "branch": "orch/G4",
+                    "remote": null,
+                    "auto_apply": false
+                  },
+                  "limits": {
+                    "preset": "reserve_20",
+                    "human_reserve_pct": 20,
+                    "time_box_min": 90,
+                    "allow_api_fallback": false
+                  }
+                }
+              },
+              "skeleton": [],
+              "approval_mode": "review_important",
+              "playbook": "feature",
+              "playbook_reason": {
+                "key": "playbook.signal.none",
+                "args": {},
+                "text_args": {}
+              },
+              "playbook_auto": true,
+              "arena": null,
+              "guardrails": [],
+              "layers": [],
+              "states": [],
+              "transitions": [],
+              "origin": "model",
+              "made_by": null,
+              "created_at": 1765400020.0,
+              "confirmed": {
+                "at": 1765400030.0,
+                "by": "human"
+              },
+              "violations": [],
+              "field_origins": {
+                "form": "ai_decided",
+                "playbook": "ai_auto",
+                "contracts.verification.checks": "ai_auto",
+                "contracts.work.landing.target": "ai_auto",
+                "contracts.work.limits.time_box_min": "human"
+              },
+              "eta": {
+                "stage": "blueprint",
+                "elapsed_s": 0,
+                "min_s": null,
+                "max_s": null,
+                "tier": "medium",
+                "provisional": true,
+                "overrun_reason": null,
+                "from_history": false
+              },
+              "applied_skills": [],
+              "requirements": [
+                {
+                  "id": "R1",
+                  "when": {
+                    "text": "마감일을 적지 않고 할 일을 더하면",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "expect": {
+                    "text": "지금처럼 저장하고 목록 맨 아래에 보인다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "id": "R3",
+                  "when": null,
+                  "expect": {
+                    "text": "예전 버전이 저장한 파일을 그대로 읽는다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "id": "R4",
+                  "when": {
+                    "text": "목록을 볼 때",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "expect": {
+                    "text": "마감일이 가까운 것부터 보인다",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ],
+              "follows_goal": "G1"
+            },
+            "prepare": null,
+            "plan": null,
+            "countdown_deadline": null,
+            "failure": null
+          }
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G4",
+          "phase": "preparing",
+          "prev": "blueprint"
+        }
+      ]
+    }
+  ]
+}

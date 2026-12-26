@@ -36,8 +36,14 @@ const ACTED: &[&str] = &[
     "feedback_applied",
     "feedback_archived",
     "hold_blocked",
+    "hold_same_cause",
     "hold_three_strikes",
+    "home_card_stages",
+    "home_notices",
+    "home_repo_changed",
+    "home_single_card",
     "home_single_judge",
+    "home_single_judge_accepted",
     "home_stopped",
     "m1_preview_web",
     "onboard_no_cli",
@@ -51,15 +57,20 @@ const ACTED: &[&str] = &[
     "s0_empty_folder",
     "s0_plain_folder",
     "s0_three_questions",
+    "s1_auto_hold",
     "s1_cli",
+    "s1_design_failed",
     "s1_ml",
     "s1_playbook_auto",
+    "s1_requirements",
     "s1_stale_confirm",
     "s1_violations",
     "s1_web",
     "s2_local_fail",
     "s2_metric_docker_down",
     "s3_arena",
+    "s3_launch_hold",
+    "s3_plan_facts",
     "s3_plan_failed",
     "s4_ask_ai_explain",
     "s4_gate_weakening",
@@ -73,8 +84,11 @@ const ACTED: &[&str] = &[
     "s5_landing_main_refused_dirty",
     "s5_lesson_suggest",
     "s5_proof_web",
+    "s5_requirements",
     "s5_undo",
     "s5_undo_goal",
+    "s5_undo_reasons",
+    "s5_auto_one_judge",
     "s5_web",
     "s6_auto_resume_lease",
     "settings_weaken_human_only",
@@ -273,7 +287,8 @@ fn every_scripted_answer_asks_for_the_confirmation_of_the_contract_table() {
             let p = params_of(m);
             let item = m["item_id"].as_str().unwrap_or("");
             let state = ConfirmState {
-                lifts_full_stop: item.starts_with("resume_all:"),
+                lifts_full_stop: item.starts_with("resume_all:")
+                    || p.action() == ActionKind::Resume && m["params"]["scope"] == "repo",
                 releases_one_way_hold: item.starts_with("unhold:"),
                 setting: SettingChange::Neutral,
             };
@@ -479,6 +494,275 @@ fn mismatched_contract_version_scenarios_omit_proof_key_in_snapshot_and_events()
         saw_old_control_apply,
         "expected control_apply_old_engine to exercise a control_apply row without its plan"
     );
+}
+
+#[test]
+fn card_facts_and_the_worker_limit_appear_only_at_the_current_contract_version() {
+    // §27.1 '판 고정 뒤 더한 칸' for the keys of note 20261224-card-facts.md, read from the files so
+    // that every snapshot, event and answer is seen: a scenario of an older engine has none of
+    // them, nor a settings row an older screen cannot read.
+    use serde_json::Value;
+    fn keys(v: &Value, out: &mut Vec<&'static str>) {
+        const ADDED: [&str; 5] = [
+            "hold_reason",
+            "retry_at",
+            "stall",
+            "failed_tests_left_out",
+            "stalled",
+        ];
+        match v {
+            Value::Object(m) => {
+                out.extend(ADDED.into_iter().filter(|k| m.contains_key(*k)));
+                if m.get("key").and_then(Value::as_str) == Some("memory.max_workers") {
+                    out.push("memory.max_workers");
+                }
+                m.values().for_each(|x| keys(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| keys(x, out)),
+            _ => {}
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut found = Vec::new();
+        keys(&v, &mut found);
+        let version = MockEngine::load(&name)
+            .unwrap()
+            .state()
+            .contract_version
+            .clone();
+        assert!(
+            found.is_empty() || version == CONTRACT_VERSION,
+            "{name} ({version}): {found:?}"
+        );
+        seen.extend(found);
+    }
+    let want = [
+        "failed_tests_left_out",
+        "hold_reason",
+        "memory.max_workers",
+        "retry_at",
+        "stall",
+    ];
+    assert!(
+        seen.iter().copied().eq(want),
+        "every key is shown by a scenario: {seen:?}"
+    );
+}
+
+/// Every card row of every scenario: the start, each event and each scripted answer's events.
+fn every_card_row() -> Vec<(String, CardRow)> {
+    use serde_json::Value;
+    fn walk(name: &str, v: &Value, out: &mut Vec<(String, CardRow)>) {
+        match v {
+            Value::Object(m) => {
+                if m.contains_key("lineage_name") && m.contains_key("playbook") {
+                    let row = serde_json::from_value(v.clone())
+                        .unwrap_or_else(|e| panic!("{name}: {e}: {v}"));
+                    out.push((name.to_owned(), row));
+                }
+                m.values().for_each(|x| walk(name, x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(name, x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        walk(&name, &v, &mut out);
+    }
+    out
+}
+
+#[test]
+fn a_card_with_no_worker_on_it_says_its_step() {
+    // §26.2: the engine names the step of every card it checks, judges or merges itself.
+    use CardState::{Checking, Judging, Merging, Queued, RedCheck, WaitingEnv};
+    for (name, c) in every_card_row() {
+        if matches!(
+            c.state,
+            Checking | RedCheck | Judging | Queued | Merging | WaitingEnv
+        ) {
+            let stage = c.activity.and_then(|line| line.stage);
+            assert!(stage.is_some(), "{name} {}: {:?}", c.card_id, c.state);
+        }
+    }
+}
+
+#[test]
+fn a_card_that_does_not_move_says_why_with_the_engines_own_facts() {
+    // §27.3 `StallReason`: the class is the one of the reason, the reason names a card exactly
+    // when it is about one, and the stored facts stand beside the reason that needs them.
+    let rows = every_card_row();
+    let (mut stalled, mut reasons) = (0, 0);
+    for (name, c) in &rows {
+        let at = format!("{name} {}", c.card_id);
+        if let Some(text) = &c.hold_reason {
+            reasons += 1;
+            assert!(c.hold.is_some(), "{at}: a hold reason without a hold");
+            assert!(
+                text.origin == TextOrigin::Worker && text.tainted,
+                "{at}: the reason may quote a worker or a test"
+            );
+            assert!(
+                (1..=CardRow::HOLD_REASON_MAX_CHARS).contains(&text.text.chars().count()),
+                "{at}: {}",
+                text.text
+            );
+        }
+        let Some(stall) = &c.stall else { continue };
+        stalled += 1;
+        assert_eq!(
+            Some(&stall.class),
+            stall.reason.class().as_ref(),
+            "{at}: {stall:?}"
+        );
+        assert_eq!(
+            stall.blocked_by.is_some(),
+            stall.reason.names_a_card(),
+            "{at}: {stall:?}"
+        );
+        if let Some(other) = &stall.blocked_by {
+            assert!(
+                other != &c.card_id && rows.iter().any(|(n, o)| n == name && &o.card_id == other),
+                "{at}: waits for {other}, no card of the scenario"
+            );
+        }
+        if stall.reason == StallCode::RetryAt {
+            assert!(c.retry_at.is_some(), "{at}: tried again at no time");
+        }
+        assert!(
+            !matches!(
+                c.state,
+                CardState::Merged | CardState::Cancelled | CardState::Running
+            ),
+            "{at}: a {:?} card has no reason to wait",
+            c.state
+        );
+    }
+    let (mut limited, mut later) = (0, 0);
+    for name in scenario_names().unwrap() {
+        let states = states_of(&name);
+        for st in &states {
+            // The lowest worker limit is 1, so a card waits for it only while a worker runs.
+            let waits = |c: &&CardRow| {
+                c.stall
+                    .as_ref()
+                    .is_some_and(|s| s.reason == StallCode::WorkerLimit)
+            };
+            if let Some(c) = st.cards.iter().find(waits) {
+                limited += 1;
+                assert!(
+                    st.counters.running >= 1,
+                    "{name} seq {}: {} waits for the worker limit and nothing runs",
+                    st.seq,
+                    c.card_id
+                );
+            }
+        }
+        // A time already past keeps no card back, so the engine does not send it.
+        for (c, at) in states[0]
+            .cards
+            .iter()
+            .filter_map(|c| c.retry_at.map(|t| (c, t)))
+        {
+            later += 1;
+            assert!(at > states[0].at, "{name} {}: {at} is past", c.card_id);
+        }
+    }
+    assert!(limited >= 1 && later >= 1, "{limited} {later}");
+    assert!(stalled >= 6 && reasons >= 1, "{stalled} {reasons}");
+}
+
+#[test]
+fn home_card_facts_shows_the_facts_and_drops_the_reason_when_the_card_moves() {
+    let mut mock = MockEngine::load("home_card_facts").unwrap();
+    let why = |m: &MockEngine| -> Vec<(String, Option<String>)> {
+        m.state()
+            .cards
+            .iter()
+            .filter(|c| c.stall.is_some())
+            .map(|c| {
+                let s = c.stall.clone().unwrap();
+                let line = format!("{}:{}", s.class.as_str(), s.reason.as_str());
+                (format!("{} {line}", c.card_id), s.blocked_by)
+            })
+            .collect()
+    };
+    let line = |s: &str, by: Option<&str>| (s.to_owned(), by.map(str::to_owned));
+    assert_eq!(
+        why(&mock),
+        [
+            // A pinned test card merges with its build, which is held.
+            line("C00013 order:awaits_build", Some("C00014")),
+            line("C00014 implementation:held_strikes", None),
+            line("C00015 order:dependency", Some("C00014")),
+            line("C00016 environment:retry_at", None),
+            line("C00019 order:dependency", Some("C00018")),
+            line("C00017 person:worker_limit", None),
+        ]
+    );
+    // The person allows one worker, and one runs.
+    let running = |m: &MockEngine| -> Vec<String> {
+        let on = |c: &&CardRow| c.state == CardState::Running;
+        let ids: Vec<String> = m
+            .state()
+            .cards
+            .iter()
+            .filter(on)
+            .map(|c| c.card_id.clone())
+            .collect();
+        let o = &m.state().orchestration;
+        let n = ids.len() as i64;
+        assert_eq!(
+            (
+                m.state().counters.running,
+                o.workers_by_model.iter().map(|w| w.running).sum::<i64>(),
+                o.roles.iter().map(|r| r.running_attempts).sum::<i64>(),
+            ),
+            (n, n, n),
+            "the counts follow the cards"
+        );
+        ids
+    };
+    assert_eq!(running(&mock), ["C00018"]);
+    let retry = |m: &MockEngine| m.state().cards.iter().find_map(|c| c.retry_at);
+    assert_eq!(retry(&mock).map(|t| t - mock.now()), Some(90.0));
+    let d: FailureDiagnosis = serde_json::from_value(
+        mock.query("diagnosis", &serde_json::json!({"card_id": "C00014"}))
+            .unwrap(),
+    )
+    .unwrap();
+    let last = d.attempts.last().unwrap();
+    assert_eq!(
+        (last.failed_tests.len(), last.failed_tests_left_out),
+        (AttemptBrief::FAILED_TESTS_MAX, Some(3))
+    );
+    let waiting = why(&mock);
+    let on_it = line("C00015 order:dependency", Some("C00014"));
+    assert_eq!(
+        d.blocked_dependents,
+        waiting.iter().filter(|w| **w == on_it).count() as i64,
+        "only the waiting card depends on it: a ready card waits for no other"
+    );
+    mock.play_to_end().unwrap();
+    let started = mock
+        .state()
+        .cards
+        .iter()
+        .find(|c| c.card_id == "C00017")
+        .unwrap();
+    assert_eq!(
+        (started.state, &started.stall),
+        (CardState::Running, &None),
+        "the worker before it is done"
+    );
+    assert_eq!(running(&mock), ["C00017"], "still one worker");
+    assert_eq!(why(&mock).len(), 5);
 }
 
 #[test]
@@ -1327,6 +1611,42 @@ fn s1_auto_countdown_confirms_by_itself_after_twenty_seconds() {
 }
 
 #[test]
+fn s1_auto_hold_stops_the_countdown_and_leaves_the_confirm_to_the_person() {
+    // §27.5 `blueprint_hold`: the stop shows as a countdown without a deadline (§27.6), and time
+    // alone confirms nothing after it.
+    let mut mock = MockEngine::load("s1_auto_hold").unwrap();
+    mock.advance(6.0).unwrap();
+    let left = |m: &MockEngine| m.state().phase0[0].countdown_deadline.map(|d| d - m.now());
+    assert_eq!(left(&mock), Some(20.0));
+    mock.advance(5.0).unwrap();
+    // The answer is for the goal the request names.
+    let hold = |goal: &str| ActionParams::BlueprintHold {
+        goal_id: goal.into(),
+    };
+    assert_ne!(
+        act_ok(&mut mock, "other", ActionKind::BlueprintHold, hold("G2")),
+        ActionStatus::Done
+    );
+    assert_eq!(left(&mock), Some(15.0), "still counting");
+    assert_eq!(
+        act_ok(&mut mock, "hold", ActionKind::BlueprintHold, hold("G1")),
+        ActionStatus::Done
+    );
+    assert_eq!(left(&mock), None);
+    mock.advance(60.0).unwrap();
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Blueprint);
+    let bp = blueprint_of(&mock);
+    assert!(bp.confirmed.is_none(), "nobody confirmed it");
+    assert_eq!(
+        mock.act(&confirm_request("c", &bp)).unwrap().status,
+        ActionStatus::Accepted
+    );
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
+    assert_eq!(blueprint_of(&mock).confirmed.unwrap().by, "human");
+    all_used(&mock);
+}
+
+#[test]
 fn s1_stale_confirm_refuses_the_old_version_then_confirms_the_new_one() {
     let mut mock = MockEngine::load("s1_stale_confirm").unwrap();
     mock.advance(6.0).unwrap();
@@ -1471,6 +1791,7 @@ fn states_of(name: &str) -> Vec<Snapshot> {
 fn menu_kinds(menu: &str) -> Option<Vec<ActionKind>> {
     use ActionKind as K;
     Some(match menu {
+        "blueprint" => vec![K::BlueprintRevise, K::BlueprintExport, K::BlueprintCancel],
         "prepare" => vec![
             K::PrepareFixAuto,
             K::PrepareBackToBlueprint,
@@ -1556,6 +1877,12 @@ fn every_preparation_and_failure_menu_follows_screen_2_and_3() {
                     assert!(!a.human_only, "{name}: recovery is not human-only");
                 }
                 match f.menu.as_str() {
+                    // There is nothing to confirm, so nothing to name a version of (§27.7).
+                    "blueprint" => assert_eq!(
+                        (s.phase, s.blueprint.is_none()),
+                        (GoalPhase::Blueprint, true),
+                        "{name}"
+                    ),
                     "plan" => assert_eq!(s.phase, GoalPhase::Planning, "{name}"),
                     _ => assert_eq!(s.phase, GoalPhase::PrepFailed, "{name}"),
                 }
@@ -1567,10 +1894,9 @@ fn every_preparation_and_failure_menu_follows_screen_2_and_3() {
                     );
                 }
                 // The decide-now item carries the same menu (§26.4 `prep_failed`, `plan_failed`).
-                let kind = if f.menu == "plan" {
-                    TodoKind::PlanFailed
-                } else {
-                    TodoKind::PrepFailed
+                let kind = match f.menu.as_str() {
+                    "blueprint" | "plan" => TodoKind::PlanFailed,
+                    _ => TodoKind::PrepFailed,
                 };
                 if let Some(item) = st.todo.decide_now.iter().find(|i| i.kind == kind) {
                     assert_eq!(item.actions, f.actions, "{name}: to-do and menu differ");
@@ -1810,6 +2136,7 @@ fn s3_plan_failed_takes_an_edited_card_file() {
     assert_eq!(mock.state().todo.decide_now[0].kind, TodoKind::PlanFailed);
     let cards = ActionParams::LaunchReplaceCards {
         cards_json: "[]".into(),
+        base_hash: None,
     };
     assert_eq!(
         act_ok(&mut mock, "e", ActionKind::LaunchReplaceCards, cards),
@@ -3136,7 +3463,7 @@ mod screen5 {
             .into_iter()
             .filter(|n| n.starts_with("s5_") || n.starts_with("brief_"))
             .collect();
-        assert_eq!(names.len(), 13, "{names:?}");
+        assert_eq!(names.len(), 16, "{names:?}");
         for name in names {
             let path = orch_mock::scenario_dir().join(format!("{name}.json"));
             let sc: orch_mock::Scenario =
@@ -3309,16 +3636,25 @@ mod screen5 {
                             .collect();
                         match g.phase {
                             GoalPhase::Landed => {
-                                let want = format!("refs/heads/orch/{gid}");
+                                // On main there is no other branch to switch to.
+                                let (want, switch) = match landing.target {
+                                    LandingTarget::Main => ("refs/heads/main".to_owned(), None),
+                                    _ => {
+                                        let branch = format!("orch/{gid}");
+                                        (format!("refs/heads/{branch}"), Some(branch))
+                                    }
+                                };
                                 assert_eq!(
                                     (landing.state, landing.r#ref.as_deref(), applies),
                                     (LandingStateKind::Landed, Some(want.as_str()), 0),
                                     "{name} {id}: landed"
                                 );
-                                let switch = format!("orch/{gid}");
+                                let command = switch.map(|branch| {
+                                    vec!["git".to_owned(), "switch".to_owned(), branch]
+                                });
                                 assert_eq!(
                                     copies,
-                                    [&vec!["git".to_owned(), "switch".to_owned(), switch]],
+                                    command.iter().collect::<Vec<_>>(),
                                     "{name} {id}: the switch command to copy"
                                 );
                             }
@@ -3825,6 +4161,7 @@ mod screen5 {
             ActionParams::LandingApply {
                 goal_id: "G3".into(),
                 target: LandingTarget::Branch,
+                branch: None,
             },
         );
         let r = mock.act(&apply).unwrap();
@@ -3879,6 +4216,7 @@ mod screen5 {
             ActionParams::LandingApply {
                 goal_id: "G3".into(),
                 target: LandingTarget::Main,
+                branch: None,
             },
         );
         let r = mock.act(&apply).unwrap();
@@ -4707,6 +5045,7 @@ mod onboarding_settings_recovery {
                 "quality.premise_review_after",
                 "quality.arena",
                 "quality.verify_share_target",
+                "memory.max_workers",
             ]
         );
         let mut have: Vec<SettingKey> = v.rows.iter().map(|r| r.key).collect();
@@ -4765,6 +5104,31 @@ mod onboarding_settings_recovery {
             .map(value),
             [false, false, true, true, true].map(Scalar::Bool)
         );
+        // §27.10 `memory.max_workers`: `auto` first and in force, then numbers from 1 up, each
+        // labelled with itself. None weakens a protection, whatever the number.
+        let limit = v
+            .rows
+            .iter()
+            .find(|r| r.key == K::MemoryMaxWorkers)
+            .unwrap();
+        assert_eq!(limit.value, s("auto"));
+        let offered: Vec<Scalar> = limit.options.iter().map(|o| o.value.clone()).collect();
+        let mut want = vec![s("auto")];
+        want.extend((1..=8).map(Scalar::Int));
+        assert_eq!(offered, want);
+        for o in &limit.options {
+            let label = serde_json::to_value(&o.label).unwrap();
+            let expected = match &o.value {
+                Scalar::Int(n) => {
+                    serde_json::json!({"key": "value.max_workers.up_to", "args": {"value": n},
+                        "text_args": {}})
+                }
+                _ => serde_json::json!({"key": "value.max_workers.auto", "args": {},
+                    "text_args": {}}),
+            };
+            assert_eq!(label, expected);
+            assert_eq!(o.security, "neutral", "{:?}", o.value);
+        }
         for r in &v.rows {
             assert!(r.disabled_reason.is_none(), "{:?}", r.key);
             match r.key.shape() {
@@ -5578,6 +5942,9 @@ mod home_orchestration_peek {
         "home_single_judge",
         "home_metric_isolation_weak",
         "home_stopped",
+        "home_repo_changed",
+        "home_card_stages",
+        "home_single_judge_accepted",
         "peek_testing",
         "orch_mixed_models",
         "orch_route_skipped_login",
@@ -5809,8 +6176,12 @@ mod home_orchestration_peek {
             }
             if let Some(a) = &card.activity {
                 // §26.2: paths and commands are worker text drawn as plain text; model text never
-                // reaches the feed; engine stages carry no worker text.
-                assert!(live && a.at <= st.at, "{at}: {id} feed line");
+                // reaches the feed; engine stages carry no worker text. A card the engine queues or
+                // merges has a step but no attempt.
+                assert!(
+                    (live || a.stage.is_some() && a.object.is_none()) && a.at <= st.at,
+                    "{at}: {id} feed line"
+                );
                 if let Some(obj) = &a.object {
                     assert!(
                         obj.tainted && obj.origin == TextOrigin::Worker,
@@ -5876,7 +6247,10 @@ mod home_orchestration_peek {
             order.sort();
             assert_eq!(seen, order, "{at}: {} routes are active or skipped", r.role);
             let want = if r.role == "verify" {
-                n(&all, S::Judging)
+                // A card that waits for its judge says so with a reason (§27.3 `StallReason`).
+                all.iter()
+                    .filter(|c| c.state == S::Judging && c.stall.is_none())
+                    .count() as i64
             } else {
                 running
                     .iter()
@@ -6061,7 +6435,8 @@ mod home_orchestration_peek {
         }
 
         // Stops (D2, §26.4, §26.6, §27.5): a full stop pauses the engine for the person and ends
-        // every worker; each stop or pause has its resume item; only the full stop's is human-only.
+        // every worker; each stop or pause has its resume item; only the full stop's and the
+        // changed repository's are human-only.
         let e = &st.engine;
         let full = e.stops.iter().any(|s| s.scope == "all");
         let human_pause =
@@ -6086,7 +6461,7 @@ mod home_orchestration_peek {
         let mut stopped: Vec<&str> = e
             .stops
             .iter()
-            .filter(|s| s.scope == "card")
+            .filter(|s| s.scope != "all")
             .flat_map(|s| s.targets.iter().map(String::as_str))
             .collect();
         let mut scoped: Vec<&str> = items(TodoKind::ResumeScope)
@@ -6094,8 +6469,15 @@ mod home_orchestration_peek {
             .collect();
         stopped.sort_unstable();
         scoped.sort_unstable();
-        assert_eq!(stopped, scoped, "{at}: one resume_scope item per card stop");
-        for id in stopped {
+        assert_eq!(stopped, scoped, "{at}: one resume_scope item per stop");
+        // A changed repository (scope `repo`, §27.3) stops merges, not cards.
+        let repos: Vec<&str> = e
+            .stops
+            .iter()
+            .filter(|s| s.scope == "repo")
+            .flat_map(|s| s.targets.iter().map(String::as_str))
+            .collect();
+        for id in stopped.iter().filter(|id| !repos.contains(id)) {
             assert_eq!(card_of(st, id).state, S::Stopped, "{at}: {id}");
         }
         for k in [
@@ -6105,7 +6487,12 @@ mod home_orchestration_peek {
         ] {
             for item in items(k) {
                 let a = &item.actions[0];
-                let human = k == TodoKind::ResumeAll;
+                let repo = item
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| repos.contains(&t.id.as_str()));
+                assert_eq!(item.repo_changes.is_some(), repo, "{at}: {}", item.item_id);
+                let human = k == TodoKind::ResumeAll || repo;
                 assert_eq!(
                     (a.action, a.human_only, a.needs_confirm),
                     (Some(ActionKind::Resume), human, human),
@@ -7146,7 +7533,7 @@ mod hold_diagnosis_quality {
 
     // Three-tab hold diagnosis and the screen 4 quality-strategy flows (DESIGN.md §25.5, §26.4).
 
-    fn card_of<'s>(st: &'s Snapshot, card_id: &str) -> &'s CardRow {
+    pub(super) fn card_of<'s>(st: &'s Snapshot, card_id: &str) -> &'s CardRow {
         st.cards
             .iter()
             .find(|c| c.card_id == card_id)
@@ -7154,7 +7541,7 @@ mod hold_diagnosis_quality {
     }
 
     /// Act on a to-do item as the TUI does: its id and the version it showed (`expect.item_version`).
-    fn act_item(
+    pub(super) fn act_item(
         mock: &mut MockEngine,
         id: &str,
         item: &TodoItem,
@@ -7165,7 +7552,7 @@ mod hold_diagnosis_quality {
         mock.act(&r).unwrap()
     }
 
-    fn confirm_with(
+    pub(super) fn confirm_with(
         mock: &mut MockEngine,
         id: &str,
         challenge: &ConfirmChallenge,
@@ -7179,7 +7566,7 @@ mod hold_diagnosis_quality {
 
     /// The challenge of a `needs_confirm` answer.
     #[track_caller]
-    fn challenge_of(r: ActionResponse) -> ConfirmChallenge {
+    pub(super) fn challenge_of(r: ActionResponse) -> ConfirmChallenge {
         assert_eq!(r.status, ActionStatus::NeedsConfirm);
         r.challenge.expect("needs_confirm carries a challenge")
     }
@@ -7216,7 +7603,7 @@ mod hold_diagnosis_quality {
     /// to-do target exists; the plan has an acceptance test card for its build cards and the
     /// end-to-end acceptance card in M3 (§3.2 3-4, §27.3).
     #[track_caller]
-    fn board_agrees(st: &Snapshot) {
+    pub(super) fn board_agrees(st: &Snapshot) {
         let count = |f: &dyn Fn(&CardRow) -> bool| st.cards.iter().filter(|c| f(c)).count() as i64;
         for g in &st.goals {
             let ours = |m: Milestone, f: &dyn Fn(&CardRow) -> bool| {
@@ -7386,7 +7773,7 @@ mod hold_diagnosis_quality {
     /// `preview_agrees` also right after every `goal_upsert`, which carries `preview_ready` whole.
     /// The card rows keep the attempt counter's order.
     #[track_caller]
-    fn agrees_throughout(mock: &MockEngine) {
+    pub(super) fn agrees_throughout(mock: &MockEngine) {
         let sent = mock.sent();
         let mut st = mock.scenario_start();
         board_agrees(&st);
@@ -7619,20 +8006,20 @@ mod hold_diagnosis_quality {
         assert_eq!(mock.state(), &st, "the diagnosis is read-only");
         let card_id = || "C00014".to_owned();
 
-        // 5 ask the AI (U27): a view-only answer; no event, nothing changes.
+        // 5 ask the AI (U27): accepted, and the row says that the question waits.
         let r = act_item(
             &mut mock,
             "ask",
             item,
             ActionParams::HoldAskAi { card_id: card_id() },
         );
-        assert_eq!(r.status, ActionStatus::Done);
-        let Some(ActionResult::CauseExplain { explain }) = r.result else {
-            panic!("{:?}", r.result)
-        };
-        assert_eq!(explain.card_id, "C00014");
-        assert_eq!(explain.suggested_hint.origin, TextOrigin::Model);
-        assert_eq!(mock.state(), &st, "asking the AI changes nothing");
+        assert_eq!((r.status, r.result), (ActionStatus::Accepted, None));
+        let mut told = st.clone();
+        let row = told.cards.iter_mut().find(|c| c.card_id == "C00014");
+        row.expect("the card").cause_ask = Some(CauseAskState::Asked);
+        told.seq = mock.state().seq;
+        assert_eq!(mock.state(), &told, "asking the AI changes nothing else");
+        let st = told;
 
         // 2 the recommended model and 1 a hint both lift a three-strike hold: human-only (§31 I2).
         let route = challenge_of(act_item(
@@ -7650,7 +8037,7 @@ mod hold_diagnosis_quality {
             item,
             ActionParams::HoldRetryHint {
                 card_id: card_id(),
-                hint: format!("AI 제안 바탕: {}", explain.suggested_hint.text),
+                hint: "AI 제안 바탕: 빈 입력부터 확인하세요".to_owned(),
             },
         ));
         for (c, op) in [
@@ -7739,6 +8126,7 @@ mod hold_diagnosis_quality {
             ActionParams::HoldEditCard {
                 card_id: card_id(),
                 card_json: "{}".into(),
+                base_hash: None,
             },
         ));
         assert_eq!((edit.op, edit.human_only), (ActionKind::HoldEditCard, true));
@@ -7751,7 +8139,7 @@ mod hold_diagnosis_quality {
             ActionParams::HoldOpenWorkspace { card_id: card_id() },
         );
         assert_eq!(r.status, ActionStatus::Done);
-        let Some(ActionResult::WorkspacePath { path }) = r.result else {
+        let Some(ActionResult::WorkspacePath { path, .. }) = r.result else {
             panic!("{:?}", r.result)
         };
         assert!(path.ends_with("/human/C00012"), "{path}");
@@ -7762,7 +8150,10 @@ mod hold_diagnosis_quality {
             &mut mock,
             "done",
             item,
-            ActionParams::HoldWorkspaceDone { card_id: card_id() },
+            ActionParams::HoldWorkspaceDone {
+                card_id: card_id(),
+                note: None,
+            },
         ));
         assert_eq!(
             (done.op, done.human_only),
@@ -8576,11 +8967,28 @@ mod hold_diagnosis_quality {
         assert_eq!((hold.hold_kind, hold.strikes), (HoldKind::OneWay, 0));
         let unhold = &held.todo.decide_now[0];
         assert_eq!(unhold.kind, TodoKind::Unhold);
+        // The person who takes it out of the hold sees what they decided about.
+        assert_eq!(unhold.one_way, api.one_way);
+        assert_eq!(unhold.one_way[0].paths_left_out, Some(3));
         assert_eq!(
             keys_of(unhold),
-            [("enter", Some(ActionKind::OneWayApprove), None)]
+            [
+                ("enter", Some(ActionKind::OneWayApprove), None),
+                ("d", None, Some("diagnosis")),
+            ]
         );
         assert!(unhold.actions[0].needs_confirm && !unhold.actions[0].human_only);
+
+        // d: the answers of any hold, for a change the person does not want as it is.
+        let d: FailureDiagnosis = serde_json::from_value(
+            mock.query("diagnosis", &serde_json::json!({"card_id": "C00017"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!((d.hold_kind, d.strikes), (hold.hold_kind, hold.strikes));
+        let answers: Vec<_> = d.actions.iter().filter_map(|a| a.action).collect();
+        assert!(answers.contains(&ActionKind::HoldSkipCard));
+        assert!(answers.contains(&ActionKind::HoldRetryHint));
 
         // Releasing it asks the normal confirm, not the human-only one.
         let c = challenge_of(act_item(
@@ -8669,7 +9077,9 @@ mod message_refs {
     ];
 
     /// `FailureDiagnosis.summary`: last check, last verdict or premise report, diff size (§25.5).
+    /// A hard-to-undo change that was put aside passed them: a person holds its merge.
     const SUMMARY: &[&str] = &[
+        "one_way.held",
         "diagnosis.test_failed.*",
         "diagnosis.check.*",
         "diagnosis.blocked.*",
@@ -8681,7 +9091,14 @@ mod message_refs {
         "premise.report_weakens",
     ];
 
-    const BANNER: &[&str] = &["brief.banner.*", "brief.landing.*", "receipt.*"];
+    const BANNER: &[&str] = &[
+        "brief.banner.*",
+        "brief.landing.*",
+        "checks.*",
+        "phase0.fixed_questions",
+        "receipt.*",
+        "undo.landing_behind",
+    ];
 
     const FIELDS: &[Field] = &[
         plain(
@@ -8722,7 +9139,18 @@ mod message_refs {
         ),
         field(&["banner", "message"], "Banner.message", BANNER),
         field(&["banners", "#", "message"], "Banner.message", BANNER),
-        field(&["error", "message"], "ActionError.message", &["error.*"]),
+        field(
+            &["error", "message"],
+            "ActionError.message",
+            &[
+                "error.*",
+                "hold.workspace.no_changes",
+                "hold.workspace.broken_rule",
+                "prepare.detail.check_failed",
+                "prepare.detail.git_error",
+                "undo.refused.*",
+            ],
+        ),
         field(
             &["result", "hint"],
             "ActionResult::SuspendCommand.hint",
@@ -8744,8 +9172,18 @@ mod message_refs {
             &["prepare.detail.*"],
         ),
         field(
+            &["skipped_detail"],
+            "PrepareProgress.skipped_detail",
+            &["prepare.detail.*"],
+        ),
+        field(
             &["playbook_reason"],
             "Blueprint.playbook_reason",
+            &["playbook.signal.*"],
+        ),
+        field(
+            &["playbook_guess", "reason"],
+            "PlaybookGuess.reason",
             &["playbook.signal.*"],
         ),
         field(
@@ -8763,7 +9201,22 @@ mod message_refs {
             "OneWayFlag.undo",
             &["one_way.*.undo"],
         ),
+        field(
+            &["goal", "stage"],
+            "GoalRow.stage",
+            &["stage.milestone_proof", "stage.milestone_proof_done"],
+        ),
         field(&["stage"], "ActivityLine.stage", STAGE),
+        field(
+            &["size_raised", "reasons", "#"],
+            "SizeRaise.reasons",
+            &["size.*"],
+        ),
+        field(
+            &["repo_changes", "#"],
+            "TodoItem.repo_changes",
+            &["repo_change.*"],
+        ),
         field(
             &["blocked_reason"],
             "PlaceRow.blocked_reason",
@@ -8774,6 +9227,12 @@ mod message_refs {
             "RouteSkip.reason",
             &["route.skip.*"],
         ),
+        field(
+            &["route_off", "reason"],
+            "TodoItem.route_off",
+            &["route.off.*", "route.skip.login_needed"],
+        ),
+        field(&["notes", "#"], "PlanCard.notes", &["plan.note.*"]),
         field(
             &["overrun_reason"],
             "EtaEstimate.overrun_reason",
@@ -9020,8 +9479,13 @@ mod message_refs {
         Some(match name {
             // A path rule names a file of the person's own repository.
             "path" if key == MessageKey::PrepareDetailPathRule => TextOrigin::Human,
-            // The person's default branch is a name in the person's own repository.
-            "branch" | "words" => TextOrigin::Human,
+            // The planner's instructions name the file.
+            "path" if key.as_str().starts_with("plan.note.") => TextOrigin::Model,
+            // The person wrote the control file.
+            "file" if key == MessageKey::ViolationControlFile => TextOrigin::Human,
+            // The person's default branch is a name in the person's own repository, and `paths`
+            // are the files the person changed by hand.
+            "branch" | "paths" | "words" => TextOrigin::Human,
             "edges" | "lineage" | "route" | "selector" | "states_path" | "step" | "stub" => {
                 TextOrigin::Model
             }
@@ -9140,15 +9604,33 @@ mod message_refs {
     fn failed_tests_are_worker_text_in_every_scenario() {
         // §27.10 `AttemptBrief.failed_tests`: a test node id names a file and a test of the
         // worker's code, like the diagnosis lines' `failed_test` text arg.
+        // The list is bounded in number and length, and a count of the rest stands only beside
+        // a full list.
         let mut problems = Vec::new();
         let mut seen = 0;
         let files = files();
         for (file, path, v) in every_value(&files) {
+            if let Some(names) = v.get("failed_tests").and_then(Value::as_array) {
+                let full = names.len() == AttemptBrief::FAILED_TESTS_MAX;
+                let left_out = v.get("failed_tests_left_out").map(|n| n.as_i64());
+                if names.len() > AttemptBrief::FAILED_TESTS_MAX
+                    || left_out.is_some_and(|n| !full || n.is_none_or(|n| n < 1))
+                {
+                    problems.push(format!(
+                        "{}: {} names and {left_out:?} left out",
+                        at(file, &path),
+                        names.len()
+                    ));
+                }
+            }
             if !tail_fits(&path, &["failed_tests", "#"]) {
                 continue;
             }
             seen += 1;
             match serde_json::from_value::<DisplayText>(v.clone()) {
+                Ok(t) if t.text.chars().count() > AttemptBrief::FAILED_TEST_MAX_CHARS => {
+                    problems.push(format!("{}: a name too long", at(file, &path)));
+                }
                 Ok(t) if t.origin == TextOrigin::Worker && t.tainted => {}
                 Ok(t) => problems.push(format!(
                     "{}: {:?} tainted={}, want worker text",
@@ -9354,6 +9836,20 @@ mod message_refs {
                     {
                         label == "confirm.resume_all"
                     }
+                    ActionKind::Resume if c.human_only => {
+                        label == "confirm.resume_repo"
+                            && args.get("repo_id") == Some(&Scalar::Str(param_str("target").into()))
+                    }
+                    ActionKind::HoldRetryGroup => {
+                        let n = param("card_ids").and_then(Value::as_array).map(Vec::len);
+                        label == "confirm.unhold_group"
+                            && args.get("count") == n.map(|n| Scalar::Int(n as i64)).as_ref()
+                    }
+                    ActionKind::GoalCancel => label == "confirm.goal_cancel",
+                    ActionKind::GoalSetApprovalMode if param_str("mode") == "auto" => {
+                        label == "confirm.goal_set_auto"
+                    }
+                    ActionKind::GoalAcceptSingleJudge => label == "confirm.single_judge",
                     // A human-only unhold names the card it lets go (§27.5).
                     op if c.human_only && op.as_str().starts_with("hold_") => {
                         label == "confirm.unhold"
@@ -9908,7 +10404,7 @@ mod hand_off {
     fn ask_the_ai_then_hint(mock: &mut MockEngine) {
         let card_id = || "C00014".to_owned();
         let r = ask(mock, ActionParams::HoldAskAi { card_id: card_id() });
-        assert_eq!(r.status, ActionStatus::Done);
+        assert_eq!(r.status, ActionStatus::Accepted);
         let hint = ActionParams::HoldRetryHint {
             card_id: card_id(),
             hint: "check the empty input first".into(),
@@ -9922,7 +10418,13 @@ mod hand_off {
         let card_id = || "C00012".to_owned();
         let r = ask(mock, ActionParams::HoldOpenWorkspace { card_id: card_id() });
         assert_eq!(r.status, ActionStatus::Done);
-        let asked = ask(mock, ActionParams::HoldWorkspaceDone { card_id: card_id() });
+        let asked = ask(
+            mock,
+            ActionParams::HoldWorkspaceDone {
+                card_id: card_id(),
+                note: None,
+            },
+        );
         assert_eq!(enter(mock, asked), ActionStatus::Accepted);
     }
 
@@ -9939,6 +10441,7 @@ mod hand_off {
         let params = ActionParams::LandingApply {
             goal_id: "G3".into(),
             target: LandingTarget::Branch,
+            branch: None,
         };
         let asked = ask(mock, params);
         assert_eq!(enter(mock, asked), ActionStatus::Accepted);
@@ -9948,7 +10451,7 @@ mod hand_off {
     fn ask_the_ai_then_send_an_edited_hint(mock: &mut MockEngine) {
         let card_id = || "C00012".to_owned();
         let r = ask(mock, ActionParams::HoldAskAi { card_id: card_id() });
-        assert_eq!(r.status, ActionStatus::Done);
+        assert_eq!(r.status, ActionStatus::Accepted);
         let hint = ActionParams::HoldRetryHint {
             card_id: card_id(),
             hint: "AI 제안 바탕: reject unknown columns; keep the acceptance test".into(),
@@ -10566,18 +11069,22 @@ mod section_27_14 {
                 .all(|m| m.text_args.values().all(|t| t.origin != TextOrigin::Model)),
             "the three summary lines are the engine's, not a model's"
         );
-        let sent = mock.sent().len();
+        assert_eq!(diag.cause_ask, None);
 
-        // 5: one read-only answer, view only: model text, no modal, no receipt, no effect, no event.
+        // 5: accepted without a modal, a receipt or an effect. The card row says how far the
+        // question is, and the diagnosis has the answer: view only, model text.
         let params = ActionParams::HoldAskAi {
             card_id: "C00012".into(),
         };
         let r = send(&mut mock, "ask", params);
-        assert_eq!(r.status, ActionStatus::Done);
+        assert_eq!((r.status, r.result), (ActionStatus::Accepted, None));
         assert!(r.challenge.is_none() && r.receipt.is_none() && r.effects.is_empty());
-        let Some(ActionResult::CauseExplain { explain }) = r.result else {
-            panic!("{:?}", r.result)
-        };
+        let answered: FailureDiagnosis =
+            query_as(&mut mock, "diagnosis", json!({"card_id": "C00012"}));
+        let explain = answered
+            .cause_ask
+            .and_then(|a| a.explain)
+            .expect("an answer");
         assert_eq!(explain.card_id, held.card_id);
         for t in [&explain.summary, &explain.suggested_hint] {
             assert_eq!(
@@ -10587,8 +11094,12 @@ mod section_27_14 {
                 t.text
             );
         }
-        assert_eq!(mock.sent().len(), sent, "asking sends no event");
-        assert_eq!(mock.state(), &st, "asking changes nothing");
+        let mut told = st.clone();
+        let row = told.cards.iter_mut().find(|c| c.card_id == "C00012");
+        row.expect("the card").cause_ask = Some(CauseAskState::Answered);
+        told.seq = mock.state().seq;
+        assert_eq!(mock.state(), &told, "asking changes nothing else");
+        let st = told;
 
         // The suggestion goes to the hint box marked 'AI 제안 바탕'; the person rewrites it (here
         // dropping its advice to skip the failing test), so the hint sent is the person's own.
@@ -11320,5 +11831,996 @@ mod proof_open_paths {
             }
         }
         assert!(!opened.is_empty(), "no scenario answers proof_open");
+    }
+}
+
+/// What the contract of the final design added, as the screens meet it (notes
+/// 20261224-final-contract.md and 20261224-ux-v6-contract.md).
+mod final_contract {
+    use super::hold_diagnosis_quality::{
+        act_item, agrees_throughout, board_agrees, card_of, challenge_of, confirm_with,
+    };
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn act(mock: &mut MockEngine, id: &str, params: ActionParams) -> ActionResponse {
+        mock.act(&request(id, params.action(), None, params))
+            .unwrap()
+    }
+
+    fn play(name: &str) -> MockEngine {
+        let mut mock = MockEngine::load(name).unwrap();
+        mock.play_to_end().unwrap();
+        mock
+    }
+
+    fn keys(lines: &[MessageRef]) -> Vec<MessageKey> {
+        lines.iter().map(|m| m.key).collect()
+    }
+
+    /// The states the script goes through, one after every event.
+    fn states(mock: &MockEngine) -> Vec<Snapshot> {
+        let mut st = mock.scenario_start();
+        let mut out = vec![st.clone()];
+        for e in mock.sent() {
+            st = reduce(&st, e).unwrap();
+            out.push(st.clone());
+        }
+        out
+    }
+
+    #[test]
+    fn a_scenario_of_an_older_engine_has_nothing_an_older_peer_refuses() {
+        // §27.1: what the server leaves out for a peer of another version is exactly what such a
+        // scenario does not have, in its snapshot, its events and its answers.
+        let (mut older, mut newer) = (0, 0);
+        for name in scenario_names().unwrap() {
+            let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let current = v["snapshot"]["contract_version"] == "current";
+            let mut parts = vec![("snapshot".to_owned(), v["snapshot"].clone())];
+            let events = |list: &Value| -> Vec<Value> {
+                list.as_array().into_iter().flatten().cloned().collect()
+            };
+            let mut bodies: Vec<Value> = events(&v["script"])
+                .iter()
+                .map(|s| s["event"].clone())
+                .collect();
+            for r in events(&v["responses"]) {
+                bodies.extend(events(&r["events"]));
+                parts.push(("response".into(), r["response"].clone()));
+                for (q, answer) in r["queries"].as_object().into_iter().flatten() {
+                    parts.push((q.clone(), answer.clone()));
+                }
+            }
+            for b in bodies {
+                parts.push((b["kind"].as_str().unwrap().to_owned(), b));
+            }
+            for (q, answer) in v["queries"].as_object().into_iter().flatten() {
+                parts.push((q.clone(), answer.clone()));
+            }
+            let mut same = true;
+            for (kind, part) in parts {
+                let mut left = part.clone();
+                same &= trim_for_older(&kind, &mut left) && left == part;
+            }
+            if !current {
+                assert!(same, "{name}: an older peer would refuse part of it");
+                older += 1;
+            } else if !same {
+                newer += 1;
+            }
+        }
+        assert!(older >= 60 && newer >= 12, "{older} {newer}");
+    }
+
+    #[test]
+    fn s0_no_route_waits_says_why_and_goes_on_with_the_fixed_questions() {
+        let mock = play("s0_no_route_waits");
+        let start = &mock.scenario_start().phase0[0];
+        let guess = start.playbook_guess.as_ref().expect("the first guess");
+        assert_eq!(guess.playbook, PlaybookKind::Feature);
+        assert!(start.blueprint.is_none());
+
+        let all = states(&mock);
+        let waits: Vec<&Snapshot> = all
+            .iter()
+            .filter(|s| s.phase0[0].waiting.is_some() && !s.todo.decide_now.is_empty())
+            .collect();
+        let st = waits.first().expect("it waits");
+        let wait = st.phase0[0].waiting.as_ref().unwrap();
+        assert_eq!(
+            wait.skipped
+                .iter()
+                .map(|s| s.reason.key)
+                .collect::<Vec<_>>(),
+            [
+                MessageKey::RouteSkipLimitExhausted,
+                MessageKey::RouteSkipLoginNeeded
+            ]
+        );
+        assert!(wait.retry_at.is_some_and(|t| t > st.at));
+        assert_eq!(st.phase0[0].phase, GoalPhase::Intake, "the phase stays");
+        let [row] = st.todo.decide_now.as_slice() else {
+            panic!("one row");
+        };
+        assert_eq!(
+            (row.kind, row.title.key),
+            (
+                TodoKind::Phase0Waiting,
+                MessageKey::TodoPhase0WaitingNoRouteTitle
+            )
+        );
+
+        let end = mock.state();
+        let s = &end.phase0[0];
+        assert_eq!((s.phase, &s.waiting), (GoalPhase::Questioning, &None));
+        assert_eq!(s.questions.len(), 3);
+        assert!(
+            s.questions
+                .iter()
+                .all(|q| q.prompt.origin == TextOrigin::Engine),
+            "the fixed list is no model text"
+        );
+        assert!(end.todo.decide_now.is_empty());
+        let [banner] = end.banners.as_slice() else {
+            panic!("one banner");
+        };
+        assert_eq!(banner.message.key, MessageKey::Phase0FixedQuestions);
+    }
+
+    #[test]
+    fn s1_requirements_keep_their_ids_over_a_revision_and_the_goal_names_the_one_it_continues() {
+        let mut mock = play("s1_requirements");
+        let first = blueprint_of(&mock);
+        let ids = |b: &Blueprint| -> Vec<String> {
+            let list = b.requirements.as_ref().expect("requirements");
+            assert!(list.len() <= Blueprint::REQUIREMENTS_MAX);
+            list.iter().map(|r| r.id.clone()).collect()
+        };
+        assert_eq!(ids(&first), ["R1", "R2", "R3"]);
+        let done = first.follows_goal.clone().expect("a follow-up");
+        let goal = mock.state().goals.iter().find(|g| g.goal_id == done);
+        assert_eq!(goal.expect("the finished goal").phase, GoalPhase::Landed);
+        assert!(
+            first.requirements.as_ref().unwrap()[2].when.is_none(),
+            "one that holds always"
+        );
+        let r = act(
+            &mut mock,
+            "revise",
+            ActionParams::BlueprintRevise {
+                text: "없는 날짜는 신경 쓰지 말고, 목록은 마감일 순으로 보여 줘".into(),
+            },
+        );
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let second = blueprint_of(&mock);
+        assert_eq!(ids(&second), ["R1", "R3", "R4"]);
+        assert_ne!(first.hash, second.hash, "the person confirms the list too");
+        for r in &first.requirements.unwrap() {
+            if let Some(kept) = second
+                .requirements
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|x| x.id == r.id)
+            {
+                assert_eq!(kept, r, "an id keeps its behaviour");
+            }
+        }
+        // The design step said since when it runs; the blueprint ends it.
+        let running = mock.scenario_start().phase0[0].running.clone();
+        assert!(running.is_some_and(|r| r.started_at < mock.now() && r.eta.is_some()));
+        assert!(mock.state().phase0[0].running.is_none());
+        // The person's time box makes another version, with another hash.
+        let r = act(
+            &mut mock,
+            "box",
+            ActionParams::BlueprintSet {
+                field: "limits.time_box_min".into(),
+                value: Scalar::Int(90),
+            },
+        );
+        assert_eq!(r.status, ActionStatus::Done);
+        let boxed = blueprint_of(&mock);
+        assert_eq!(boxed.contracts.work.limits.time_box_min, Some(90));
+        assert_eq!(boxed.version, second.version + 1);
+        assert_ne!(boxed.hash, second.hash);
+        let r = mock.act(&confirm_request("ok", &boxed)).unwrap();
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let g = mock
+            .state()
+            .goals
+            .iter()
+            .find(|g| g.goal_id == "G4")
+            .unwrap();
+        assert_eq!(g.phase, GoalPhase::Preparing);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s1_design_failed_offers_three_ways_on_without_a_blueprint() {
+        let mut mock = play("s1_design_failed");
+        let s = &mock.state().phase0[0];
+        assert!(s.blueprint.is_none());
+        let menu = s.failure.as_ref().expect("the menu");
+        assert_eq!(menu.menu, "blueprint");
+        assert_eq!(mock.state().todo.decide_now[0].actions, menu.actions);
+        let r = act(&mut mock, "take", ActionParams::BlueprintExport {});
+        assert!(
+            matches!(
+                r.result,
+                Some(ActionResult::BlueprintExport { version: 0, .. })
+            ),
+            "an empty form"
+        );
+        let r = act(
+            &mut mock,
+            "again",
+            ActionParams::BlueprintRevise { text: "".into() },
+        );
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let st = mock.state();
+        assert!(st.phase0[0].failure.is_none() && st.phase0[0].blueprint.is_some());
+        assert!(st.todo.decide_now.is_empty());
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s3_plan_facts_says_who_builds_what_and_takes_the_edited_plan_only_from_its_own_text() {
+        let mut mock = play("s3_plan_facts");
+        let s = mock.state().phase0[0].clone();
+        assert_eq!(
+            s.prepare.unwrap().skipped_detail.unwrap().key,
+            MessageKey::PrepareDetailFolderNotEmpty
+        );
+        let bp = s.blueprint.unwrap();
+        let plan = s.plan.unwrap();
+        for r in bp.requirements.as_ref().unwrap() {
+            assert!(
+                plan.cards.iter().any(|c| c.kind == CardKind::Test
+                    && c.requirement_ids
+                        .as_ref()
+                        .is_some_and(|l| l.contains(&r.id))),
+                "{}: no test card covers it",
+                r.id
+            );
+        }
+        for c in &plan.cards {
+            assert!(
+                c.route.is_some() && c.model.is_some() && c.difficulty.is_some(),
+                "{}",
+                c.slug
+            );
+            for skill in c.skills.iter().flatten() {
+                assert!(bp.applied_skills.contains(skill), "{}: {skill}", c.slug);
+            }
+        }
+        let notes: Vec<MessageKey> = plan
+            .cards
+            .iter()
+            .flat_map(|c| keys(c.notes.as_deref().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                MessageKey::PlanNoteSizeRaised,
+                MessageKey::PlanNoteJoinedLineage,
+                MessageKey::PlanNoteNamesTestFile,
+                MessageKey::PlanNoteNamesOutsideFile
+            ]
+        );
+        assert!(plan.violations.is_empty(), "a note stops no plan");
+        assert_eq!(bp.one_way, Some(vec![]), "checked, nothing found");
+        assert_eq!(plan.one_way.as_ref().map(Vec::len), Some(1));
+        let landing = &bp.contracts.work.landing;
+        assert!(landing.remote.is_some() && landing.remote_public == Some(true));
+        assert!(mock.scenario_start().phase0[0].running.is_some());
+        assert!(mock.state().phase0[0].running.is_none(), "the plan is made");
+        let spec: CardSpecView =
+            serde_json::from_value(mock.query("card_spec", &json!({"goal_id": "G1"})).unwrap())
+                .unwrap();
+        assert_eq!((spec.goal_id.as_str(), &spec.card_id), ("G1", &None));
+        let cards: Vec<Value> = serde_json::from_str(&spec.cards_json).unwrap();
+        let slugs: Vec<&str> = cards.iter().map(|c| c["slug"].as_str().unwrap()).collect();
+        assert_eq!(
+            slugs,
+            plan.cards
+                .iter()
+                .map(|c| c.slug.as_str())
+                .collect::<Vec<_>>()
+        );
+        let edited = spec
+            .cards_json
+            .replace("마감일 순 정렬", "마감일이 가까운 것부터 정렬");
+        assert_ne!(edited, spec.cards_json);
+        let old = path_of_match("s3_plan_facts", 0, "base_hash");
+        assert_ne!(old, spec.hash);
+        let mut send = |id: &str, hash: String| {
+            act(
+                &mut mock,
+                id,
+                ActionParams::LaunchReplaceCards {
+                    cards_json: edited.clone(),
+                    base_hash: Some(hash),
+                },
+            )
+            .status
+        };
+        assert_eq!(send("old", old), ActionStatus::Stale);
+        assert_eq!(send("now", spec.hash), ActionStatus::Accepted);
+        let title = &mock.state().phase0[0].plan.as_ref().unwrap().cards[2].title;
+        assert_eq!(title.text, "마감일이 가까운 것부터 정렬");
+        all_used(&mock);
+    }
+
+    /// A text parameter the scenario's response `i` answers.
+    fn path_of_match(name: &str, i: usize, param: &str) -> String {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        v["responses"][i]["match"]["params"][param]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn home_card_stages_names_each_gate_and_the_milestone_proof_before_the_preview() {
+        let mut mock = play("home_card_stages");
+        let all = states(&mock);
+        let mut card_stages: Vec<MessageKey> = Vec::new();
+        let mut goal_stages: Vec<MessageKey> = Vec::new();
+        for st in &all {
+            let c = card_of(st, "C00013");
+            let line = c.activity.as_ref().and_then(|a| a.stage.as_ref());
+            if let Some(k) = line.map(|m| m.key)
+                && card_stages.last() != Some(&k)
+            {
+                card_stages.push(k);
+            }
+            if let Some(k) = st.goals[0].stage.as_ref().map(|m| m.key)
+                && goal_stages.last() != Some(&k)
+            {
+                goal_stages.push(k);
+            }
+            if st.goals[0].preview_ready {
+                assert!(st.goals[0].stage.is_none(), "the proofs are done");
+            }
+        }
+        use MessageKey as K;
+        assert_eq!(
+            card_stages,
+            [
+                K::StageCheckProgress,
+                K::StageChecksPassed,
+                K::ProofProgress,
+                K::StageJudgeProgress,
+                K::StageJudgePassed,
+                K::StageMergeRecheck
+            ]
+        );
+        assert_eq!(
+            goal_stages,
+            [K::StageMilestoneProof, K::StageMilestoneProofDone]
+        );
+        // The estimate is a range from history, and the raise names both sizes and the reasons.
+        let start = &all[0];
+        for e in [&start.goals[0].eta, &card_of(start, "C00013").eta] {
+            let e = e.as_ref().expect("an estimate");
+            assert!(e.from_history && !e.provisional && e.min_s < e.max_s);
+        }
+        assert!(card_of(start, "C00013").size_raised.is_none());
+        let end = mock.state().clone();
+        let raise = card_of(&end, "C00013").size_raised.as_ref().unwrap();
+        assert!(raise.from < raise.to);
+        assert_eq!(keys(&raise.reasons), [K::SizeLines, K::SizePublicApi]);
+        // The places a connected screen draws follow the event.
+        let blocked = |st: &Snapshot| st.places[0].blocked_reason.as_ref().map(|m| m.key);
+        assert!(
+            all.iter()
+                .any(|st| blocked(st) == Some(K::PlaceBlockedMemory))
+        );
+        assert_eq!((blocked(start), blocked(&end)), (None, None));
+
+        let page: EventPage =
+            serde_json::from_value(mock.query("events", &json!({"goal_id": "G1"})).unwrap())
+                .unwrap();
+        assert!(!page.rows.is_empty() && page.rows.len() <= EventPage::ROWS_MAX);
+        assert!(
+            page.rows
+                .windows(2)
+                .all(|w| w[0].n < w[1].n && w[0].at <= w[1].at)
+        );
+        assert_eq!(
+            page.before,
+            Some(page.rows[0].n),
+            "the page before this one"
+        );
+
+        // Auto is asked for with what it does by itself.
+        let c = challenge_of(act(
+            &mut mock,
+            "auto",
+            ActionParams::GoalSetApprovalMode {
+                goal_id: "G1".into(),
+                mode: ApprovalMode::Auto,
+            },
+        ));
+        assert_eq!(c.op_label.key, K::ConfirmGoalSetAuto);
+        assert_eq!(
+            confirm_with(&mut mock, "auto-yes", &c).status,
+            ActionStatus::Done
+        );
+        let end = mock.state().clone();
+        assert_eq!(end.goals[0].approval_mode, ApprovalMode::Auto);
+
+        // Giving the goal up is an ordinary Enter; what merged stays.
+        let merged = end.goals[0].cards_merged;
+        let c = challenge_of(act(
+            &mut mock,
+            "cancel",
+            ActionParams::GoalCancel {
+                goal_id: "G1".into(),
+            },
+        ));
+        assert!(!c.human_only);
+        assert_eq!(mock.state(), &end, "nothing before the Enter");
+        assert_eq!(
+            confirm_with(&mut mock, "yes", &c).status,
+            ActionStatus::Accepted
+        );
+        let st = mock.state();
+        assert_eq!(st.goals[0].phase, GoalPhase::Cancelled);
+        assert_eq!(st.goals[0].cards_merged, merged);
+        assert!(st.cards.iter().all(|c| matches!(
+            c.state,
+            CardState::Merged | CardState::Stopped | CardState::Cancelled
+        )));
+        board_agrees(st);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn hold_same_cause_tries_every_card_of_the_row_again_with_one_human_only_enter() {
+        let mut mock = play("hold_same_cause");
+        agrees_throughout(&mock);
+        let before = mock.state().clone();
+        let [row] = before.todo.decide_now.as_slice() else {
+            panic!("one row for the three cards");
+        };
+        let ids = row.covers.clone().expect("the cards it stands for");
+        assert!((2..=TodoItem::COVERS_MAX).contains(&ids.len()));
+        assert_eq!(ids[0], row.target.as_ref().unwrap().id, "target first");
+        assert_eq!(
+            row.title.args.get("count"),
+            Some(&Scalar::Int(ids.len() as i64))
+        );
+        let reason = &card_of(&before, &ids[0]).hold_reason;
+        for id in &ids {
+            let c = card_of(&before, id);
+            assert_eq!((c.state, &c.hold_reason), (CardState::Held, reason), "{id}");
+        }
+        // The question for the cause: on every row, and the answer in the diagnosis.
+        let asks: Vec<Option<CauseAskState>> = ids
+            .iter()
+            .map(|id| card_of(&before, id).cause_ask)
+            .collect();
+        assert_eq!(
+            asks,
+            [
+                Some(CauseAskState::Answered),
+                Some(CauseAskState::Failed),
+                Some(CauseAskState::Failed)
+            ]
+        );
+        assert_eq!(
+            card_of(&mock.scenario_start(), "C00019").cause_ask,
+            Some(CauseAskState::Asked)
+        );
+        let d: FailureDiagnosis = serde_json::from_value(
+            mock.query("diagnosis", &json!({"card_id": ids[0]}))
+                .unwrap(),
+        )
+        .unwrap();
+        let ask = d.cause_ask.expect("the answer stays");
+        assert_eq!((ask.state, &ask.failed), (CauseAskState::Answered, &None));
+        assert_eq!(
+            ask.explain.unwrap().suggested_hint.origin,
+            TextOrigin::Model
+        );
+
+        // One of them by hand first: what the folder was opened with, and a fix without a change.
+        let r = act(
+            &mut mock,
+            "open",
+            ActionParams::HoldOpenWorkspace {
+                card_id: ids[0].clone(),
+            },
+        );
+        let Some(ActionResult::WorkspacePath {
+            path,
+            put_back,
+            put_back_left_out,
+            moved_to,
+        }) = r.result
+        else {
+            panic!("no folder");
+        };
+        assert!((1..=ActionResult::PUT_BACK_MAX).contains(&put_back.unwrap().len()));
+        assert_eq!(put_back_left_out, None, "the list is whole");
+        assert_eq!(moved_to, Some(format!("{path}.1")));
+        let note = "설정 파일은 그대로 두고 연결 시간만 늘렸어요";
+        let c = challenge_of(act(
+            &mut mock,
+            "fixed",
+            ActionParams::HoldWorkspaceDone {
+                card_id: ids[0].clone(),
+                note: Some(note.into()),
+            },
+        ));
+        assert!(c.human_only);
+        let r = confirm_with(&mut mock, "fixed-yes", &c);
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert_eq!(
+            r.error.unwrap().message.key,
+            MessageKey::HoldWorkspaceNoChanges
+        );
+        // A change where the card may make none: the rule and the file.
+        let c = challenge_of(act(
+            &mut mock,
+            "elsewhere",
+            ActionParams::HoldWorkspaceDone {
+                card_id: ids[0].clone(),
+                note: None,
+            },
+        ));
+        let r = confirm_with(&mut mock, "elsewhere-yes", &c);
+        assert_eq!(r.status, ActionStatus::Rejected);
+        let why = r.error.unwrap().message;
+        assert_eq!(why.key, MessageKey::HoldWorkspaceBrokenRule);
+        assert_eq!(why.args["code"], Scalar::Str("outside_owns".into()));
+        assert_eq!(why.text_args["paths"].origin, TextOrigin::Human);
+        assert_eq!(mock.state(), &before);
+
+        let c = challenge_of(act_item(
+            &mut mock,
+            "all",
+            row,
+            ActionParams::HoldRetryGroup {
+                card_ids: ids.clone(),
+            },
+        ));
+        assert!(c.human_only);
+        assert_eq!(mock.state(), &before);
+        assert_eq!(
+            confirm_with(&mut mock, "yes", &c).status,
+            ActionStatus::Done
+        );
+        let st = mock.state();
+        for id in &ids {
+            let c = card_of(st, id);
+            assert_eq!((c.state, &c.hold), (CardState::Ready, &None), "{id}");
+            assert!(c.hold_reason.is_none() && c.cause_ask.is_none(), "{id}");
+        }
+        assert!(st.todo.decide_now.is_empty());
+        board_agrees(st);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn home_repo_changed_takes_the_new_state_only_with_the_human_only_enter() {
+        let mut mock = play("home_repo_changed");
+        let start = mock.scenario_start();
+        assert_eq!(start.engine.stops[0].scope, "repo");
+        assert_eq!(start.engine.state, EngineState::Running);
+        let stall = card_of(&start, "C00024").stall.as_ref().unwrap();
+        assert_eq!(stall.reason, StallCode::RepoChanged);
+        let (old, now) = (
+            &start.todo.decide_now[0],
+            mock.state().todo.decide_now[0].clone(),
+        );
+        assert_eq!(old.item_id, now.item_id);
+        assert!(
+            now.version > old.version,
+            "another change is another version"
+        );
+        use MessageKey as K;
+        assert_eq!(
+            keys(now.repo_changes.as_ref().unwrap()),
+            [K::RepoChangeConfig, K::RepoChangeHooks, K::RepoChangeRefs]
+        );
+        let before = mock.state().clone();
+        let c = challenge_of(act_item(
+            &mut mock,
+            "take",
+            &now,
+            ActionParams::Resume {
+                scope: "repo".into(),
+                target: Some("R1".into()),
+            },
+        ));
+        assert!(c.human_only);
+        assert_eq!(mock.state(), &before);
+        assert_eq!(
+            confirm_with(&mut mock, "yes", &c).status,
+            ActionStatus::Done
+        );
+        let st = mock.state();
+        assert!(st.engine.stops.is_empty() && st.todo.decide_now.is_empty());
+        let card = card_of(st, "C00024");
+        assert_eq!((card.state, &card.stall), (CardState::Merging, &None));
+        all_used(&mock);
+    }
+
+    #[test]
+    fn home_single_judge_accepted_judges_this_goal_and_lands_it_on_a_branch_at_most() {
+        let mut mock = play("home_single_judge_accepted");
+        let before = mock.state().clone();
+        assert_eq!(before.modes.judge_diversity, JudgeDiversity::SingleModel);
+        assert!(before.goals[0].single_judge.is_none());
+        let stall = card_of(&before, "C00001").stall.as_ref().unwrap();
+        assert_eq!(stall.reason, StallCode::NoCrossVerifier);
+        let row = before.todo.decide_now[0].clone();
+        assert_eq!(row.target.as_ref().unwrap().id, "G1", "the row of one goal");
+        let params = ActionParams::GoalAcceptSingleJudge {
+            goal_id: "G1".into(),
+        };
+        let c = challenge_of(act_item(&mut mock, "accept", &row, params));
+        assert!(!c.human_only);
+        assert_eq!(
+            confirm_with(&mut mock, "yes", &c).status,
+            ActionStatus::Done
+        );
+        let st = mock.state().clone();
+        assert_eq!(st.goals[0].single_judge.as_ref().unwrap().by, "human");
+        assert_eq!(st.modes, before.modes, "the red badge stays");
+        assert!(card_of(&st, "C00001").stall.is_none() && st.todo.decide_now.is_empty());
+        for target in [LandingTarget::Main, LandingTarget::DraftPr] {
+            let r = act(
+                &mut mock,
+                target.as_str(),
+                ActionParams::LandingApply {
+                    goal_id: "G1".into(),
+                    target,
+                    branch: None,
+                },
+            );
+            assert_eq!(r.status, ActionStatus::Rejected);
+            let e = r.error.unwrap();
+            assert_eq!(
+                (e.code.as_str(), e.message.key),
+                ("refused", MessageKey::ErrorSingleJudge)
+            );
+        }
+        assert_eq!(mock.state(), &st);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s5_requirements_answers_each_requirement_and_lands_on_the_suggested_branch() {
+        let mut mock = play("s5_requirements");
+        let b: Briefing = serde_json::from_value(
+            mock.query("briefing", &json!({"briefing_id": "B7"}))
+                .unwrap(),
+        )
+        .unwrap();
+        let results = b.requirements.as_ref().expect("the results");
+        for r in results {
+            for id in &r.card_ids {
+                card_of(mock.state(), id);
+            }
+            assert_eq!(
+                r.tests.is_empty(),
+                r.status == RequirementStatus::NotChecked,
+                "{}: a result names what shows it",
+                r.requirement.id
+            );
+            assert!(r.tests.len() <= RequirementResult::TESTS_MAX);
+            assert!(r.tests.iter().all(|t| t.origin == TextOrigin::Worker));
+        }
+        assert!(
+            results
+                .iter()
+                .any(|r| r.status == RequirementStatus::NotChecked)
+        );
+        let notes = b.judge_notes.as_ref().expect("the notes");
+        assert!(notes.windows(2).all(|w| w[0].severity <= w[1].severity));
+        for n in notes {
+            assert_eq!(card_of(mock.state(), &n.card_id).state, CardState::Merged);
+            assert_eq!(n.text.origin, TextOrigin::Model);
+        }
+        let counts = b.stats.check_counts.expect("how the checks ended");
+        assert_eq!(counts.passed, b.stats.checks_passed);
+        assert!(b.stats.change_size.is_some_and(|s| s.files > 0));
+        // Who made and who judged: every card once, and never one model alone.
+        let pairs = b.stats.pairs.as_ref().expect("the pairs");
+        assert_eq!(
+            pairs.iter().map(|p| p.cards).sum::<i64>(),
+            b.stats.cards_done
+        );
+        assert!(pairs.iter().all(|p| p.maker.vendor != p.judge.vendor));
+        let base = b.trusted_base.as_ref().expect("the trusted base");
+        assert_eq!(
+            (base.protected_changes, base.false_tests_blocked),
+            (Some(0), Some(1))
+        );
+        let approval = b.one_way[0].approval.as_ref().expect("who approved it");
+        assert_eq!(approval.by, "human");
+        let diff: DiffView =
+            serde_json::from_value(mock.query("diff", &json!({"goal_id": "G3"})).unwrap()).unwrap();
+        for f in &diff.files {
+            let kinds: Vec<CardKind> = f
+                .card_ids
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|id| card_of(mock.state(), id).kind)
+                .collect();
+            assert_eq!(f.card_kinds.as_ref(), Some(&kinds), "{}", f.path);
+        }
+
+        // The name on the banner is the name that is sent.
+        let banner = mock.state().banners.iter().find(|b| b.kind == "landing");
+        let line = &banner.expect("the branch moved").message;
+        assert_eq!(line.key, MessageKey::BriefLandingBranchMoved);
+        let Some(Scalar::Str(name)) = line.args.get("suggest").cloned() else {
+            panic!("no name");
+        };
+        let c = challenge_of(act(
+            &mut mock,
+            "land",
+            ActionParams::LandingApply {
+                goal_id: "G3".into(),
+                target: LandingTarget::Branch,
+                branch: Some(name.clone()),
+            },
+        ));
+        assert!(!c.human_only);
+        assert_eq!(c.op_label.args.get("ref"), Some(&Scalar::Str(name.clone())));
+        assert_eq!(
+            confirm_with(&mut mock, "yes", &c).status,
+            ActionStatus::Accepted
+        );
+        let st = mock.state();
+        assert_eq!(st.goals[0].phase, GoalPhase::Landed);
+        let banner = st.banners.iter().find(|b| b.kind == "landing").unwrap();
+        assert_eq!(
+            banner.message.args.get("ref"),
+            Some(&Scalar::Str(name.clone()))
+        );
+        let r = act(
+            &mut mock,
+            "undo",
+            ActionParams::UndoLastMerge {
+                goal_id: Some("G3".into()),
+                repo_id: None,
+            },
+        );
+        let e = r.error.unwrap();
+        assert_eq!(e.message.key, MessageKey::UndoRefusedBranchCheckedOut);
+        assert_eq!(e.message.text_args["branch"].text, name);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s3_launch_hold_stops_the_countdown_and_keeps_the_plan_until_launch_now() {
+        let mut mock = play("s3_launch_hold");
+        assert!(session_of(&mock).countdown_deadline.is_some());
+        let plan = session_of(&mock).plan.clone();
+        assert!(plan.is_some());
+        let r = act(&mut mock, "hold", ActionParams::LaunchHold {});
+        assert_eq!(r.status, ActionStatus::Done);
+        assert_eq!(session_of(&mock).countdown_deadline, None);
+        mock.advance(60.0).unwrap();
+        let s = session_of(&mock);
+        assert_eq!((s.phase, &s.plan), (GoalPhase::Launching, &plan));
+        let r = act(&mut mock, "go", ActionParams::LaunchNow {});
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let st = mock.state();
+        assert_eq!(st.goals[0].phase, GoalPhase::Running);
+        assert!(st.phase0.is_empty());
+        all_used(&mock);
+    }
+
+    #[test]
+    fn home_notices_say_what_keeps_the_work_back_and_which_cli_needs_the_person() {
+        let mut mock = play("home_notices");
+        let start = mock.scenario_start();
+        board_agrees(&start);
+        let place = &start.places[0];
+        assert_eq!(
+            place.blocked_reason.as_ref().map(|m| m.key),
+            Some(MessageKey::PlaceBlockedProcesses)
+        );
+        assert!(place.free_disk_gib.is_some() && mock.state().places[0].blocked_reason.is_none());
+        let rows: Vec<&TodoItem> = start
+            .todo
+            .decide_now
+            .iter()
+            .chain(&start.todo.fyi)
+            .collect();
+        for r in &rows {
+            // A row of one CLI names it.
+            let cli = matches!(
+                r.kind,
+                TodoKind::CredentialMissing | TodoKind::CliStopped | TodoKind::CliRefused
+            );
+            assert_eq!(cli, r.title.args.contains_key("harness"), "{}", r.item_id);
+            assert_eq!(
+                r.route_off.is_some(),
+                r.kind == TodoKind::OfferingOff,
+                "{}",
+                r.item_id
+            );
+        }
+        let off = rows
+            .iter()
+            .find(|r| r.kind == TodoKind::OfferingOff)
+            .unwrap();
+        let route = off.route_off.as_ref().unwrap();
+        assert_eq!(route.reason.key, MessageKey::RouteOffModelGone);
+        assert_eq!(
+            off.title.args["offering_id"],
+            Scalar::Str(route.offering_id.clone())
+        );
+        let has = |st: &Snapshot, k: TodoKind| st.todo.fyi.iter().any(|r| r.kind == k);
+        assert!(has(&start, TodoKind::LimitsExhausted) && !has(&start, TodoKind::PaidCredits));
+        assert_eq!(start.counters.running, 0);
+        let end = mock.state().clone();
+        board_agrees(&end);
+        assert!(!has(&end, TodoKind::LimitsExhausted) && has(&end, TodoKind::PaidCredits));
+        assert_eq!(end.counters.running, 1);
+        let r = act(
+            &mut mock,
+            "on",
+            ActionParams::OfferingEnable {
+                offering_id: route.offering_id.clone(),
+            },
+        );
+        let c = challenge_of(r);
+        assert!(!c.human_only && has(mock.state(), TodoKind::OfferingOff));
+        assert_eq!(
+            confirm_with(&mut mock, "on-yes", &c).status,
+            ActionStatus::Done
+        );
+        assert!(!has(mock.state(), TodoKind::OfferingOff));
+        all_used(&mock);
+    }
+
+    #[test]
+    fn control_apply_refused_names_each_problem_and_offers_nothing_until_it_is_corrected() {
+        let mock = play("control_apply_refused");
+        let start = mock.scenario_start();
+        let row = &start.todo.decide_now[0];
+        assert!(row.actions.is_empty() && row.control_apply.is_none());
+        let problems = row.violations.as_ref().unwrap();
+        assert!((1..=TodoItem::VIOLATIONS_MAX).contains(&problems.len()));
+        assert_eq!(
+            row.title.args["problems"],
+            Scalar::Int(problems.len() as i64)
+        );
+        for v in problems {
+            assert_eq!(v.message.key, MessageKey::ViolationControlFile);
+            assert_eq!(v.message.args["code"], Scalar::Str(v.code.clone()));
+            assert!(!v.field_path.is_empty());
+        }
+        let now = &mock.state().todo.decide_now[0];
+        assert_eq!(now.item_id, row.item_id);
+        assert!(now.version > row.version && now.violations.is_none());
+        assert!(now.control_apply.is_some() && !now.actions.is_empty());
+    }
+
+    #[test]
+    fn s5_undo_reasons_tells_each_refusal_and_what_the_landed_branch_does() {
+        let mut mock = play("s5_undo_reasons");
+        let landed = mock.state().clone();
+        assert_eq!(landed.goals[0].landing_target, LandingTarget::Main);
+        let undo = |mock: &mut MockEngine, id: &str| {
+            let params = ActionParams::UndoGoal {
+                goal_id: "G3".into(),
+            };
+            act(mock, id, params)
+        };
+        let r = undo(&mut mock, "first");
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert_eq!(
+            r.error.unwrap().message.key,
+            MessageKey::UndoRefusedUnsavedChanges
+        );
+        let r = undo(&mut mock, "second");
+        assert_eq!(
+            r.error.unwrap().message.key,
+            MessageKey::UndoRefusedMainMoved
+        );
+        let told = |st: &Snapshot| {
+            let b = st.banners.iter().find(|b| b.banner_id == "landing:G3");
+            b.map(|b| b.message.key)
+        };
+        // Main changed while the checks ran, or they ended early: accepted, then nothing undone.
+        for (id, why) in [
+            ("third", MessageKey::ChecksChanged),
+            ("fourth", MessageKey::ChecksStopped),
+        ] {
+            let c = challenge_of(undo(&mut mock, id));
+            assert_eq!(
+                confirm_with(&mut mock, &format!("{id}-yes"), &c).status,
+                ActionStatus::Accepted
+            );
+            assert_eq!(told(mock.state()), Some(why));
+            assert_eq!(mock.state().goals, landed.goals);
+        }
+        let c = challenge_of(undo(&mut mock, "fifth"));
+        assert_eq!(
+            confirm_with(&mut mock, "fifth-yes", &c).status,
+            ActionStatus::Accepted
+        );
+        // Undone in orch's own copy first; the person's branch follows when it can.
+        let lines: Vec<Option<MessageKey>> = states(&mock).iter().map(told).collect();
+        assert!(lines.contains(&Some(MessageKey::UndoLandingBehind)));
+        let st = mock.state();
+        assert_eq!(st.goals[0].phase, GoalPhase::Running);
+        assert_eq!(told(st), Some(MessageKey::BriefLandingRevertedMain));
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s5_auto_one_judge_lands_on_a_branch_by_itself_and_says_why() {
+        let mock = play("s5_auto_one_judge");
+        let start = mock.scenario_start();
+        assert_eq!(start.modes.judge_diversity, JudgeDiversity::SingleModel);
+        let goal = &start.goals[0];
+        assert_eq!(
+            (goal.approval_mode, goal.landing_target),
+            (ApprovalMode::Auto, LandingTarget::Main)
+        );
+        let st = mock.state();
+        assert_eq!(st.goals[0].phase, GoalPhase::Landed);
+        let banner = st.banners.iter().find(|b| b.banner_id == "landing:G3");
+        let told = &banner.expect("a banner").message;
+        assert_eq!(told.key, MessageKey::BriefLandingFallbackOneJudge);
+        assert_eq!(
+            told.args.get("fallback"),
+            Some(&Scalar::Str("orch/G3".into()))
+        );
+        all_used(&mock);
+    }
+
+    #[test]
+    fn home_single_card_starts_one_card_without_a_first_screen() {
+        let mut mock = play("home_single_card");
+        assert_eq!(mock.state().goals[0].origin, Some(GoalOrigin::Sentence));
+        let texts: Vec<String> = (0..2)
+            .map(|i| path_of_match("home_single_card", i, "card_json"))
+            .collect();
+        let start = |mock: &mut MockEngine, id: &str, card_json: &str| {
+            let params = ActionParams::CardStart {
+                card_json: card_json.into(),
+                folder_choice: "here".into(),
+                approval_mode: Some(ApprovalMode::ReviewImportant),
+            };
+            act(mock, id, params)
+        };
+        let before = mock.state().clone();
+        let r = start(&mut mock, "wrong", &texts[0]);
+        assert_eq!(r.status, ActionStatus::Rejected);
+        let Some(ActionResult::Violations { violations }) = r.result else {
+            panic!("no reasons");
+        };
+        assert!(violations[0].reason.is_some());
+        assert_eq!(mock.state(), &before);
+        let r = start(&mut mock, "right", &texts[1]);
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let Some(ActionResult::Goal { goal_id }) = r.result else {
+            panic!("no goal");
+        };
+        let st = mock.state();
+        let g = st.goals.iter().find(|g| g.goal_id == goal_id).unwrap();
+        assert_eq!(
+            (g.origin, g.phase, g.cards_total),
+            (Some(GoalOrigin::SingleCard), GoalPhase::Running, 1)
+        );
+        assert!(st.phase0.is_empty());
+        assert_eq!(st.cards.iter().filter(|c| c.goal_id == goal_id).count(), 1);
+        all_used(&mock);
     }
 }

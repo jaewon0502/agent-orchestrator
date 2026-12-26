@@ -287,6 +287,27 @@ fn followup_is_available_after_landing_or_completion_but_not_abandonment() {
 }
 
 #[test]
+fn a_refused_followup_keeps_the_completed_goal_without_starting_an_intake() {
+    let mut source = connected(MockEngine::load("s5_web").unwrap());
+    source.client_mut().play_to_end().unwrap();
+    source.poll().unwrap();
+    let before = source.snapshot().unwrap();
+    let mut link = replying(
+        before,
+        "goal_followup",
+        json!({"status":"rejected","error":{"code":"refused","message":{"key":"error.refused"}}}),
+    );
+    let req = request(P::GoalFollowup {
+        goal_id: "G3".into(),
+    });
+    assert_eq!(link.act(&req).unwrap().status, ActionStatus::Rejected);
+    assert_eq!(link.poll(), Ok(Sync::Events(0)));
+    assert_eq!(link.snapshot(), Some(before));
+    assert!(link.writable() && link.challenge().is_none());
+    assert_eq!(link.client_mut().requests(), std::slice::from_ref(&req));
+}
+
+#[test]
 fn a_goal_followup_cannot_open_a_confirmation() {
     let mut snapshot = MockEngine::load("s5_undo_goal").unwrap().scenario_start();
     snapshot.limits.clear();

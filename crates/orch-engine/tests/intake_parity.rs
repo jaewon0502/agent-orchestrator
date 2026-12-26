@@ -5,6 +5,9 @@
 //! this test rebuilds each input, runs the engine and compares. Korean messages are
 //! rendered here (`cards_ko`), never by the engine (R5).
 //!
+//! The reference has no runner for cards that read outside input or have effect SE2. The
+//! engine runs them like the others (the isolation decision of 2026-12-09, DESIGN §6.1).
+//!
 //! Needs python3 3.12 or newer on PATH; the test fails rather than skips without one.
 
 use std::collections::BTreeMap;
@@ -13,7 +16,7 @@ use std::process::Command;
 use std::sync::LazyLock;
 
 use orch_contract::ids::{Kind, format_id};
-use orch_engine::cards::IntakeError;
+use orch_engine::cards::{Code, IntakeError, Why};
 use orch_engine::intake::{
     self as i, AcceptedCard, BaseTreeProblem, IntakeInput, LineageInfo, Note,
 };
@@ -210,7 +213,6 @@ fn accepted_json(a: &AcceptedCard) -> Value {
         "blocked_by_hold": a.blocked_by_hold,
         "held_lineages": a.held_lineages,
         "also_overlapped": a.also_overlapped,
-        "needs_r2": a.needs_r2,
         "notes": a.notes.iter().map(note_ko).collect::<Vec<_>>(),
     })
 }
@@ -231,6 +233,7 @@ fn problem_ko(p: &BaseTreeProblem) -> String {
 fn intake_matches_python() {
     let cases = arr(&REFERENCE["intake"]);
     let (mut passed, mut refused, mut joined, mut held, mut noted) = (0, 0, 0, 0, 0);
+    let mut unplaced = 0;
     for (n, case) in cases.iter().enumerate() {
         let specs: Vec<CardSpec> = arr(&case["specs"]).iter().map(spec_from).collect();
         let g = arr(&case["goal"]);
@@ -271,6 +274,7 @@ fn intake_matches_python() {
             lineages: &lineages,
             now: case["now"].as_f64().unwrap(),
             base_paths: base.as_deref(),
+            repair: false,
         };
         let res = i::intake(&specs, &input, &mut issue);
         let got = json!({
@@ -279,8 +283,40 @@ fn intake_matches_python() {
             "new_lineages": res.new_lineages.iter().map(lineage_json).collect::<Vec<_>>(),
             "calls": calls,
         });
+        // Where the reference has no runner for a card, the engine asks only whether the goal
+        // allows its effect.
+        let errors: Vec<Value> = arr(&case["errors"])
+            .iter()
+            .filter_map(|e| {
+                if e[0] != "no_runner_for_card" {
+                    return Some(e.clone());
+                }
+                let of = |s: &&CardSpec| Some(s.slug.as_str()) == e[1].as_str();
+                let effect = specs.iter().find(of).expect("the card").effect_request;
+                (!goal
+                    .allowed_effects
+                    .iter()
+                    .any(|a| a.rank() >= effect.rank()))
+                .then(|| {
+                    error_json(&IntakeError {
+                        code: Code::Effect,
+                        slug: e[1].as_str().map(str::to_owned),
+                        why: Why::EffectAboveGoal(effect),
+                    })
+                })
+            })
+            .collect();
+        if errors.is_empty() && !arr(&case["errors"]).is_empty() {
+            // The reference stopped here, so there is no more to compare with.
+            assert!(
+                res.ok() && res.cards.len() == specs.len(),
+                "intake case {n}"
+            );
+            unplaced += 1;
+            continue;
+        }
         let want = json!({
-            "errors": case["errors"],
+            "errors": errors,
             "cards": case["cards"],
             "new_lineages": case["new_lineages"],
             "calls": case["calls"],
@@ -303,6 +339,10 @@ fn intake_matches_python() {
     assert!(
         passed >= 200 && refused >= 1000,
         "{passed} passed, {refused} refused"
+    );
+    assert!(
+        unplaced >= 10,
+        "{unplaced} cards the reference cannot place"
     );
     assert!(
         joined >= 100 && held >= 30 && noted >= 300,

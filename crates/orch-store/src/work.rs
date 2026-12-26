@@ -914,8 +914,8 @@ pub fn finish_attempt(
     )? == 1)
 }
 
-/// One model call in the §12 ledger: a worker turn (`attempt_id` set) or a judge run
-/// (no attempt row; its verdict keeps the cost), as `ledger_append` in the reference.
+/// One model call in the §12 ledger: a worker turn, a judge run on `attempt_id` (told
+/// apart by the role it is tagged with), or a planning turn, which has no attempt.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LedgerRow<'a> {
     pub attempt_id: Option<&'a str>,
@@ -924,7 +924,7 @@ pub struct LedgerRow<'a> {
     pub duration_s: Option<f64>,
 }
 
-/// Append a ledger row; returns its id.
+/// Append a ledger row, which says whether bought credits paid for the call (§12); returns its id.
 ///
 /// # Errors
 /// A database failure.
@@ -951,7 +951,15 @@ pub fn ledger_append(
             row.duration_s
         ],
     )?;
-    Ok(tx.last_insert_rowid())
+    let id = tx.last_insert_rowid();
+    if crate::user_version(tx)? >= 5 {
+        let paid = crate::routes::spends_credits(tx, row.offering_id, ts)?;
+        tx.execute(
+            "UPDATE ledger SET paid = ?1 WHERE id = ?2",
+            params![paid, id],
+        )?;
+    }
+    Ok(id)
 }
 
 /// Record the attempt's `content_id` (an empty id is stored as NULL).
@@ -1038,20 +1046,72 @@ pub fn record_judge_agy_429(
     outcome: &str,
     now: f64,
 ) -> Result<(), StoreError> {
+    let problem = JudgeProblem {
+        card_id,
+        attempt_id,
+        candidate_sha,
+        offering_id,
+        verdict_id: None,
+        code: JUDGE_AGY_429,
+        detail: outcome,
+    };
+    record_judge_problem(tx, &problem, now)
+}
+
+/// What a rule found in one judge run (§8.6), by its problem code.
+#[derive(Clone, Debug)]
+pub struct JudgeProblem<'a> {
+    pub card_id: &'a str,
+    pub attempt_id: &'a str,
+    /// The merge candidate it judged, or `None` for the attempt's own result.
+    pub candidate_sha: Option<&'a str>,
+    pub offering_id: &'a str,
+    pub verdict_id: Option<&'a str>,
+    pub code: &'a str,
+    pub detail: &'a str,
+}
+
+/// # Errors
+/// A database failure.
+pub fn record_judge_problem(
+    tx: &Transaction<'_>,
+    p: &JudgeProblem<'_>,
+    now: f64,
+) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO judge_problems(card_id, attempt_id, candidate_sha, offering_id, \
-         code, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+         verdict_id, code, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         params![
-            card_id,
-            attempt_id,
-            candidate_sha,
-            offering_id,
-            JUDGE_AGY_429,
-            outcome,
+            p.card_id,
+            p.attempt_id,
+            p.candidate_sha,
+            p.offering_id,
+            p.verdict_id,
+            p.code,
+            p.detail,
             now
         ],
     )?;
     Ok(())
+}
+
+/// How often judges had the problem `code` with one candidate of an attempt.
+///
+/// # Errors
+/// A database failure.
+pub fn count_judge_problems(
+    conn: &rusqlite::Connection,
+    card_id: &str,
+    attempt_id: &str,
+    candidate_sha: Option<&str>,
+    code: &str,
+) -> Result<i64, StoreError> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM judge_problems \
+         WHERE card_id = ? AND attempt_id = ? AND candidate_sha IS ? AND code = ?",
+        params![card_id, attempt_id, candidate_sha, code],
+        |row| row.get(0),
+    )?)
 }
 
 // ---------------------------------------------------------------------------------- verdicts
@@ -1197,6 +1257,19 @@ pub fn verdicts_by_patch_id(
     )
 }
 
+/// How far the judge of the card's last PASS was from its builder (§8.4), or `None`.
+///
+/// # Errors
+/// A database failure.
+pub fn last_pass_diversity(
+    conn: &rusqlite::Connection,
+    card_id: &str,
+) -> Result<Option<String>, StoreError> {
+    let sql = "SELECT diversity FROM verdicts WHERE card_id = ? AND verdict = 'PASS' \
+               ORDER BY rowid DESC LIMIT 1";
+    Ok(query(conn, sql, &[&card_id], |row| Ok(row.get(0)?))?.pop())
+}
+
 /// FAIL verdicts on this change for the card or any card of its lineage.
 ///
 /// # Errors
@@ -1313,6 +1386,40 @@ pub fn enqueue_merge(
     Ok(id)
 }
 
+/// Count the time in the queue of a card's waiting merge from now.
+///
+/// # Errors
+/// A database failure.
+pub fn restart_queued_merge(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE merges SET enqueued_at = ?1, updated_at = ?1 WHERE card_id = ?2 AND status = 'queued'",
+        params![now, card_id],
+    )?;
+    Ok(())
+}
+
+/// The patch id a card was last queued with.
+///
+/// # Errors
+/// A database failure.
+pub fn last_patch_id(
+    conn: &rusqlite::Connection,
+    card_id: &str,
+) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT patch_id FROM merges WHERE card_id = ? AND patch_id IS NOT NULL \
+             ORDER BY rowid DESC LIMIT 1",
+            [card_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// # Errors
 /// A database failure.
 pub fn get_merge(
@@ -1375,6 +1482,8 @@ pub struct MergeMove<'a> {
     pub expected_old_sha: Option<&'a str>,
     /// `None` keeps the stored reason.
     pub reason: Option<&'a str>,
+    /// The merge ends without a commit of its own: the SHAs of an earlier try go.
+    pub no_commit: bool,
 }
 
 /// Move a merge row. `committing` needs both SHAs: it is the record committed before the
@@ -1393,11 +1502,11 @@ pub fn set_merge_status(
         what: "merge",
         key: merge_id.to_string(),
     })?;
-    let cand = m.candidate_sha.map(str::to_string).or(cur.candidate_sha);
-    let old = m
-        .expected_old_sha
-        .map(str::to_string)
-        .or(cur.expected_old_sha);
+    let kept = |new: Option<&str>, stored: Option<String>| {
+        new.map(str::to_string).or(stored.filter(|_| !m.no_commit))
+    };
+    let cand = kept(m.candidate_sha, cur.candidate_sha);
+    let old = kept(m.expected_old_sha, cur.expected_old_sha);
     let empty = |s: &Option<String>| s.as_deref().is_none_or(str::is_empty);
     if m.status == "committing" && (empty(&cand) || empty(&old)) {
         return Err(StoreError::Invalid(
@@ -1609,6 +1718,41 @@ pub fn set_attempt_end_mark(
     require(n, "attempt", attempt_id)
 }
 
+/// Keep what the snapshots of an attempt showed about the path rules (DN-03).
+///
+/// # Errors
+/// A missing attempt or a database failure.
+pub fn set_attempt_scope_facts(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    facts: &Value,
+) -> Result<(), StoreError> {
+    let n = tx.execute(
+        "UPDATE attempts SET scope_facts=? WHERE id=?",
+        params![dumps(facts), attempt_id],
+    )?;
+    require(n, "attempt", attempt_id)
+}
+
+/// # Errors
+/// A database failure or unreadable facts.
+pub fn attempt_scope_facts(
+    conn: &rusqlite::Connection,
+    attempt_id: &str,
+) -> Result<Option<Value>, StoreError> {
+    let facts: Option<String> = conn
+        .query_row(
+            "SELECT scope_facts FROM attempts WHERE id=?",
+            [attempt_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    facts
+        .map(|s| json(&s, "attempts", "scope_facts", attempt_id))
+        .transpose()
+}
+
 /// # Errors
 /// A database failure or unreadable end mark.
 pub fn attempt_end_mark(
@@ -1669,9 +1813,70 @@ pub fn put_check_result(tx: &Transaction<'_>, r: &CheckRecord<'_>) -> Result<i64
     )?)
 }
 
+/// Delete the results of `repo` checked before `before`, except the baselines of the tree
+/// `main`, which count as long as main stays there. Returns how many went.
+///
+/// # Errors
+/// A database failure.
+pub fn prune_check_results(
+    tx: &Transaction<'_>,
+    repo: &str,
+    main: Option<&str>,
+    before: f64,
+) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        "DELETE FROM check_results WHERE repo_id = ?1 AND checked_at < ?2
+             AND NOT (purpose = 'baseline' AND tree IS ?3)",
+        params![repo, before, main],
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_checks_go_but_not_the_baselines_of_main() -> Result<(), StoreError> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::migrate(&mut db)?;
+        crate::write(&mut db, |tx| {
+            tx.execute_batch(
+                "INSERT INTO repos(id, source_path, canonical_path, default_branch, created_at)
+                     VALUES ('R1', 'src', 'r.git', 'main', 1), ('R2', 'src2', 'r2.git', 'main', 1);",
+            )?;
+            for (repo_id, purpose, tree, checked_at) in [
+                ("R1", "attempt", "main", 9.0),
+                ("R1", "attempt", "late", 10.0),
+                ("R1", "baseline", "main", 9.0),
+                ("R1", "baseline", "old", 9.0),
+                ("R2", "attempt", "other", 9.0),
+            ] {
+                let row = CheckRecord {
+                    repo_id,
+                    purpose,
+                    from_tree: "",
+                    tree,
+                    config_key: "ck1:one",
+                    outcome: "pass",
+                    report: &Value::Null,
+                    card_id: None,
+                    attempt_id: None,
+                    checked_at,
+                };
+                put_check_result(tx, &row)?;
+            }
+            assert_eq!(prune_check_results(tx, "R1", Some("main"), 10.0)?, 2);
+            let mut left =
+                tx.prepare("SELECT purpose || ':' || tree FROM check_results ORDER BY 1")?;
+            let left: Vec<String> = left
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(left, ["attempt:late", "attempt:other", "baseline:main"]);
+            // Without a main nothing old is kept.
+            assert_eq!(prune_check_results(tx, "R1", None, 10.0)?, 1);
+            Ok(())
+        })
+    }
 
     #[test]
     fn checks_replace_only_the_exact_input_key() -> Result<(), StoreError> {

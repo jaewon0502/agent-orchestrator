@@ -27,6 +27,9 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/V2.sql"),
     include_str!("../migrations/V3.sql"),
     include_str!("../migrations/V4.sql"),
+    include_str!("../migrations/V5.sql"),
+    include_str!("../migrations/V6.sql"),
+    include_str!("../migrations/V7.sql"),
 ];
 
 /// The schema version this program writes and understands.

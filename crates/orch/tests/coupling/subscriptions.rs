@@ -2,18 +2,22 @@
 //! Bind only synthetic accounts and slot counts. No live detection or DB lookup.
 
 use super::codex::{Scratch, compile_fake, private_dir, repository};
+use super::ending;
 use WorkerFailure::{
     AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, SensitiveOutput, Transient,
-    Unverified, VerifierError,
+    VerifierError, WrongVersion,
 };
 use orch::verifier::ManagedJudge;
 use orch::workers::group::Group;
 use orch::workers::{BindingResult, Bindings, Bound, agy_with, claude_with};
+use orch_contract::VerdictValue;
 use orch_engine::gitops::{CollectOpts, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
+use orch_engine::manager::pinned;
 use orch_engine::manager::ports::{
     LiveJudge, Review, Verdict, Work, WorkResult, Worker, WorkerFailure,
 };
+use orch_engine::manager::turn::Watch;
 use orch_engine::manager::worker_status::parse_worker_status;
 use orch_engine::mergeq::MAIN_REF;
 use orch_engine::model::{Card, CardKind, CardSpec, CardState};
@@ -28,10 +32,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-fn install(paths: &StatePaths, harness: &str, version: &str) -> PathBuf {
+/// `inside` is the folder of the executable below its version, as in an app bundle.
+fn install(paths: &StatePaths, harness: &str, version: &str, inside: &str) -> PathBuf {
     let cli = private_dir(paths.root.join("cli"));
     let directory = private_dir(cli.join(harness));
-    let bin = private_dir(directory.join(version));
+    let bin = inside
+        .split_terminator('/')
+        .fold(private_dir(directory.join(version)), |at, part| {
+            private_dir(at.join(part))
+        });
     let exe = compile_fake(&bin, "tests/coupling/subscription_fixture.rs");
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
     let stat = exe.metadata().unwrap();
@@ -50,7 +59,7 @@ fn install(paths: &StatePaths, harness: &str, version: &str) -> PathBuf {
     let output = String::from_utf8(result.stdout).unwrap();
     let hash = output.split_whitespace().next().unwrap();
     let state = format!(
-        r#"{{"v":1,"harness":"{harness}","current":"{version}","versions":{{"{version}":{{"mode":"copy","exe":{exe:?},"size":{},"mtime_ns":{modified},"sha256":"sha256:{hash}"}}}}}}"#,
+        r#"{{"v":1,"harness":"{harness}","current":"{version}","versions":{{"{version}":{{"how":"auto_free_check","promoted_at":"2026-12-24T00:00:00Z","mode":"copy","exe":{exe:?},"size":{},"mtime_ns":{modified},"sha256":"sha256:{hash}"}}}}}}"#,
         stat.len()
     );
     let pin = directory.join("state.json");
@@ -92,6 +101,10 @@ impl Adapter for Observe {
         self.0.workspace(offering)
     }
 
+    fn watch(&mut self, watch: &Arc<Watch>) {
+        self.0.watch(watch);
+    }
+
     fn invoke(&mut self, request: Request<'_>) -> Result<Response, Failure> {
         let offering = request.offering;
         let blocked = request.prompt.contains("BLOCKED_CASE");
@@ -113,6 +126,8 @@ impl Adapter for Observe {
                 cache_read: 10,
                 cache_write: 0,
                 served_model: (offering.harness == "claude").then(|| offering.model.clone()),
+                usd_micros: None,
+                past_limit: None,
             }
         );
         Ok(response)
@@ -140,6 +155,7 @@ fn google_admission(paths: &StatePaths, offering: &Offering) {
             effort: offering.effort.as_deref(),
             prompt: "must not reach a worker",
             write_deny: &[],
+            project: &Default::default(),
             timeout: std::time::Duration::from_secs(60),
         })
     };
@@ -163,20 +179,25 @@ fn google_admission(paths: &StatePaths, offering: &Offering) {
     assert!(!paths.root.join("observed").exists());
 }
 
-fn exercise(harness: &str) {
+fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
+    crate::keep_deadlines();
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-turn-{id:016x}")),
     ));
     let paths = StatePaths::new(private_dir(root.0.join("state")));
-    private_dir(private_dir(paths.root.join("account")).join(".claude"));
+    let account = private_dir(paths.root.join("account"));
+    private_dir(account.join(".claude"));
+    if keychain {
+        private_dir(private_dir(account.join("Library")).join("Keychains"));
+    }
     let mode = paths.root.join("fixture-mode");
     fs::write(&mode, "ready").unwrap();
     let claude = harness == "claude";
-    let (version, route, vendor) = if claude {
-        ("2.1.337", "claude_plan", "anthropic")
+    let (route, vendor) = if claude {
+        ("claude_plan", "anthropic")
     } else {
-        ("1.5.25", "google_plan", "google")
+        ("google_plan", "google")
     };
     let offering = Offering {
         id: Offering::make_id(harness, route, "writer", Some("high")),
@@ -195,7 +216,7 @@ fn exercise(harness: &str) {
     };
     let reserve = || bindings.bind(&paths, "C1", &offering);
     assert!(matches!(reserve(), Err(Transient)));
-    let exe = install(&paths, harness, version);
+    let exe = install(&paths, harness, version, inside);
     let mut other = offering.clone();
     other.limit_owner = "other:subscription".into();
     assert!(matches!(
@@ -235,14 +256,18 @@ fn exercise(harness: &str) {
             adapter: Observe(bound),
             worktrees: worktrees.clone(),
         };
-        worker.run(Work {
+        let result = worker.run(Work {
             git: &git,
             card: &card,
             cards: std::slice::from_ref(&card),
             goal_prompt: "Document the work",
             full_test: None,
+            mocks: &[],
             handoff: None,
-            e2e_after_build: false,
+            skills: "",
+            review: &[],
+            test_after_build: false,
+            on_base: orch_contract::BasePolarity::MustFail,
             attempt_id: attempt,
             offering: &offering,
             effort: offering.effort.as_deref(),
@@ -250,7 +275,9 @@ fn exercise(harness: &str) {
             start_tree: &start,
             seed_tree: None,
             stop: None,
-        })
+            scope: None,
+        });
+        ending(result, true)
     };
     let wip = |attempt: &str| git.ref_value(&format!("{WIP_PREFIX}{attempt}")).unwrap();
     for (attempt, case) in [("A1", "DONE_CASE"), ("A2", "BLOCKED_CASE")] {
@@ -281,12 +308,58 @@ fn exercise(harness: &str) {
         assert!(wip(attempt).is_none());
     }
     // A refused init never settles the gate: the turn fails instead, and the
-    // gate opens when it ends. A second init fails the turn; the first still
-    // settles it once.
-    for (attempt, case, settled) in [("A5", "BAD_INIT", false), ("A10", "DUPLICATE_INIT", true)] {
-        assert_eq!(worker(attempt, case), WorkResult::Infra(Drift), "{case}");
+    // gate opens when it ends. A second init before any result fails the turn; the
+    // first still settles it once.
+    for (attempt, case, reason, settled) in [
+        ("A5", "BAD_INIT", WrongVersion, false),
+        ("A10", "DUPLICATE_INIT", Drift, true),
+    ] {
+        assert_eq!(worker(attempt, case), WorkResult::Infra(reason), "{case}");
         assert!(wip(attempt).is_none());
         assert_eq!(delivered(), (settled, u32::from(settled)), "{case}");
+    }
+    // A turn that repeats one call is ended by the rule, with its draft kept (§7.3).
+    let looped = worker("A11", "LOOP_CASE");
+    assert!(
+        matches!(&looped, WorkResult::Failed(why) if why.starts_with("stopped as a loop: the same tool call ")),
+        "{looped:?}"
+    );
+    let draft = git.ls_tree(&wip("A11").unwrap()).unwrap();
+    assert_eq!(
+        draft[OsStr::new("notes.txt")].oid,
+        git.blob_id(b"draft\n").unwrap()
+    );
+    if claude {
+        // The end of a background command starts another turn after the first result. The init
+        // of that turn settles nothing again, and its report and its files count.
+        let went_on = worker("A14", "BACKGROUND_CASE");
+        assert!(matches!(went_on, WorkResult::Collected(_)), "{went_on:?}");
+        assert_eq!(delivered(), (true, 1));
+        assert!(wip("A14").is_some());
+        // A CLI that does not end by itself after its answer takes nothing from it.
+        let killed = worker("A15", "KILLED_AFTER");
+        assert!(matches!(killed, WorkResult::Collected(_)), "{killed:?}");
+        let workdir = private_dir(paths.root.join("work/limit"));
+        let answered = Observe(reserve().unwrap().unwrap()).invoke(Request {
+            workdir: &workdir,
+            offering: &offering,
+            effort: offering.effort.as_deref(),
+            prompt: "Write notes.txt STAYS_AFTER",
+            write_deny: &[],
+            project: &Default::default(),
+            timeout: std::time::Duration::from_secs(4),
+        });
+        assert!(answered.is_ok());
+        fs::remove_dir_all(workdir).unwrap();
+        // The rule for equal errors reads what Claude reported of each: three different ones
+        // are no loop.
+        let done = worker("A12", "OTHER_ERRORS_CASE");
+        assert!(matches!(done, WorkResult::Collected(_)), "{done:?}");
+        let looped = worker("A13", "SAME_ERRORS_CASE");
+        assert!(
+            matches!(&looped, WorkResult::Failed(why) if why.starts_with("stopped as a loop: the same error 3 times")),
+            "{looped:?}"
+        );
     }
     // The Claude fixture reports a reset one hour after its own clock.
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
@@ -345,6 +418,8 @@ fn exercise(harness: &str) {
         tree: &tree,
         diff: &diff,
         rubric: "Block a change that breaks the card.",
+        acceptance_paths: &[],
+        fix: None,
     };
     // Review as the manager does: ManagedJudge binds the offering and runs the
     // read-only turn under the stop watch.
@@ -384,14 +459,13 @@ fn exercise(harness: &str) {
         cache_read: 10,
         cache_write: 0,
         served_model: served_model.clone(),
+        usd_micros: None,
+        past_limit: None,
     });
     assert_eq!(
         review(""),
         Ok((
-            Verdict {
-                pass: true,
-                served_model: served_model.clone()
-            },
+            Verdict::new(VerdictValue::Pass, served_model.clone()),
             Default::default()
         ))
     );
@@ -410,19 +484,13 @@ fn exercise(harness: &str) {
     .with_groups(groups.clone());
     let (verdict, seen) =
         crate::watching_groups(&groups, || counted.try_judge(job(), "passed SLOW"));
-    assert!(verdict.is_ok_and(|v| v.pass));
+    assert!(verdict.is_ok_and(|v| v.value == VerdictValue::Pass));
     assert!(BOUND.take().is_some());
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(seen.iter().all(|&g| g > 1), "{seen:?}");
     assert!(groups.current().is_empty());
     let (verdict, (findings, tests)) = review("FAIL_CASE").unwrap();
-    assert_eq!(
-        verdict,
-        Verdict {
-            pass: false,
-            served_model
-        }
-    );
+    assert_eq!(verdict, Verdict::new(VerdictValue::Fail, served_model));
     assert_eq!(findings[0]["path"], "notes.txt");
     assert_eq!(tests, ["assert False"]);
     assert_eq!(last.take(), (answered.clone(), true));
@@ -444,19 +512,22 @@ fn exercise(harness: &str) {
     fs::write(source.join("zbig.txt"), "big line\n".repeat(20_000)).unwrap();
     let cut = git.collect_tree(&source, &CollectOpts::default()).unwrap();
     let cut_diff = git.diff_text::<&str>(&start, &cut, &[]).unwrap();
-    assert_eq!(review_of("", &cut, &cut_diff), Err(Unverified));
+    let unread = |case: &str| {
+        let (verdict, _) = review_of(case, &cut, &cut_diff).unwrap();
+        assert_eq!(verdict.value, VerdictValue::Error, "{case}");
+        let codes: Vec<_> = verdict.problems.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(codes, ["judge_diff_unread"], "{case}");
+    };
+    unread("");
     // An empty call id names no call (judge.files_read, `if ev.id`).
-    assert_eq!(
-        review_of("CUT_READ_EMPTY_ID", &cut, &cut_diff),
-        Err(Unverified)
-    );
+    unread("CUT_READ_EMPTY_ID");
     let (verdict, _) = review_of("CUT_READ", &cut, &cut_diff).unwrap();
-    assert!(verdict.pass);
+    assert_eq!(verdict.value, VerdictValue::Pass);
     assert_eq!(last.take(), (answered.clone(), true));
     if !claude {
         // agy's first step, index 0, is an id like any other.
         let (verdict, _) = review_of("CUT_READ_STEP0", &cut, &cut_diff).unwrap();
-        assert!(verdict.pass);
+        assert_eq!(verdict.value, VerdictValue::Pass);
     }
     if claude {
         assert_eq!(review("WRONG_MODEL"), Err(Drift));
@@ -470,8 +541,8 @@ fn exercise(harness: &str) {
     // A leader that entered and gave no answer, its init refused or never sent,
     // has one 0-token row, as the reference writes one for every spawned run
     // (`jr.started`); neither init settles the admission gate.
-    for case in ["BAD_INIT", "NO_INIT"] {
-        assert_eq!(review(case), Err(Drift), "{case}");
+    for (case, reason) in [("BAD_INIT", WrongVersion), ("NO_INIT", Drift)] {
+        assert_eq!(review(case), Err(reason), "{case}");
         assert_eq!(last.take(), (Some(Usage::default()), false), "{case}");
     }
     // Bound but refused before its leader spawned (a worker's WIP tree is not a
@@ -524,12 +595,25 @@ fn exercise(harness: &str) {
 
 #[test]
 fn claude_managed_worker_and_blind_review() {
-    exercise("claude");
+    exercise("claude", "2.1.337", "", false);
+}
+
+/// macOS keeps the login in the keychain and not in a file of the config directory.
+#[test]
+fn claude_with_its_login_in_the_keychain_works_and_reviews() {
+    exercise("claude", "2.1.337", "", true);
+}
+
+/// A version above the tested ones is taken by its pin alone, so the turn must read the pin's
+/// version and not the folder the executable is in.
+#[test]
+fn a_newer_claude_in_an_app_bundle_works_and_reviews() {
+    exercise("claude", "2.1.353", "claude.app/Contents/MacOS", false);
 }
 
 #[test]
 fn gemini_managed_worker_and_blind_review() {
-    exercise("agy");
+    exercise("agy", "1.5.25", "", false);
 }
 
 #[test]
@@ -538,6 +622,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
     use orch_engine::manager::turn::{Login, Subscription};
     use orch_engine::redact::Redactor;
 
+    crate::keep_deadlines();
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-redact-{id:016x}")),
@@ -546,7 +631,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
     let account = private_dir(paths.root.join("account"));
     private_dir(account.join(".claude"));
     fs::write(paths.root.join("fixture-mode"), "ready").unwrap();
-    install(&paths, "claude", "2.1.337");
+    install(&paths, "claude", "2.1.337", "");
     let workdir = private_dir(paths.root.join("work"));
     let offering = Offering {
         id: "claude.claude_plan.default.high".into(),
@@ -570,6 +655,10 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
         )
         .unwrap()
         .unwrap();
+        // The copy it runs stays, also when another version is taken meanwhile (§4.7).
+        let copy = pinned::resolve(&paths, &ClaudeAdapter).unwrap();
+        let removal = fs::File::open(copy).unwrap().try_lock();
+        assert!(matches!(removal, Err(fs::TryLockError::WouldBlock)));
         if let Some(redactor) = live {
             sub = sub.with_redactor(redactor);
         }
@@ -579,6 +668,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
             effort: offering.effort.as_deref(),
             prompt,
             write_deny: &[],
+            project: &Default::default(),
             timeout: std::time::Duration::from_secs(30),
         })
     };
@@ -621,6 +711,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
             effort: offering.effort.as_deref(),
             prompt,
             write_deny: &[],
+            project: &Default::default(),
             timeout: std::time::Duration::from_secs(30),
         })
     };
@@ -640,13 +731,20 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
     }
 }
 
-#[test]
-fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
+/// A turn in which agy asks for a login once it is interrupted.
+const LOGIN_PROMPT: &str = "Write notes.txt SIGINT_AUTH_WAIT";
+
+/// How an agy worker that got `prompt` ends when its time is up, with the fixture's quota in
+/// `mode`, and the limits it told.
+fn agy_turn(mode: &str, prompt: &str) -> (Option<Failure>, Vec<String>) {
     use orch_adapter_agy::{
-        AgyAdapter, finish_home, prepare_home, quota_headroom, usage_auth_error, usage_ready,
+        AgyAdapter, finish_home, prepare_home, quota_headroom, quota_windows, usage_auth_error,
+        usage_ready,
     };
+    use orch_engine::manager::live::Output;
     use orch_engine::manager::turn::{Google, Login, Subscription};
 
+    crate::keep_deadlines();
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-agy-sigint-{id:016x}")),
@@ -654,8 +752,7 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
     let paths = StatePaths::new(private_dir(root.0.join("state")));
     let account = private_dir(paths.root.join("account"));
     private_dir(private_dir(paths.root.join("agy-homes")).join("1"));
-    fs::write(paths.root.join("fixture-mode"), "ready").unwrap();
-    install(&paths, "agy", "1.5.25");
+    install(&paths, "agy", "1.5.25", "");
     let workdir = private_dir(paths.root.join("work"));
     let offering = Offering {
         id: "agy.google_plan.default.high".into(),
@@ -667,6 +764,9 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
         model_vendor: "google".into(),
         limit_owner: "google:subscription".into(),
     };
+    fs::write(paths.root.join("fixture-mode"), mode).unwrap();
+    let heard: Arc<std::sync::Mutex<Vec<Output>>> = Arc::default();
+    let told = Arc::clone(&heard);
     let mut sub = Subscription::bind(
         &paths,
         "C1",
@@ -674,26 +774,71 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
         AgyAdapter,
         &account,
         Login::Google {
-            slots: 1,
+            homes: 1..=1,
             adapter: Google {
                 prepare: prepare_home,
                 finish: finish_home,
                 usage_ready,
                 usage_auth_error,
                 quota_headroom,
+                quota_windows,
             },
         },
         observe,
     )
     .unwrap()
-    .unwrap();
+    .unwrap()
+    .with_output(move |output| told.lock().unwrap().push(output));
     let result = sub.invoke(Request {
         workdir: &workdir,
         offering: &offering,
         effort: offering.effort.as_deref(),
-        prompt: "Write notes.txt SIGINT_AUTH_WAIT",
+        prompt,
         write_deny: &[],
-        timeout: std::time::Duration::from_millis(1500),
+        project: &Default::default(),
+        // Time for a busy machine to start the CLI and see its tool call.
+        timeout: std::time::Duration::from_secs(4),
     });
-    assert!(matches!(result, Err(Failure::Infra(LoginRequired))));
+    let limits: Vec<_> = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|o| &o.events)
+        .map(|e| format!("{:?}", e.body))
+        .filter(|event| event.starts_with("RateLimit"))
+        .collect();
+    (result.err(), limits)
+}
+
+#[test]
+fn what_agy_says_when_its_time_is_up_tells_the_reason_and_the_usage() {
+    let (refused, limits) = agy_turn("ready", LOGIN_PROMPT);
+    assert!(matches!(refused, Some(Failure::Infra(LoginRequired))));
+    assert!(limits.is_empty());
+    let (cut, _) = agy_turn("ready", "Write notes.txt SIGINT_RESULT");
+    let Some(Failure::Spent(cut, usage)) = cut else {
+        panic!("the usage of an interrupted turn is lost");
+    };
+    assert!(matches!(*cut, Failure::Task));
+    assert_eq!((usage.input, usage.output), (10112, 195));
+}
+
+/// What the login check read of the account's limits is told, and a used-up window of the
+/// model's quota group stops the turn under its own name.
+#[test]
+fn agy_tells_its_limits_and_stops_at_a_used_up_window() {
+    use orch_engine::manager::ports::ModelWindow;
+
+    let (_, limits) = agy_turn("weekly-left", LOGIN_PROMPT);
+    assert!(
+        matches!(&limits[..], [told] if told.contains(r#"window: Some("weekly")"#)
+            && told.contains("utilization: Some(0.0)")),
+        "{limits:?}"
+    );
+    let (result, limits) = agy_turn("weekly-full", LOGIN_PROMPT);
+    let window = ModelWindow::new("weekly_google").unwrap();
+    assert!(
+        matches!(result, Some(Failure::Infra(WorkerFailure::ModelLimit(w, None))) if w == window)
+    );
+    assert!(limits.is_empty());
 }

@@ -3,6 +3,8 @@
 use orch_store::Connection;
 use serde::Deserialize;
 
+use super::oneway;
+
 #[derive(Deserialize)]
 struct Policy {
     #[serde(default)]
@@ -25,10 +27,14 @@ pub(super) fn blocked(conn: &Connection, repo: &str, policy: &str) -> Option<boo
     if queue.backpressure_enabled == Some(false) {
         return Some(false);
     }
+    // A change that waits for the person's word keeps nobody waiting behind it (§25.5).
+    let asked = oneway::waiting(conn).ok()?.into_iter().map(|w| w.card);
+    let asked = asked.collect::<Vec<_>>();
     let queued: i64 = conn
         .query_row(
-            "SELECT count(*) FROM merges WHERE repo_id = ? AND status IN ('queued', 'committing')",
-            [repo],
+            "SELECT count(*) FROM merges WHERE repo_id = ? AND status IN ('queued', 'committing') \
+             AND card_id NOT IN (SELECT value FROM json_each(?))",
+            (repo, serde_json::to_string(&asked).ok()?),
             |r| r.get(0),
         )
         .ok()?;
@@ -73,15 +79,15 @@ mod tests {
     fn back_to_back_merges_count_only_their_service_time() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE merges(repo_id, status, enqueued_at, merged_at);
-             INSERT INTO merges VALUES ('R1','merged',0,1800),('R1','merged',0,3600),
+            "CREATE TABLE merges(repo_id, status, enqueued_at, merged_at, card_id DEFAULT 'C1');
+             INSERT INTO merges(repo_id, status, enqueued_at, merged_at) VALUES ('R1','merged',0,1800),('R1','merged',0,3600),
                 ('R1','merged',0,5400),('R1','queued',6000,NULL),('R1','queued',6000,NULL),
                 ('R2','queued',6000,NULL),('R1','failed',0,NULL);",
         )
         .unwrap();
         assert_eq!(blocked(&db, "R1", ""), Some(false));
         db.execute(
-            "INSERT INTO merges VALUES ('R1','committing',6000,NULL)",
+            "INSERT INTO merges VALUES ('R1','committing',6000,NULL,'C1')",
             [],
         )
         .unwrap();
@@ -99,6 +105,37 @@ mod tests {
             blocked(&db, "R2", "[merge_queue]\nbackpressure_threshold_min=4"),
             Some(true)
         );
+    }
+
+    #[test]
+    fn changes_that_wait_for_the_person_do_not_fill_the_queue() {
+        let mut db = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut db).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at)
+                VALUES ('R1', 'src', 'r.git', 'main', 1);
+            INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, updated_at)
+                VALUES ('G1', 'R1', 'goal', 'active', '[]', 1, 1);
+            INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at)
+                VALUES ('L1', 'R1', '[]', '[]', 1, 1);
+            INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, created_at, updated_at)
+                VALUES ('C1', 'G1', 'R1', 'L1', 'a', 'build', '{}', 'queued', 1, 1),
+                       ('C2', 'G1', 'R1', 'L1', 'b', 'build', '{}', 'queued', 1, 1);
+            INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree,
+                started_at, outcome, result_tree, one_way_json)
+                VALUES ('A1', 'C1', 'L1', 'build', 'o', 'h', '', '', 1, 'succeeded', 't',
+                    '[{"kind":"license","paths":["LICENSE"],"why":{"key":"one_way.license.why"},
+                       "undo":{"key":"one_way.license.undo"},"judge_note":null}]');
+            INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at)
+                VALUES ('M1', 'R1', 'C1', 'queued', 1, 1), ('M2', 'R1', 'C2', 'queued', 1, 1);"#,
+        )
+        .unwrap();
+        let policy = "[merge_queue]\nbackpressure_threshold_min=5";
+        assert_eq!(blocked(&db, "R1", policy), Some(false));
+        // Nobody is asked in Auto, so both are in the queue.
+        db.execute("UPDATE goals SET approval_mode = 'auto'", [])
+            .unwrap();
+        assert_eq!(blocked(&db, "R1", policy), Some(true));
     }
 
     #[test]

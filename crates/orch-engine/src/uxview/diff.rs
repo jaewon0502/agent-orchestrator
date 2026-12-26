@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use orch_contract::{
-    GoalPhase, GoalRow, Phase0Session, Snapshot, TodoItem, UxEventBody, is_phase0,
+    Banner, GoalPhase, GoalRow, Phase0Session, Snapshot, TodoItem, UxEventBody, is_phase0,
 };
 
 /// What no event can carry: the screen needs a new snapshot (`resync_required`).
@@ -16,19 +16,21 @@ pub(super) struct Unsent(pub &'static str);
 ///
 /// # Errors
 /// [`Unsent`] when a change has no event: a goal left (no event removes a goal), a new goal
-/// came before one the screen has, or places, recovery, phase-0 sessions, banners or unread
-/// briefings changed (nothing in this version sends those).
+/// came before one the screen has, recovery or the order of the phase-0 sessions changed, or
+/// a briefing was read (`briefing_ready` only adds one).
 pub(super) fn diff(prev: &Snapshot, next: &Snapshot) -> Result<Vec<UxEventBody>, Unsent> {
-    if prev.places != next.places {
-        return Err(Unsent("places"));
-    }
     if prev.recovery != next.recovery {
         return Err(Unsent("recovery"));
     }
-    if prev.banners != next.banners || prev.unread_briefings != next.unread_briefings {
+    if prev.unread_briefings != next.unread_briefings {
         return Err(Unsent("banners"));
     }
     let mut out = Vec::new();
+    if prev.places != next.places {
+        out.push(UxEventBody::Places {
+            places: next.places.clone(),
+        });
+    }
     if prev.engine != next.engine {
         out.push(UxEventBody::EngineHealth {
             engine: next.engine.clone(),
@@ -72,6 +74,7 @@ pub(super) fn diff(prev: &Snapshot, next: &Snapshot) -> Result<Vec<UxEventBody>,
         &next.phase0,
         &mut out,
     )?;
+    countdowns(&prev.phase0, &next.phase0, &mut out);
     sync(
         &prev.cards,
         &next.cards,
@@ -120,7 +123,50 @@ pub(super) fn diff(prev: &Snapshot, next: &Snapshot) -> Result<Vec<UxEventBody>,
             counters: next.counters.clone(),
         });
     }
+    banners(prev, next, &mut out);
     Ok(out)
+}
+
+/// A countdown that starts, moves or stops, told apart from the session that carries it.
+fn countdowns(prev: &[Phase0Session], next: &[Phase0Session], out: &mut Vec<UxEventBody>) {
+    for new in next {
+        let old = prev.iter().find(|s| s.goal_id == new.goal_id);
+        let purpose = match new.phase {
+            GoalPhase::Blueprint => "blueprint",
+            GoalPhase::Launching => "launch",
+            _ => continue,
+        };
+        if old.and_then(|s| s.countdown_deadline) != new.countdown_deadline {
+            out.push(UxEventBody::Countdown {
+                goal_id: new.goal_id.clone(),
+                purpose: purpose.to_owned(),
+                deadline_at: new.countdown_deadline,
+            });
+        }
+    }
+}
+
+/// No event removes a banner: one that is gone is sent again as expired (§27.6). The new ones
+/// go last, where `next` has them ([`super::Feed::refresh`]).
+fn banners(prev: &Snapshot, next: &Snapshot, out: &mut Vec<UxEventBody>) {
+    for old in &prev.banners {
+        if !next.banners.iter().any(|b| b.banner_id == old.banner_id) {
+            let expires_at = Some(next.at);
+            out.push(UxEventBody::Banner {
+                banner: Banner {
+                    expires_at,
+                    ..old.clone()
+                },
+            });
+        }
+    }
+    for new in &next.banners {
+        if !prev.banners.contains(new) {
+            out.push(UxEventBody::Banner {
+                banner: new.clone(),
+            });
+        }
+    }
 }
 
 /// Goals are never removed and a new one goes last, so `next` must hold `prev` as its prefix.
@@ -294,6 +340,45 @@ mod tests {
         assert_eq!(replay(&fyi, &mut next), next, "fyi to decide_now");
         let mut next = fyi.clone();
         assert_eq!(replay(&decide, &mut next), next, "decide_now to fyi");
+    }
+
+    /// The memory row of the machine changes often: a screen that had to start over for it would
+    /// drop the question the person is reading.
+    #[test]
+    fn a_change_of_a_place_is_told_without_a_new_snapshot() {
+        let file = include_str!("../../../orch-mock/scenarios/home_running.json");
+        let mut file: serde_json::Value = serde_json::from_str(file).unwrap();
+        let prev: Snapshot = serde_json::from_value(file["snapshot"].take()).unwrap();
+        let mut next = prev.clone();
+        next.places[0].free_gib = next.places[0].free_gib.map(|gib| gib / 2.0);
+        assert_ne!(prev.places, next.places);
+        let places = next.places.clone();
+        assert_eq!(diff(&prev, &next), Ok(vec![UxEventBody::Places { places }]));
+        assert_eq!(replay(&prev, &mut next), next);
+    }
+
+    /// §27.6: a countdown that starts, moves or stops is told as such.
+    #[test]
+    fn a_countdown_is_told_with_what_it_ends_in() {
+        let file = include_str!("../../../orch-mock/scenarios/s1_auto_countdown.json");
+        let mut file: serde_json::Value = serde_json::from_str(file).unwrap();
+        let mut prev: Snapshot = serde_json::from_value(file["snapshot"].take()).unwrap();
+        assert_eq!(prev.phase0[0].phase, GoalPhase::Blueprint);
+        for at in [Some(prev.at + 60.0), Some(prev.at + 90.0), None] {
+            let mut next = prev.clone();
+            next.phase0[0].countdown_deadline = at;
+            let told = diff(&prev, &next).unwrap();
+            assert!(
+                told.contains(&UxEventBody::Countdown {
+                    goal_id: next.phase0[0].goal_id.clone(),
+                    purpose: "blueprint".to_owned(),
+                    deadline_at: at,
+                }),
+                "{told:?}"
+            );
+            assert_eq!(replay(&prev, &mut next), next);
+            prev = next;
+        }
     }
 
     #[test]

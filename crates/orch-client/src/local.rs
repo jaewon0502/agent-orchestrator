@@ -114,7 +114,11 @@ fn blocked(reason: Option<&str>) -> Option<String> {
         .filter(|v| {
             matches!(
                 *v,
-                "spec_conflict" | "needs_contract_change" | "missing_env" | "missing_subtask"
+                "spec_conflict"
+                    | "needs_contract_change"
+                    | "missing_env"
+                    | "missing_dependency"
+                    | "missing_subtask"
             )
         })
         .map(str::to_owned)
@@ -195,7 +199,8 @@ fn project(
     let pending = inspect(read::active_stops(conn))?;
     let stopped = pending.iter().any(|s| s.scope == "all")
         || !matches!(root.join("stop-request").symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
-    let paused = paused(conn)?;
+    // Nothing starts under either.
+    let paused = paused(conn)? || repository_stop(conn)?.is_some();
     let mut attempts = HashMap::new();
     for attempt in inspect(read::list_running_attempts(conn))? {
         if !matches!(attempt.host_id.as_str(), "local" | "mac")
@@ -340,6 +345,12 @@ fn project(
     })
 }
 
+/// The repository that changed outside orch, and since when it stands for that (§27.3 `repo`).
+pub(crate) fn repository_stop(conn: &Connection) -> Result<Option<(String, f64)>, ClientError> {
+    let stop = inspect(read::kv_get(conn, "repository_stop"))?;
+    Ok(stop.and_then(|v| Some((v["repo"].as_str()?.to_owned(), v["since"].as_f64()?))))
+}
+
 pub(crate) fn paused(conn: &Connection) -> Result<bool, ClientError> {
     Ok(match inspect(read::kv_get(conn, "paused"))? {
         None | Some(Value::Null) => false,
@@ -349,6 +360,17 @@ pub(crate) fn paused(conn: &Connection) -> Result<bool, ClientError> {
         Some(Value::Number(v)) => v.as_f64() != Some(0.0),
         Some(Value::String(v)) => !v.is_empty(),
     })
+}
+
+/// Why the queue is paused, as a live view names it: `lease_lost` once the screen was gone, else
+/// `human`. `None` when it is not.
+pub(crate) fn pause_reason(conn: &Connection) -> Result<Option<&'static str>, ClientError> {
+    if !paused(conn)? {
+        return Ok(None);
+    }
+    let value = inspect(read::kv_get(conn, "paused"))?;
+    let lost = value.is_some_and(|v| v["reason"] == "lease_lost");
+    Ok(Some(if lost { "lease_lost" } else { "human" }))
 }
 
 /// One card-scoped reading. A missing value retains the denominator without

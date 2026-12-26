@@ -13,7 +13,7 @@ use common::checks::{decodes, obj};
 use common::samples;
 use orch_contract::*;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[test]
@@ -160,6 +160,477 @@ fn contract_sources() -> Vec<(String, String)> {
     out
 }
 
+/// The fields added after the contract was fixed (§27.1), by source file and line: two of one
+/// name in one file are two entries.
+const ADDED_LATER: [(&str, &str); 55] = [
+    ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
+    ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
+    ("src/todo.rs", "pub covers: Option<Vec<String>>,"),
+    ("src/todo.rs", "pub repo_changes: Option<Vec<MessageRef>>,"),
+    ("src/todo.rs", "pub stalled: Option<Vec<StalledCard>>,"),
+    ("src/snapshot.rs", "pub hold_reason: Option<DisplayText>,"),
+    ("src/snapshot.rs", "pub retry_at: Option<f64>,"),
+    ("src/snapshot.rs", "pub stall: Option<StallReason>,"),
+    ("src/snapshot.rs", "pub eta: Option<EtaEstimate>,"),
+    ("src/snapshot.rs", "pub size_raised: Option<SizeRaise>,"),
+    ("src/snapshot.rs", "pub cause_ask: Option<CauseAskState>,"),
+    ("src/snapshot.rs", "pub eta: Option<EtaEstimate>,"),
+    ("src/snapshot.rs", "pub stage: Option<MessageRef>,"),
+    ("src/snapshot.rs", "pub single_judge: Option<ConfirmInfo>,"),
+    (
+        "src/phase0.rs",
+        "pub requirements: Option<Vec<Requirement>>,",
+    ),
+    ("src/phase0.rs", "pub follows_goal: Option<String>,"),
+    ("src/phase0.rs", "pub skipped_detail: Option<MessageRef>,"),
+    ("src/phase0.rs", "pub requirement_ids: Option<Vec<String>>,"),
+    ("src/phase0.rs", "pub difficulty: Option<Difficulty>,"),
+    ("src/phase0.rs", "pub route: Option<String>,"),
+    ("src/phase0.rs", "pub model: Option<ModelInfo>,"),
+    ("src/phase0.rs", "pub skills: Option<Vec<String>>,"),
+    (
+        "src/phase0.rs",
+        "pub playbook_guess: Option<PlaybookGuess>,",
+    ),
+    ("src/phase0.rs", "pub waiting: Option<PlanningWait>,"),
+    ("src/views.rs", "pub failed_tests_left_out: Option<i64>,"),
+    ("src/views.rs", "pub check_counts: Option<CheckCounts>,"),
+    ("src/views.rs", "pub change_size: Option<ChangeSize>,"),
+    (
+        "src/views.rs",
+        "pub requirements: Option<Vec<RequirementResult>>,",
+    ),
+    ("src/views.rs", "pub judge_notes: Option<Vec<JudgeNote>>,"),
+    ("src/views.rs", "pub cause_ask: Option<CauseAsk>,"),
+    ("src/action.rs", "base_hash: Option<String>,"),
+    ("src/action.rs", "base_hash: Option<String>,"),
+    ("src/action.rs", "branch: Option<String>,"),
+    ("src/snapshot.rs", "pub approval: Option<ConfirmInfo>,"),
+    ("src/snapshot.rs", "pub paths_left_out: Option<i64>,"),
+    ("src/views.rs", "pub one_way_left_out: Option<i64>,"),
+    ("src/snapshot.rs", "pub origin: Option<GoalOrigin>,"),
+    ("src/snapshot.rs", "pub free_disk_gib: Option<f64>,"),
+    ("src/todo.rs", "pub route_off: Option<RouteSkip>,"),
+    ("src/todo.rs", "pub violations: Option<Vec<Violation>>,"),
+    ("src/phase0.rs", "pub remote_public: Option<bool>,"),
+    ("src/phase0.rs", "pub reason: Option<DisplayText>,"),
+    ("src/phase0.rs", "pub one_way: Option<Vec<OneWayFlag>>,"),
+    ("src/phase0.rs", "pub one_way: Option<Vec<OneWayFlag>>,"),
+    ("src/phase0.rs", "pub notes: Option<Vec<MessageRef>>,"),
+    ("src/phase0.rs", "pub running: Option<StageRun>,"),
+    ("src/views.rs", "pub protected_changes: Option<i64>,"),
+    ("src/views.rs", "pub false_tests_blocked: Option<i64>,"),
+    ("src/views.rs", "pub pairs: Option<Vec<ModelPair>>,"),
+    ("src/views.rs", "pub card_ids: Option<Vec<String>>,"),
+    ("src/views.rs", "pub card_kinds: Option<Vec<CardKind>>,"),
+    ("src/action.rs", "note: Option<String>,"),
+    ("src/action.rs", "put_back: Option<Vec<String>>,"),
+    ("src/action.rs", "put_back_left_out: Option<i64>,"),
+    ("src/action.rs", "moved_to: Option<String>,"),
+];
+
+/// The five of them the engine does not send to a screen: `orch status --json` has no peer, and
+/// the others are in what a screen sends.
+const NOT_SENT_TO_A_SCREEN: [&str; 5] = [
+    "pub stalled: Option<Vec<StalledCard>>,",
+    "base_hash: Option<String>,",
+    "base_hash: Option<String>,",
+    "branch: Option<String>,",
+    "note: Option<String>,",
+];
+
+/// `v` without what a peer of another version cannot read, and the keys that went, by the path of
+/// their object. The object is reached through every list, so `*` is any element.
+fn trimmed(name: &str, v: &Value) -> (Value, BTreeSet<String>) {
+    fn gone(old: &Value, new: &Value, at: &str, out: &mut BTreeSet<String>) {
+        match (old, new) {
+            (Value::Object(o), Value::Object(n)) => {
+                assert!(n.keys().all(|k| o.contains_key(k)), "{at}");
+                for (k, x) in o {
+                    match n.get(k) {
+                        Some(y) => gone(x, y, &format!("{at}/{k}"), out),
+                        None => {
+                            out.insert(format!("{at}/{k}"));
+                        }
+                    }
+                }
+            }
+            (Value::Array(o), Value::Array(n)) => {
+                assert_eq!(o.len(), n.len(), "{at}");
+                for (x, y) in o.iter().zip(n) {
+                    gone(x, y, &format!("{at}/*"), out);
+                }
+            }
+            _ => assert_eq!(old, new, "{at}"),
+        }
+    }
+    let mut new = v.clone();
+    assert!(trim_for_older(name, &mut new), "{name}");
+    let mut out = BTreeSet::new();
+    gone(v, &new, "", &mut out);
+    (new, out)
+}
+
+#[test]
+fn an_older_peer_gets_everything_but_the_fields_added_later() {
+    let json = |v: Result<Value, serde_json::Error>| v.unwrap();
+    // Each type with such a field, in the sample that fills them all, and where the engine sends
+    // it: a query's answer or an event's body, and the path there.
+    type Sent = &'static [(&'static str, &'static str)];
+    // The part of an action's answer that has such a field: the list of `violations`, and the
+    // folder of `workspace_path`. Both in one value, so that one pass sees them.
+    let mut workspace_path = json!({});
+    for r in samples::action_result_all() {
+        if let ActionResult::WorkspacePath { .. } | ActionResult::Violations { .. } = r {
+            let Value::Object(m) = json(serde_json::to_value(r)) else {
+                unreachable!()
+            };
+            workspace_path.as_object_mut().unwrap().extend(m);
+        }
+    }
+    let types: [(&str, Value, Sent); 19] = [
+        (
+            "GoalRow",
+            json(serde_json::to_value(samples::goal_row())),
+            &[("snapshot", "/goals/*"), ("goal_upsert", "/goal")],
+        ),
+        (
+            "CardRow",
+            json(serde_json::to_value(samples::card_row())),
+            &[("snapshot", "/cards/*"), ("card_upsert", "/card")],
+        ),
+        (
+            "TodoItem",
+            json(serde_json::to_value(samples::todo_item())),
+            &[
+                ("snapshot", "/todo/decide_now/*"),
+                ("snapshot", "/todo/fyi/*"),
+                ("todo_upsert", "/item"),
+            ],
+        ),
+        (
+            "Phase0Session",
+            json(serde_json::to_value(samples::phase0_session())),
+            &[("snapshot", "/phase0/*"), ("phase0_update", "/session")],
+        ),
+        (
+            "Blueprint",
+            json(serde_json::to_value(samples::blueprint())),
+            &[
+                ("snapshot", "/phase0/*/blueprint"),
+                ("phase0_update", "/session/blueprint"),
+                ("blueprint", ""),
+            ],
+        ),
+        (
+            "PrepareProgress",
+            json(serde_json::to_value(samples::prepare_progress())),
+            &[
+                ("snapshot", "/phase0/*/prepare"),
+                ("phase0_update", "/session/prepare"),
+            ],
+        ),
+        (
+            "PlanCard",
+            json(serde_json::to_value(samples::plan_card())),
+            &[
+                ("snapshot", "/phase0/*/plan/cards/*"),
+                ("phase0_update", "/session/plan/cards/*"),
+                ("plan", "/cards/*"),
+                (
+                    "snapshot",
+                    "/todo/decide_now/*/premise_report/replan/cards/*",
+                ),
+                ("snapshot", "/todo/fyi/*/premise_report/replan/cards/*"),
+                ("todo_upsert", "/item/premise_report/replan/cards/*"),
+                ("diagnosis", "/premise_report/replan/cards/*"),
+            ],
+        ),
+        (
+            "PlanPreview",
+            json(serde_json::to_value(samples::plan_preview())),
+            &[
+                ("snapshot", "/phase0/*/plan"),
+                ("phase0_update", "/session/plan"),
+                ("plan", ""),
+                ("snapshot", "/todo/decide_now/*/premise_report/replan"),
+                ("snapshot", "/todo/fyi/*/premise_report/replan"),
+                ("todo_upsert", "/item/premise_report/replan"),
+                ("diagnosis", "/premise_report/replan"),
+            ],
+        ),
+        (
+            "Violation",
+            json(serde_json::to_value(samples::violation())),
+            &[
+                ("snapshot", "/phase0/*/blueprint/violations/*"),
+                ("phase0_update", "/session/blueprint/violations/*"),
+                ("blueprint", "/violations/*"),
+                ("snapshot", "/phase0/*/plan/violations/*"),
+                ("phase0_update", "/session/plan/violations/*"),
+                ("plan", "/violations/*"),
+                (
+                    "snapshot",
+                    "/todo/decide_now/*/premise_report/replan/violations/*",
+                ),
+                ("snapshot", "/todo/fyi/*/premise_report/replan/violations/*"),
+                ("todo_upsert", "/item/premise_report/replan/violations/*"),
+                ("diagnosis", "/premise_report/replan/violations/*"),
+                ("ux_act", "/violations/*"),
+            ],
+        ),
+        (
+            "LandingPlan",
+            json(serde_json::to_value(samples::landing_plan())),
+            &[
+                ("snapshot", "/phase0/*/blueprint/contracts/work/landing"),
+                ("phase0_update", "/session/blueprint/contracts/work/landing"),
+                ("blueprint", "/contracts/work/landing"),
+            ],
+        ),
+        (
+            "OneWayFlag",
+            json(serde_json::to_value(samples::one_way_flag())),
+            &[
+                ("snapshot", "/todo/decide_now/*/one_way/*"),
+                ("snapshot", "/todo/fyi/*/one_way/*"),
+                ("todo_upsert", "/item/one_way/*"),
+                ("briefing", "/one_way/*"),
+                ("briefings", "/*/one_way/*"),
+            ],
+        ),
+        (
+            "PlaceRow",
+            json(serde_json::to_value(samples::place_row())),
+            &[("snapshot", "/places/*")],
+        ),
+        (
+            "TrustedBase",
+            json(serde_json::to_value(samples::trusted_base())),
+            &[
+                ("briefing", "/trusted_base"),
+                ("briefings", "/*/trusted_base"),
+            ],
+        ),
+        (
+            "DiffFile",
+            json(serde_json::to_value(samples::diff_file())),
+            &[("diff", "/files/*")],
+        ),
+        ("WorkspacePath", workspace_path.clone(), &[("ux_act", "")]),
+        (
+            "Briefing",
+            json(serde_json::to_value(samples::briefing())),
+            &[("briefing", ""), ("briefings", "/*")],
+        ),
+        (
+            "BriefStats",
+            json(serde_json::to_value(samples::brief_stats())),
+            &[("briefing", "/stats"), ("briefings", "/*/stats")],
+        ),
+        (
+            "FailureDiagnosis",
+            json(serde_json::to_value(samples::failure_diagnosis())),
+            &[("diagnosis", "")],
+        ),
+        (
+            "AttemptBrief",
+            json(serde_json::to_value(samples::attempt_brief())),
+            &[("diagnosis", "/attempts/*")],
+        ),
+    ];
+    let mut sent: Vec<(&str, Value)> = vec![
+        ("snapshot", json(serde_json::to_value(samples::snapshot()))),
+        (
+            "blueprint",
+            json(serde_json::to_value(samples::blueprint())),
+        ),
+        ("plan", json(serde_json::to_value(samples::plan_preview()))),
+        ("briefing", json(serde_json::to_value(samples::briefing()))),
+        (
+            "briefings",
+            json(serde_json::to_value([samples::briefing()])),
+        ),
+        (
+            "diagnosis",
+            json(serde_json::to_value(samples::failure_diagnosis())),
+        ),
+        ("diff", json(serde_json::to_value(samples::diff_view()))),
+        ("ux_act", workspace_path),
+    ];
+    let bodies: Vec<Value> = samples::ux_event_body_all()
+        .iter()
+        .map(|b| serde_json::to_value(b).unwrap())
+        .filter(|b| b["kind"] != "places")
+        .collect();
+    sent.extend(
+        bodies
+            .iter()
+            .map(|b| (b["kind"].as_str().unwrap(), b.clone())),
+    );
+    let names: BTreeSet<&str> = ADDED_LATER
+        .iter()
+        .map(|(_, line)| line.trim_start_matches("pub ").split(':').next().unwrap())
+        .collect();
+    let mut fields = 0;
+    let mut want: Vec<(&str, String)> = Vec::new();
+    for (what, sample, places) in &types {
+        let (name, path) = places[0];
+        // The keys of this one type: those that go where it stands and are not inside a field.
+        let whole = sent.iter().find(|(n, _)| *n == name).unwrap();
+        let (_, gone) = trimmed(name, &whole.1);
+        let keys: Vec<&str> = gone
+            .iter()
+            .filter_map(|p| p.strip_prefix(&format!("{path}/")))
+            .filter(|k| !k.contains('/'))
+            .collect();
+        assert!(!keys.is_empty(), "{what}");
+        for k in keys {
+            assert!(names.contains(k), "{what}.{k} was there from the start");
+            assert!(!sample[k].is_null(), "{what}.{k} sample");
+            fields += 1;
+            want.extend(places.iter().map(|(n, p)| (*n, format!("{p}/{k}"))));
+        }
+    }
+    assert_eq!(fields, ADDED_LATER.len() - NOT_SENT_TO_A_SCREEN.len());
+    for (name, v) in &sent {
+        let (_, gone) = trimmed(name, v);
+        let want: BTreeSet<String> = want
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, p)| p.clone())
+            .collect();
+        assert_eq!(gone, want, "{name}");
+    }
+}
+
+#[test]
+fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
+    // The first and the last word of each list that is new, and the last one that is not.
+    let line = |key: &str| json!({"key": key, "args": {}, "text_args": {}});
+    let action = |a: Value, q: Value| json!({"action": a, "query": q, "copy": null, "key": "x", "label": line("action.stop.label")});
+    for (word, v, ok) in [
+        ("key", line("todo.proof_failed.optional.title"), true),
+        ("key", line("todo.unhold.group.title"), false),
+        ("key", line("view.events"), false),
+        ("key", line("action.card_start.label"), false),
+        ("key", line("action.blueprint_hold.label"), false),
+        ("key", line("value.vendor.google"), true),
+        ("key", line("value.vendor.openai"), false),
+        ("action", action(json!("settings_pin"), Value::Null), true),
+        (
+            "action",
+            action(json!("blueprint_hold"), Value::Null),
+            false,
+        ),
+        (
+            "action",
+            action(json!("hold_retry_group"), Value::Null),
+            false,
+        ),
+        ("action", action(json!("card_start"), Value::Null), false),
+        ("op", json!({"op": "resume"}), true),
+        ("op", json!({"op": "hold_retry_group"}), false),
+        ("query", action(Value::Null, json!("feature_maps")), true),
+        ("query", action(Value::Null, json!("card_spec")), false),
+        ("query", action(Value::Null, json!("events")), false),
+    ] {
+        assert_eq!(trim_for_older("x", &mut v.clone()), ok, "{word}: {v}");
+        // An entry goes, the list stays.
+        let mut list = json!([v]);
+        assert!(trim_for_older("x", &mut list));
+        assert_eq!(list.as_array().unwrap().len(), usize::from(ok), "{v}");
+    }
+    // A row whose title it cannot read goes from the board; a stage it cannot read goes from the
+    // feed line, and the line stays.
+    let mut snapshot = samples::snapshot();
+    snapshot.todo.decide_now[0].title.key = MessageKey::TodoUnholdGroupTitle;
+    snapshot.cards[0].activity.as_mut().unwrap().stage = Some(MessageRef {
+        key: MessageKey::StageJudgePassed,
+        args: BTreeMap::new(),
+        text_args: BTreeMap::new(),
+    });
+    let mut v = serde_json::to_value(&snapshot).unwrap();
+    assert!(trim_for_older("snapshot", &mut v));
+    let got: Snapshot = serde_json::from_value(v).unwrap();
+    assert_eq!(got.todo.decide_now, []);
+    assert_eq!(got.todo.fyi.len(), snapshot.todo.fyi.len());
+    let line = got.cards[0].activity.as_ref().unwrap();
+    assert_eq!(line.stage, None);
+    assert_eq!(line.verb, snapshot.cards[0].activity.as_ref().unwrap().verb);
+    // A row whose title only says more than an older one keeps the older one.
+    for (new, former) in [
+        (
+            MessageKey::TodoCredentialMissingCliTitle,
+            MessageKey::TodoCredentialMissingTitle,
+        ),
+        (
+            MessageKey::TodoCliStoppedCliTitle,
+            MessageKey::TodoCliStoppedTitle,
+        ),
+        (
+            MessageKey::TodoCliRefusedCliTitle,
+            MessageKey::TodoCliRefusedTitle,
+        ),
+        (
+            MessageKey::TodoResumeScopeRepoChangedTitle,
+            MessageKey::TodoResumeScopeTitle,
+        ),
+        (
+            MessageKey::ConfirmGoalSetAuto,
+            MessageKey::ActionGoalSetApprovalModeLabel,
+        ),
+    ] {
+        assert!(former.args().is_empty() && former.text_args().is_empty());
+        let mut title = json!({"key": new, "args": {"harness": "agy"}, "text_args": {}});
+        assert!(trim_for_older("x", &mut title));
+        let want = json!({"key": former, "args": {}, "text_args": {}});
+        assert_eq!(title, want);
+    }
+    // An event that is nothing without the word is not sent.
+    let mut row = serde_json::to_value(UxEventBody::TodoUpsert {
+        item: snapshot.todo.decide_now[0].clone(),
+    })
+    .unwrap();
+    assert!(!trim_for_older("todo_upsert", &mut row));
+    let mut places = serde_json::to_value(UxEventBody::Places {
+        places: vec![samples::place_row()],
+    })
+    .unwrap();
+    assert!(!trim_for_older("places", &mut places));
+    // The settings answer loses the row of a key it does not know (§27.1), and a row loses the
+    // choice it cannot name.
+    let mut view = samples::settings_view();
+    view.rows = vec![
+        samples::setting_row(),
+        samples::setting_row(),
+        samples::setting_row_list(),
+    ];
+    view.rows[0].key = SettingKey::UiMouse;
+    view.rows[1].key = SettingKey::MemoryMaxWorkers;
+    let vendor = |key: MessageKey| {
+        let mut option = view.rows[2].options[0].clone();
+        option.label.key = key;
+        option
+    };
+    view.rows[2].options = vec![
+        vendor(MessageKey::ValueVendorGoogle),
+        vendor(MessageKey::ValueVendorOpenai),
+    ];
+    let mut v = serde_json::to_value(&view).unwrap();
+    assert!(trim_for_older("settings", &mut v));
+    let keys: Vec<&Value> = v["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["key"])
+        .collect();
+    assert_eq!(keys, ["ui.mouse", "quota.save_order"]);
+    let options = v["rows"][1]["options"].as_array().unwrap();
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0]["label"]["key"], "value.vendor.google");
+}
+
 #[test]
 fn the_display_text_scan_sees_every_field() {
     // §33: the scan above sees what a field holds only through the sample's value, and `None`,
@@ -195,20 +666,12 @@ fn the_display_text_scan_sees_every_field() {
     //
     // One exception, the fields added after the contract was fixed (§27.1 '판 고정 뒤 더한 칸'):
     // each writes no key while it is `None`, because a peer built before it refuses the key,
-    // `null` included. None is in a type the scan above covers, and each sample holds a value,
-    // so the field is on the wire wherever a scan looks.
-    const ADDED_LATER: [(&str, &str); 2] = [
-        ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
-        ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
-    ];
+    // `null` included. Each sample holds a value, so the field is on the wire wherever a scan
+    // looks; `StatusJson.stalled` is in a type the scan above covers, which finds it filled there.
     const SKIP_NONE: &str = r#"#[serde(default, skip_serializing_if = "Option::is_none")]"#;
     assert!(
-        samples::todo_item().proof.is_some(),
-        "TodoItem.proof sample"
-    );
-    assert!(
-        samples::todo_item().control_apply.is_some(),
-        "TodoItem.control_apply sample"
+        samples::status_json().stalled.is_some(),
+        "StatusJson sample"
     );
     let (mut seen, mut later) = (0, 0);
     for (path, text) in contract_sources() {
@@ -598,6 +1061,52 @@ fn setting_shapes_follow_the_keys() {
     assert_eq!(of(SettingShape::List), ["quota.save_order"]);
     assert_eq!(of(SettingShape::Map), ["parser.pins"]);
     assert_eq!(of(SettingShape::Scalar).len(), SettingKey::ALL.len() - 2);
+}
+
+#[test]
+fn the_worker_limit_is_auto_or_a_whole_number_and_any_change_is_an_ordinary_one() {
+    // §27.10 `memory.max_workers`: one scalar, the word `auto` or a whole number; both travel in
+    // `value` as they are, and each has its label. Raising the limit weakens nothing (the memory
+    // protection still applies), so there is no `confirm.setting.*` line for it: the ordinary
+    // modal shows the row's name (§27.12).
+    let k = SettingKey::MemoryMaxWorkers;
+    assert_eq!(k.shape(), SettingShape::Scalar);
+    for value in [Scalar::Str("auto".into()), Scalar::Int(3)] {
+        let set = ActionParams::SettingsSet { key: k, value };
+        let back: ActionParams =
+            serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
+        assert_eq!(back, set);
+        assert_eq!(
+            set.confirm_need(ConfirmState::default()),
+            ConfirmNeed::Enter
+        );
+    }
+    assert!(key("value.max_workers.auto").args().is_empty());
+    assert_eq!(key("value.max_workers.up_to").args(), ["value"]);
+    assert!(
+        key_suffixes("confirm.setting.")
+            .iter()
+            .all(|s| !s.starts_with("memory.")),
+        "no change of the limit weakens a protection"
+    );
+}
+
+#[test]
+fn blueprint_hold_names_the_goal_whose_countdown_it_stops() {
+    // §27.5 `blueprint_hold`: unlike `launch_hold`, the goal is a parameter.
+    let hold = ActionParams::BlueprintHold {
+        goal_id: "G1".into(),
+    };
+    assert_eq!(hold.action(), ActionKind::BlueprintHold);
+    let v = serde_json::to_value(&hold).unwrap();
+    assert_eq!(v, json!({"kind": "blueprint_hold", "goal_id": "G1"}));
+    assert_eq!(serde_json::from_value::<ActionParams>(v).unwrap(), hold);
+    let err = serde_json::from_value::<ActionParams>(json!({"kind": "blueprint_hold"}));
+    assert!(
+        err.unwrap_err()
+            .to_string()
+            .contains("missing field `goal_id`")
+    );
 }
 
 #[test]

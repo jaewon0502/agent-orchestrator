@@ -13,10 +13,14 @@ use orch::workers::group::Group;
 use orch_engine::gitops::{Canonical, CollectOpts, Git, GitOptions, Run, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
+use orch_engine::manager::turn::Watch;
 use orch_engine::manager::worker_status::parse_worker_status;
 use orch_engine::mergeq::MAIN_REF;
 use orch_engine::model::{Card, CardKind, CardSpec, CardState};
 use orch_engine::router::Offering;
+use orch_engine::uxview::peek::harness_event::EventBody;
+
+use super::ending;
 
 const RULES: [&str; 3] = ["AGENTS.md", "nested/AgEntS.md", ".codex/config.toml"];
 
@@ -71,11 +75,15 @@ pub(super) fn repository(root: &Path) -> (Canonical, String, String) {
 
 // Observe the request and response at the adapter boundary. The worker consumes
 // the original response and independently produces its private Collected result.
-struct Observe(Codex);
+struct Observe(Codex, Arc<Group>);
 
 impl Adapter for Observe {
     fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure> {
         self.0.workspace(offering)
+    }
+
+    fn watch(&mut self, watch: &Arc<Watch>) {
+        self.1.watch(watch);
     }
 
     fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
@@ -105,6 +113,7 @@ impl Adapter for Observe {
 
 #[test]
 fn codex_worker_snapshots_only_completed_turns() {
+    crate::keep_deadlines();
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-coupling-{id:016x}")),
@@ -136,10 +145,10 @@ fn codex_worker_snapshots_only_completed_turns() {
     assert_eq!(adapter.has_free_home(), Ok(false));
 
     let mut worker = CliWorker {
-        adapter: Observe(adapter),
+        adapter: Observe(adapter, Arc::clone(&group)),
         worktrees: private_dir(root.0.join("work")),
     };
-    let mut run = |attempt_id: &str, mode: &str| {
+    let run = |worker: &mut CliWorker<Observe>, attempt_id: &str, mode: &str| {
         let mut spec = CardSpec::new(
             "notes",
             CardKind::Chore,
@@ -148,14 +157,18 @@ fn codex_worker_snapshots_only_completed_turns() {
         );
         spec.owns_paths.push("notes.txt".into());
         let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Running);
-        worker.run(Work {
+        let result = worker.run(Work {
             git: &git,
             card: &card,
             cards: std::slice::from_ref(&card),
             goal_prompt: "Document the work",
             full_test: None,
+            mocks: &[],
             handoff: None,
-            e2e_after_build: false,
+            skills: "",
+            review: &[],
+            test_after_build: false,
+            on_base: orch_contract::BasePolarity::MustFail,
             attempt_id,
             offering: &offering,
             effort: offering.effort.as_deref(),
@@ -163,11 +176,14 @@ fn codex_worker_snapshots_only_completed_turns() {
             start_tree: &start,
             seed_tree: None,
             stop: None,
-        })
+            scope: None,
+        });
+        // A1 finds no seat and A9 no login, so neither turn began.
+        ending(result, !["A1", "A9"].contains(&attempt_id))
     };
 
     assert!(matches!(
-        run("A1", ""),
+        run(&mut worker, "A1", ""),
         WorkResult::Infra(WorkerFailure::Transient)
     ));
     // No seat, no spawn: nothing settles the admission gate yet.
@@ -178,8 +194,33 @@ fn codex_worker_snapshots_only_completed_turns() {
         ("A3", "FAKE_BLOCK", Some("blocked\n")),
         ("A4", "FAKE_NO_CHANGE", None),
     ] {
+        let _ = group.outbox().take();
         assert!(
-            matches!(run(attempt, mode), WorkResult::Collected(_)),
+            matches!(run(&mut worker, attempt, mode), WorkResult::Collected(_)),
+            "{attempt}"
+        );
+        // Every line the worker printed is there for its card's activity and log.
+        let heard = group.outbox().take();
+        let kinds: Vec<_> = heard
+            .iter()
+            .map(|o| serde_json::from_str::<serde_json::Value>(&o.line).unwrap())
+            .map(|line| line["type"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "thread.started",
+                "turn.started",
+                "item.completed",
+                "turn.completed"
+            ],
+            "{attempt}"
+        );
+        assert!(
+            heard
+                .iter()
+                .flat_map(|o| &o.events)
+                .any(|e| matches!(e.body, EventBody::Text(_))),
             "{attempt}"
         );
         let mut entries = git.ls_tree(&format!("{WIP_PREFIX}{attempt}")).unwrap();
@@ -194,12 +235,12 @@ fn codex_worker_snapshots_only_completed_turns() {
     assert!(group.take_initialized());
     assert!(!group.take_initialized());
     assert!(matches!(
-        run("A5", "FAKE_LOGIN_REQUIRED"),
+        run(&mut worker, "A5", "FAKE_LOGIN_REQUIRED"),
         WorkResult::Infra(WorkerFailure::LoginRequired)
     ));
     // A turn refused after it reported usage (#142) is the same drift, with no snapshot.
     assert!(matches!(
-        run("A6", "FAKE_NO_CONTEXT"),
+        run(&mut worker, "A6", "FAKE_NO_CONTEXT"),
         WorkResult::Infra(WorkerFailure::Drift)
     ));
     for attempt in ["A1", "A5", "A6"] {
@@ -209,6 +250,42 @@ fn codex_worker_snapshots_only_completed_turns() {
                 .is_none()
         );
     }
+    // One home without a login leaves the turn to the other, and the route stays on. Only when
+    // none has one is the login of the route lost.
+    first.unlock().unwrap();
+    let logged_out = seats.each_ref().map(|p| p.join("logged-out"));
+    fs::write(&logged_out[0], "").unwrap();
+    worker.adapter.0 = Codex::new(&exe, &offering, &seats)
+        .unwrap()
+        .with_group(Arc::clone(&group))
+        .try_reserve_home()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        run(&mut worker, "A8", ""),
+        WorkResult::Collected(_)
+    ));
+    fs::write(&logged_out[1], "").unwrap();
+    assert!(matches!(
+        run(&mut worker, "A9", ""),
+        WorkResult::Infra(WorkerFailure::LoginRequired)
+    ));
+    for file in logged_out {
+        fs::remove_file(file).unwrap();
+    }
+    first.try_lock().unwrap();
+    // A turn that fails the same way again and again is ended by the rule, with its draft
+    // kept (§7.3, §10). Its group is stopped, so it is the last turn here.
+    let looped = run(&mut worker, "A7", "FAKE_LOOP");
+    assert!(
+        matches!(&looped, WorkResult::Failed(why) if why.starts_with("stopped as a loop: the same error ")),
+        "{looped:?}"
+    );
+    let draft = git.ls_tree(&format!("{WIP_PREFIX}A7")).unwrap();
+    assert_eq!(
+        draft[OsStr::new("notes.txt")].oid,
+        git.blob_id(b"draft\n").unwrap()
+    );
     assert_eq!(worker.adapter.0.has_free_home(), Ok(true));
     first.unlock().unwrap();
     assert_eq!(fs::read_dir(worker.worktrees).unwrap().count(), 0);
@@ -218,9 +295,11 @@ fn codex_worker_snapshots_only_completed_turns() {
 #[test]
 fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     use orch::verifier::Verifier;
+    use orch_contract::VerdictValue;
     use orch_engine::manager::ports::{LiveJudge, Review, Verdict};
     use std::os::unix::fs::symlink;
 
+    crate::keep_deadlines();
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-review-{id:016x}")),
@@ -265,6 +344,8 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         tree: &tree,
         diff: &diff,
         rubric: "Block a change that breaks the card.",
+        acceptance_paths: &[],
+        fix: None,
     };
     assert_eq!(
         judge.try_judge(job(), "passed"),
@@ -283,29 +364,22 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     });
     assert_eq!(
         judge.try_judge(job(), "passed"),
-        Ok(Verdict {
-            pass: true,
-            served_model: None
-        })
+        Ok(Verdict::new(VerdictValue::Pass, None))
     );
     assert_eq!(judge.details(), Default::default());
     assert_eq!(judge.spend(), reported);
     assert_eq!(
         judge.try_judge(job(), "passed FAIL_CASE"),
-        Ok(Verdict {
-            pass: false,
-            served_model: None
-        })
+        Ok(Verdict::new(VerdictValue::Fail, None))
     );
     let (findings, repro) = judge.details();
     assert_eq!(findings[0]["path"], "notes.txt");
     assert_eq!(repro, ["assert False"]);
     // A PASS that lists a high finding is judged again (judge.py DN-08).
-    assert_eq!(
-        judge.try_judge(job(), "passed INVALID"),
-        Err(WorkerFailure::PassWithHigh)
-    );
-    assert_eq!(judge.details(), Default::default());
+    let refused = judge.try_judge(job(), "passed INVALID").unwrap();
+    assert_eq!(refused.value, VerdictValue::Error);
+    assert_eq!(refused.problems[0].code, "judge_pass_with_high");
+    assert_eq!(judge.details().0[0]["severity"], "high");
     // The CLI answered: the refused decision still spent its tokens for the ledger (§12).
     assert_eq!(judge.spend(), reported);
     // A CLI that started and failed without an answer gets one 0-token row, as judging.py
@@ -316,15 +390,18 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     );
     assert_eq!(judge.details(), Default::default());
     assert_eq!(judge.spend(), Some(Usage::default()));
+    // The process that keeps the deadline ran but could not start the CLI: no run, no row.
+    assert_eq!(
+        judge.try_judge(job(), "passed NOT_STARTED"),
+        Err(WorkerFailure::NotStarted)
+    );
+    assert_eq!(judge.spend(), None);
     // A CLI that reports no usage is recorded as 0 tokens, as the reference records it
     // (judging.py `_record_judge_run`, `u.input_tokens if u else 0`): the ledger's token
     // columns are NOT NULL and cannot say "not reported".
     assert_eq!(
         judge.try_judge(job(), "passed NO_USAGE"),
-        Ok(Verdict {
-            pass: true,
-            served_model: None
-        })
+        Ok(Verdict::new(VerdictValue::Pass, None))
     );
     assert_eq!(judge.spend(), Some(Usage::default()));
     // Team B's #142 cases for a refused run. A rollout without turn_context is refused only
@@ -388,13 +465,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     let mut counted = Verifier::new(&exe, &seats).with_groups(groups.clone());
     let (verdict, seen) =
         crate::watching_groups(&groups, || counted.try_judge(job(), "passed SLOW"));
-    assert_eq!(
-        verdict,
-        Ok(Verdict {
-            pass: true,
-            served_model: None
-        })
-    );
+    assert_eq!(verdict, Ok(Verdict::new(VerdictValue::Pass, None)));
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(seen.iter().all(|&g| g > 1), "{seen:?}");
     assert!(groups.current().is_empty());
@@ -442,4 +513,103 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         fs::read_to_string(source.join("notes.txt")).unwrap(),
         "new notes\n"
     );
+}
+
+/// A control folder whose `[roles.plan]` names Codex is applied, and Codex answers the planning
+/// call with the JSON of its schema (DESIGN.md §4.1, §25.1, §25.4).
+#[test]
+fn a_codex_plan_offering_is_applied_and_plans() {
+    use orch_engine::manager::apply;
+    let id = RandomState::new().hash_one(());
+    let root = Scratch(private_dir(
+        std::env::temp_dir().join(format!("orch-coupling-{id:016x}")),
+    ));
+    let mut db = orch_store::open(root.0.join("orch.db")).unwrap();
+    orch_store::migrate(&mut db).unwrap();
+    let claude =
+        "{ harness = 'claude', route = 'claude_plan', model = 'default', effort = 'high' }";
+    let codex = "{ harness = 'codex', route = 'codex_chatgpt', model = 'writer', effort = 'high' }";
+    let judge =
+        "{ harness = 'claude', route = 'claude_plan', model = 'alt_tier', effort = 'high' }";
+    let control = |name: &str, planner: &str| {
+        let dir = private_dir(root.0.join(name));
+        fs::create_dir(dir.join("rubrics")).unwrap();
+        let routes: String = ["plan", "test", "build", "verify", "chore"]
+            .iter()
+            .map(|role| {
+                let offering = match *role {
+                    "plan" => planner,
+                    "verify" => judge,
+                    _ => claude,
+                };
+                format!("[roles.{role}]\nofferings = [{offering}]\n")
+            })
+            .collect();
+        let aliases = "[harness.claude.default]\nmodel = 'opus'\nvendor = 'anthropic'\n\
+                       [harness.claude.alt_tier]\nmodel = 'sonnet'\nvendor = 'anthropic'\n\
+                       [harness.codex.writer]\nmodel = 'test-model'\nvendor = 'openai'\n";
+        for (file, text) in [
+            ("routes.toml", routes.as_str()),
+            ("aliases.toml", aliases),
+            ("hosts.toml", "[hosts.mac]\nkind = 'mac'\n"),
+            ("policy.toml", ""),
+            ("rubrics/default.md", "x\n"),
+        ] {
+            fs::write(dir.join(file), text).unwrap();
+        }
+        dir
+    };
+    let take = |db: &mut orch_store::Connection, dir: &Path| {
+        let plan = apply::plan(db, dir).ok()?;
+        apply::apply(db, dir, &plan.hash, 1.0).ok()
+    };
+    // The same folder with Claude planning is taken: only the planner differs below.
+    assert!(take(&mut db, &control("claude", claude)).is_some());
+    assert!(take(&mut db, &control("codex", codex)).is_some());
+    let exe = compile_fake(&root.0, "../orch-engine/tests/fixtures/fake_codex.rs");
+    let seats = [private_dir(root.0.join("first"))];
+    // The offering as apply recorded it.
+    let offering = db
+        .query_row(
+            "SELECT id, harness, route, model_alias, model, effort, model_vendor, limit_owner \
+             FROM offerings WHERE harness = 'codex' AND in_config = 1",
+            [],
+            |r| {
+                Ok(Offering {
+                    id: r.get(0)?,
+                    harness: r.get(1)?,
+                    route: r.get(2)?,
+                    model_alias: r.get(3)?,
+                    model: r.get(4)?,
+                    effort: r.get(5)?,
+                    model_vendor: r.get(6)?,
+                    limit_owner: r.get(7)?,
+                })
+            },
+        )
+        .unwrap();
+    let mut adapter = Codex::new(&exe, &offering, &seats)
+        .unwrap()
+        .try_reserve_home()
+        .unwrap()
+        .unwrap();
+    adapter.workspace(&offering).unwrap();
+    let workdir = private_dir(root.0.join("plan"));
+    let reply = adapter.invoke_plan(
+        Request {
+            workdir: &workdir,
+            offering: &offering,
+            effort: offering.effort.as_deref(),
+            prompt: "Plan the goal",
+            write_deny: &[],
+            project: &Default::default(),
+            timeout: std::time::Duration::from_secs(30),
+        },
+        r#"{"type":"object"}"#,
+    );
+    let Ok(reply) = reply else {
+        panic!("Codex refused the planning call");
+    };
+    assert_eq!(reply.message, r#"{"type":"object"}"#);
+    assert_eq!((reply.usage.input, reply.usage.output), (240, 25));
 }

@@ -794,6 +794,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shlex",
+ "signal-hook",
  "tempfile",
  "toml",
  "unicode-normalization",

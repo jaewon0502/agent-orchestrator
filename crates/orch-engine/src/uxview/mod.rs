@@ -4,28 +4,40 @@
 //! are DESIGN.md's and the Mock scenarios' (`crates/orch-mock/tests/scenarios.rs`).
 //!
 //! This first version reads schema 1 to 3. The fields those schemas have no data for are the
-//! contract's safe defaults: no limits, places, phase 0 sessions, banners or briefings, an empty
-//! orchestration view, no milestones and the `feature` playbook. Later 2-alpha items fill them
-//! from schema 4 (α14, α15) and keep the projection in memory (α08b).
+//! contract's safe defaults: no limits, places, phase 0 sessions, banners or briefings, no
+//! milestones and the `feature` playbook. Later 2-alpha items fill them from schema 4 (α14, α15)
+//! and keep the projection in memory (α08b). What the screens get besides (the models at work,
+//! the orchestration view, why a card waits) is added by [`explained`].
 
 pub mod briefing;
+pub(crate) mod card_spec;
 pub mod diagnosis;
 mod diff;
 pub mod doctor;
+pub(crate) mod event_log;
 mod feed;
-pub mod orchestration;
+mod orchestration;
 pub mod peek;
 pub mod settings;
+mod signals;
 mod snapshot;
+mod stage;
 mod todo;
+mod underway;
 
 pub use feed::{Catchup, Feed, HEARTBEAT_S, RING};
-pub use snapshot::{RECENT_MERGED, SnapshotError, snapshot};
+pub(crate) use settings::message;
+pub use snapshot::{RECENT_MERGED, SnapshotError, explained, snapshot};
+pub(crate) use stage::reviewing;
 pub use todo::TodoVersions;
+pub use underway::{Count, ProofRun, Review, Underway};
+pub(crate) use underway::{Shared, StepRun, Turn};
+
+use std::collections::BTreeSet;
 
 use orch_contract::{
-    ApprovalMode, DisplayText, EngineState, JudgeDiversity, LeaseState, Locale, Modes, RunMode,
-    TextOrigin,
+    ApprovalMode, DisplayText, EngineState, JudgeDiversity, LeaseState, Locale, Modes, PlaceRow,
+    RoleRouteView, RunMode, TextOrigin, Violation,
 };
 
 use crate::policy::schema::{LocaleSetting, Policy};
@@ -34,6 +46,25 @@ use crate::quota::AccountSpec;
 
 /// The verify-share target until settings are read (`[quality] verify_share_target`, §32.2).
 pub const DEFAULT_VERIFY_SHARE_TARGET: f64 = 0.7;
+
+/// The share of the tokens spent on checking, by the roles of the ledger (§12, §32.1). None
+/// before either side has used any.
+fn verify_share_actual<'a>(
+    by_role: impl IntoIterator<Item = (Option<&'a str>, i64)>,
+) -> Option<f64> {
+    let (mut verify, mut write) = (0i64, 0i64);
+    for (role, tokens) in by_role {
+        let side = match role {
+            Some("verify" | "proof" | "sweep" | "premise" | "arena") => &mut verify,
+            Some("build" | "test" | "chore" | "plan") => &mut write,
+            _ => continue,
+        };
+        *side = side.saturating_add(tokens.max(0));
+    }
+    let total = verify.saturating_add(write);
+    #[allow(clippy::cast_precision_loss)]
+    (total > 0).then(|| verify as f64 / total as f64)
+}
 
 /// What only the running manager knows, and the settings the snapshot shows until the control
 /// files are read (α30).
@@ -52,11 +83,23 @@ pub struct EngineFacts {
     pub engine_version: String,
     pub verify_share_target: f64,
     /// Control files that differ from the applied snapshot and could be applied: the
-    /// `control_apply` row (§27.4). `None` when they match, or cannot be applied as they are.
+    /// `control_apply` row (§27.4), or files that differ and are refused. `None` when they match.
     pub pending_apply: Option<PendingApply>,
+    /// The applied routes of each role in their order (§4.3), which `Snapshot.orchestration`
+    /// shows with their models. Empty before anything is applied.
+    pub roles: Vec<RoleRouteView>,
+    /// No settings were applied yet, so no work can run: the `credential_missing` row (§23.1).
+    pub no_route: bool,
     /// Configured quota accounts projected into `Snapshot.limits` from schema 4
     /// `quota_observations` (DESIGN.md §27.3, U44).
     pub quota_accounts: Vec<AccountSpec>,
+    /// The goals an earlier manager left under way, which this one went on with: the
+    /// `"restart"` banner (§26.6, U34).
+    pub restarted_goals: BTreeSet<String>,
+    /// The machines workers run on, as they were last measured (§18).
+    pub places: Vec<PlaceRow>,
+    /// What the manager works on beside its own thread.
+    pub underway: Underway,
 }
 
 /// A plan of the control folder that differs from what was applied (§27.4 `control_apply`).
@@ -70,6 +113,9 @@ pub struct PendingApply {
     pub diff: String,
     /// When the manager first found the files differing from what was applied.
     pub since: f64,
+    /// What refuses the files as they are now. Then there is no plan: `plan_hash` and `diff`
+    /// are empty, and the row only says what to mend.
+    pub refused: Vec<Violation>,
 }
 
 impl EngineFacts {
@@ -87,7 +133,12 @@ impl EngineFacts {
             engine_version: env!("CARGO_PKG_VERSION").to_owned(),
             verify_share_target: DEFAULT_VERIFY_SHARE_TARGET,
             pending_apply: None,
+            roles: Vec::new(),
+            no_route: false,
             quota_accounts: Vec::new(),
+            restarted_goals: BTreeSet::new(),
+            places: Vec::new(),
+            underway: Underway::default(),
         }
     }
 
@@ -108,6 +159,18 @@ impl EngineFacts {
             plan_hash: p.hash.clone(),
             diff: p.review_text.clone(),
             since,
+            refused: Vec::new(),
+        });
+    }
+
+    /// The control folder as the manager read it at `now` cannot be applied: `refused` says why.
+    pub fn note_refusal(&mut self, refused: &[Violation], now: f64) {
+        let since = self.pending_apply.as_ref().map_or(now, |p| p.since);
+        self.pending_apply = Some(PendingApply {
+            plan_hash: String::new(),
+            diff: String::new(),
+            since,
+            refused: refused.to_vec(),
         });
     }
 
@@ -134,22 +197,12 @@ impl EngineFacts {
     }
 }
 
-/// `[ui] locale` as a screen shows it: `auto` is Korean when `lang` names Korean (`ko`,
-/// `ko_KR.UTF-8`) and English otherwise, unknown included (§32.2, U3).
-fn locale_of(setting: LocaleSetting, lang: Option<&str>) -> Locale {
+/// `[ui] locale` as a screen shows it: `auto` is the system's language (§32.2, U3).
+pub(crate) fn locale_of(setting: LocaleSetting, lang: Option<&str>) -> Locale {
     match setting {
         LocaleSetting::Ko => Locale::Ko,
         LocaleSetting::En => Locale::En,
-        LocaleSetting::Auto => {
-            let language = lang
-                .and_then(|l| l.split(['_', '-', '.', '@']).next())
-                .unwrap_or_default();
-            if language.eq_ignore_ascii_case("ko") {
-                Locale::Ko
-            } else {
-                Locale::En
-            }
-        }
+        LocaleSetting::Auto => Locale::of_system(lang),
     }
 }
 
@@ -183,9 +236,33 @@ fn shown(text: &str, origin: TextOrigin) -> DisplayText {
     }
 }
 
+/// Cut a text that is on its way to a screen as [`shown`] does.
+fn cut(text: &mut DisplayText) {
+    if let Some((end, _)) = text.text.char_indices().nth(TEXT_MAX) {
+        text.text.truncate(end);
+        text.truncated = true;
+    }
+}
+
+/// `at` on the person's clock, with its day when that is not the one of `now`.
+fn local_time(at: f64, now: f64) -> String {
+    #[allow(clippy::cast_possible_truncation)]
+    let t = at.floor() as libc::time_t;
+    // SAFETY: `tm` is a plain C struct that `localtime_r` fills; an all-zero one is valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to live locals; `localtime_r` keeps neither.
+    unsafe { libc::localtime_r(&raw const t, &raw mut tm) };
+    let clock = format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+    if day_start(at) == day_start(now) {
+        clock
+    } else {
+        format!("{:02}-{:02} {clock}", tm.tm_mon + 1, tm.tm_mday)
+    }
+}
+
 /// The local midnight that starts the day `now` falls in (`Counters.merged_today`). When the
 /// local time cannot be read, the UTC day.
-fn day_start(now: f64) -> f64 {
+pub(crate) fn day_start(now: f64) -> f64 {
     #[allow(clippy::cast_possible_truncation)]
     let t = now.floor() as libc::time_t;
     // SAFETY: `tm` is a plain C struct that `localtime_r` fills; an all-zero one is valid.

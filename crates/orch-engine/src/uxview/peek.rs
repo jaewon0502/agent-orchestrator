@@ -6,16 +6,17 @@
 //! terminal escapes can reach a screen.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use orch_contract::ids::{Kind, parse_id};
 use orch_contract::text::strip_terminal_controls;
 use orch_contract::{DisplayText, ModelInfo, PeekEntry, PeekView, RawLogPage, TextOrigin};
 pub use orch_harness::event as harness_event;
 use orch_harness::event::{ErrorKind, Event, EventBody, RateStatus, ToolUse};
+use regex::{Captures, Regex};
 use serde_json::Value;
 
-use crate::redact::{DEFAULT as DEFAULT_REDACTOR, Redactor};
+use crate::redact::{self, Redactor};
 
 /// Maximum timeline entries kept per attempt (matches `orch-tui` `HISTORY = 200`).
 pub const MAX_PEEK_ENTRIES: usize = 200;
@@ -32,6 +33,11 @@ pub const MAX_RAW_LINE_CHARS: usize = 512;
 /// Maximum buffered UTF-8 bytes for an incomplete raw line before emitting a safe overflow marker
 /// instead of publishing an unredacted fragment.
 pub const MAX_RAW_PENDING_BYTES: usize = 16 * 1024;
+
+/// An escape of a JSON string, at any depth of JSON inside JSON.
+static ESCAPES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\\+([nrt"']|u[0-9a-fA-F]{4})"#).expect("escapes of a JSON string")
+});
 
 /// Bounded in-memory timeline and cleaned raw-log buffer for active and recent attempts.
 #[derive(Debug)]
@@ -62,7 +68,7 @@ impl Default for PeekStore {
 }
 
 impl PeekStore {
-    /// Create a store using the default pattern-based secret redactor.
+    /// Create a store using the redactor in force when a line comes.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -155,8 +161,8 @@ impl PeekStore {
         if !at.is_finite() || !self.attempts.contains_key(attempt_id) {
             return;
         }
-        let redactor = self.redactor.clone();
-        let redactor_ref = redactor.as_deref().unwrap_or(&DEFAULT_REDACTOR);
+        let redactor = self.redactor.clone().unwrap_or_else(redact::current);
+        let redactor_ref = &*redactor;
         let Some(trace) = self.attempts.get_mut(attempt_id) else {
             return;
         };
@@ -283,8 +289,8 @@ impl PeekStore {
         if chunk.is_empty() || !self.attempts.contains_key(attempt_id) {
             return;
         }
-        let redactor = self.redactor.clone();
-        let redactor_ref = redactor.as_deref().unwrap_or(&DEFAULT_REDACTOR);
+        let redactor = self.redactor.clone().unwrap_or_else(redact::current);
+        let redactor_ref = &*redactor;
         let Some(trace) = self.attempts.get_mut(attempt_id) else {
             return;
         };
@@ -323,8 +329,8 @@ impl PeekStore {
 
     /// Flush any trailing incomplete raw log line when the attempt stream closes.
     pub fn finish_attempt(&mut self, attempt_id: &str) {
-        let redactor = self.redactor.clone();
-        let redactor_ref = redactor.as_deref().unwrap_or(&DEFAULT_REDACTOR);
+        let redactor = self.redactor.clone().unwrap_or_else(redact::current);
+        let redactor_ref = &*redactor;
         let Some(trace) = self.attempts.get_mut(attempt_id) else {
             return;
         };
@@ -481,9 +487,26 @@ pub fn valid_raw_log_page(log: &RawLogPage) -> bool {
 
 /// Strip terminal control/escape sequences and format characters first so an ANSI sequence or
 /// invisible code point glued to a token cannot defeat secret boundary matching, then mask secrets.
+///
+/// The CLIs print JSON, also inside JSON. There the letter of a `\n` stands right before a token
+/// that starts a line, and a quote has backslashes before it, so neither the token nor the field
+/// is seen. The text is therefore read without its escapes too, and shown so when that finds more.
 fn sanitize_and_redact(text: &str, redactor: &Redactor) -> String {
-    let safe = strip_terminal_controls(text);
-    redactor.redact(&safe)
+    let masked = redactor.redact(&strip_terminal_controls(text));
+    if !masked.contains('\\') {
+        return masked;
+    }
+    let read = ESCAPES.replace_all(&masked, |found: &Captures<'_>| match &found[1] {
+        "n" | "r" | "t" => " ".to_owned(),
+        quote @ ("\"" | "'") => quote.to_owned(),
+        code => u32::from_str_radix(&code[1..], 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map_or_else(|| " ".to_owned(), String::from),
+    });
+    let read = strip_terminal_controls(&read);
+    let found = redactor.redact(&read);
+    if found == read { masked } else { found }
 }
 
 fn display_redacted_capped(
@@ -509,7 +532,7 @@ fn display_capped(text: &str, origin: TextOrigin, max_chars: usize) -> DisplayTe
     }
 }
 
-fn clean_inline_label(raw: &str, redactor: &Redactor) -> String {
+pub(super) fn clean_inline_label(raw: &str, redactor: &Redactor) -> String {
     let cleaned = sanitize_and_redact(raw, redactor);
     collapse_whitespace_line(&cleaned)
 }
@@ -795,6 +818,34 @@ mod tests {
         assert!(!line.contains('\x1b'));
         assert!(!line.contains('\u{202e}'));
         assert!(line.contains("FAIL"));
+    }
+
+    #[test]
+    fn the_escapes_of_a_json_line_hide_no_secret() {
+        let token = format!("ghp_{}", "aB3d".repeat(9));
+        let opaque = "Zx81QmTr5pLw92Kd";
+        let file = json!({"access_token": opaque, "log": format!("key:\n{token}")}).to_string();
+        let lines = [
+            json!({"content": format!("key:\n{token}")}),
+            json!({"content": format!("a\t{token}\r\nb")}),
+            json!({"content": format!("\u{1b}[32m{token}\u{1b}[0m")}),
+            json!({"content": file}),
+            json!({"content": json!({"content": file}).to_string()}),
+        ];
+        for line in lines {
+            let mut store = PeekStore::new();
+            assert!(store.start_attempt("A1", "C00001", None));
+            store.record_raw_chunk("A1", &format!("{line}\n"));
+            let page = store.raw_log_page("A1", 0).unwrap();
+            assert_eq!(page.lines.len(), 1);
+            let shown = page.lines[0].text();
+            assert!(!shown.contains(&token), "{shown}");
+            assert!(!shown.contains(opaque), "{shown}");
+            assert!(shown.contains("[REDACTED:"), "{shown}");
+        }
+        // A line without a secret is shown as it was printed.
+        let line = json!({"content": "one\n\"two\"\tthree"}).to_string();
+        assert_eq!(sanitize_and_redact(&line, &redact::current()), line);
     }
 
     #[test]

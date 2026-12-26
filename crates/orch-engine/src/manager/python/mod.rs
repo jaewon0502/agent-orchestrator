@@ -5,6 +5,7 @@
 //! with a large stack, since both recurse once per level of nesting.
 
 mod encoding;
+pub(super) mod functions;
 mod hits;
 mod index;
 mod source;

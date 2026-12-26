@@ -109,6 +109,12 @@ pub(crate) fn valid_thread_id(id: &str) -> bool {
         })
 }
 
+/// A status is three digits. Rust also reads "0429" and "+529" as numbers.
+fn status_code(text: &str) -> Option<u16> {
+    let whole = text.len() == 3 && text.bytes().all(|b| b.is_ascii_digit());
+    whole.then(|| text.parse().ok())?
+}
+
 fn temporary_http_refusal(text: &str) -> Option<ErrorKind> {
     let words = text.split_ascii_whitespace();
     words
@@ -121,51 +127,87 @@ fn temporary_http_refusal(text: &str) -> Option<ErrorKind> {
             ) {
                 return None;
             }
-            match status.trim_end_matches([':', ',', '.', ')', ']']) {
-                "429" => Some(ErrorKind::RateLimit),
-                "529" => Some(ErrorKind::Overloaded),
+            match status_code(status.trim_end_matches([':', ',', '.', ')', ']'])) {
+                Some(429) => Some(ErrorKind::RateLimit),
+                Some(529) => Some(ErrorKind::Overloaded),
+                Some(500..=599) => Some(ErrorKind::Server),
                 _ => None,
             }
         })
 }
 
+/// What a sentence of the CLI says about a failure. Its `error` and `turn.failed` events carry
+/// nothing else, so the sentences of 0.175.0 are listed here (`codex-rs/protocol/src/error.rs`
+/// and `login/src/auth/manager.rs`; for a model, the server's answers in
+/// `core/tests/suite/compact.rs`). One that is not listed stays unknown.
 pub(crate) fn diagnostic(message: &str) -> ErrorKind {
     let text = message.to_ascii_lowercase();
-    if text.contains("billing_error") {
+    let says = |sentences: &[&str]| sentences.iter().any(|s| text.contains(s));
+    if says(&[
+        "billing_error",
+        "workspace is out of credits",
+        "you hit your spend cap",
+        "to use codex with your chatgpt plan, upgrade",
+    ]) {
         ErrorKind::Billing
-    } else if ["usagelimitreached", "usage_limit_reached", "usage limit"]
-        .iter()
-        .any(|s| text.contains(s))
-    {
+    } else if says(&[
+        "usagelimitreached",
+        "usage_limit_reached",
+        "usage limit",
+        "quota exceeded. check your plan",
+    ]) {
         ErrorKind::Quota
-    } else if [
+    } else if says(&[
         "not logged in",
         "unauthorized",
         "authentication_error",
         "invalid_api_key",
         "refresh_token_reused",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
+        "access token could not be refreshed",
+    ]) {
         ErrorKind::Auth
+    } else if says(&[
+        "model_not_found",
+        "404 not found: model not found",
+        "model is not supported when using codex",
+    ]) {
+        ErrorKind::ModelNotFound
     } else if let Some(kind) = temporary_http_refusal(&text) {
         kind
-    } else if text.contains("rate_limit_exceeded") || text.contains("rate limit reached") {
+    } else if says(&[
+        "rate_limit_exceeded",
+        "rate limit reached",
+        "rate limit exceeded",
+    ]) {
         ErrorKind::RateLimit
-    } else if text.contains("server_error") || text.contains("temporarily unavailable") {
+    } else if says(&[
+        "model is at capacity",
+        "policy-restricted capacity is unavailable",
+    ]) {
+        ErrorKind::Overloaded
+    } else if says(&[
+        "server_error",
+        "temporarily unavailable",
+        "experiencing high demand",
+    ]) {
         ErrorKind::Server
-    } else if ["connection reset", "stream disconnected", "reconnecting"]
-        .iter()
-        .any(|s| text.contains(s))
-    {
+    } else if says(&[
+        "connection reset",
+        "connection failed:",
+        "stream disconnected",
+        "error while reading the server response:",
+        "request timed out",
+        "failed to refresh token:",
+        "error sending request",
+        "reconnecting",
+    ]) {
         ErrorKind::Network
     } else {
         ErrorKind::Unknown
     }
 }
 
-pub(crate) fn failure(kind: ErrorKind) -> Failure {
+fn failure(kind: ErrorKind) -> Failure {
     match kind {
         ErrorKind::Billing | ErrorKind::Quota => Failure::LimitReached,
         ErrorKind::Auth => Failure::LoginRequired,
@@ -231,8 +273,9 @@ pub(crate) fn stream_error(event: &Value) -> (ErrorKind, Option<u16>) {
         .into_iter()
         .map(field)
         .filter_map(|v| {
-            let number = v.as_u64().or_else(|| v.as_str()?.parse().ok())?;
-            (100..=599).contains(&number).then_some(number as u16)
+            let number = v.as_u64().and_then(|n| u16::try_from(n).ok());
+            let number = number.or_else(|| status_code(v.as_str()?))?;
+            (100..=599).contains(&number).then_some(number)
         });
     let status = statuses
         .clone()
@@ -257,12 +300,33 @@ pub(crate) fn stream_error(event: &Value) -> (ErrorKind, Option<u16>) {
     (kind, status)
 }
 
+/// Whether an `error` event with this kind is a retry of the CLI's own. It goes on after a
+/// "Reconnecting..." notice, so the refusal quoted there is not the end of the turn.
+pub(crate) fn is_retry(event: &Value, kind: ErrorKind) -> bool {
+    let notice = |m: &Value| m.as_str().is_some_and(|m| m.starts_with("Reconnecting..."));
+    event["type"] == "error"
+        && (failure(kind) == Failure::Transient
+            || notice(&event["message"])
+            || notice(&event["error"]["message"]))
+}
+
 impl Turn {
     pub fn thread_id(&self) -> Option<&str> {
         self.thread.as_deref()
     }
 
-    pub fn feed(&mut self, mut data: &[u8], eof: bool) -> Result<(), Failure> {
+    #[cfg(test)]
+    pub fn feed(&mut self, data: &[u8], eof: bool) -> Result<(), Failure> {
+        self.feed_heard(data, eof, &mut |_| ())
+    }
+
+    /// Take the next bytes of the stream and tell `heard` each whole line it accepted.
+    pub fn feed_heard(
+        &mut self,
+        mut data: &[u8],
+        eof: bool,
+        heard: &mut dyn FnMut(&str),
+    ) -> Result<(), Failure> {
         while !data.is_empty() || (eof && !self.pending.is_empty()) {
             let end = data.iter().position(|&c| c == b'\n');
             let n = end.unwrap_or(data.len());
@@ -274,12 +338,14 @@ impl Turn {
                 break;
             }
             data = end.map_or(&[][..], |pos| &data[pos + 1..]);
-            if !self.pending.trim_ascii().is_empty() {
-                let value =
-                    serde_json::from_slice(&self.pending).map_err(|_| Failure::MalformedOutput)?;
+            let line = std::mem::take(&mut self.pending);
+            let line = line.trim_ascii();
+            if !line.is_empty() {
+                let line = str::from_utf8(line).map_err(|_| Failure::MalformedOutput)?;
+                let value = serde_json::from_str(line).map_err(|_| Failure::MalformedOutput)?;
                 self.event(value)?;
+                heard(line);
             }
-            self.pending.clear();
         }
         Ok(())
     }
@@ -289,15 +355,19 @@ impl Turn {
         match v["type"].as_str().ok_or(bad)? {
             "error" | "turn.failed" => {
                 let kind = stream_error(&v).0;
-                let reason = failure(kind);
+                let retry = is_retry(&v, kind);
                 if v["type"] == "error" && !self.completed && kind == ErrorKind::Unknown {
                     // A generic failure can precede the precise turn.failed reason.
                     // Keep it as a fallback even if a completion follows.
                     self.unclassified_error = true;
-                } else if v["type"] == "error" && reason == Failure::Transient && !self.completed {
+                } else if retry && !self.completed {
                     self.reconnecting = true;
                 } else if self.failure.is_none() || self.failure == Some(Failure::Transient) {
-                    self.failure = Some(reason);
+                    self.failure = Some(if retry {
+                        Failure::Transient
+                    } else {
+                        failure(kind)
+                    });
                 }
             }
             "thread.started" if self.thread.is_none() => {
@@ -308,6 +378,10 @@ impl Turn {
                 self.thread = Some(id.into());
             }
             "turn.started" if self.thread.is_some() && !self.started => self.started = true,
+            // A warning of the CLI, not work of the turn: those of its start come before
+            // `turn.started`. None comes after the turn: the CLI stops reading at its end.
+            "item.completed"
+                if self.thread.is_some() && !self.completed && v["item"]["type"] == "error" => {}
             "item.started" | "item.updated" | "item.completed"
                 if self.started && !self.completed =>
             {
@@ -402,6 +476,29 @@ mod tests {
         "{\"type\":\"thread.started\",\"thread_id\":\"019bd247-ad49-7000-a000-000000000001\"}\n",
         "{\"type\":\"turn.started\"}\n"
     );
+
+    #[test]
+    fn each_accepted_line_is_heard_once_and_whole_however_it_arrives() {
+        let lines = [
+            r#"{"type":"thread.started","thread_id":"019bd247-ad49-7000-a000-000000000001"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"한글"}}"#,
+        ];
+        let input = format!("{}\r\n\n {}\n{}", lines[0], lines[1], lines[2]);
+        for size in [1, 7, input.len()] {
+            let mut turn = Turn::default();
+            let mut heard = Vec::new();
+            for bytes in input.as_bytes().chunks(size) {
+                turn.feed_heard(bytes, false, &mut |line| heard.push(line.to_owned()))
+                    .unwrap();
+            }
+            // The last line has no end yet: it can still grow.
+            assert_eq!(heard, lines[..2], "{size}");
+            turn.feed_heard(&[], true, &mut |line| heard.push(line.to_owned()))
+                .unwrap();
+            assert_eq!(heard, lines, "{size}");
+        }
+    }
 
     #[test]
     fn a_split_utf8_sequence_and_unterminated_last_line_are_supported() {
@@ -515,6 +612,9 @@ mod tests {
             (r#"{"code":"529"}"#, Failure::Transient),
             (r#"{"status_code":429}"#, Failure::Transient),
             (r#"{"status_code":4290}"#, Failure::TaskFailed),
+            (r#"{"status":"0429"}"#, Failure::TaskFailed),
+            (r#"{"code":"+529"}"#, Failure::TaskFailed),
+            (r#"{"message":"HTTP 0429"}"#, Failure::TaskFailed),
             (
                 r#"{"code":"usage_limit_reached","message":"HTTP 429"}"#,
                 Failure::LimitReached,
@@ -564,6 +664,135 @@ mod tests {
         }
     }
 
+    /// `codex exec --json` 0.175.0 explains a failure in one sentence, never with a code or a
+    /// status (`ThreadErrorEvent` in its `exec_events.rs`). It prints the sentence twice: as an
+    /// `error` and as the `turn.failed` after it.
+    #[test]
+    fn the_clis_own_sentences_tell_the_provider_the_login_and_the_model_from_the_task() {
+        for (message, expected) in [
+            // protocol/src/error.rs
+            (
+                "unexpected status 503 Service Unavailable: upstream error, request id: r1",
+                Failure::Transient,
+            ),
+            (
+                "unexpected status 502 Bad Gateway: Unknown error",
+                Failure::Transient,
+            ),
+            (
+                "exceeded retry limit, last status: 500 Internal Server Error",
+                Failure::Transient,
+            ),
+            (
+                "exceeded retry limit, last status: 429 Too Many Requests",
+                Failure::Transient,
+            ),
+            (
+                "We’re currently experiencing high demand, which may cause temporary errors.",
+                Failure::Transient,
+            ),
+            (
+                "Selected model is at capacity. Please try a different model.",
+                Failure::Transient,
+            ),
+            (
+                "Policy-restricted capacity is unavailable. Please try again later.",
+                Failure::Transient,
+            ),
+            ("rate limit exceeded: Temporary limit.", Failure::Transient),
+            ("request timed out", Failure::Transient),
+            (
+                "Connection failed: error sending request",
+                Failure::Transient,
+            ),
+            (
+                "Error while reading the server response: error decoding response body",
+                Failure::Transient,
+            ),
+            (
+                "Quota exceeded. Check your plan and billing details.",
+                Failure::LimitReached,
+            ),
+            (
+                "Your workspace is out of credits. Add credits to continue.",
+                Failure::LimitReached,
+            ),
+            (
+                "You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+                Failure::LimitReached,
+            ),
+            (
+                "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
+                Failure::LimitReached,
+            ),
+            // login/src/auth/manager.rs
+            (
+                "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+                Failure::LoginRequired,
+            ),
+            (
+                "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+                Failure::LoginRequired,
+            ),
+            (
+                "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+                Failure::LoginRequired,
+            ),
+            (
+                "Your access token could not be refreshed. Please log out and sign in again.",
+                Failure::LoginRequired,
+            ),
+            (
+                "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
+                Failure::LoginRequired,
+            ),
+            (
+                "Failed to refresh token: 503 Service Unavailable",
+                Failure::Transient,
+            ),
+            // The login server could not be reached: the HTTP client's own text, without a prefix.
+            (
+                "error sending request for url (https://auth.openai.com/oauth/token)",
+                Failure::Transient,
+            ),
+            // The server's refusals, as core/tests/suite/compact.rs quotes them.
+            (
+                "unexpected status 404 Not Found: Model not found test-model, request id: r1",
+                Failure::ModelUnavailable,
+            ),
+            (
+                r#"{"detail":"The 'test-model' model is not supported when using Codex with a ChatGPT account."}"#,
+                Failure::ModelUnavailable,
+            ),
+            // codex-api/src/error.rs: the code stands in for a missing message.
+            ("model_not_found", Failure::ModelUnavailable),
+            // What the task itself caused, and what this adapter does not know.
+            (
+                "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
+                Failure::TaskFailed,
+            ),
+            (
+                "unexpected status 400 Bad Request: unknown parameter",
+                Failure::TaskFailed,
+            ),
+            ("turn failed", Failure::TaskFailed),
+        ] {
+            let error = serde_json::json!({"type": "error", "message": message});
+            let failed = serde_json::json!({"type": "turn.failed", "error": {"message": message}});
+            let retry = r#"{"type":"error","message":"Reconnecting... 1/5 (request timed out)"}"#;
+            for before in ["", retry] {
+                let mut turn = Turn::default();
+                turn.feed(
+                    format!("{BEGIN}{before}\n{error}\n{failed}").as_bytes(),
+                    true,
+                )
+                .unwrap();
+                let refusal = turn.finish(false, b"", Rollout::default()).err().unwrap();
+                assert_eq!(refusal.reason, expected, "{message}");
+            }
+        }
+    }
+
     #[test]
     fn diagnostic_http_statuses_require_a_complete_status_code() {
         for message in [
@@ -575,7 +804,18 @@ mod tests {
         ] {
             assert_eq!(classify(message), Failure::Transient, "{message}");
         }
-        for message in ["request 429", "HTTP 4290", "status 1529", "HTTP 529abc"] {
+        for message in [
+            "request 429",
+            "HTTP 4290",
+            "HTTP 0429",
+            "HTTP +529",
+            "unexpected status 0503:",
+            "status 1529",
+            "HTTP 529abc",
+            "request 503",
+            "HTTP 5030",
+            "status 503abc",
+        ] {
             assert_eq!(classify(message), Failure::TaskFailed, "{message}");
         }
     }
@@ -673,6 +913,32 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_quoted_in_a_retry_notice_does_not_end_the_turn() {
+        for refusal in [
+            "unexpected status 401 Unauthorized: Unknown error",
+            "unexpected status 404 Not Found: Model not found test-model",
+        ] {
+            let message = format!(r#""message":"Reconnecting... 1/5 ({refusal})""#);
+            for notice in [
+                format!(r#"{{"type":"error",{message}}}"#),
+                format!(r#"{{"type":"error","error":{{{message}}}}}"#),
+            ] {
+                let mut turn = Turn::default();
+                turn.feed(format!("{BEGIN}{notice}\n").as_bytes(), false)
+                    .unwrap();
+                assert!(turn.reconnecting, "{notice}");
+                turn.feed(br#"{"type":"turn.completed"}"#, true).unwrap();
+                assert_eq!(turn.failure, None, "{notice}");
+            }
+            // The end of the turn is not a notice, whatever it quotes.
+            let mut turn = Turn::default();
+            let end = format!(r#"{BEGIN}{{"type":"turn.failed","error":{{{message}}}}}"#);
+            turn.feed(end.as_bytes(), true).unwrap();
+            assert!(turn.failure.is_some_and(|f| f != Failure::Transient));
+        }
+    }
+
+    #[test]
     fn refuses_out_of_order_or_unbounded_lines_and_path_like_ids() {
         for input in [
             r#"{"type":"turn.completed"}"#,
@@ -690,6 +956,86 @@ mod tests {
             Turn::default().feed(&vec![b'x'; 4 * 1024 * 1024 + 1], false),
             Err(Failure::OutputTooLarge)
         );
+    }
+
+    #[test]
+    fn a_warning_of_the_cli_before_the_turn_is_heard_and_changes_nothing() {
+        let (thread, started) = BEGIN.trim_end().split_once('\n').unwrap();
+        // 0.175.0 prints its startup and model warnings as items of the type `error`.
+        let warning = r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `test-model` not found."}}"#;
+        let answer = r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"done"}}"#;
+        let completed = r#"{"type":"turn.completed"}"#;
+        let lines = [thread, warning, started, warning, answer, completed];
+        let mut turn = Turn::default();
+        let mut heard = Vec::new();
+        turn.feed_heard(lines.join("\n").as_bytes(), true, &mut |line| {
+            heard.push(line.to_owned())
+        })
+        .unwrap();
+        assert_eq!(heard, lines);
+        assert_eq!(turn.text.as_deref(), Some("done"));
+        assert!(turn.completed && !turn.unclassified_error);
+        assert_eq!(turn.failure, None);
+
+        // Nothing comes before the thread, and work still waits for the turn.
+        let tool = r#"{"type":"item.started","item":{"type":"command_execution","command":"ls"}}"#;
+        for early in [
+            warning.to_owned(),
+            format!("{thread}\n{answer}"),
+            format!("{thread}\n{tool}"),
+        ] {
+            assert_eq!(
+                Turn::default().feed(early.as_bytes(), true),
+                Err(Failure::MalformedOutput),
+                "{early}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_one_shot_stream_cannot_restart_or_extend_its_turn() {
+        let completed = concat!(
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"first"}}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":0,"output_tokens":2}}"#,
+            "\n"
+        );
+        for (before, late) in [
+            (
+                "",
+                r#"{"type":"thread.started","thread_id":"019bd247-ad49-7000-a000-000000000002"}"#,
+            ),
+            ("", r#"{"type":"turn.started"}"#),
+            (completed, r#"{"type":"turn.started"}"#),
+            (
+                completed,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"late"}}"#,
+            ),
+            (
+                completed,
+                r#"{"type":"item.started","item":{"type":"command_execution","id":"t1","command":"ls"}}"#,
+            ),
+            (
+                completed,
+                r#"{"type":"item.completed","item":{"id":"item_9","type":"error","message":"late"}}"#,
+            ),
+        ] {
+            let mut turn = Turn::default();
+            turn.feed(format!("{BEGIN}{before}").as_bytes(), false)
+                .unwrap();
+            assert_eq!(
+                turn.feed(late.as_bytes(), true),
+                Err(Failure::MalformedOutput),
+                "{before}{late}"
+            );
+            // The rollout follows this ID, and the report returns this text.
+            assert_eq!(
+                turn.thread_id(),
+                Some("019bd247-ad49-7000-a000-000000000001")
+            );
+            let text = (!before.is_empty()).then_some("first");
+            assert_eq!(turn.text.as_deref(), text, "{before}{late}");
+        }
     }
 
     /// `Turn` (standalone runner) and `CodexAdapter::parse_stdout_line` (engine) read the
@@ -720,6 +1066,7 @@ mod tests {
                 .to_owned(),
             r#"{"type":"error","status":503}"#.to_owned() + "\n" + usage,
             r#"{"type":"error","status":401}"#.to_owned(),
+            r#"{"type":"error","message":"Reconnecting... 1/5 (unexpected status 401 Unauthorized: Unknown error)"}"#.to_owned() + "\n" + usage,
             r#"{"type":"turn.failed","error":{"code":"usage_limit_reached"}}"#.to_owned(),
             r#"{"type":"turn.failed","error":{"code":"model_not_found","message":"unauthorized"}}"#
                 .to_owned(),

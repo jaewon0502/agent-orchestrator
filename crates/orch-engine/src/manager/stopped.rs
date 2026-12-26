@@ -1,5 +1,6 @@
 //! An attempt the manager ended: a person's full stop (§11.2: continue from the
-//! snapshot and the handoff) or memory shedding (§17.5). The attempt closes without a
+//! snapshot and the handoff) or memory shedding (§17.5), or one the system killed under
+//! memory pressure (§5). The attempt closes without a
 //! strike, the next attempt hears that this one was stopped and where its snapshot is,
 //! and its worktree starts from that snapshot.
 
@@ -9,14 +10,33 @@ use orch_store::{write, write::kv_set};
 use serde_json::json;
 
 use super::claim::StopKind;
+use super::cli::Usage;
+use super::end_mark::{charge, measured, priced};
 use super::engine::{Engine, LOCK, Result, event, key, state};
 use crate::events::Level;
 use crate::gitops::WIP_PREFIX;
 use crate::model::Card;
 
-/// The attempt's reason, and the handoff's account of its end.
-pub(super) const STOPPED_REASON: &str = "stopped by a person";
-pub(super) const SHED_REASON: &str = "shed under memory pressure (not counted)";
+/// The attempt's outcome, and its reason, which is also the handoff's account of its end.
+pub(super) type End = (&'static str, &'static str);
+const STOPPED: End = ("superseded", "stopped by a person");
+const SHED: End = (
+    "resource_pressure",
+    "shed under memory pressure (not counted)",
+);
+pub(super) const KILLED: End = (
+    "resource_pressure",
+    "killed by the system under memory pressure (not counted)",
+);
+
+impl From<StopKind> for End {
+    fn from(kind: StopKind) -> Self {
+        match kind {
+            StopKind::All | StopKind::Scoped => STOPPED,
+            StopKind::Shed => SHED,
+        }
+    }
+}
 
 impl Engine<'_> {
     pub(super) fn finish_stopped(
@@ -25,36 +45,28 @@ impl Engine<'_> {
         id: &str,
         base: &str,
         tree: Option<String>,
-        kind: StopKind,
+        (outcome, reason): End,
+        used: Option<&Usage>,
     ) -> Result<()> {
-        let (outcome, reason) = match kind {
-            StopKind::All | StopKind::Scoped => ("superseded", STOPPED_REASON),
-            StopKind::Shed => ("resource_pressure", SHED_REASON),
-        };
+        let now = self.now();
         let a = read::get_attempt(self.conn, id)?
             .ok_or(super::engine::Error::Invalid("stale worker completion"))?;
+        let paid = orch_store::routes::spends_credits(self.conn, &a.offering_id, now)?;
+        let used = used.map(|u| priced(u.ledger().unwrap_or_default(), paid));
         // A stop must not fail on its snapshot: without one, the earlier snapshot is
         // still the work to continue from.
         let tree = tree.and_then(|tree| self.anchor(id, base, &tree).ok());
-        if tree.is_none()
-            && self.worktrees.is_none_or(|root| {
-                root.symlink_metadata().is_ok_and(|m| m.is_dir())
-                    && root.join(id).symlink_metadata().is_ok_and(|m| m.is_dir())
-            })
-        {
-            self.record_kept_worktree(c, id)?;
-        }
         let changed = tree.as_deref().is_some_and(|t| t != a.start_tree);
         let mut handoff = self.handoff(c, &a, outcome)?;
         if let Some(prev) = read::kv_get(self.conn, &key(c, "handoff"))? {
             handoff.carry(&prev);
         }
+        handoff.spent(&used.clone().unwrap_or_default());
         // Only a stop still in force keeps the card stopped: a resume that came before
         // the worker exited already lifted it, and nothing else would wake the card.
         let held = read::active_stops(self.conn)?
             .iter()
             .any(|s| s.scope == "all" || (s.scope == "card" && s.target.as_deref() == Some(&c.id)));
-        let now = self.now();
         write(self.conn, |tx| {
             if !finish_attempt(
                 tx,
@@ -64,12 +76,16 @@ impl Engine<'_> {
                     reason: Some(reason),
                     result_tree: tree.as_deref(),
                     counts_as_failure: false,
-                    // A stopped or shed worker reported no usage: unmeasured, not free (§12).
-                    usage: None,
+                    // Without a report it is unmeasured, not free (§12).
+                    usage: measured(used.as_ref()),
                     ended_at: now,
                 },
             )? {
                 return Ok(());
+            }
+            if let Some(usage) = &used {
+                let duration = Some((now - a.started_at).max(0.0));
+                charge(tx, &a, usage.clone(), duration, now)?;
             }
             event(
                 tx,

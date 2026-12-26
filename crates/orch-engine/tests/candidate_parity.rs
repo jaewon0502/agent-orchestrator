@@ -174,6 +174,7 @@ impl Side {
             verdict_id: None,
             attempt_id: None,
             now: a["now"].as_f64(),
+            identity: None,
         };
         Ok(match op {
             "build" => {
@@ -234,6 +235,7 @@ impl Side {
                     &c,
                     s(&a["verdict"]),
                     a["now"].as_f64(),
+                    None,
                     DEFAULT_LOCK_TIMEOUT,
                 )
                 .map(|c| show(&c))

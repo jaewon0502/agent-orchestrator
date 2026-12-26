@@ -114,6 +114,17 @@ pub fn get_goal(conn: &Connection, goal_id: &str) -> Result<Option<GoalRow>, Sto
     query_one(conn, "SELECT * FROM goals WHERE id = ?", &[&goal_id], goal)
 }
 
+/// The finished goal that `goal_id` continues (`goals.follows_goal`, version 5). A file that
+/// `orch status` reads without upgrading it may not have the column yet: `None`.
+pub fn follows_goal(conn: &Connection, goal_id: &str) -> Result<Option<String>, StoreError> {
+    if crate::user_version(conn)? < 5 {
+        return Ok(None);
+    }
+    let sql = "SELECT follows_goal FROM goals WHERE id = ?";
+    let row = query_one(conn, sql, &[&goal_id], |r| Ok(r.get(0)?))?;
+    Ok(row.flatten())
+}
+
 /// Goals in insertion order, optionally of one repo and in some states.
 pub fn list_goals(
     conn: &Connection,
@@ -604,19 +615,76 @@ pub fn list_events(
     query(conn, &sql, &refs, event)
 }
 
+/// Which rows of the event log [`events_before`] reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EventFilter<'a> {
+    /// The goal's own events and those of its cards.
+    pub goal_id: Option<&'a str>,
+    pub card_id: Option<&'a str>,
+    /// That level and above.
+    pub level: Option<&'a str>,
+    /// Only events before this number.
+    pub before: Option<i64>,
+}
+
+/// The latest `limit` events that `filter` lets through, oldest first.
+///
+/// # Errors
+/// [`StoreError::BadId`] for an unknown level; a database failure or an unreadable row.
+pub fn events_before(
+    conn: &Connection,
+    filter: EventFilter<'_>,
+    limit: usize,
+) -> Result<Vec<EventRow>, StoreError> {
+    let rank = match filter.level {
+        None => 0,
+        Some(level) => LEVELS
+            .iter()
+            .position(|l| *l == level)
+            .ok_or_else(|| StoreError::BadId(level.to_string()))?,
+    };
+    let mut cond = format!("level IN {}", placeholders(LEVELS.len() - rank));
+    let mut args: Vec<&dyn ToSql> = LEVELS[rank..].iter().map(|l| l as &dyn ToSql).collect();
+    if let Some(goal) = &filter.goal_id {
+        cond.push_str(
+            " AND (json_extract(subject_ids, '$.goal') = ? OR json_extract(subject_ids, '$.card') \
+             IN (SELECT id FROM cards WHERE goal_id = ?))",
+        );
+        args.extend([goal as &dyn ToSql; 2]);
+    }
+    if let Some(card) = &filter.card_id {
+        cond.push_str(" AND json_extract(subject_ids, '$.card') = ?");
+        args.push(card);
+    }
+    if let Some(before) = &filter.before {
+        cond.push_str(" AND n < ?");
+        args.push(before);
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    args.push(&limit);
+    let sql = format!("SELECT * FROM events WHERE {cond} ORDER BY n DESC LIMIT ?");
+    let mut rows = query(conn, &sql, &args, event)?;
+    rows.reverse();
+    Ok(rows)
+}
+
 // ------------------------------------------------------------------------------------ merges
 
-/// Merges that reached main at or after `since` (`Counters.merged_today`, DESIGN.md §27.3).
+/// Merges that reached main at or after `since` and still stand (`Counters.merged_today`,
+/// DESIGN.md §27.3): an undone merge does not count, and neither does its undo.
 ///
 /// # Errors
 /// A database failure.
 pub fn merged_since(conn: &Connection, since: f64) -> Result<i64, StoreError> {
-    let n = query_one(
-        conn,
-        "SELECT COUNT(*) FROM merges WHERE status = 'merged' AND merged_at >= ?",
-        &[&since],
-        |row| Ok(row.get::<_, i64>(0)?),
-    )?;
+    // Older databases have no undo.
+    let sql = if crate::user_version(conn)? >= 4 {
+        "SELECT COUNT(*) FROM merges m WHERE status = 'merged' AND merged_at >= ? \
+         AND revert_of IS NULL AND NOT EXISTS \
+         (SELECT 1 FROM merges r WHERE r.revert_of = m.id AND r.status = 'merged')"
+    } else {
+        "SELECT COUNT(*) FROM merges WHERE status = 'merged' AND merged_at >= ?"
+    };
+    let n = query_one(conn, sql, &[&since], |row| Ok(row.get::<_, i64>(0)?))?;
     Ok(n.unwrap_or(0))
 }
 

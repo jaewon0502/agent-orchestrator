@@ -283,10 +283,20 @@ pub enum ActionKind {
     SettingsSetList,
     #[serde(rename = "settings_pin")]
     SettingsPin,
+    #[serde(rename = "blueprint_hold")]
+    BlueprintHold,
+    #[serde(rename = "goal_cancel")]
+    GoalCancel,
+    #[serde(rename = "goal_accept_single_judge")]
+    GoalAcceptSingleJudge,
+    #[serde(rename = "hold_retry_group")]
+    HoldRetryGroup,
+    #[serde(rename = "card_start")]
+    CardStart,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 67] = [
+    pub const ALL: [ActionKind; 72] = [
         ActionKind::Phase0Start,
         ActionKind::Phase0Answer,
         ActionKind::Phase0QuestionsDone,
@@ -354,6 +364,11 @@ impl ActionKind {
         ActionKind::SkillSetExcluded,
         ActionKind::SettingsSetList,
         ActionKind::SettingsPin,
+        ActionKind::BlueprintHold,
+        ActionKind::GoalCancel,
+        ActionKind::GoalAcceptSingleJudge,
+        ActionKind::HoldRetryGroup,
+        ActionKind::CardStart,
     ];
 
     /// The JSON value.
@@ -426,6 +441,11 @@ impl ActionKind {
             ActionKind::SkillSetExcluded => "skill_set_excluded",
             ActionKind::SettingsSetList => "settings_set_list",
             ActionKind::SettingsPin => "settings_pin",
+            ActionKind::BlueprintHold => "blueprint_hold",
+            ActionKind::GoalCancel => "goal_cancel",
+            ActionKind::GoalAcceptSingleJudge => "goal_accept_single_judge",
+            ActionKind::HoldRetryGroup => "hold_retry_group",
+            ActionKind::CardStart => "card_start",
         }
     }
 }
@@ -491,7 +511,14 @@ pub enum ActionParams {
     #[serde(rename = "launch_revise")]
     LaunchRevise { text: String },
     #[serde(rename = "launch_replace_cards")]
-    LaunchReplaceCards { cards_json: String },
+    LaunchReplaceCards {
+        cards_json: String,
+        /// `CardSpecView.hash` of the text the person started from: other cards by now are
+        /// `stale`. Added after the contract was fixed, as are `base_hash` of `hold_edit_card`
+        /// and `branch` of `landing_apply`: only for an engine of this version (§27.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_hash: Option<String>,
+    },
     #[serde(rename = "feedback_submit")]
     FeedbackSubmit { goal_id: String, text: String },
     #[serde(rename = "package_decide")]
@@ -532,7 +559,12 @@ pub enum ActionParams {
         offering_id: String,
     },
     #[serde(rename = "hold_edit_card")]
-    HoldEditCard { card_id: String, card_json: String },
+    HoldEditCard {
+        card_id: String,
+        card_json: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_hash: Option<String>,
+    },
     #[serde(rename = "hold_accept_replan")]
     HoldAcceptReplan { card_id: String },
     #[serde(rename = "hold_skip_card")]
@@ -540,11 +572,22 @@ pub enum ActionParams {
     #[serde(rename = "hold_open_workspace")]
     HoldOpenWorkspace { card_id: String },
     #[serde(rename = "hold_workspace_done")]
-    HoldWorkspaceDone { card_id: String },
+    HoldWorkspaceDone {
+        card_id: String,
+        /// What the person wants the next worker and the judge to know, at most
+        /// `WORKSPACE_NOTE_MAX_CHARS`. Text of the person, which the engine masks before it
+        /// keeps it. Added after the contract was fixed (§27.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     #[serde(rename = "landing_apply")]
     LandingApply {
         goal_id: String,
         target: LandingTarget,
+        /// The branch to land on instead of `orch/<goal>`, for the targets `branch` and
+        /// `draft_pr`: the name `brief.landing.branch_moved` suggested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
     },
     #[serde(rename = "se4_decide")]
     Se4Decide { item_id: String, decision: String },
@@ -629,9 +672,38 @@ pub enum ActionParams {
         #[serde(deserialize_with = "crate::json::nullable")]
         offering_id: Option<String>,
     },
+    /// Stops the `Auto` countdown of the blueprint of `goal_id`; the person confirms it then.
+    /// The one action of screens 0 to 3 whose goal is named here and not by `target`: `target` may
+    /// be left out, and one that names another goal is refused (`bad_request`, §27.5).
+    #[serde(rename = "blueprint_hold")]
+    BlueprintHold { goal_id: String },
+    /// Ends a goal that has left screens 0 to 3: what is not merged stops, what is merged stays.
+    #[serde(rename = "goal_cancel")]
+    GoalCancel { goal_id: String },
+    /// Lets one model write and judge this goal (`GoalRow.single_judge`, §23.1).
+    #[serde(rename = "goal_accept_single_judge")]
+    GoalAcceptSingleJudge { goal_id: String },
+    /// Tries the held cards of one row (`TodoItem.covers`) again. All of them or none: a card that
+    /// is no longer held for that cause makes the request `stale`.
+    #[serde(rename = "hold_retry_group")]
+    HoldRetryGroup { card_ids: Vec<String> },
+    /// Start one card without a goal: no questions, design or plan. `card_json` is the card in
+    /// the form of `hold_edit_card`, the other two are those of `phase0_start`. The engine makes a
+    /// goal of this one card (`GoalOrigin::SingleCard`) and names it in `ActionResult::Goal`; its
+    /// checks, its tests and the judgment by another model stay as for any card.
+    #[serde(rename = "card_start")]
+    CardStart {
+        card_json: String,
+        folder_choice: String,
+        #[serde(default)]
+        approval_mode: Option<ApprovalMode>,
+    },
 }
 
 impl ActionParams {
+    /// The most characters of `HoldWorkspaceDone.note`, as of a hint.
+    pub const WORKSPACE_NOTE_MAX_CHARS: usize = 2000;
+
     /// The action these params belong to (their `kind` tag).
     pub const fn action(&self) -> ActionKind {
         match self {
@@ -702,6 +774,11 @@ impl ActionParams {
             ActionParams::SkillSetExcluded { .. } => ActionKind::SkillSetExcluded,
             ActionParams::SettingsSetList { .. } => ActionKind::SettingsSetList,
             ActionParams::SettingsPin { .. } => ActionKind::SettingsPin,
+            ActionParams::BlueprintHold { .. } => ActionKind::BlueprintHold,
+            ActionParams::GoalCancel { .. } => ActionKind::GoalCancel,
+            ActionParams::GoalAcceptSingleJudge { .. } => ActionKind::GoalAcceptSingleJudge,
+            ActionParams::HoldRetryGroup { .. } => ActionKind::HoldRetryGroup,
+            ActionParams::CardStart { .. } => ActionKind::CardStart,
         }
     }
 }
@@ -724,7 +801,20 @@ pub enum ActionResult {
     #[serde(rename = "proof_file_path")]
     ProofFilePath { path: String },
     #[serde(rename = "workspace_path")]
-    WorkspacePath { path: String },
+    WorkspacePath {
+        path: String,
+        /// Protected files that the last work had changed and that are back as they were before
+        /// it, since an editor runs some of them by itself: repository paths, at most
+        /// `PUT_BACK_MAX`. Added after the contract was fixed, as the next two are (§27.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        put_back: Option<Vec<String>>,
+        /// How many more there are than `put_back` names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        put_back_left_out: Option<i64>,
+        /// Where the person's folder of an earlier attempt is now, with what they wrote in it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_to: Option<String>,
+    },
     #[serde(rename = "suspend_command")]
     SuspendCommand { argv: Vec<String>, hint: MessageRef },
     #[serde(rename = "cli_detect")]
@@ -734,6 +824,11 @@ pub enum ActionResult {
     /// §27.14 `hold_ask_ai` (U27): a view-only answer.
     #[serde(rename = "cause_explain")]
     CauseExplain { explain: CauseExplain },
+}
+
+impl ActionResult {
+    /// The most paths in `WorkspacePath.put_back`.
+    pub const PUT_BACK_MAX: usize = 20;
 }
 
 /// DESIGN.md §27.5 `AttachmentIn`.

@@ -8,13 +8,19 @@ use crossterm::{
         EnableFocusChange, EnableMouseCapture,
     },
     execute,
+    style::Print,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use orch_contract::MessageKey;
 use std::{
     env,
     io::{self, IsTerminal, Write, stdout},
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::{self, AssertUnwindSafe, catch_unwind, resume_unwind},
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -27,7 +33,22 @@ enum Mode {
     FocusReporting(bool),
     Capture(bool),
     ShowCursor,
+    /// Let the terminal remember the title of its tab.
+    KeepTitle,
+    /// How many decisions wait, as the title.
+    Badge(usize),
+    /// The title from before. A terminal that remembers none makes one of its own again.
+    OldTitle,
 }
+
+const RESTORE: [Mode; 6] = [
+    Mode::Capture(false),
+    Mode::FocusReporting(false),
+    Mode::Paste(false),
+    Mode::Screen(false),
+    Mode::ShowCursor,
+    Mode::Raw(false),
+];
 
 fn apply(mode: Mode) -> io::Result<()> {
     match mode {
@@ -42,6 +63,9 @@ fn apply(mode: Mode) -> io::Result<()> {
         Mode::Capture(true) => execute!(stdout(), EnableMouseCapture),
         Mode::Capture(false) => execute!(stdout(), DisableMouseCapture),
         Mode::ShowCursor => execute!(stdout(), Show),
+        Mode::KeepTitle => execute!(stdout(), Print("\x1b[22;0t")),
+        Mode::Badge(n) => execute!(stdout(), Print(format!("\x1b]0;({n}) orch\x07"))),
+        Mode::OldTitle => execute!(stdout(), Print("\x1b]0;\x07\x1b[23;0t")),
     }
 }
 
@@ -49,7 +73,9 @@ fn apply(mode: Mode) -> io::Result<()> {
 #[must_use]
 pub struct Terminal {
     mouse: bool,
-    active: bool,
+    active: Arc<AtomicBool>,
+    /// The number in the title, or 0 while the title is the terminal's own.
+    badge: Arc<AtomicUsize>,
     apply: Box<dyn FnMut(Mode) -> io::Result<()> + Send>,
 }
 
@@ -59,7 +85,12 @@ impl Terminal {
         {
             return Err(io::Error::other("expected an idle interactive terminal"));
         }
-        Self::start(mouse, apply)
+        let guard = Self::start(mouse, apply)?;
+        let (active, badge) = (Arc::clone(&guard.active), Arc::clone(&guard.badge));
+        restore_before_panics(move || take_down(&active, &badge, apply));
+        let (active, badge) = (Arc::clone(&guard.active), Arc::clone(&guard.badge));
+        restore_before_signals(Some(Box::new(move || take_down(&active, &badge, apply))));
+        Ok(guard)
     }
 
     fn start(
@@ -68,7 +99,8 @@ impl Terminal {
     ) -> io::Result<Self> {
         let mut guard = Self {
             mouse,
-            active: false,
+            active: Arc::default(),
+            badge: Arc::default(),
             apply: Box::new(apply),
         };
         guard.resume()?;
@@ -77,7 +109,7 @@ impl Terminal {
 
     fn resume(&mut self) -> io::Result<()> {
         (self.apply)(Mode::Raw(true))?;
-        self.active = true;
+        self.active.store(true, Ordering::Relaxed);
         for mode in [
             Mode::Screen(true),
             Mode::Paste(true),
@@ -98,7 +130,7 @@ impl Terminal {
 
     /// Commit the logical switch only after the terminal accepted the write.
     pub fn set_mouse(&mut self, enabled: bool) -> io::Result<()> {
-        if !self.active {
+        if !self.active.load(Ordering::Relaxed) {
             return Err(io::Error::other("terminal inactive"));
         }
         if self.mouse != enabled {
@@ -111,9 +143,28 @@ impl Terminal {
         Ok(())
     }
 
+    /// Name the number of waiting decisions in the title of the tab. With none the title is the
+    /// one from before. Only for a terminal that [`takes_title`].
+    pub fn set_badge(&mut self, waiting: usize) -> io::Result<()> {
+        let shown = self.badge.load(Ordering::Relaxed);
+        if shown == waiting || !self.active.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if shown == 0 {
+            (self.apply)(Mode::KeepTitle)?;
+        }
+        // Before the write: a signal in between gives the title back all the same.
+        self.badge.store(waiting, Ordering::Relaxed);
+        (self.apply)(if waiting == 0 {
+            Mode::OldTitle
+        } else {
+            Mode::Badge(waiting)
+        })
+    }
+
     /// Hand off the normal terminal without stopping the independent lease task.
     pub fn safe_suspend<T>(&mut self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        if !self.active {
+        if !self.active.load(Ordering::Relaxed) {
             return Err(io::Error::other("terminal inactive"));
         }
         self.restore()?;
@@ -127,21 +178,17 @@ impl Terminal {
 
     /// Attempt every step even after an I/O error. Drop retries failed cleanup.
     pub fn restore(&mut self) -> io::Result<()> {
-        if !self.active {
+        if !self.active.load(Ordering::Relaxed) {
             return Ok(());
         }
         let mut result = Ok(());
-        for mode in [
-            Mode::Capture(false),
-            Mode::FocusReporting(false),
-            Mode::Paste(false),
-            Mode::Screen(false),
-            Mode::ShowCursor,
-            Mode::Raw(false),
-        ] {
+        if self.badge.swap(0, Ordering::Relaxed) > 0 {
+            result = (self.apply)(Mode::OldTitle);
+        }
+        for mode in RESTORE {
             result = result.and((self.apply)(mode));
         }
-        self.active = result.is_err();
+        self.active.store(result.is_err(), Ordering::Relaxed);
         result
     }
 }
@@ -150,6 +197,69 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = self.restore();
     }
+}
+
+/// A panic is reported before the guard is dropped. Leaving the alternate screen only then would
+/// take the report with it, so `restore` runs first for a panic of this thread. It must not panic
+/// itself, or the program aborts without a report.
+pub(crate) fn restore_before_panics(restore: impl Fn() + Send + Sync + 'static) {
+    let (owner, report) = (thread::current().id(), panic::take_hook());
+    panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == owner {
+            restore();
+        }
+        report(info);
+    }));
+}
+
+/// Leave the modes of a screen that is up, whatever fails on the way.
+fn take_down(active: &AtomicBool, badge: &AtomicUsize, apply: impl Fn(Mode) -> io::Result<()>) {
+    if active.swap(false, Ordering::Relaxed) {
+        if badge.swap(0, Ordering::Relaxed) > 0 {
+            let _ = apply(Mode::OldTitle);
+        }
+        for mode in RESTORE {
+            let _ = apply(mode);
+        }
+    }
+}
+
+type Restore = Box<dyn FnOnce() + Send>;
+
+/// A signal that ends the program drops nothing, so its screen would stay behind in the shell.
+/// `restore` runs first, and the program then ends of the signal as before. It takes the place of
+/// the one before it.
+pub(crate) fn restore_before_signals(restore: Option<Restore>) {
+    #[cfg(unix)]
+    {
+        use signal_hook::{
+            consts::{SIGHUP, SIGINT, SIGTERM},
+            iterator::Signals,
+            low_level::emulate_default_handler,
+        };
+        use std::sync::{Mutex, Once, PoisonError};
+        static SCREEN: Mutex<Option<Restore>> = Mutex::new(None);
+        static WATCH: Once = Once::new();
+        let screen = || SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+        *screen() = restore;
+        // For the rest of the program: a signal that is no longer watched would be ignored.
+        WATCH.call_once(|| {
+            let Ok(mut signals) = Signals::new([SIGHUP, SIGINT, SIGTERM]) else {
+                return;
+            };
+            thread::spawn(move || {
+                for signal in signals.forever() {
+                    let restore = screen().take();
+                    if let Some(restore) = restore {
+                        restore();
+                    }
+                    let _ = emulate_default_handler(signal);
+                }
+            });
+        });
+    }
+    #[cfg(not(unix))]
+    drop(restore);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +271,56 @@ pub enum CopyRoute {
     Xclip,
     /// Keep the selection available for the terminal's native drag gesture.
     Manual,
+}
+
+/// Whether this terminal is known to take OSC 52 (§26.9). iTerm2 asks for a setting first and
+/// Terminal.app has none, so neither is in the list. SSH hands on TERM but not TERM_PROGRAM.
+pub fn takes_osc52(var: impl Fn(&str) -> Option<String>) -> bool {
+    let is = |name, known: &[&str]| var(name).is_some_and(|v| known.contains(&v.as_str()));
+    is(
+        "TERM_PROGRAM",
+        &["WezTerm", "ghostty", "kitty", "Alacritty", "vscode"],
+    ) || is(
+        "TERM",
+        &[
+            "wezterm",
+            "xterm-ghostty",
+            "xterm-kitty",
+            "alacritty",
+            "foot",
+        ],
+    )
+}
+
+/// Whether this terminal is known to show a title and to keep the escape sequence off the
+/// screen. A text console shows none, and an unknown terminal may print it.
+pub fn takes_title(var: impl Fn(&str) -> Option<String>) -> bool {
+    const KNOWN: [&str; 11] = [
+        "xterm",
+        "screen",
+        "tmux",
+        "rxvt",
+        "alacritty",
+        "foot",
+        "wezterm",
+        "ghostty",
+        "konsole",
+        "vte",
+        "kitty",
+    ];
+    var("TERM").is_some_and(|term| KNOWN.iter().any(|known| term.starts_with(known)))
+}
+
+/// How to drag past the mouse mode in this terminal (§26.13).
+pub fn select_bypass() -> MessageKey {
+    match env::var("TERM_PROGRAM").as_deref() {
+        Ok("Apple_Terminal") => MessageKey::OnboardSelectBypassTerminalApp,
+        Ok("iTerm.app") => MessageKey::OnboardSelectBypassIterm2,
+        Ok("WezTerm" | "ghostty" | "kitty" | "Alacritty" | "vscode" | "tmux") => {
+            MessageKey::OnboardSelectBypassShiftDrag
+        }
+        _ => MessageKey::OnboardSelectBypassUnknown,
+    }
 }
 
 /// Only for an explicit selected-text copy or a validated command/URL copy (§26.9).
@@ -248,7 +408,7 @@ fn native(program: &str, args: &[&str], text: &str) -> bool {
 mod tests {
     use super::*;
     use Mode::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     fn setup(mouse: bool) -> [Mode; 5] {
         [
@@ -259,15 +419,6 @@ mod tests {
             Capture(mouse),
         ]
     }
-
-    const RESTORE: [Mode; 6] = [
-        Capture(false),
-        FocusReporting(false),
-        Paste(false),
-        Screen(false),
-        ShowCursor,
-        Raw(false),
-    ];
 
     fn fake(trace: &Arc<Mutex<Vec<Mode>>>, fail: usize) -> io::Result<Terminal> {
         let trace = trace.clone();
@@ -413,6 +564,93 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_is_reported_on_the_normal_screen() {
+        let trace: Arc<Mutex<Vec<Mode>>> = Arc::default();
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let original = panic::take_hook();
+        let (seen, out, owner) = (trace.clone(), reported.clone(), thread::current().id());
+        panic::set_hook(Box::new(move |_| {
+            // Other tests panic at the same time.
+            if thread::current().id() == owner {
+                out.lock().unwrap().push(seen.lock().unwrap().clone());
+            }
+        }));
+        let terminal = fake(&trace, 0).unwrap();
+        let (events, active) = (trace.clone(), Arc::clone(&terminal.active));
+        restore_before_panics(move || {
+            take_down(&active, &AtomicUsize::new(0), |mode| {
+                events.lock().unwrap().push(mode);
+                Ok(())
+            });
+        });
+        // The screen goes on after a panic of a helper.
+        let helper = thread::spawn(|| panic!("simulated helper panic"));
+        assert!(helper.join().is_err());
+        assert_eq!(*trace.lock().unwrap(), setup(true));
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let _terminal = terminal;
+            panic!("simulated event loop panic");
+        }));
+        panic::set_hook(original);
+        assert!(result.is_err());
+        let restored = [&setup(true)[..], &RESTORE].concat();
+        assert_eq!(*trace.lock().unwrap(), restored);
+        assert_eq!(*reported.lock().unwrap(), [restored]);
+    }
+
+    /// The screen of the test below, in a process that a signal can end.
+    #[cfg(unix)]
+    #[test]
+    fn child_with_a_screen() {
+        let Some(up) = env::var_os("ORCH_TEST_SCREEN_UP") else {
+            return;
+        };
+        let print = |mode| writeln!(io::stderr(), "{mode:?}");
+        let mut terminal = Terminal::start(true, print).unwrap();
+        let (active, badge) = (Arc::clone(&terminal.active), Arc::clone(&terminal.badge));
+        restore_before_signals(Some(Box::new(move || take_down(&active, &badge, print))));
+        terminal.set_badge(2).unwrap();
+        if up == "0" {
+            terminal.restore().unwrap();
+        }
+        writeln!(io::stderr(), "ready").unwrap();
+        thread::sleep(Duration::from_secs(60));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_ends_the_program_after_its_screen() {
+        use std::{
+            io::{BufRead, BufReader},
+            os::unix::process::ExitStatusExt,
+        };
+        let restored = [&OldTitle].into_iter().chain(&RESTORE);
+        let restored: Vec<String> = restored.map(|m| format!("{m:?}")).collect();
+        for (name, number) in [("HUP", 1), ("INT", 2), ("TERM", 15)] {
+            for (up, want) in [("1", &restored[..]), ("0", &[])] {
+                let mut child = Command::new(env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "interaction::terminal::tests::child_with_a_screen",
+                    ])
+                    .arg("--nocapture")
+                    .env("ORCH_TEST_SCREEN_UP", up)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+                assert!(lines.any(|l| l.unwrap() == "ready"));
+                let kill = [format!("-{name}"), child.id().to_string()];
+                assert!(Command::new("kill").args(kill).status().unwrap().success());
+                let after: Vec<String> = lines.map(Result::unwrap).collect();
+                assert_eq!(after, want, "{name} {up}");
+                assert_eq!(child.wait().unwrap().signal(), Some(number), "{name} {up}");
+            }
+        }
+    }
+
+    #[test]
     fn failed_mouse_write_rolls_back_and_a_failed_editor_restores_the_current_setting() {
         let trace = Arc::default();
         let mut terminal = fake(&trace, setup(true).len() + 1).unwrap();
@@ -437,6 +675,50 @@ mod tests {
         let count = trace.lock().unwrap().len();
         drop(terminal);
         assert_eq!(trace.lock().unwrap().len(), count);
+    }
+
+    #[test]
+    fn the_title_names_what_waits_and_is_given_back() {
+        let trace = Arc::default();
+        let mut terminal = fake(&trace, 0).unwrap();
+        for waiting in [0, 1, 1, 3, 0, 0, 2] {
+            terminal.set_badge(waiting).unwrap();
+        }
+        let titles = [KeepTitle, Badge(1), Badge(3), OldTitle, KeepTitle, Badge(2)];
+        assert_eq!(trace.lock().unwrap()[setup(true).len()..], titles);
+        // Another program gets its own title, and the number comes back after it.
+        trace.lock().unwrap().clear();
+        terminal
+            .safe_suspend(|| {
+                let seen = trace.lock().unwrap().clone();
+                assert_eq!(seen[0], OldTitle);
+                assert_eq!(seen[1..], RESTORE);
+                Ok(())
+            })
+            .unwrap();
+        terminal.set_badge(2).unwrap();
+        assert!(trace.lock().unwrap().ends_with(&[KeepTitle, Badge(2)]));
+        drop(terminal);
+        let given_back = [&[OldTitle][..], &RESTORE].concat();
+        assert!(trace.lock().unwrap().ends_with(&given_back));
+    }
+
+    #[test]
+    fn a_terminal_that_may_print_the_title_gets_none() {
+        let term = |value: Option<&'static str>| {
+            takes_title(move |name| value.filter(|_| name == "TERM").map(str::to_owned))
+        };
+        for known in [
+            "xterm-256color",
+            "tmux-256color",
+            "xterm-kitty",
+            "alacritty",
+        ] {
+            assert!(term(Some(known)), "{known}");
+        }
+        for unknown in [None, Some(""), Some("dumb"), Some("linux"), Some("vt100")] {
+            assert!(!term(unknown), "{unknown:?}");
+        }
     }
 
     #[test]
@@ -511,5 +793,24 @@ mod tests {
             });
             assert_eq!(route, if success { Osc52 } else { Manual });
         }
+    }
+
+    #[test]
+    fn only_a_terminal_known_to_take_osc_52_gets_it() {
+        let with = |name: &'static str, value: &'static str| {
+            takes_osc52(move |asked| (asked == name).then(|| value.to_owned()))
+        };
+        assert!(with("TERM_PROGRAM", "ghostty") && with("TERM_PROGRAM", "WezTerm"));
+        // Over SSH only TERM arrives.
+        assert!(with("TERM", "xterm-kitty"));
+        for (name, value) in [
+            ("TERM_PROGRAM", "Apple_Terminal"),
+            ("TERM_PROGRAM", "iTerm.app"),
+            ("TERM", "xterm-256color"),
+            ("TERM", "tmux-256color"),
+        ] {
+            assert!(!with(name, value), "{value}");
+        }
+        assert!(!takes_osc52(|_| None));
     }
 }

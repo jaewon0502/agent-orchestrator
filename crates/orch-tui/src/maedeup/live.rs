@@ -4,7 +4,7 @@ use super::{
     Maedeup,
     metrics::{AgentMemory, AttemptMap},
 };
-use crate::i18n;
+use crate::i18n::{self, ScreenText as T};
 use orch_client::{ClientError, same_major};
 use orch_contract::{CONTRACT_VERSION, Locale, Snapshot};
 use std::{
@@ -20,14 +20,14 @@ const SOCKET_INTERVAL: Duration = Duration::from_secs(2);
 const LOCAL_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_AGE: Duration = Duration::from_secs(5);
 #[cfg(unix)]
-const NO_STATUS: &str = "로컬 상태 확인 불가 · 다시 연결 중";
-const INVALID: &str = "응답 형식 오류 · 다시 연결 중";
-const DISCONNECTED: &str = "연결 끊김 · 다시 연결 중";
-const BUSY: &str = "엔진이 바쁩니다 · 다시 연결 중";
-const TOO_LARGE: &str = "상태 정보가 너무 큽니다";
-const INTERNAL: &str = "엔진 내부 오류 · 다시 연결 중";
-const MAP_ERROR: &str = "작업자 연결 정보 확인 필요";
-const LATE: &str = "상태 갱신 지연 · 다시 연결 중";
+const NO_STATUS: T = T::LinkNoStatus;
+const INVALID: T = T::LinkInvalid;
+const DISCONNECTED: T = T::LinkOff;
+const BUSY: T = T::LinkBusy;
+const TOO_LARGE: T = T::LinkTooLarge;
+const INTERNAL: T = T::LinkInternal;
+const MAP_ERROR: T = T::LinkMap;
+const LATE: T = T::LinkLate;
 
 pub struct Observer {
     path: PathBuf,
@@ -56,14 +56,14 @@ impl Installation {
         present.map(|_| !self.socket_seen)
     }
 
-    fn local_frame(&mut self, socket: &Path) -> io::Result<Option<Frame>> {
+    fn local_frame(&mut self, socket: &Path, l: Locale) -> io::Result<Option<Frame>> {
         if !self.p0 && !self.socket_seen && !self.use_local(socket)? {
             self.p0 = orch_client::local::has_p0_worker(&self.root);
         }
         if self.p0 {
             self.socket_seen = true;
             return Ok(Some(match self.socket_present(socket)? {
-                false => Frame::unavailable(DISCONNECTED, true),
+                false => Frame::unavailable(DISCONNECTED.text(l), true),
                 true => match orch_client::local::read_p0(&self.root, socket) {
                     Ok(status) => Frame {
                         state: Some(State::Local(Box::new(status))),
@@ -71,8 +71,8 @@ impl Installation {
                         notice: None,
                         at: Instant::now(),
                     },
-                    Err(ClientError::Offline(_)) => Frame::unavailable(DISCONNECTED, true),
-                    Err(_) => Frame::unavailable(INVALID, true),
+                    Err(ClientError::Offline(_)) => Frame::unavailable(DISCONNECTED.text(l), true),
+                    Err(_) => Frame::unavailable(INVALID.text(l), true),
                 },
             }));
         }
@@ -91,7 +91,7 @@ impl Installation {
                 notice: None,
                 at: Instant::now(),
             },
-            Err(_) => Frame::unavailable(NO_STATUS, true),
+            Err(_) => Frame::unavailable(NO_STATUS.text(l), true),
         }))
     }
 
@@ -219,7 +219,7 @@ impl Observer {
         let at = Instant::now();
         let mut frame = self.read();
         if at.elapsed() >= MAX_AGE {
-            return Frame::unavailable(LATE, self.managed());
+            return Frame::unavailable(LATE.text(self.locale), self.managed());
         }
         frame.at = at;
         frame
@@ -228,8 +228,8 @@ impl Observer {
     fn read(&mut self) -> Frame {
         #[cfg(unix)]
         if let Some(installation) = &mut self.installation {
-            match installation.local_frame(&self.path) {
-                Err(_) => return Frame::unavailable(INVALID, true),
+            match installation.local_frame(&self.path, self.locale) {
+                Err(_) => return Frame::unavailable(INVALID.text(self.locale), true),
                 Ok(Some(frame)) => return frame,
                 Ok(None) => {}
             }
@@ -245,29 +245,37 @@ impl Observer {
         let managed = self.managed();
         let state = match result {
             Ok(s) if s.engine.state == orch_contract::EngineState::Offline => {
-                return Frame::unavailable(DISCONNECTED, managed);
+                return Frame::unavailable(DISCONNECTED.text(self.locale), managed);
             }
             Ok(s) => s,
-            Err(err) if err.is_busy() => return Frame::unavailable(BUSY, managed),
-            Err(ClientError::ResponseTooLarge) => return Frame::unavailable(TOO_LARGE, managed),
+            Err(err) if err.is_busy() => {
+                return Frame::unavailable(BUSY.text(self.locale), managed);
+            }
+            Err(ClientError::ResponseTooLarge) => {
+                return Frame::unavailable(TOO_LARGE.text(self.locale), managed);
+            }
             Err(ClientError::AccessDenied) => {
                 return Frame::unavailable(i18n::access_denied(self.locale), managed);
             }
-            Err(ClientError::ServerInternal) => return Frame::unavailable(INTERNAL, managed),
-            Err(ClientError::Offline(_)) => return Frame::unavailable(DISCONNECTED, managed),
-            Err(_) => return Frame::unavailable(INVALID, managed),
+            Err(ClientError::ServerInternal) => {
+                return Frame::unavailable(INTERNAL.text(self.locale), managed);
+            }
+            Err(ClientError::Offline(_)) => {
+                return Frame::unavailable(DISCONNECTED.text(self.locale), managed);
+            }
+            Err(_) => return Frame::unavailable(INVALID.text(self.locale), managed),
         };
         if self
             .cursor
             .as_ref()
             .is_some_and(|(run, seq)| run == &state.run_id && state.seq < *seq)
         {
-            return Frame::unavailable(LATE, managed);
+            return Frame::unavailable(LATE.text(self.locale), managed);
         }
         self.cursor = Some((state.run_id.clone(), state.seq));
         self.locale = state.modes.locale;
         let compatible = same_major(&state.contract_version, CONTRACT_VERSION);
-        let mut notice = (!compatible).then_some("엔진과 화면 판이 다릅니다");
+        let mut notice = (!compatible).then_some(T::LinkVersion.text(self.locale));
         let memory = self.registry.as_ref().map(|path| {
             if !compatible {
                 return Vec::new();
@@ -275,7 +283,7 @@ impl Observer {
             let Some(rows) =
                 registry(path).and_then(|text| self.attempts.sample(&state, &text).ok())
             else {
-                notice = Some(MAP_ERROR);
+                notice = Some(MAP_ERROR.text(self.locale));
                 return Vec::new();
             };
             rows
@@ -352,7 +360,7 @@ impl Feed {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if !self.expired {
-                        Frame::unavailable(DISCONNECTED, self.managed).apply(ui);
+                        Frame::unavailable(DISCONNECTED.text(ui.locale), self.managed).apply(ui);
                     }
                     self.expired = true;
                     return;
@@ -364,7 +372,7 @@ impl Feed {
         }
         if self.last.elapsed() >= MAX_AGE {
             if !self.expired {
-                Frame::unavailable(LATE, self.managed).apply(ui);
+                Frame::unavailable(LATE.text(ui.locale), self.managed).apply(ui);
             }
             self.expired = true;
         } else if let Some(f) = latest {
@@ -409,12 +417,21 @@ mod tests {
         let mut ui = Maedeup::from_snapshot(None);
         ui.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         for (error, notice) in [
-            (ClientError::Offline("engine busy".into()), BUSY),
-            (ClientError::ResponseTooLarge, TOO_LARGE),
-            (ClientError::ServerInternal, INTERNAL),
+            (
+                ClientError::Offline("engine busy".into()),
+                BUSY.text(Locale::Ko),
+            ),
+            (ClientError::ResponseTooLarge, TOO_LARGE.text(Locale::Ko)),
+            (ClientError::ServerInternal, INTERNAL.text(Locale::Ko)),
             (ClientError::AccessDenied, "접근 권한이 없습니다."),
-            (ClientError::Offline("private".into()), DISCONNECTED),
-            (ClientError::Protocol("private".into()), INVALID),
+            (
+                ClientError::Offline("private".into()),
+                DISCONNECTED.text(Locale::Ko),
+            ),
+            (
+                ClientError::Protocol("private".into()),
+                INVALID.text(Locale::Ko),
+            ),
         ] {
             observer.project(Err(error)).apply(&mut ui);
             let frame = screen(&ui);
@@ -442,7 +459,7 @@ mod tests {
         let path = root.join("s");
         let mut observer = Observer::installation(root.clone(), path.clone());
         assert_eq!(observer.interval(), LOCAL_INTERVAL);
-        assert_eq!(observer.sample().notice, Some(NO_STATUS));
+        assert_eq!(observer.sample().notice, Some(NO_STATUS.text(Locale::Ko)));
         assert!(root.read_dir().unwrap().next().is_none());
 
         let server = UnixListener::bind(&path).unwrap();
@@ -452,17 +469,20 @@ mod tests {
             BufReader::new(&sock).read_line(&mut String::new()).unwrap();
             sock.write_all(b"not a protocol response\n").unwrap();
         });
-        assert_eq!(observer.sample().notice, Some(INVALID));
+        assert_eq!(observer.sample().notice, Some(INVALID.text(Locale::Ko)));
         peer.join().unwrap();
         assert_eq!(observer.interval(), SOCKET_INTERVAL);
         fs::remove_file(&path).unwrap();
-        assert_eq!(observer.sample().notice, Some(DISCONNECTED));
+        assert_eq!(
+            observer.sample().notice,
+            Some(DISCONNECTED.text(Locale::Ko))
+        );
 
         let mut other = Observer::installation(root.clone(), path.clone());
         symlink(root.join("missing"), &path).unwrap();
-        assert_eq!(other.sample().notice, Some(INVALID));
+        assert_eq!(other.sample().notice, Some(INVALID.text(Locale::Ko)));
         fs::remove_file(&path).unwrap();
-        assert_eq!(other.sample().notice, Some(DISCONNECTED));
+        assert_eq!(other.sample().notice, Some(DISCONNECTED.text(Locale::Ko)));
         fs::remove_dir(root).unwrap();
     }
 
@@ -499,7 +519,7 @@ mod tests {
         feed.poll(&mut ui);
         assert!(ui.local.is_empty());
         let stale = screen(&ui);
-        assert!(stale.contains(LATE) && !stale.contains("C00012"));
+        assert!(stale.contains(LATE.text(Locale::Ko)) && !stale.contains("C00012"));
 
         tx.send(observer.project(Ok(state))).unwrap();
         feed.poll(&mut ui);
@@ -574,16 +594,16 @@ mod tests {
         fs::write(&map, "{").unwrap();
         observer.project(Ok(s.clone())).apply(&mut ui);
         let unavailable = screen(&ui);
-        assert!(unavailable.contains(MAP_ERROR) && !unavailable.contains("실측"));
+        assert!(unavailable.contains(MAP_ERROR.text(Locale::Ko)) && !unavailable.contains("실측"));
         s.seq += 5;
         observer.project(Ok(s.clone())).apply(&mut ui);
         s.seq -= 1;
         observer.project(Ok(s.clone())).apply(&mut ui);
         let late = screen(&ui);
-        assert!(!late.contains("C00012") && late.contains(LATE));
+        assert!(!late.contains("C00012") && late.contains(LATE.text(Locale::Ko)));
         observer.sample().apply(&mut ui);
         let offline = screen(&ui);
-        assert!(offline.contains(DISCONNECTED) && !offline.contains("실측"));
+        assert!(offline.contains(DISCONNECTED.text(Locale::Ko)) && !offline.contains("실측"));
         s.run_id = "new".to_owned();
         s.engine.run_id = s.run_id.clone();
         s.contract_version = "9999.0".to_owned();

@@ -1,17 +1,18 @@
 //! Repository tools. `cargo run -p xtask -- check-deps` reads `cargo metadata` and checks the
 //! crate graph against docs/RUST_ARCHITECTURE.md §5. `cargo run -p xtask -- schema [--check]`
 //! writes or checks the committed JSON Schema of `orch status --json`.
+//! `python-suite` tells CI whether a pull request may skip the frozen Python suite.
 //! `checks` inspects the P0 catalog, replays synthetic checks and can sample the local host.
 
 mod checks;
 mod deps;
+mod python_suite;
 mod schema;
 mod workflows;
 
 use std::process::{Command, ExitCode};
 
-const USAGE: &str =
-    "usage: cargo run -p xtask -- check-deps | check-workflows | schema [--check] | checks --help";
+const USAGE: &str = "usage: cargo run -p xtask -- check-deps | check-workflows | python-suite | schema [--check] | checks --help";
 
 fn main() -> ExitCode {
     // Do not let args() panic and echo a malformed path or identifier.
@@ -31,6 +32,12 @@ fn main() -> ExitCode {
     {
         ["check-deps"] => check_deps(),
         ["check-workflows"] => report(workflows::run()),
+        ["python-suite"] => {
+            let d = python_suite::run();
+            eprintln!("python-suite: {}", d.reason);
+            println!("skip={}", d.skip);
+            ExitCode::SUCCESS
+        }
         ["schema"] => report(schema::run(false)),
         ["schema", "--check"] => report(schema::run(true)),
         ["checks", args @ ..] => checks::command(args),

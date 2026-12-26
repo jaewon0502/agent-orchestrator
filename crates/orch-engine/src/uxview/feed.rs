@@ -21,10 +21,16 @@ use orch_contract::{
 use orch_store::{Connection, StoreError};
 
 use super::diff::{Unsent, diff};
-use super::{EngineFacts, SnapshotError, TodoVersions, day_start, snapshot};
+use super::signals::{self, Marks};
+use super::snapshot::explained_since;
+use super::{EngineFacts, SnapshotError, TodoVersions, day_start};
+use crate::estimate::GoesOn;
+use crate::manager::stall;
 
 /// §27.6: the events the engine keeps for a screen catching up; one further behind resyncs.
 pub const RING: usize = 1_000;
+/// How often an estimate of what is left moves on with nothing written (§26.13).
+const LEFT_EVERY_S: f64 = 60.0;
 /// §27.6: a subscribed screen hears from the engine at least this often.
 pub const HEARTBEAT_S: f64 = 5.0;
 
@@ -81,7 +87,13 @@ pub struct Feed {
     versions: TodoVersions,
     ring: VecDeque<UxEvent>,
     seen: Seen,
+    /// What the signals told of last.
+    marks: Marks,
     quota_deadline: Option<QuotaDeadline>,
+    /// Since when the cards and goals that go on do so.
+    goes_on: GoesOn,
+    /// When a card's reason changes with nothing written ([`stall::next_retry`]).
+    retry_deadline: Option<f64>,
     last_checked_at: f64,
     /// Ephemeral live banners emitted via [`Feed::emit`] (e.g. feedback receipts), kept separate
     /// from DB-derived banners such as unread briefings so DB updates still clear briefing banners.
@@ -117,7 +129,12 @@ impl Feed {
     /// # Errors
     /// A database failure or [`SnapshotError::TooLarge`].
     pub fn start(conn: &Connection, facts: &EngineFacts, now: f64) -> Result<Self, SnapshotError> {
-        Self::start_with(conn, facts, now, snapshot)
+        let mut goes_on = GoesOn::new();
+        let mut feed = Self::start_with(conn, facts, now, |conn, facts, now, versions| {
+            explained_since(conn, facts, now, versions, &mut goes_on)
+        })?;
+        feed.goes_on = goes_on;
+        Ok(feed)
     }
 
     fn start_with(
@@ -138,15 +155,20 @@ impl Feed {
         // `refresh`, so any concurrent write committed during `start` advances `data_version`
         // past `self.seen` and is picked up by the next `refresh`.
         let seen = Seen::of(conn, facts, now)?;
+        let marks = Marks::read(conn)?;
         let mut current = build(conn, &first, now, &mut versions)?;
         prune_expired_banners(&mut current, now);
         let quota_deadline = next_quota_deadline(conn, facts, &current.limits, now)?;
+        let retry_deadline = stall::next_retry(conn, now)?;
         Ok(Self {
             current,
             versions,
             ring: VecDeque::new(),
             seen,
+            marks,
             quota_deadline,
+            goes_on: GoesOn::new(),
+            retry_deadline,
             last_checked_at: now,
             live_banners: Vec::new(),
         })
@@ -163,6 +185,13 @@ impl Feed {
             return true;
         }
         self.quota_deadline.is_some_and(|d| d.due(now))
+    }
+
+    /// Whether an estimate on the screens is a minute old.
+    fn left_due(&self, now: f64) -> bool {
+        let goals = self.current.goals.iter().map(|g| &g.eta);
+        let mut left = goals.chain(self.current.cards.iter().map(|c| &c.eta));
+        now - self.last_checked_at >= LEFT_EVERY_S && left.any(Option::is_some)
     }
 
     /// The snapshot after the last event sent.
@@ -189,12 +218,16 @@ impl Feed {
         now: f64,
     ) -> Result<usize, SnapshotError> {
         let seen = Seen::of(conn, facts, now)?;
-        if seen == self.seen && !self.quota_due(facts, now) {
+        let retry_due = self.retry_deadline.is_some_and(|at| now >= at);
+        let waited = retry_due || self.left_due(now);
+        if seen == self.seen && !self.quota_due(facts, now) && !waited {
             return Ok(0);
         }
+        let marks = Marks::read(conn)?;
         let mut facts_seq = facts.clone();
         facts_seq.seq = self.current.seq;
-        let mut next = snapshot(conn, &facts_seq, now, &mut self.versions)?;
+        let (versions, goes_on) = (&mut self.versions, &mut self.goes_on);
+        let mut next = explained_since(conn, &facts_seq, now, versions, goes_on)?;
         self.live_banners
             .retain(|b| b.expires_at.is_none_or(|t| t > now));
         for banner in &self.live_banners {
@@ -202,8 +235,29 @@ impl Feed {
                 next.banners.push(banner.clone());
             }
         }
+        // A screen keeps the banners it has in their places and puts a new one last.
+        let place = |b: &Banner| {
+            let mut shown = self.current.banners.iter();
+            shown
+                .position(|a| a.banner_id == b.banner_id)
+                .unwrap_or(usize::MAX)
+        };
+        next.banners.sort_by_key(place);
+        // The database holds nothing a worker told: its last line stays while the attempt does.
+        for card in next.cards.iter_mut().filter(|c| c.attempt_id.is_some()) {
+            let shown = self
+                .current
+                .cards
+                .iter()
+                .find(|c| c.card_id == card.card_id);
+            let told = shown
+                .filter(|c| c.attempt_id == card.attempt_id)
+                .and_then(|c| c.activity.clone());
+            card.activity = told.or(card.activity.take());
+        }
         let quota_deadline = next_quota_deadline(conn, facts, &next.limits, now)?;
-        let bodies = diff(&self.current, &next);
+        let retry_deadline = stall::next_retry(conn, now)?;
+        let signals = signals::between(conn, &self.current, &next, (self.marks, marks))?;
         let mut seq = self.current.seq;
         let mut stamp = |body| {
             seq += 1;
@@ -214,12 +268,24 @@ impl Feed {
                 body,
             }
         };
-        let events: Vec<UxEvent> = match bodies {
-            Ok(bodies) => bodies.into_iter().map(&mut stamp).collect(),
-            Err(Unsent(reason)) => vec![stamp(resync(reason))],
-        };
+        let mut events: Vec<UxEvent> = signals.into_iter().map(&mut stamp).collect();
+        // What the signals leave to say.
+        let told = reduce_all(&self.current, &events).map_err(|_| Unsent("engine_diff"));
+        let rest = told.and_then(|mut told| {
+            prune_expired_banners(&mut told, now);
+            diff(&told, &next)
+        });
+        match rest {
+            Ok(mut bodies) => {
+                bodies.extend(signals::reviews(&self.current, &next));
+                events.extend(bodies.into_iter().map(&mut stamp));
+            }
+            Err(Unsent(reason)) => events.push(stamp(resync(reason))),
+        }
         self.seen = seen;
+        self.marks = marks;
         self.quota_deadline = quota_deadline;
+        self.retry_deadline = retry_deadline;
         self.last_checked_at = now;
         if events.is_empty() {
             return Ok(0);
@@ -400,7 +466,7 @@ fn next_quota_deadline(
 /// `current` to `next`, the screens get one `resync_required` instead of drifting.
 fn checked(current: &Snapshot, events: Vec<UxEvent>, next: &mut Snapshot) -> Vec<UxEvent> {
     let asked = events
-        .first()
+        .last()
         .is_some_and(|e| matches!(e.body, UxEventBody::ResyncRequired { .. }));
     if asked || reduce_all(current, &events).is_ok_and(|r| &r == next) {
         return events;
@@ -423,6 +489,7 @@ fn resync(reason: &str) -> UxEventBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uxview::snapshot;
     use orch_contract::Counters;
 
     fn base() -> Snapshot {

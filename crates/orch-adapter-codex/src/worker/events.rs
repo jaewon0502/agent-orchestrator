@@ -1,6 +1,6 @@
 //! Stateless translation for the engine. Only vendor error envelopes are diagnostics.
 //! Thread/turn ordering and rollout evidence belong to the runner that owns the full stream.
-use crate::{Failure, Usage, output};
+use crate::{Usage, output};
 use orch_harness::{
     ApiRetry, ErrorEvent, ErrorKind, ErrorSource, Event, EventBody, Init, ResultEvent, Text,
     ToolResult, ToolUse, version,
@@ -101,7 +101,7 @@ fn translate(value: &Value) -> Vec<Event> {
         }
         Some("error" | "turn.failed") => {
             let (kind, http_status) = output::stream_error(value);
-            if value["type"] == "error" && output::failure(kind) == Failure::Transient {
+            if output::is_retry(value, kind) {
                 return vec![event(EventBody::ApiRetry(ApiRetry {
                     error_kind: kind,
                     http_status,

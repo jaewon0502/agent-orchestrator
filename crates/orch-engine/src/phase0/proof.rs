@@ -5,26 +5,35 @@
 //! strictly inside `proof_root`, stripped of control characters, redacted for secrets, and
 //! bounded to protect the human-socket wire limit.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write as _};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_id};
 use orch_contract::{
-    CommandSpec, DisplayText, MessageKey, MessageRef, MetricValue, Milestone, PlaybookKind,
-    ProofArtifact, ProofBundle, ProofKind, ProofPath, ProofStep, Scalar, TextOrigin,
+    CommandSpec, DisplayText, EnvVar, MessageKey, MessageRef, MetricValue, Milestone, MockBoundary,
+    PlaybookKind, ProofArtifact, ProofBundle, ProofKind, ProofPath, ProofStep, Scalar, TextOrigin,
 };
 use orch_store::{Connection, StoreError, v4};
 
-use crate::clean::strip_controls;
+use crate::clean::{clean_text, strip_controls};
 use crate::diff::valid_relative_path;
+use crate::loopback::Stubs;
+use crate::manager::envcache::{Cache, Project};
 use crate::redact::redact;
+use crate::state::StatePaths;
+
+mod http;
+pub(crate) mod metric;
 
 /// Maximum UTF-8 bytes allowed in `ProofArtifact::excerpt` (`orch-tui` `link::proof`).
 pub const MAX_EXCERPT_BYTES: usize = 4096;
@@ -36,6 +45,30 @@ pub const CLI_PROOF_RERUNS: i64 = 2;
 pub const MAX_CLI_CAPTURE_BYTES: usize = 64 * 1024;
 /// Maximum timeout honored for a single CLI proof command.
 pub const MAX_CLI_TIMEOUT_S: u64 = 300;
+
+/// The most requests one HTTP step makes (§27.8 `SmokeHttpCheck`).
+pub(crate) const PROBES_MAX: usize = 10;
+
+/// The port a person's own run of a server listens on. A proof uses a free one.
+const PORT_TO_TRY: u16 = 8000;
+
+/// The command of `step` for a person, who has no port to choose.
+pub(crate) fn to_try(step: &ProofStep) -> Option<CommandSpec> {
+    let mut run = step.command.clone()?;
+    if step.kind == ProofKind::HttpCheck {
+        run.env.push(EnvVar {
+            name: "PORT".to_owned(),
+            value: PORT_TO_TRY.to_string(),
+        });
+    }
+    Some(run)
+}
+
+/// Where the server of an HTTP step answers when [`to_try`] is run.
+pub(crate) fn address_to_try(step: &ProofStep) -> String {
+    let route = step.route.as_deref().unwrap_or("/");
+    format!("http://127.0.0.1:{PORT_TO_TRY}{route}")
+}
 
 /// Target selector for `ux_query("proof", ...)` (matches `orch-tui` `link::proof::ProofTarget`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +448,45 @@ pub fn load_proof_text(
     ))
 }
 
+/// The absolute path of a picture proof for `proof_open` (§27.5): a regular `png` or `jpg`
+/// file reached without a symlink under `<state_root>/proofs/<goal_id>/`. Text proofs go
+/// through [`load_proof_text`], and nothing an OS viewer could run is ever named.
+///
+/// # Errors
+/// [`ProofTextError::NotText`] when the artifact is no such picture (or the id is malformed),
+/// [`ProofTextError::NotFound`] when it or its file is missing, or a SQLite failure.
+pub fn proof_picture(
+    conn: &Connection,
+    state_root: &Path,
+    artifact_id: &str,
+) -> Result<PathBuf, ProofTextError> {
+    let Some(row_id) = parse_artifact_id(artifact_id) else {
+        return Err(ProofTextError::NotText);
+    };
+    if orch_store::user_version(conn)? < 4 {
+        return Err(ProofTextError::NotFound);
+    }
+    let Some(row) = load_artifact_text_row(conn, row_id)? else {
+        return Err(ProofTextError::NotFound);
+    };
+    let picture = |file: &str| {
+        Path::new(file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| ["png", "jpg", "jpeg"].contains(&e.to_ascii_lowercase().as_str()))
+    };
+    let file = row.file.ok_or(ProofTextError::NotFound)?;
+    if parse_enum::<ProofKind>(&row.kind) != Some(ProofKind::Screenshot) || !picture(&file) {
+        return Err(ProofTextError::NotText);
+    }
+    if !valid_goal_proof_file(&row.goal_id, &file)
+        || read_safe_proof_file(state_root, &file, 0).is_none()
+    {
+        return Err(ProofTextError::NotFound);
+    }
+    Ok(state_root.join(file))
+}
+
 /// Outcome of running a batch of CLI proof steps (`ProofKind::CliTranscript`) and storing
 /// their [`ProofBundle`] in schema 4 `proof_bundles` / `proof_artifacts`.
 #[derive(Clone, Debug, PartialEq)]
@@ -435,7 +507,33 @@ pub struct CliProofRunRequest<'a> {
     pub state_root: &'a Path,
     pub work_dir: &'a Path,
     pub steps: &'a [ProofStep],
+    /// The ids of the `steps` that only leave what a later one needs: they run in their place,
+    /// and what they show is not asked.
+    pub setup: &'a [String],
+    /// The services the product does not call here (§24.2).
+    pub mocks: &'a [MockBoundary],
+    /// The scores of the metric steps.
+    pub scores: &'a [metric::Score],
     pub now: f64,
+}
+
+impl CliProofRunRequest<'_> {
+    /// Whether the bundle says what `step` showed.
+    fn asks(&self, step: &ProofStep) -> bool {
+        !self.setup.contains(&step.proof_id)
+    }
+
+    fn scored(&self, step: &ProofStep) -> bool {
+        self.scores.iter().any(|of| of.proof_id == step.proof_id)
+    }
+
+    /// How many of the steps run here for what they show.
+    pub(crate) fn total(&self) -> usize {
+        let runs = |s: &&ProofStep| {
+            self.asks(s) && (drives(s.kind) || (s.kind == ProofKind::Metric && self.scored(s)))
+        };
+        self.steps.iter().filter(runs).count()
+    }
 }
 
 /// Errors raised when running CLI proofs and saving their bundle.
@@ -468,6 +566,37 @@ pub fn run_cli_proofs(
     conn: &mut Connection,
     req: &CliProofRunRequest<'_>,
 ) -> Result<CliProofRunOutcome, CliProofError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Err(CliProofError::Invalid(
+            "proof bundles require schema version 4",
+        ));
+    }
+
+    if !req.steps.iter().any(|s| s.kind == ProofKind::CliTranscript) {
+        return Err(CliProofError::Invalid("no cli_transcript steps to run"));
+    }
+    let mut bundle = execute_cli_proofs(req, &|| false, &|_, _| {})?;
+    let issued_ids = store_bundle(conn, &bundle)?;
+    for (artifact, id) in bundle.artifacts.iter_mut().zip(issued_ids) {
+        artifact.artifact_id = id;
+    }
+    let passed = bundle_gate_passed(&bundle);
+    Ok(CliProofRunOutcome { bundle, passed })
+}
+
+/// The part of [`run_cli_proofs`] that needs no database, for a thread of its own: run the
+/// steps and write their transcripts. The artifacts have no stored id yet. A step this engine
+/// cannot run is in the bundle as not run, which is no pass (§27.8 rule 15). Once `stopped`
+/// says so the commands end, and the bundle says nothing. `told` hears how many of the steps that
+/// run here are done, and of how many.
+///
+/// # Errors
+/// Returns [`CliProofError`] on invalid inputs or an I/O error.
+pub(crate) fn execute_cli_proofs(
+    req: &CliProofRunRequest<'_>,
+    stopped: &dyn Fn() -> bool,
+    told: &dyn Fn(usize, usize),
+) -> Result<ProofBundle, CliProofError> {
     if !valid_id(req.bundle_id)
         || parse_id(req.goal_id, Some(Kind::Goal)).is_err()
         || req
@@ -478,40 +607,33 @@ pub fn run_cli_proofs(
     {
         return Err(CliProofError::Invalid("invalid CLI proof run metadata"));
     }
-    if orch_store::user_version(conn)? < 4 {
-        return Err(CliProofError::Invalid(
-            "proof bundles require schema version 4",
-        ));
+    if req.steps.is_empty() {
+        return Err(CliProofError::Invalid("no proof steps to run"));
     }
 
-    let cli_steps: Vec<&ProofStep> = req
-        .steps
-        .iter()
-        .filter(|s| s.kind == ProofKind::CliTranscript)
-        .collect();
-    if cli_steps.is_empty() {
-        return Err(CliProofError::Invalid("no cli_transcript steps to run"));
-    }
-
-    let mut artifacts = Vec::with_capacity(cli_steps.len());
-    let mut used_filenames = HashSet::new();
-    let run_nonce = next_proof_run_nonce();
-    for (idx, step) in cli_steps.iter().enumerate() {
+    for step in req.steps {
         if !valid_id(&step.proof_id) {
             return Err(CliProofError::Invalid("invalid proof_id"));
         }
-        let Some(cmd) = &step.command else {
-            return Err(CliProofError::Invalid(
-                "cli_transcript step missing command",
-            ));
-        };
-        let run1 = run_one_cli_step(req.work_dir, cmd, step.stdin.as_deref(), &step.expect);
-        let run2 = run_one_cli_step(req.work_dir, cmd, step.stdin.as_deref(), &step.expect);
-        let flaky = run1.passed != run2.passed;
-        let passed = run1.passed && run2.passed;
-        let last = if !run2.passed { &run2 } else { &run1 };
-        let status = if passed { "pass" } else { "fail" }.to_owned();
+        if drives(step.kind) && step.command.is_none() {
+            return Err(CliProofError::Invalid("proof step missing command"));
+        }
+    }
+    let total = req.total();
+    let done = Cell::new(0);
+    let proved = || {
+        done.set(done.get() + 1);
+        told(done.get(), total);
+    };
+    told(0, total);
+    let first = run_round(req, stopped, &|| {})?;
+    // A step is proved by both of its runs.
+    let second = run_round(req, stopped, &proved)?;
 
+    let mut artifacts = Vec::with_capacity(req.steps.len());
+    let mut used_filenames = HashSet::new();
+    let run_nonce = next_proof_run_nonce();
+    for (idx, step) in req.steps.iter().enumerate().filter(|(_, s)| req.asks(s)) {
         let safe_name = unique_proof_filename(
             req.bundle_id,
             run_nonce,
@@ -519,23 +641,33 @@ pub fn run_cli_proofs(
             idx,
             &mut used_filenames,
         );
+        if step.kind == ProofKind::Metric {
+            artifacts.extend(metric::prove(req, step, idx, &safe_name, stopped)?);
+            if req.scored(step) {
+                proved();
+            }
+            continue;
+        }
+        let Some(cmd) = driven_command(step) else {
+            artifacts.push(not_run(req, step, idx));
+            continue;
+        };
+        let (run1, run2) = (&first[idx], &second[idx]);
+        let flaky = run1.passed != run2.passed;
+        let passed = run1.passed && run2.passed;
+        let last = if !run2.passed { run2 } else { run1 };
+        let status = if passed { "pass" } else { "fail" }.to_owned();
+
         let rel_file = format!("proofs/{}/{safe_name}.txt", req.goal_id);
         let cleaned_transcript = format_cleaned_transcript(last);
         write_safe_proof_file(req.state_root, req.goal_id, &safe_name, &cleaned_transcript)?;
 
-        let excerpt_text = build_cli_excerpt(&cleaned_transcript, last.exit_code);
-        let mut title_args = BTreeMap::new();
-        title_args.insert("exit".to_owned(), Scalar::Int(last.exit_code));
-        let mut title_text_args = BTreeMap::new();
+        let excerpt_text = build_excerpt(&cleaned_transcript);
         let display = if cmd.display.trim().is_empty() {
-            cmd.argv.join(" ")
+            crate::pasted::join(&cmd.argv)
         } else {
             cmd.display.clone()
         };
-        title_text_args.insert(
-            "step".to_owned(),
-            bounded_display_text(&display, TextOrigin::Model, 240, false),
-        );
 
         let mut how_args = BTreeMap::new();
         how_args.insert("runs".to_owned(), Scalar::Int(CLI_PROOF_RERUNS));
@@ -544,12 +676,8 @@ pub fn run_cli_proofs(
         artifacts.push(ProofArtifact {
             artifact_id: format!("pa-tmp-{}", idx + 1),
             proof_id: Some(step.proof_id.clone()),
-            kind: ProofKind::CliTranscript,
-            title: MessageRef {
-                key: MessageKey::ProofTitleCliTranscript,
-                args: title_args,
-                text_args: title_text_args,
-            },
+            kind: step.kind,
+            title: title(last, &display),
             path: Some(step.path),
             status,
             required: step.required,
@@ -560,7 +688,11 @@ pub fn run_cli_proofs(
                 args: how_args,
                 text_args: BTreeMap::new(),
             },
-            command: Some(cmd.clone()),
+            // The line a person pastes: with the environment and the input it was proved with.
+            command: Some(CommandSpec {
+                display: crate::pasted::line(cmd, step.stdin.as_deref()),
+                ..cmd.clone()
+            }),
             file: Some(rel_file),
             excerpt: Some(bounded_display_text(
                 &excerpt_text,
@@ -572,7 +704,7 @@ pub fn run_cli_proofs(
         });
     }
 
-    let mut bundle = ProofBundle {
+    Ok(ProofBundle {
         bundle_id: req.bundle_id.to_owned(),
         goal_id: req.goal_id.to_owned(),
         milestone: req.milestone,
@@ -582,25 +714,186 @@ pub fn run_cli_proofs(
         artifacts,
         unexercised_transitions: Vec::new(),
         created_at: req.now,
+    })
+}
+
+fn title(run: &CliExecution, display: &str) -> MessageRef {
+    let shown = |text: &str| bounded_display_text(text, TextOrigin::Model, 240, false);
+    let mut args = BTreeMap::new();
+    let mut text_args = BTreeMap::from([("step".to_owned(), shown(display))]);
+    let key = match &run.http {
+        None => {
+            args.insert("exit".to_owned(), Scalar::Int(run.exit_code));
+            MessageKey::ProofTitleCliTranscript
+        }
+        Some(asked) => {
+            args.insert("method".to_owned(), Scalar::Str(asked.method.clone()));
+            text_args.insert("route".to_owned(), shown(&asked.route));
+            match asked.status {
+                Some(status) => {
+                    args.insert("status".to_owned(), Scalar::Int(status));
+                    MessageKey::ProofTitleHttpCheck
+                }
+                None => MessageKey::ProofTitleHttpNoResponse,
+            }
+        }
     };
-    let issued_ids = store_bundle(conn, &bundle)?;
-    for (artifact, id) in bundle.artifacts.iter_mut().zip(issued_ids) {
-        artifact.artifact_id = id;
+    MessageRef {
+        key,
+        args,
+        text_args,
     }
-    let passed = bundle_gate_passed(&bundle);
-    Ok(CliProofRunOutcome { bundle, passed })
+}
+
+/// The kinds this engine can run.
+const fn drives(kind: ProofKind) -> bool {
+    matches!(kind, ProofKind::CliTranscript | ProofKind::HttpCheck)
+}
+
+fn driven_command(step: &ProofStep) -> Option<&CommandSpec> {
+    step.command.as_ref().filter(|_| drives(step.kind))
+}
+
+/// Run every CLI step once, in order, in a fresh copy of the tree with a HOME and TMPDIR of
+/// its own: a later step sees what an earlier one left, but no round sees another's files, so
+/// two rounds that differ mean the product does. A step that is not run has an empty result;
+/// each other one that the bundle asks about calls `ran`.
+fn run_round(
+    req: &CliProofRunRequest<'_>,
+    stopped: &dyn Fn() -> bool,
+    ran: &dyn Fn(),
+) -> Result<Vec<CliExecution>, CliProofError> {
+    let scratch = tempfile::Builder::new()
+        .prefix("orch-proof-run-")
+        .tempdir()?;
+    let stubs = Stubs::start(req.mocks, req.work_dir)?;
+    let round = Round::new(req.state_root, req.work_dir, scratch.path(), &stubs)?;
+    Ok(req
+        .steps
+        .iter()
+        .map(|step| {
+            let Some(cmd) = driven_command(step) else {
+                return CliExecution::default();
+            };
+            let result = if step.kind == ProofKind::HttpCheck {
+                http::run(&round, step, cmd, stopped)
+            } else {
+                run_one_cli_step(
+                    &round,
+                    cmd,
+                    step.stdin.as_deref(),
+                    &step.expect,
+                    MAX_CLI_TIMEOUT_S,
+                    stopped,
+                )
+            };
+            if req.asks(step) {
+                ran();
+            }
+            result
+        })
+        .collect())
+}
+
+/// Whether `cmd` prints every line of `observed` again in the tree in `work_dir`, however it
+/// ends, on each of two runs as those of a proof (§27.14 `Counterexample`).
+///
+/// # Errors
+/// An I/O error while the tree is copied.
+pub(crate) fn reproduces(
+    (state_root, work_dir): (&Path, &Path),
+    cmd: &CommandSpec,
+    observed: &str,
+    mocks: &[MockBoundary],
+    stopped: &dyn Fn() -> bool,
+) -> std::io::Result<bool> {
+    let expect = orch_contract::ProofExpect {
+        http: Vec::new(),
+        dom: Vec::new(),
+        exit_code: None,
+        stdout_contains: Vec::new(),
+        metric_check: None,
+        limits: None,
+    };
+    let mut wanted = observed.lines().map(str::trim).filter(|l| !l.is_empty());
+    for _ in 0..CLI_PROOF_RERUNS {
+        let scratch = tempfile::Builder::new()
+            .prefix("orch-proof-run-")
+            .tempdir()?;
+        let stubs = Stubs::start(mocks, work_dir)?;
+        let round = Round::new(state_root, work_dir, scratch.path(), &stubs)?;
+        let run = run_one_cli_step(&round, cmd, None, &expect, MAX_CLI_TIMEOUT_S, stopped);
+        let printed = clean_text(&redact(&format!("{}\n{}", run.stdout, run.stderr)));
+        if run.timed_out || !wanted.clone().all(|line| printed.contains(line)) {
+            return Ok(false);
+        }
+    }
+    Ok(wanted.next().is_some())
+}
+
+/// Copy the folder `from` to the new folder `to`: files with their modes, links as links.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (kind, source, dest) = (entry.file_type()?, entry.path(), to.join(entry.file_name()));
+        if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&source)?, &dest)?;
+        } else if kind.is_dir() {
+            copy_tree(&source, &dest)?;
+        } else if kind.is_file() {
+            fs::copy(&source, &dest)?;
+        }
+    }
+    Ok(())
+}
+
+fn not_run(req: &CliProofRunRequest<'_>, step: &ProofStep, idx: usize) -> ProofArtifact {
+    let message = |key, args, text_args| MessageRef {
+        key,
+        args,
+        text_args,
+    };
+    let name = bounded_display_text(&step.proof_id, TextOrigin::Model, 240, false);
+    ProofArtifact {
+        artifact_id: format!("pa-tmp-{}", idx + 1),
+        proof_id: Some(step.proof_id.clone()),
+        kind: step.kind,
+        title: message(
+            MessageKey::ProofTitleNotRun,
+            BTreeMap::new(),
+            BTreeMap::from([("step".to_owned(), name)]),
+        ),
+        path: Some(step.path),
+        status: "skipped".to_owned(),
+        required: step.required,
+        flaky: false,
+        sha: req.sha.to_owned(),
+        how: message(
+            MessageKey::ProofHowRerun,
+            BTreeMap::from([
+                ("runs".to_owned(), Scalar::Int(0)),
+                ("sha".to_owned(), Scalar::Str(req.sha.to_owned())),
+            ]),
+            BTreeMap::new(),
+        ),
+        command: None,
+        file: None,
+        excerpt: None,
+        metric: None,
+    }
 }
 
 /// Whether `bundle` passes its proof gate: at least one artifact exists and every required
 /// artifact passed without flakiness.
 #[must_use]
 pub fn bundle_gate_passed(bundle: &ProofBundle) -> bool {
-    !bundle.artifacts.is_empty()
-        && bundle
-            .artifacts
-            .iter()
-            .filter(|a| a.required)
-            .all(|a| a.status == "pass" && !a.flaky)
+    !bundle.artifacts.is_empty() && !bundle.artifacts.iter().any(missed)
+}
+
+/// Whether `artifact` keeps its bundle from passing.
+pub(crate) fn missed(artifact: &ProofArtifact) -> bool {
+    artifact.required && (artifact.status != "pass" || artifact.flaky)
 }
 
 /// Whether `goal_id` has a passing M1 proof bundle ready for Screen 4/M1 preview (PORTING.md 2-alpha).
@@ -614,63 +907,73 @@ pub fn m1_preview_ready(conn: &Connection, goal_id: &str) -> Result<bool, StoreE
     Ok(bundle_gate_passed(&bundle))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct CliExecution {
     exit_code: i64,
     stdout: String,
     stderr: String,
     timed_out: bool,
     passed: bool,
+    /// The request an HTTP step is shown by.
+    http: Option<http::Asked>,
 }
 
-fn run_one_cli_step(
-    work_dir: &Path,
-    cmd: &CommandSpec,
-    stdin_text: Option<&str>,
-    expect: &orch_contract::ProofExpect,
-) -> CliExecution {
-    let Some(program) = cmd.argv.first().filter(|p| !p.trim().is_empty()) else {
-        return CliExecution {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "empty command argv".to_owned(),
-            timed_out: false,
-            passed: false,
+/// The folders one round of the steps runs in.
+struct Round {
+    tree: PathBuf,
+    home: PathBuf,
+    tmp: PathBuf,
+    /// The packages the checks of this tree installed.
+    project: Project,
+}
+
+impl Round {
+    /// A copy of the tree in `work_dir` in the empty folder `scratch`.
+    fn new(
+        state_root: &Path,
+        work_dir: &Path,
+        scratch: &Path,
+        stubs: &Stubs,
+    ) -> std::io::Result<Self> {
+        let round = Self {
+            tree: scratch.join("tree"),
+            home: scratch.join("home"),
+            tmp: scratch.join("tmp"),
+            project: Cache::of(&StatePaths::new(state_root))
+                .project(work_dir)
+                .with_stubs(stubs),
         };
+        copy_tree(work_dir, &round.tree)?;
+        round.project.attach(&round.tree)?;
+        fs::create_dir(&round.home)?;
+        fs::create_dir(&round.tmp)?;
+        Ok(round)
+    }
+}
+
+/// A command of the design, ready to start in the tree of the round. It leads a process group
+/// of its own, which [`end`] ends.
+fn command(round: &Round, cmd: &CommandSpec) -> Result<Command, String> {
+    let Some(program) = cmd.argv.first().filter(|p| !p.trim().is_empty()) else {
+        return Err("empty command argv".to_owned());
     };
     if cmd.argv.iter().any(|a| a.contains('\0')) {
-        return CliExecution {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "invalid NUL in command argv".to_owned(),
-            timed_out: false,
-            passed: false,
-        };
+        return Err("invalid NUL in command argv".to_owned());
     }
-    let Some(cwd) = resolve_proof_cwd(work_dir, &cmd.cwd) else {
-        return CliExecution {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "invalid proof cwd".to_owned(),
-            timed_out: false,
-            passed: false,
-        };
+    let Some(cwd) = resolve_proof_cwd(&round.tree, &cmd.cwd) else {
+        return Err("invalid proof cwd".to_owned());
     };
-
     let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let mut proc = Command::new(program);
+    let mut proc = Command::new(round.project.program(program));
     proc.args(&cmd.argv[1..])
         .current_dir(&cwd)
+        .process_group(0)
         .env_clear()
-        .env("PATH", path_env)
+        .env("HOME", &round.home)
+        .env("TMPDIR", &round.tmp)
         .env("LC_ALL", "C")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(if stdin_text.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
+        .envs(crate::stacks::toolchain_env())
+        .envs(round.project.vars(&path_env));
     for env_var in &cmd.env {
         if !env_var.name.is_empty()
             && !env_var.name.contains('=')
@@ -680,21 +983,61 @@ fn run_one_cli_step(
             proc.env(&env_var.name, &env_var.value);
         }
     }
+    Ok(proc)
+}
+
+/// End a command and all it started: `go run` and `npm start` are not the product themselves.
+fn end(child: &mut Child) {
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: the child was started with process_group(0) and is not waited for yet, or was
+        // reaped while members of its group are left, so the id is not another group's.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `longest` is the most seconds the command may ask for.
+fn run_one_cli_step(
+    round: &Round,
+    cmd: &CommandSpec,
+    stdin_text: Option<&str>,
+    expect: &orch_contract::ProofExpect,
+    longest: u64,
+    stopped: &dyn Fn() -> bool,
+) -> CliExecution {
+    let mut proc = match command(round, cmd) {
+        Ok(proc) => proc,
+        Err(why) => {
+            return CliExecution {
+                exit_code: -1,
+                stderr: why,
+                ..CliExecution::default()
+            };
+        }
+    };
+    proc.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if stdin_text.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
 
     let mut child = match proc.spawn() {
         Ok(c) => c,
         Err(err) => {
             return CliExecution {
                 exit_code: -1,
-                stdout: String::new(),
                 stderr: format!("spawn failed: {err}"),
-                timed_out: false,
-                passed: false,
+                ..CliExecution::default()
             };
         }
     };
 
-    let timeout = Duration::from_secs(cmd.timeout_s.clamp(1, MAX_CLI_TIMEOUT_S));
+    let timeout = Duration::from_secs(cmd.timeout_s.clamp(1, longest));
     let deadline = Instant::now() + timeout;
 
     if let Some(input) = stdin_text.map(str::to_owned)
@@ -733,10 +1076,10 @@ fn run_one_cli_step(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline || stopped() {
                     timed_out = true;
-                    let _ = child.kill();
-                    break child.wait().ok();
+                    end(&mut child);
+                    break None;
                 }
                 thread::sleep(Duration::from_millis(10));
             }
@@ -769,6 +1112,7 @@ fn run_one_cli_step(
         stderr,
         timed_out,
         passed,
+        http: None,
     }
 }
 
@@ -805,7 +1149,7 @@ fn resolve_proof_cwd(work_dir: &Path, rel_cwd: &str) -> Option<PathBuf> {
 }
 
 fn next_proof_run_nonce() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -873,19 +1217,21 @@ fn format_cleaned_transcript(exec: &CliExecution) -> String {
     if exec.timed_out {
         body.push_str("[timeout]\n");
     }
-    body.push_str(&format!("[exit {}]\n", exec.exit_code));
+    if exec.http.is_none() {
+        body.push_str(&format!("[exit {}]\n", exec.exit_code));
+    }
     body
 }
 
-fn build_cli_excerpt(transcript: &str, exit_code: i64) -> String {
+/// The first lines of a transcript and its last ones, which say why a command failed and how it
+/// ended.
+fn build_excerpt(transcript: &str) -> String {
     let lines: Vec<&str> = transcript.lines().collect();
     if lines.len() <= 8 {
         return transcript.trim_end_matches('\n').to_owned();
     }
-    let mut excerpt = lines[..6].join("\n");
-    excerpt.push_str("\n...\n");
-    excerpt.push_str(&format!("[exit {exit_code}]"));
-    excerpt
+    let (head, tail) = (&lines[..3], &lines[lines.len() - 4..]);
+    format!("{}\n...\n{}", head.join("\n"), tail.join("\n"))
 }
 
 fn write_safe_proof_file(
@@ -1167,6 +1513,18 @@ fn parse_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_excerpt_keeps_the_last_lines_that_say_why_a_command_failed() {
+        let said: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let text = super::build_excerpt(&format!("{said}[stderr]\nboom: no such file\n[exit 1]\n"));
+        assert!(text.starts_with("line 1\nline 2\nline 3\n...\n"), "{text}");
+        assert!(
+            text.ends_with("[stderr]\nboom: no such file\n[exit 1]"),
+            "{text}"
+        );
+        assert_eq!(super::build_excerpt("one\n[exit 0]\n"), "one\n[exit 0]");
+    }
+
     use std::collections::BTreeMap;
 
     use orch_contract::MessageKey;
@@ -1502,13 +1860,16 @@ mod tests {
                         "echo bad input >&2; exit 2".into(),
                     ],
                     cwd: ".".into(),
-                    env: Vec::new(),
+                    env: vec![orch_contract::EnvVar {
+                        name: "PYTHONPATH".into(),
+                        value: "src:.".into(),
+                    }],
                     timeout_s: 10,
                     display: "demo bad-arg".into(),
                 }),
                 route: None,
                 ui: Vec::new(),
-                stdin: None,
+                stdin: Some("no".into()),
                 transitions: Vec::new(),
                 expect: orch_contract::ProofExpect {
                     http: Vec::new(),
@@ -1534,6 +1895,9 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &steps,
+                setup: &[],
+                mocks: &[],
+                scores: &[],
                 now: 500.0,
             },
         )
@@ -1544,6 +1908,12 @@ mod tests {
         assert_eq!(outcome.bundle.artifacts.len(), 2);
         assert_eq!(outcome.bundle.artifacts[0].status, "pass");
         assert_eq!(outcome.bundle.artifacts[1].status, "pass");
+        // A person gets the command with the environment and the input it was proved with.
+        let shown = outcome.bundle.artifacts[1].command.as_ref().unwrap();
+        assert_eq!(
+            shown.display,
+            "printf 'no' | PYTHONPATH=src:. sh -c 'echo bad input >&2; exit 2'"
+        );
 
         // Secret was redacted before writing the transcript file and loading via proof_text.
         let full_text =
@@ -1601,6 +1971,9 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &flaky_steps,
+                setup: &[],
+                mocks: &[],
+                scores: &[],
                 now: 501.0,
             },
         )
@@ -1609,6 +1982,76 @@ mod tests {
         assert!(flaky_out.bundle.artifacts[0].flaky);
         assert_eq!(flaky_out.bundle.artifacts[0].status, "fail");
         assert!(!m1_preview_ready(&conn, "G1").unwrap());
+    }
+
+    #[test]
+    fn a_round_keeps_its_steps_together_and_apart_from_the_other_round() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(work_dir.join("bin")).unwrap();
+        fs::write(work_dir.join("bin/run"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(work_dir.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("bin/run", work_dir.join("link")).unwrap();
+        let step = |id: &str, script: &str| ProofStep {
+            proof_id: id.into(),
+            kind: ProofKind::CliTranscript,
+            path: ProofPath::Success,
+            area: None,
+            command: Some(CommandSpec {
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                cwd: ".".into(),
+                env: Vec::new(),
+                timeout_s: 10,
+                display: id.into(),
+            }),
+            route: None,
+            ui: Vec::new(),
+            stdin: None,
+            transitions: Vec::new(),
+            expect: orch_contract::ProofExpect {
+                http: Vec::new(),
+                dom: Vec::new(),
+                exit_code: Some(0),
+                stdout_contains: Vec::new(),
+                metric_check: None,
+                limits: None,
+            },
+            required: true,
+        };
+        // Adding refuses a note that is there; listing needs the one just added.
+        let steps = [
+            step(
+                "add",
+                "test -x bin/run && test -L link && \
+                 test ! -e note && test ! -e \"$HOME/note\" && test ! -e \"$TMPDIR/note\" && \
+                 touch note \"$HOME/note\" \"$TMPDIR/note\"",
+            ),
+            step("list", "test -e note && test -e \"$HOME/note\""),
+        ];
+        let bundle = execute_cli_proofs(
+            &CliProofRunRequest {
+                bundle_id: "pb-round",
+                goal_id: "G1",
+                card_id: None,
+                milestone: Milestone::M1,
+                sha: "5d21c8a",
+                playbook: PlaybookKind::Feature,
+                state_root: &tmp.path().join("state"),
+                work_dir: &work_dir,
+                steps: &steps,
+                setup: &[],
+                mocks: &[],
+                scores: &[],
+                now: 500.0,
+            },
+            &|| false,
+            &|_, _| {},
+        )
+        .unwrap();
+        assert!(bundle_gate_passed(&bundle), "{:?}", bundle.artifacts);
+        // The checkout itself is only read.
+        assert!(!work_dir.join("note").exists());
     }
 
     #[test]
@@ -1662,6 +2105,9 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &make_step("FIRST_OUTPUT"),
+                setup: &[],
+                mocks: &[],
+                scores: &[],
                 now: 100.0,
             },
         )
@@ -1678,6 +2124,9 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &make_step("SECOND_OUTPUT"),
+                setup: &[],
+                mocks: &[],
+                scores: &[],
                 now: 200.0,
             },
         )
@@ -1704,6 +2153,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let work_dir = tmp.path().join("work");
         fs::create_dir_all(&work_dir).unwrap();
+        let round = Round {
+            tree: work_dir.clone(),
+            home: tmp.path().to_path_buf(),
+            tmp: tmp.path().to_path_buf(),
+            project: Project::default(),
+        };
 
         // 1. Large stdin (>256 KiB) sent to a command that ignores stdin must time out promptly.
         let big_stdin = "x".repeat(512 * 1024);
@@ -1723,7 +2178,14 @@ mod tests {
             limits: None,
         };
         let started = Instant::now();
-        let exec = run_one_cli_step(&work_dir, &cmd_ignore, Some(&big_stdin), &expect);
+        let exec = run_one_cli_step(
+            &round,
+            &cmd_ignore,
+            Some(&big_stdin),
+            &expect,
+            MAX_CLI_TIMEOUT_S,
+            &|| false,
+        );
         assert!(exec.timed_out);
         assert!(!exec.passed);
         assert!(
@@ -1754,7 +2216,14 @@ mod tests {
             limits: None,
         };
         let started2 = Instant::now();
-        let exec2 = run_one_cli_step(&work_dir, &cmd_bg, None, &expect_bg);
+        let exec2 = run_one_cli_step(
+            &round,
+            &cmd_bg,
+            None,
+            &expect_bg,
+            MAX_CLI_TIMEOUT_S,
+            &|| false,
+        );
         assert!(!exec2.timed_out);
         assert!(
             exec2.passed,
@@ -1820,6 +2289,9 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &steps_bg,
+                setup: &[],
+                mocks: &[],
+                scores: &[],
                 now: 300.0,
             },
         )

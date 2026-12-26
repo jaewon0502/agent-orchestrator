@@ -83,19 +83,66 @@ fn matches_model(group: &Value, keys: &[String]) -> bool {
         .is_some_and(|labels| labels.split(',').any(|label| keys.contains(&slug(label))))
 }
 
+/// The buckets of the one quota group that `model` belongs to.
+fn buckets(text: &str, model: &str, models: Option<&str>) -> Option<Vec<Value>> {
+    let keys = model_keys(model, models);
+    let mut hits = groups(text)?
+        .into_iter()
+        .filter(|g| matches_model(g, &keys));
+    let Value::Array(buckets) = hits.next()?["buckets"].take() else {
+        return None;
+    };
+    (hits.next().is_none() && !buckets.is_empty()).then_some(buckets)
+}
+
+/// What is used of each window of the quota group of `model`: the window by the name the
+/// other CLIs give it, the used share (0 to 1) and the reset (epoch seconds). A window that
+/// cannot be read is left out.
+#[must_use]
+pub fn quota_windows(text: &str, model: &str) -> Vec<(String, f64, Option<f64>)> {
+    buckets(text, model, None)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|bucket| {
+            let window = match bucket["window"].as_str()? {
+                "5h" => "five_hour",
+                other => other,
+            };
+            let left = bucket["remaining_fraction"]
+                .as_f64()
+                .filter(|left| (0.0..=1.0).contains(left))?;
+            let reset = bucket["reset_time"].as_str().and_then(epoch);
+            Some((window.to_owned(), 1.0 - left, reset))
+        })
+        .collect()
+}
+
+/// Epoch seconds of a UTC time as agy prints it, such as `2026-12-24T09:00:00Z`.
+fn epoch(text: &str) -> Option<f64> {
+    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+    let numbers =
+        |text: &str, sep| -> Option<Vec<i64>> { text.split(sep).map(|n| n.parse().ok()).collect() };
+    let (date, time) = (numbers(date, '-')?, numbers(time.split('.').next()?, ':')?);
+    let ([y, m @ 1..=12, d @ 1..=31], [h @ 0..=23, min @ 0..=59, s @ 0..=60]) =
+        (&date[..], &time[..])
+    else {
+        return None;
+    };
+    // Days since 1970-01-01, in years that start in March.
+    let (y, m) = if *m > 2 { (*y, m - 3) } else { (y - 1, m + 9) };
+    let days =
+        y * 365 + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + d
+            - 719_469;
+    #[allow(clippy::cast_precision_loss)]
+    Some((days * 86_400 + h * 3600 + min * 60 + s) as f64)
+}
+
 /// Match exactly one quota group by model id or optional catalog label.
 /// A zero window proves exhaustion. Never infer headroom from unreadable data.
 #[must_use]
 pub fn quota_headroom(text: &str, model: &str, models: Option<&str>) -> Option<bool> {
-    let groups = groups(text)?;
-    let keys = model_keys(model, models);
-    let mut hits = groups.iter().filter(|g| matches_model(g, &keys));
-    let buckets = hits.next()?["buckets"].as_array()?;
-    if hits.next().is_some() || buckets.is_empty() {
-        return None;
-    }
     let mut known = true;
-    for bucket in buckets {
+    for bucket in buckets(text, model, models)? {
         match bucket["remaining_fraction"].as_f64() {
             Some(0.0) => return Some(false),
             Some(value) if (0.0..=1.0).contains(&value) => {}

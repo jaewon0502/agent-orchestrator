@@ -18,7 +18,11 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
-use orch_contract::{ActionParams, ActionRequest, ActionResponse, MessageKey};
+use orch_contract::text::strip_terminal_controls;
+use orch_contract::{
+    ActionParams, ActionRequest, ActionResponse, DisplayText, MessageKey, MessageRef, Scalar,
+    TextOrigin, Violation,
+};
 use orch_store::policy::{self as records, Host};
 use orch_store::routes::Offering as OfferingRow;
 use orch_store::{Connection, StoreError};
@@ -31,6 +35,7 @@ use crate::events::{self, EmitError, Level};
 use crate::policy::hosts::HostConfig;
 use crate::policy::schema::{self, At, Problem, ProblemKind};
 use crate::policy::snapshot::{ApplyError, ApplyPlan, Files, prepare_apply};
+use crate::router::Offering;
 
 /// What [`apply`] did.
 #[derive(Debug, PartialEq, Eq)]
@@ -95,11 +100,27 @@ pub fn applied_config(conn: &Connection) -> Option<crate::policy::control::Contr
     super::applied::control_of(conn).map(std::sync::Arc::unwrap_or_clone)
 }
 
+/// The routes the scheduler picks from for a card of `kind`, in the policy's order: the ones a
+/// person may pin the card to. `None` before the first apply, or when that snapshot cannot be
+/// read.
+pub(crate) fn card_routes(conn: &Connection, kind: &str) -> Option<Vec<Offering>> {
+    super::applied::control_of(conn)?;
+    Some(super::applied::routes(conn, kind).map_or_else(|_| Vec::new(), |c| c.workers))
+}
+
 /// The `policy.toml` settings of the last applied snapshot, which the screens show (§32.2):
 /// `None` before the first apply, or when that snapshot cannot be read.
 #[must_use]
 pub fn applied_policy(conn: &Connection) -> Option<schema::Policy> {
     super::applied::control_of(conn).map(|c| c.policy.clone())
+}
+
+/// The verify-share target a briefing made now is stored with: the applied policy's
+/// `[quality] verify_share_target`, or the default when none is applied.
+pub(super) fn verify_share_target(conn: &Connection) -> f64 {
+    applied_policy(conn).map_or(crate::uxview::briefing::DEFAULT_VERIFY_SHARE_TARGET, |p| {
+        p.quality.verify_share_target
+    })
 }
 
 /// The plan for the control folder `dir` against the last applied snapshot
@@ -116,6 +137,31 @@ pub fn plan(conn: &Connection, dir: &Path) -> Result<ApplyPlan, ApplyFailure> {
     } else {
         Err(ApplyFailure::Refused(problems))
     }
+}
+
+/// The problems of a refused bundle as a screen shows them: the file, the place in it and the
+/// code. Never a value from the file, which can be a secret.
+pub(crate) fn refusals(problems: &[Problem]) -> Vec<Violation> {
+    problems
+        .iter()
+        .map(|p| Violation {
+            field_path: match &p.at {
+                At::File => String::new(),
+                At::Table(path) | At::Key(path) => strip_terminal_controls(path).into_owned(),
+                At::Line(n) => format!("line {n}"),
+            },
+            code: p.kind.code().to_owned(),
+            message: MessageRef {
+                key: MessageKey::ViolationControlFile,
+                args: BTreeMap::from([("code".to_owned(), Scalar::Str(p.kind.code().to_owned()))]),
+                text_args: BTreeMap::from([(
+                    "file".to_owned(),
+                    DisplayText::new(&p.file, TextOrigin::Human),
+                )]),
+            },
+            reason: None,
+        })
+        .collect()
 }
 
 /// The policy parser takes an alias as the reference does, a final line break too, but an
@@ -273,7 +319,7 @@ fn host_order(files: &Files) -> Vec<String> {
 /// last (§27.5 gives the action no `result`), `rejected` with `conflict` when the folder's plan
 /// is no longer `plan_hash` (the files changed after the person looked), and `rejected` with
 /// `bad_request` when the bundle is refused. The refused bundle's problems are not in the
-/// answer: the reference put them in its sentence, and the contract has no keys for them yet.
+/// answer: the `control_apply` row names them ([`refusals`]).
 /// A request with a target is `bad_request` as well, since the action has none.
 ///
 /// # Errors

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use orch_contract::CONTRACT_VERSION;
 use serde_json::{Value, json};
 
-/// A message as the binary prints it in Korean, the settings' default.
+/// A message as the binary prints it in Korean, the language these tests run it in.
 fn ko(key: &str, args: &[(&str, &str)]) -> String {
     let table: toml::Table = include_str!("../messages/ko.toml").parse().unwrap();
     let mut text = table[key].as_str().unwrap().to_owned();
@@ -49,6 +49,7 @@ impl Root {
         cmd.env_clear()
             .env("ORCH_STATE_HOME", &self.0)
             .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "ko_KR.UTF-8")
             .args(args);
         cmd
     }
@@ -381,6 +382,143 @@ fn stop_on_a_terminal_sends_one_stop_and_leaves_no_request_file() {
     assert!(!root.0.join("stop-request").exists());
 }
 
+/// §11.2: one card, model or vendor, and the queue. Unlike a full stop none of these leaves a
+/// request behind when no manager answers.
+#[test]
+fn a_part_of_the_work_is_stopped_and_resumed_by_its_option() {
+    let offering = "agy.google_plan.default.high";
+    let scoped = |kind: &str, scope: &str, target: &str| json!({"kind": kind, "scope": scope, "target": target});
+    let all = |kind: &str| json!({"kind": kind, "scope": "all", "target": null});
+    for (args, params, said) in [
+        (
+            &["stop", "--card", "C00012"][..],
+            scoped("stop", "card", "C00012"),
+            "act_stopped",
+        ),
+        (
+            &["stop", "--offering", offering],
+            scoped("stop", "offering", offering),
+            "act_stopped",
+        ),
+        (
+            &["stop", "--vendor", "openai"],
+            scoped("stop", "vendor", "openai"),
+            "act_stopped",
+        ),
+        (
+            &["resume", "--vendor", "openai"],
+            scoped("resume", "vendor", "openai"),
+            "act_resumed",
+        ),
+        (&["pause"], all("pause"), "act_paused"),
+        (&["resume"], all("resume"), "act_resumed_all"),
+    ] {
+        let root = Root::new();
+        let gone = root.command(args).output().unwrap();
+        assert_eq!(gone.status.code(), Some(3), "{args:?}");
+        assert!(root.entries().is_empty(), "{args:?}");
+
+        let server = manager(&root, "operate", stopped);
+        let out = root.command(args).output().unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(request["op"], "ux_act");
+        assert_eq!(request["args"]["params"], params);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let target = args.last().unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            ko(said, &[("target", target)]) + "\n"
+        );
+    }
+    for args in [
+        &["stop", "now"][..],
+        &["stop", "--card", "L1"],
+        &["stop", "--vendor"],
+        &["pause", "--vendor", "openai"],
+        &["resume", "--card", "C00012", "C00013"],
+    ] {
+        let root = Root::new();
+        let out = root.command(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+}
+
+/// A company goes by its name, its CLI's or its models', as in a sentence (§18.1). Another word
+/// is refused with the names that are taken, and reaches no manager.
+#[test]
+fn a_company_is_named_as_people_name_it() {
+    for (name, vendor) in [
+        ("codex", "openai"),
+        ("claude", "anthropic"),
+        ("Gemini", "google"),
+        ("agy", "google"),
+    ] {
+        let root = Root::new();
+        let server = manager(&root, "operate", stopped);
+        let out = root.command(&["stop", "--vendor", name]).output().unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(request["args"]["params"]["target"], vendor);
+        assert_eq!(out.status.code(), Some(0), "{name}");
+    }
+    let root = Root::new();
+    let out = root
+        .command(&["stop", "--vendor", "nobody"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        ko("act_unknown_vendor", &[("name", "nobody")]) + "\n"
+    );
+}
+
+/// A resume that lifted nothing does not read as one that did.
+#[test]
+fn a_resume_of_what_was_not_stopped_says_so() {
+    fn nothing(request: &Value) -> Value {
+        json!({"request_id": request["args"]["request_id"], "status": "rejected",
+            "error": {"code": "not_found", "message": {"key": "error.not_found"}}})
+    }
+    for (args, said) in [
+        (
+            &["resume", "--card", "C99999"][..],
+            ko("act_not_stopped", &[("target", "C99999")]),
+        ),
+        (&["resume"], ko("act_nothing_stopped", &[])),
+        (
+            &["stop", "--card", "C99999"],
+            ko("act_refused", &[("code", "not_found")]),
+        ),
+    ] {
+        let root = Root::new();
+        let server = manager(&root, "operate", nothing);
+        let out = root.command(args).output().unwrap();
+        server.join().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), said + "\n");
+    }
+}
+
+/// Lifting a full stop needs a person's own word (§27.5), which nobody can give here.
+#[test]
+fn a_full_stop_is_not_lifted_without_a_terminal() {
+    fn asks(request: &Value) -> Value {
+        json!({"request_id": request["args"]["request_id"], "status": "needs_confirm",
+            "challenge": {"challenge_id": "c1", "op": "resume",
+                "op_label": {"key": "todo.resume_all.title"}, "human_only": true,
+                "expires_at": 9.0}})
+    }
+    let root = Root::new();
+    let server = manager(&root, "operate", asks);
+    let out = root.command(&["resume"]).output().unwrap();
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        ko("say_no_terminal", &[]) + "\n"
+    );
+}
+
 #[test]
 fn a_stop_answer_that_contradicts_itself_is_exit_one_and_sent_once() {
     for answer in [done_with_a_result, accepted_with_a_challenge] {
@@ -534,5 +672,29 @@ fn status_reads_a_version_3_database_without_modifying_it_and_refuses_v2_or_newe
         drop(rw);
         let out = root.command(&["status", "--json"]).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "version {bad_version}");
+    }
+}
+
+/// §32.2, U3: what is said before a status is read is in the system's language, English when that
+/// is not known.
+#[test]
+fn a_command_speaks_the_language_of_the_system() {
+    let en: toml::Table = include_str!("../messages/en.toml").parse().unwrap();
+    let english = en["status_not_installed"].as_str().unwrap().to_owned();
+    let root = Root::missing();
+    for (lang, want) in [
+        (Some("ko_KR.UTF-8"), ko("status_not_installed", &[])),
+        (Some("en_US.UTF-8"), english.clone()),
+        (Some("ja_JP.UTF-8"), english.clone()),
+        (None, english),
+    ] {
+        let mut command = root.command(&["status"]);
+        match lang {
+            Some(lang) => command.env("LANG", lang),
+            None => command.env_remove("LANG"),
+        };
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(4), "{lang:?}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), want + "\n");
     }
 }

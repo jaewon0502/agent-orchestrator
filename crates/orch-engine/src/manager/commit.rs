@@ -18,6 +18,7 @@ use crate::events::{self, EmitError, Level};
 use crate::gitops::{Canonical, CanonicalError, LockError, RepoLock, Run, check_oid};
 use crate::mergeq::{Candidate, REASON_PATHS_MAX};
 use crate::redact::redact;
+use crate::router::Diversity;
 
 const COMMIT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -249,6 +250,7 @@ impl Merge<'_> {
         write(self.conn, |tx| {
             let change = MergeMove {
                 status: "merged",
+                no_commit: already_in_main,
                 ..MergeMove::default()
             };
             work::set_merge_status(tx, &row.id, &change, now)?;
@@ -260,7 +262,14 @@ impl Merge<'_> {
             if already_in_main {
                 payload["already_in_main"] = json!(true);
             }
-            emit(tx, row, "merged", Level::Info, payload, now)
+            // A merge that another company's model did not judge is a notice (§8.4, §11.3).
+            let judged = work::last_pass_diversity(tx, &row.card_id)?;
+            let mut level = Level::Info;
+            if let Some(diversity) = judged.filter(|d| d != Diversity::CrossVendor.as_str()) {
+                payload["diversity"] = json!(diversity);
+                level = Level::Warn;
+            }
+            emit(tx, row, "merged", level, payload, now)
         })?;
         // Best effort under the same lock. A later disk cleanup can retry it.
         let attempts = read::list_attempts_for_card(self.conn, &row.card_id)?;
@@ -279,7 +288,7 @@ impl Merge<'_> {
                     status: "committing",
                     candidate_sha: Some(&candidate),
                     expected_old_sha: Some(&expected_old),
-                    reason: None,
+                    ..MergeMove::default()
                 };
                 write(self.conn, |tx| {
                     work::set_merge_status(tx, &self.row.id, &change, self.now)
@@ -564,7 +573,7 @@ mod tests {
             status: "committing",
             candidate_sha: c.commit.as_deref(),
             expected_old_sha: Some(&c.main_old),
-            reason: None,
+            ..MergeMove::default()
         };
         let row = write(&mut db, |tx| work::set_merge_status(tx, "M1", &change, 2.0))?;
         assert_eq!(
@@ -617,7 +626,7 @@ mod tests {
             status: "committing",
             candidate_sha: c.commit.as_deref(),
             expected_old_sha: Some(&c.main_old),
-            reason: None,
+            ..MergeMove::default()
         };
         write(&mut db, |tx| {
             work::set_merge_status(tx, "M1", &change, 2.0)?;
@@ -736,6 +745,32 @@ mod tests {
             read::list_events(&db, None, None, 1)?[0].payload,
             json!({"commit": newer, "main_old": newer, "already_in_main": true})
         );
+        Ok(())
+    }
+
+    /// An interrupted try named a commit that never reached main. The merge that then finds its
+    /// content in main already has no commit an undo could revert.
+    #[test]
+    fn a_merge_closed_as_already_in_main_names_no_commit_of_an_earlier_try() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (mut db, git, c) = fixture(tmp.path(), true)?;
+        let never_landed = git.commit_for_tree(c.tree.as_ref().unwrap(), Some(&c.main_old))?;
+        let change = MergeMove {
+            status: "committing",
+            candidate_sha: Some(&never_landed),
+            expected_old_sha: Some(&c.main_old),
+            ..MergeMove::default()
+        };
+        let row = write(&mut db, |tx| work::set_merge_status(tx, "M1", &change, 2.0))?;
+        settle(&mut db, &git, &row, MAIN_REF, 3.0)?;
+        assert_eq!(
+            close_in_main(&mut db, &git, "M1", &c, 4.0)?,
+            CommitOutcome::Merged
+        );
+        let row = work::get_merge(&db, "M1")?.unwrap();
+        assert_eq!(row.status, "merged");
+        assert_eq!((row.candidate_sha, row.expected_old_sha), (None, None));
+        assert!(orch_store::v4::list_landed_merges_for_undo(&db, "G1")?.is_empty());
         Ok(())
     }
 

@@ -2,9 +2,9 @@
 use super::{EngineLink, LinkError};
 use orch_client::EngineClient;
 use orch_contract::{
-    ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, Blueprint,
-    BlueprintRef, Expect, GoalPhase as Phase, LimitPreset, Phase0Session, Scalar, Snapshot,
-    TargetRef,
+    ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ApprovalMode,
+    Blueprint, BlueprintRef, Expect, GoalPhase as Phase, LimitPreset, Phase0Session, Scalar,
+    Snapshot, TargetRef, TodoKind,
     ids::{Kind, parse_id},
 };
 
@@ -36,10 +36,16 @@ impl<C: EngineClient> EngineLink<C> {
     }
 }
 
-/// The contract permits an omitted target only when the session is unambiguous.
+/// The contract permits an omitted target only when the session is unambiguous. A hold names its
+/// goal itself (§27.5).
 fn session<'a>(s: &'a Snapshot, r: &ActionRequest, phases: &[Phase]) -> Option<&'a Phase0Session> {
+    let named = match &r.params {
+        P::BlueprintHold { goal_id } => Some(goal_id),
+        _ => None,
+    };
     let mut sessions = s.phase0.iter().filter(|p| {
         phases.contains(&p.phase)
+            && named.is_none_or(|id| *id == p.goal_id)
             && s.goals
                 .iter()
                 .any(|g| g.goal_id == p.goal_id && g.phase == p.phase)
@@ -88,9 +94,31 @@ fn setting(s: &Snapshot, bp: &Blueprint, field: &str, value: &Scalar) -> bool {
     }
 }
 
+/// The engine could not make the design (§25.2). The session says so itself, or the row that asks
+/// the person does, and a design on the page is then one that nobody can approve.
+pub(crate) fn design_failed(s: &Snapshot, p: &Phase0Session) -> bool {
+    p.phase == Phase::Blueprint
+        && (p.failure.is_some()
+            || s.todo.decide_now.iter().any(|row| {
+                let target = row.target.as_ref();
+                row.kind == TodoKind::PlanFailed
+                    && target.is_some_and(|t| t.kind == Kind::Goal && t.id == p.goal_id)
+            }))
+}
+
 fn check_blueprint(s: &Snapshot, p: &Phase0Session, r: &ActionRequest) -> bool {
+    let failed = design_failed(s, p);
     let Some(bp) = &p.blueprint else {
-        return matches!(r.params, P::BlueprintCancel {}) && r.expect.blueprint.is_none();
+        let open = match &r.params {
+            P::BlueprintCancel {} => true,
+            P::BlueprintRevise { .. } | P::BlueprintExport {} => failed,
+            // What the person wrote in the empty form (§27.7).
+            P::BlueprintReplace {
+                base_version, toml, ..
+            } => failed && *base_version == 0 && !toml.trim().is_empty(),
+            _ => false,
+        };
+        return open && r.expect.blueprint.is_none();
     };
     if bp.goal_id != p.goal_id
         || bp.confirmed.is_some()
@@ -102,13 +130,17 @@ fn check_blueprint(s: &Snapshot, p: &Phase0Session, r: &ActionRequest) -> bool {
         return false;
     }
     match &r.params {
-        P::BlueprintConfirm {} => r.expect.blueprint.is_some() && bp.violations.is_empty(),
-        P::BlueprintRevise { text } => !text.trim().is_empty(),
+        P::BlueprintConfirm {} => {
+            !failed && r.expect.blueprint.is_some() && bp.violations.is_empty()
+        }
+        // A design that failed is made again without a word too.
+        P::BlueprintRevise { text } => failed || !text.trim().is_empty(),
         P::BlueprintReplace {
             base_version, toml, ..
         } => *base_version == bp.version && !toml.trim().is_empty(),
         P::BlueprintSet { field, value } => setting(s, bp, field, value),
         P::BlueprintExport {} | P::BlueprintSetPlaybook { .. } | P::BlueprintCancel {} => true,
+        P::BlueprintHold { .. } => p.approval_mode == ApprovalMode::Auto,
         _ => false,
     }
 }
@@ -117,6 +149,20 @@ pub(super) fn selected<'a>(
     s: &'a Snapshot,
     r: &ActionRequest,
 ) -> Result<Option<&'a Phase0Session>, LinkError> {
+    if let P::BlueprintHold { goal_id } = &r.params {
+        // The one action here that names its goal itself (§27.5), so two designs are no doubt.
+        let named = TargetRef::new(Kind::Goal, goal_id).map_err(|_| InvalidAction)?;
+        if r.target.as_ref().is_some_and(|t| *t != named) {
+            return Err(InvalidAction);
+        }
+        let named = ActionRequest {
+            target: Some(named),
+            ..r.clone()
+        };
+        return session(s, &named, &[Phase::Blueprint])
+            .map(Some)
+            .ok_or(InvalidAction);
+    }
     let phases: &[Phase] = match &r.params {
         P::Phase0Cancel {} => &[Phase::Intake, Phase::Questioning],
         P::Phase0QuestionsDone {} | P::Phase0Answer { .. } => &[Phase::Questioning],
@@ -126,6 +172,7 @@ pub(super) fn selected<'a>(
         | P::BlueprintSet { .. }
         | P::BlueprintExport {}
         | P::BlueprintSetPlaybook { .. }
+        | P::BlueprintHold { .. }
         | P::BlueprintCancel {} => &[Phase::Blueprint],
         P::PrepareBackToBlueprint {} => &[Phase::PrepFailed, Phase::Planning],
         P::PrepareRetry {} | P::PrepareFixAuto {} | P::PrepareCancel {} => &[Phase::PrepFailed],
@@ -245,7 +292,7 @@ pub(super) fn check<'a>(
                 return Err(InvalidAction);
             }
         }
-        P::LaunchReplaceCards { cards_json }
+        P::LaunchReplaceCards { cards_json, .. }
             if !matches!(
                 serde_json::from_str(cards_json),
                 Ok(serde_json::Value::Array(_))

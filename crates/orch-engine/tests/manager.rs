@@ -5,20 +5,24 @@
 pub(crate) mod cli;
 #[path = "manager/merge_infra.rs"]
 mod merge_infra;
+#[path = "manager/oneway.rs"]
+mod oneway;
 #[path = "manager/worker_once.rs"]
 mod worker_once;
 
 use std::collections::VecDeque;
 
+use orch_contract::{CardRow, CardState, GoalPhase, VerdictValue};
 use orch_engine::gitops::{Canonical, Git, GitOptions, Run};
 use orch_engine::manager::codec::{spec_sha256, spec_to_value};
 use orch_engine::manager::ports::{
-    Check, CheckResult, Checker, Clock, Judge, Ports, Review, Verdict, Work, WorkResult, Worker,
-    WorkerFailure,
+    Check, CheckResult, Checker, Clock, Judge, ModelWindow, Ports, Review, Verdict, Work,
+    WorkResult, Worker, WorkerFailure,
 };
 use orch_engine::manager::{Engine, Error};
-use orch_engine::model::{Acceptance, CardKind, CardSpec, kind_str};
+use orch_engine::model::{Acceptance, CardKind, CardSpec, Size, kind_str};
 use orch_engine::router::Offering;
+use orch_engine::uxview;
 use orch_store::{Connection, read, work};
 use tempfile::TempDir;
 
@@ -39,6 +43,7 @@ struct Workers {
     results: VecDeque<WorkResult>,
     steps: Vec<(String, String)>,
     seeds: Vec<Option<String>>,
+    handoffs: Vec<Option<serde_json::Value>>,
 }
 
 impl Worker for Workers {
@@ -47,6 +52,7 @@ impl Worker for Workers {
         self.steps
             .push((job.offering.model.clone(), job.effort.unwrap().into()));
         self.seeds.push(job.seed_tree.map(str::to_owned));
+        self.handoffs.push(job.handoff.cloned());
         self.results.pop_front().expect("unexpected attempt")
     }
 }
@@ -72,11 +78,14 @@ impl Checker for Checks {
 struct Judges {
     results: VecDeque<Verdict>,
     concurrent_main: Option<String>,
+    /// What each review was told of the goal.
+    briefs: Vec<String>,
 }
 
 impl Judge for Judges {
     fn judge(&mut self, job: Review<'_>) -> Verdict {
         assert!(!job.diff.is_empty());
+        self.briefs.push(job.goal_prompt.to_owned());
         if job.card.id == CARD
             && let Some(commit) = self.concurrent_main.take()
         {
@@ -260,6 +269,28 @@ impl Fixture {
         )
     }
 
+    /// The routes as an applied configuration keeps them.
+    fn offerings_on_record(&mut self) {
+        for o in &self.offerings {
+            self.conn
+                .execute(
+                    "INSERT INTO offerings(id, harness, route, model_alias, model, effort, \
+                     model_vendor, limit_owner, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                    (
+                        &o.id,
+                        &o.harness,
+                        &o.route,
+                        &o.model_alias,
+                        &o.model,
+                        &o.effort,
+                        &o.model_vendor,
+                        &o.limit_owner,
+                    ),
+                )
+                .unwrap();
+        }
+    }
+
     fn success(&self) -> WorkResult {
         WorkResult::Succeeded {
             tree: self.changed.clone(),
@@ -292,11 +323,160 @@ fn run_to_hold(engine: &mut Engine<'_>) -> read::CardHoldRow {
     panic!("expected the manager to hold the card");
 }
 
+/// Level and payload of the last event of a kind.
+fn event(f: &Fixture, kind: &str) -> (String, serde_json::Value) {
+    let sql = "SELECT level, payload FROM events WHERE kind = ? ORDER BY n DESC LIMIT 1";
+    let row: (String, String) = f
+        .conn
+        .query_row(sql, [kind], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    (row.0, serde_json::from_str(&row.1).unwrap())
+}
+
 fn blocked(tree: Option<String>) -> WorkResult {
     WorkResult::Blocked {
         tree,
         reason: "needs input".into(),
     }
+}
+
+/// An undone card can be skipped while a card that started on it already waits to merge. That
+/// card never merges over a skipped one, so it goes to the person like a waiting dependent.
+#[test]
+fn a_queued_dependent_of_a_skipped_undone_card_is_held_for_a_person() {
+    let mut f = Fixture::new(true);
+    let mut sibling = chore(SIBLING);
+    sibling.depends_on = vec![CARD.into()];
+    f.conn
+        .execute(
+            "UPDATE cards SET spec = ?, state = 'queued' WHERE id = ?",
+            (spec_to_value(&sibling).to_string(), SIBLING),
+        )
+        .unwrap();
+    f.conn
+        .execute_batch(&format!(
+            "UPDATE cards SET state='held', hold_kind='human_undo' WHERE id='{CARD}';
+             INSERT INTO merges (id,repo_id,card_id,status,enqueued_at,updated_at)
+                 VALUES ('M00001','R1','{SIBLING}','queued',0,0);"
+        ))
+        .unwrap();
+    orch_engine::hold_actions::skip_card(&mut f.conn, CARD, Fixed.now()).unwrap();
+    for _ in 0..3 {
+        f.engine().tick().unwrap();
+    }
+
+    let sibling = read::get_card(&f.conn, SIBLING).unwrap().unwrap();
+    assert_eq!(sibling.state, "held");
+    assert_eq!(sibling.hold_kind.as_deref(), Some("blocked"));
+    let merge = work::get_merge(&f.conn, "M00001").unwrap().unwrap();
+    assert_eq!(merge.status, "failed");
+
+    // Had it passed review, its second line is about the change that waits: nothing says
+    // that failures hold it, and nothing that it was not judged.
+    f.conn
+        .execute_batch(&format!(
+            "INSERT INTO attempts
+                 (id,card_id,lineage_id,role,offering_id,host_id,base_sha,start_tree,started_at)
+                 SELECT 'A00001',id,lineage_id,'worker','x','mac','b','t',0
+                 FROM cards WHERE id='{SIBLING}';
+             INSERT INTO verdicts
+                 (id,card_id,attempt_id,head_sha,patch_id,diff_sha256,verifier_offering,
+                  diversity,rubric_version,verdict,findings,repro_tests,created_at)
+                 VALUES ('V00001','{SIBLING}','A00001','h','p','d','v',
+                  'cross_vendor','1','PASS','[]','[]',0);"
+        ))
+        .unwrap();
+    let diagnosis =
+        orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, SIBLING, None, None, vec![])
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        diagnosis.summary.1.key,
+        orch_contract::MessageKey::DiagnosisDiffLines
+    );
+}
+
+/// Tests ride to main with their build. When the person skips the only build, its pinned test
+/// card ends with it, and the goal finishes. A card that waited for the pin goes on first.
+#[test]
+fn a_pinned_test_card_ends_when_its_only_build_is_skipped() {
+    const OTHER: &str = "C00003";
+    let mut test = CardSpec::new(CARD, CardKind::Test, "Test notes", "Write the test");
+    test.owns_paths.push("tests/**".into());
+    let mut build = CardSpec::new(SIBLING, CardKind::Build, "Notes", "Write the notes");
+    build.owns_paths.push("notes.txt".into());
+    build.acceptance = Some(Acceptance {
+        card: CARD.into(),
+        paths: vec!["tests/**".into()],
+        test_ids: vec!["test_notes".into()],
+    });
+    let mut other = chore(OTHER);
+    other.depends_on = vec![CARD.into()];
+    let mut f = Fixture::with_cards(&[(CARD, test), (SIBLING, build), (OTHER, other)]);
+    f.conn
+        .execute_batch(&format!(
+            "UPDATE cards SET state='pinned', acceptance_ref='refs/orch/acceptance/{CARD}'
+                 WHERE id='{CARD}';
+             UPDATE cards SET state='held', hold_kind='card_problem'
+                 WHERE id IN ('{SIBLING}', '{OTHER}');"
+        ))
+        .unwrap();
+    let states = |f: &Fixture| {
+        let card = |id| read::get_card(&f.conn, id).unwrap().unwrap().state;
+        let goal = read::get_goal(&f.conn, "G1").unwrap().unwrap();
+        (card(CARD), card(OTHER), goal.state)
+    };
+    orch_engine::hold_actions::skip_card(&mut f.conn, SIBLING, Fixed.now()).unwrap();
+    f.engine().tick().unwrap();
+    assert_eq!(
+        states(&f),
+        ("pinned".into(), "held".into(), "active".into())
+    );
+
+    let ended = format!("UPDATE cards SET state='merged', hold_kind=NULL WHERE id='{OTHER}'");
+    f.conn.execute(&ended, []).unwrap();
+    f.engine().tick().unwrap();
+    assert_eq!(
+        states(&f),
+        ("cancelled".into(), "merged".into(), "done".into())
+    );
+    // Home shows a finished goal and no card left to work on.
+    let facts = uxview::EngineFacts::new("run-1", 0.0);
+    let mut versions = uxview::TodoVersions::default();
+    let home = uxview::snapshot(&f.conn, &facts, Fixed.now(), &mut versions).unwrap();
+    assert_eq!(home.goals[0].phase, GoalPhase::Done);
+    let ended = |c: &CardRow| matches!(c.state, CardState::Merged | CardState::Cancelled);
+    assert!(home.cards.iter().all(ended), "{:?}", home.cards);
+}
+
+/// A person can drop a goal by skipping its last card. It is finished then: it gets its
+/// briefing, whatever its proofs had shown, and no longer counts as running.
+#[test]
+fn a_goal_whose_cards_were_all_skipped_is_finished() {
+    let mut f = Fixture::new(false);
+    let sha = "1".repeat(40);
+    let said = r#"{"key":"brief.item.m1_preview","args":{},"text_args":{}}"#;
+    f.conn
+        .execute_batch(&format!(
+            "INSERT INTO phase0_sessions (goal_id, folder_json, updated_at)
+                 VALUES ('G1', '{{}}', 0);
+             INSERT INTO proof_bundles (id, goal_id, milestone, sha, playbook, created_at)
+                 VALUES ('PB1', 'G1', 'M1', '{sha}', 'feature', 1);
+             INSERT INTO proof_artifacts
+                 (bundle_id, proof_id, kind, title_json, how_json, required, status, sha,
+                  created_at)
+                 VALUES ('PB1', 'p1', 'cli_transcript', '{said}', '{said}', 1, 'fail', '{sha}', 1);
+             UPDATE cards SET state='held', hold_kind='human_undo' WHERE id='{CARD}';"
+        ))
+        .unwrap();
+    f.engine().tick().unwrap();
+    let goal = |f: &Fixture| read::get_goal(&f.conn, "G1").unwrap().unwrap().state;
+    assert_eq!(goal(&f), "active");
+
+    orch_engine::hold_actions::skip_card(&mut f.conn, CARD, Fixed.now()).unwrap();
+    f.engine().tick().unwrap();
+    assert_eq!(goal(&f), "done");
+    assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("briefing", 1));
 }
 
 #[test]
@@ -383,6 +563,38 @@ fn blocked_changes_are_checked_then_held_with_their_resume_seed() {
     }
 }
 
+/// Main moved between the two attempts. That ends the work of the first, unless its card waited
+/// for a package (DESIGN.md §25.5 step 5) and it still fits.
+#[test]
+fn only_work_that_waited_for_a_package_goes_on_on_another_main() {
+    for (waited, moved, goes_on) in [
+        (false, "other.txt", false),
+        (true, "other.txt", true),
+        (true, "notes.txt", false),
+    ] {
+        let mut f = Fixture::new(false);
+        let main = f.next_commit(&one_file(&f.git, moved, b"main\n"));
+        f.git.set_ref(MAIN, &main).unwrap();
+        let mut seed =
+            serde_json::json!({"attempt": "A1", "start_tree": f.base, "tree": f.changed});
+        if waited {
+            seed["waited"] = true.into();
+        }
+        orch_store::write(&mut f.conn, |tx| {
+            orch_store::write::kv_set(tx, &format!("card:{CARD}:resume_seed"), &seed, 1.0)
+        })
+        .unwrap();
+        f.worker.results.push_back(blocked(None));
+        assert!(f.engine().tick().unwrap());
+        let start = f.worker.seeds[0].as_ref();
+        assert_eq!(start.is_some(), goes_on, "{waited} {moved}");
+        if let Some(tree) = start {
+            let files = f.git.ls_tree(tree).unwrap();
+            assert!(files.keys().eq(["notes.txt", "other.txt"]));
+        }
+    }
+}
+
 #[test]
 fn a_card_problem_compares_main_trees_not_commit_ids() {
     let mut f = Fixture::new(false);
@@ -417,10 +629,9 @@ fn worker_check_and_verdict_strikes_escalate_then_hold_the_lineage() {
     ]
     .into();
     f.checker.results = [CheckResult::Fail("red".into()), CheckResult::Pass].into();
-    f.judge.results.push_back(Verdict {
-        pass: false,
-        served_model: Some("cyan-1".into()),
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Fail, Some("cyan-1".into())));
     let cross_vendor = f.offerings[2].id.clone();
     let mut engine = f.engine();
     assert_eq!(run_to_hold(&mut engine).kind.as_deref(), Some("strikes"));
@@ -470,10 +681,9 @@ fn a_cross_vendor_route_serving_the_build_model_cannot_authorize_a_merge() {
     let mut f = Fixture::new(false);
     f.worker.results.push_back(f.success());
     f.checker.results.push_back(CheckResult::Pass);
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: Some("amber-2026".into()),
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, Some("amber-2026".into())));
     let cross_vendor = f.offerings[2].id.clone();
     let mut engine = f.engine();
     for _ in 0..5 {
@@ -535,10 +745,7 @@ fn a_new_policy_or_rebuilt_check_image_releases_a_card_problem() {
 }
 
 fn pass() -> Verdict {
-    Verdict {
-        pass: true,
-        served_model: Some("cyan-1".into()),
-    }
+    Verdict::new(VerdictValue::Pass, Some("cyan-1".into()))
 }
 
 #[test]
@@ -788,6 +995,28 @@ fn content_refusals_without_another_vendor_hold_only_the_card() {
     }
 }
 
+fn model_limit(window: &str) -> WorkerFailure {
+    WorkerFailure::ModelLimit(ModelWindow::new(window).unwrap(), None)
+}
+
+/// Another vendor is there, but the person picked this one: the choice goes back to them.
+#[test]
+fn a_content_refusal_of_the_picked_route_holds_the_card() {
+    let mut f = Fixture::new(false);
+    let picked = &f.offerings[0].id;
+    f.conn
+        .execute(
+            "UPDATE cards SET pinned_offering = ?1 WHERE id = ?2",
+            [picked.as_str(), CARD],
+        )
+        .unwrap();
+    let refused = WorkResult::Infra(WorkerFailure::PolicyBlock);
+    f.worker.results.push_back(refused);
+    assert!(f.engine().tick().unwrap());
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(hold.kind.as_deref(), Some("infra"));
+}
+
 #[test]
 fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
     for (failure, outcome, next_model) in [
@@ -795,6 +1024,10 @@ fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
         (WorkerFailure::ModelUnavailable, "model_unavailable", "blue"),
         (WorkerFailure::BillingBlocked, "billing_blocked", "cyan"),
         (WorkerFailure::LimitReached, "quota_exhausted", "cyan"),
+        // One model's own window leaves the account's other models on (§4.4). A window that
+        // does not name the model it stopped is the whole account's.
+        (model_limit("seven_day_amber"), "quota_exhausted", "blue"),
+        (model_limit("seven_day_green"), "quota_exhausted", "cyan"),
     ] {
         let mut f = Fixture::new(false);
         f.worker.results = [WorkResult::Infra(failure), blocked(None)].into();
@@ -808,6 +1041,96 @@ fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
         assert!(f.engine().tick().unwrap());
         assert_eq!(f.worker.steps[1].0, next_model);
     }
+}
+
+/// §5: a third card in a row that fails for the infrastructure rests the whole route, so the
+/// card moves to another account instead of the next model of the same one.
+#[test]
+fn infra_failures_on_several_cards_move_work_to_another_route() {
+    let mut f = Fixture::new(false);
+    f.offerings_on_record();
+    let first = f.offerings[0].id.clone();
+    orch_store::write(&mut f.conn, |tx| {
+        for card in ["C00007", "C00008"] {
+            assert_eq!(
+                orch_store::routes::infra_failed(tx, &first, card, 1.)?,
+                None
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+    f.worker.results = [
+        WorkResult::Infra(WorkerFailure::Transient),
+        WorkResult::Infra(WorkerFailure::Transient),
+        blocked(None),
+    ]
+    .into();
+    let clock = Manual(std::cell::Cell::new(100.0));
+    assert!(f.timed(&clock).tick().unwrap());
+    let rested: String = f
+        .conn
+        .query_row(
+            "SELECT json_extract(subject_ids, '$.offering') || ' ' || \
+             json_extract(payload, '$.until') FROM events WHERE kind = 'offering_disabled'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rested, format!("{first} 1900.0"));
+    clock.0.set(130.);
+    assert!(f.timed(&clock).tick().unwrap());
+    // After the rest the same account gets one more try, and work it ends clears the streak.
+    clock.0.set(1900.);
+    assert!(f.timed(&clock).tick().unwrap());
+    let models: Vec<_> = f.worker.steps.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(models, ["amber", "cyan", "blue"]);
+    let left: i64 = f
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM kv WHERE key = 'infra_breaker:fake:local:one'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// §4.4: a third card in a row whose content the provider refuses switches the offering off
+/// for every card and says so; the suspicion before it does not count against the route.
+#[test]
+fn an_offering_that_refuses_the_content_of_every_card_is_switched_off() {
+    let mut f = Fixture::new(false);
+    f.offerings_on_record();
+    let first = f.offerings[0].id.clone();
+    let refuse = |conn: &mut Connection, card: &str| {
+        orch_store::write(conn, |tx| {
+            orch_store::routes::content_refused(tx, &first, card, "refused", 1.)
+        })
+        .unwrap()
+    };
+    // An attempt that got through ends the streak.
+    assert!(!refuse(&mut f.conn, "C00007"));
+    assert!(!refuse(&mut f.conn, "C00008"));
+    orch_store::write(&mut f.conn, |tx| orch_store::routes::worked(tx, &first)).unwrap();
+    assert!(!refuse(&mut f.conn, "C00008"));
+    assert!(!refuse(&mut f.conn, "C00008"));
+    assert!(!refuse(&mut f.conn, "C00009"));
+    f.worker.results = [WorkResult::Infra(WorkerFailure::PolicyBlock)].into();
+    assert!(f.engine().tick().unwrap());
+    let off = orch_store::routes::unavailable(&f.conn, Fixed.now()).unwrap();
+    assert_eq!(off.disabled, [first.clone()].into());
+    assert!(off.next_try().is_none());
+    let told: (String, String) = f
+        .conn
+        .query_row(
+            "SELECT level, json_extract(subject_ids, '$.offering') FROM events \
+             WHERE kind = 'offering_disabled'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(told, ("high".into(), first));
 }
 
 #[test]
@@ -903,6 +1226,35 @@ fn a_changed_context_gets_a_fresh_verdict_on_the_candidate() {
     );
     assert_eq!(f.worker.steps.len(), 1);
     assert_eq!(f.checker.rechecks.len(), 1);
+}
+
+#[test]
+fn a_failed_recheck_before_merge_reaches_the_next_worker() {
+    let mut f = Fixture::new(false);
+    let moved = one_file(&f.git, "other.txt", b"v1\n");
+    f.judge.concurrent_main = Some(f.next_commit(&moved));
+    f.worker.results.push_back(f.success());
+    f.worker.results.push_back(blocked(None));
+    f.judge.results = [pass()].into();
+    f.checker.results = [
+        CheckResult::Pass,
+        CheckResult::Fail("red after the merge".into()),
+    ]
+    .into();
+    let mut e = f.engine();
+    for _ in 0..8 {
+        if !e.tick().unwrap() {
+            break;
+        }
+    }
+    drop(e);
+    assert_eq!(f.checker.rechecks.len(), 1);
+    let handoff = f.worker.handoffs[1].as_ref().expect("a handoff");
+    let check = &handoff["checks"][0];
+    assert_eq!(check["at"], "recheck before merge", "{handoff}");
+    assert_eq!(check["cause"], "implementation");
+    assert_eq!(check["detail"], "red after the merge");
+    assert_eq!(handoff["check_report"], "red after the merge");
 }
 
 #[test]
@@ -1014,7 +1366,10 @@ fn restart_supersedes_unmarked_work_and_resumes_only_a_usable_snapshot() {
     for leaked in [false, true] {
         let mut f = Fixture::new(false);
         let base = f.git.rev_parse(MAIN).unwrap();
+        let baseline = f.git.integrity_baseline().unwrap();
         orch_store::write(&mut f.conn, |tx| {
+            // The earlier manager took it before its first attempt.
+            orch_store::write::kv_set(tx, "repo:R1:integrity", &baseline, 1000.0)?;
             let id = work::issue_id(tx, orch_store::write::IdKind::Attempt)?;
             work::insert_attempt(
                 tx,
@@ -1374,6 +1729,72 @@ fn a_korean_title_merges_and_names_the_commit() {
     assert_eq!(merged, 1);
 }
 
+/// §9.1: of the changes that wait to merge, the one that overlaps the fewest others goes
+/// first, before an older one.
+#[test]
+fn the_change_that_overlaps_the_fewest_others_merges_first() {
+    let cards = [CARD, "C00003", "C00004"];
+    let mut f = Fixture::with_cards(&cards.map(|id| (id, chore(id))));
+    let (a, b) = (
+        one_file(
+            &f.git, "a.txt", b"a
+",
+        ),
+        one_file(
+            &f.git, "b.txt", b"b
+",
+        ),
+    );
+    let both = f.git.overlay(&a, &b, &["b.txt"]).unwrap();
+    let main = f.git.rev_parse(MAIN).unwrap();
+    let base = f.base.clone();
+    let baseline = f.git.integrity_baseline().unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        // The manager took it before the first of these attempts.
+        orch_store::write::kv_set(tx, "repo:R1:integrity", &baseline, 0.5)?;
+        for ((card, tree), now) in cards.into_iter().zip([&both, &a, &b]).zip([1., 2., 3.]) {
+            let id = format!("A-{card}");
+            work::insert_attempt(
+                tx,
+                &work::NewAttempt {
+                    id: &id,
+                    card_id: card,
+                    lineage_id: "L1",
+                    role: "chore",
+                    offering_id: "x",
+                    host_id: "mac",
+                    base_sha: &main,
+                    start_tree: &base,
+                    started_at: now,
+                    pgid: None,
+                },
+            )?;
+            work::finish_attempt(
+                tx,
+                &id,
+                &work::Finish {
+                    outcome: "succeeded",
+                    reason: None,
+                    result_tree: Some(tree),
+                    counts_as_failure: false,
+                    usage: None,
+                    ended_at: now,
+                },
+            )?;
+            work::set_card_state(tx, card, "queued", None, now)?;
+            work::enqueue_merge(tx, "R1", card, None, now)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge.results.push_back(pass());
+    f.engine().tick().unwrap();
+    assert_eq!(f.state(CARD), "queued");
+    assert_ne!(f.state("C00003"), "queued");
+    assert_eq!(f.state("C00004"), "queued");
+}
+
 #[test]
 fn restart_requeues_only_merges_that_still_have_a_queue_row() {
     let mut f = Fixture::new(true);
@@ -1555,7 +1976,7 @@ fn a_refused_vendor_is_never_a_fallback_for_an_avoided_worker() {
 
 #[test]
 fn local_admission_delays_the_attempt_and_reports_each_reason_once() {
-    use orch_engine::admission::{MacPoint, Mode};
+    use orch_engine::admission::{MacPoint, Mode, Point};
     use orch_engine::manager::places::Places;
 
     let mut f = Fixture::new(false);
@@ -1564,13 +1985,13 @@ fn local_admission_delays_the_attempt_and_reports_each_reason_once() {
     let mut readings = VecDeque::from([
         None,
         None,
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: 101.0,
             h: 64 << 30,
             pressure: "normal".into(),
             disk_free: Some(120 << 30),
             ..MacPoint::default()
-        }),
+        })),
     ]);
     let mut measure = || readings.pop_front().expect("unexpected measurement");
     let mut engine = f
@@ -1607,6 +2028,250 @@ fn local_admission_delays_the_attempt_and_reports_each_reason_once() {
         1
     );
     assert_eq!(f.worker.steps.len(), 1);
+}
+
+/// One card of a Screen 0 goal through the merge queue to `main`, with a bare source
+/// repository to compare.
+fn finish_the_only_card(f: &mut Fixture, clock: &Manual) {
+    f.conn
+        .execute(
+            "INSERT INTO phase0_sessions (goal_id, folder_json, updated_at) VALUES ('G1', '{}', 0)",
+            [],
+        )
+        .unwrap();
+    let src = f._dir.path().join("source.git");
+    f.git
+        .git
+        .run(
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--no-hardlinks",
+                "-b",
+                "main",
+                f.git.path.to_str().unwrap(),
+                src.to_str().unwrap(),
+            ],
+            &Run::default(),
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE repos SET source_path=? WHERE id='R1'",
+            [src.to_str().unwrap()],
+        )
+        .unwrap();
+    f.worker.results.push_back(f.success());
+    f.judge.results.push_back(pass());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    let mut engine = f.timed(clock);
+    for _ in 0..8 {
+        if !engine
+            .tick()
+            .expect("a failed briefing must not fail the tick")
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+        "merged"
+    );
+    assert_eq!(
+        read::get_goal(&f.conn, "G1").unwrap().unwrap().state,
+        "done"
+    );
+    // The source compare that follows a finished goal ran.
+    assert_eq!(
+        orch_store::notices::get(&f.conn, "result_fetch:R1")
+            .unwrap()
+            .unwrap()
+            .level,
+        "info"
+    );
+}
+
+fn goal_phase(f: &Fixture) -> String {
+    f.conn
+        .query_row("SELECT phase FROM goals WHERE id='G1'", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn briefings(f: &Fixture) -> i64 {
+    f.conn
+        .query_row("SELECT COUNT(*) FROM briefings", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn merging_the_last_card_of_a_running_goal_makes_its_briefing_and_a_crash_left_goal_gets_one_next()
+{
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(100.0));
+    assert_eq!(goal_phase(&f), "running");
+    let told = |f: &mut Fixture| {
+        let policy = orch_engine::policy::schema::AlertsPolicy::default();
+        let new = orch_engine::platform::notify::due(&mut f.conn, &policy, &[], 100.0).unwrap();
+        let keys = new.iter().map(|n| n.title.key);
+        keys.filter(|k| *k == orch_contract::MessageKey::NotifyGoalDone)
+            .count()
+    };
+    told(&mut f);
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(goal_phase(&f), "briefing");
+    assert_eq!(briefings(&f), 1);
+    assert_eq!(told(&mut f), 1);
+    // A crash between the goal's `done` and its briefing leaves it `done` and `running`.
+    f.conn
+        .execute_batch("DELETE FROM briefings; UPDATE goals SET phase='running' WHERE id='G1';")
+        .unwrap();
+    clock.0.set(200.0);
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_eq!(goal_phase(&f), "briefing");
+    assert_eq!(briefings(&f), 1);
+    assert!(!f.timed(&clock).tick().unwrap());
+}
+
+/// The stages with a stored duration, and how often each was measured.
+fn timed(f: &Fixture) -> Vec<(String, i64)> {
+    let sql = "SELECT stage, COUNT(*) FROM duration_stats GROUP BY stage ORDER BY stage";
+    let mut stmt = f.conn.prepare(sql).unwrap();
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn a_goal_finished_again_after_an_undo_is_timed_only_once() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(2_000.0));
+    finish_the_only_card(&mut f, &clock);
+    let once = timed(&f);
+    assert!(once.contains(&("goal".into(), 1)) && once.contains(&("goal_card".into(), 1)));
+    // An undo opened the goal again, and days later its last card is merged once more.
+    f.conn
+        .execute_batch("UPDATE goals SET state='active', phase='running' WHERE id='G1';")
+        .unwrap();
+    clock.0.set(200_000.0);
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("briefing", 2));
+    assert_eq!(timed(&f), once);
+}
+
+#[test]
+fn a_duration_that_cannot_be_stored_stops_nothing() {
+    let mut f = Fixture::new(false);
+    f.conn
+        .execute_batch(
+            "CREATE TRIGGER no_durations BEFORE INSERT ON duration_stats
+               BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let clock = Manual(std::cell::Cell::new(2_000.0));
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(timed(&f), []);
+    assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("briefing", 1));
+    let sql = "SELECT COUNT(*) FROM verdicts";
+    let judged: i64 = f.conn.query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(judged, 1);
+}
+
+/// The `verify_share.target` the only briefing was stored with.
+fn briefed_target(f: &Fixture) -> f64 {
+    let payload: String = f
+        .conn
+        .query_row("SELECT payload_json FROM briefings", [], |r| r.get(0))
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    payload["verify_share"]["target"].as_f64().unwrap()
+}
+
+#[test]
+fn a_goal_done_briefing_keeps_the_verify_share_target_of_the_applied_policy() {
+    use orch_engine::policy::snapshot::bundle_hash;
+
+    // No policy applied: the default.
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(100.0));
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(briefed_target(&f), 0.7);
+
+    let files = |share: &str| {
+        let offering = "offerings = [{ harness = 'claude', route = 'claude_plan', \
+                        model = 'critic', effort = 'max' }]\n";
+        let routes: String = ["plan", "test", "build", "verify", "chore"]
+            .map(|role| format!("[roles.{role}]\n{offering}"))
+            .concat();
+        std::collections::BTreeMap::from(
+            [
+                ("routes.toml", routes),
+                (
+                    "aliases.toml",
+                    "[harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n"
+                        .into(),
+                ),
+                ("hosts.toml", "[hosts.mac]\nkind = 'mac'\n".into()),
+                (
+                    "policy.toml",
+                    format!("[quality]\nverify_share_target = {share}\n"),
+                ),
+                ("rubrics/default.md", "x\n".into()),
+            ]
+            .map(|(name, text)| (name.to_owned(), text)),
+        )
+    };
+    let mut f = Fixture::new(false);
+    let applied = files("0.57");
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::policy::insert_policy_snapshot(tx, &bundle_hash(&applied), &applied, 1.0)
+    })
+    .unwrap();
+    assert!(orch_engine::manager::apply::applied_policy(&f.conn).is_some());
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(briefed_target(&f), 0.57);
+
+    // A later policy leaves the stored briefing as it was.
+    let later = files("0.4");
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::policy::insert_policy_snapshot(tx, &bundle_hash(&later), &later, 150.0)
+    })
+    .unwrap();
+    clock.0.set(200.0);
+    f.timed(&clock).tick().unwrap();
+    assert_eq!(briefings(&f), 1);
+    assert_eq!(briefed_target(&f), 0.57);
+}
+
+#[test]
+fn a_failed_goal_done_briefing_still_settles_the_goal_and_requests_the_source_compare() {
+    let mut f = Fixture::new(false);
+    // The briefing is made after the goal's `done` commits; make its write fail.
+    f.conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER no_briefing BEFORE INSERT ON briefings
+             BEGIN SELECT RAISE(ABORT, 'briefing write failed'); END;",
+        )
+        .unwrap();
+    let clock = Manual(std::cell::Cell::new(100.0));
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(briefings(&f), 0);
+    // Still landable, and not retried every tick.
+    assert_eq!(goal_phase(&f), "done");
+    let events = read::list_events(&f.conn, None, None, 100).unwrap();
+    let warned: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "goal_state" && e.level == "warn")
+        .collect();
+    assert_eq!(warned.len(), 1, "{events:?}");
+    assert_eq!(warned[0].payload["briefing"], false);
+    assert!(
+        warned[0].payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("briefing write failed")
+    );
+    clock.0.set(200.0);
+    assert!(!f.timed(&clock).tick().unwrap());
 }
 
 #[test]
@@ -1665,6 +2330,8 @@ fn setup_warnings_are_advisory_and_only_changed_results_emit_events() {
     let warning = board(&engine, "state_root_instructions").unwrap();
     assert_eq!(warning.level, "warn");
     assert!(!warning.text_ko.contains("board record"));
+    let named = warning.args["files"].as_array().unwrap();
+    assert!(named.iter().any(|f| f.as_str() == marker.to_str()));
     assert_eq!(
         read::get_goal(engine.connection(), "G1")
             .unwrap()
@@ -1755,16 +2422,54 @@ fn judgment_remembers_the_requested_builder_after_its_alias_changes() {
     );
 
     verifiers[0].model = "blue".into();
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, None));
     assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
     let verdict = work::latest_verdict_for_card(&f.conn, CARD)
         .unwrap()
         .unwrap();
     assert_eq!(verdict.diversity, "same_vendor_diff_model");
     assert_eq!(f.state(CARD), "merged");
+    // The merge is a notice: no other company's model judged it (§11.3).
+    let (level, payload) = event(&f, "merged");
+    assert_eq!(
+        (level.as_str(), &payload["diversity"]),
+        ("warn", &verdict.diversity.into())
+    );
+}
+
+#[test]
+fn a_change_larger_than_planned_is_marked_on_the_card_and_the_verdict() {
+    let mut spec = chore(CARD);
+    spec.size_planned = Size::Trivial;
+    let mut f = Fixture::with_cards(&[(CARD, spec)]);
+    let text = "a line of text\n".repeat(400);
+    f.worker.results.push_back(WorkResult::Succeeded {
+        tree: one_file(&f.git, "notes.txt", text.as_bytes()),
+        served_model: None,
+    });
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, Some("cyan-1".into())));
+    assert!(f.engine().tick().unwrap());
+    let facts = orch_engine::uxview::EngineFacts::new("run-1", Fixed.now());
+    let snapshot =
+        orch_engine::uxview::snapshot(&f.conn, &facts, Fixed.now(), &mut Default::default());
+    let row = snapshot.unwrap().cards.remove(0);
+    let raise = row.size_raised.unwrap();
+    assert_eq!(raise.from, orch_contract::CardSize::Trivial);
+    assert!(raise.to > orch_contract::CardSize::Small);
+    assert_eq!(raise.reasons.len(), 1);
+    assert_eq!(raise.reasons[0].key, orch_contract::MessageKey::SizeLines);
+    while f.state(CARD) != "merged" {
+        assert!(f.engine().tick().unwrap());
+    }
+    let (_, verdict) = event(&f, "verdict");
+    assert_eq!(verdict["size"], serde_json::to_value(raise).unwrap());
+    let (level, merged) = event(&f, "merged");
+    assert_eq!((level.as_str(), merged.get("diversity")), ("info", None));
 }
 
 #[test]
@@ -1776,10 +2481,9 @@ fn judgment_uses_both_builder_names_even_if_the_worker_route_disappeared() {
         offering("two", "amber"),
         offering("one", "blue"),
     ];
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, None));
     assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
     let verdict = work::latest_verdict_for_card(&f.conn, CARD)
         .unwrap()
@@ -1794,10 +2498,9 @@ fn judgment_retries_a_same_model_pass_only_after_the_verifier_alias_changes() {
     for change_vendor in [false, true] {
         let mut f = restart_for_judgment(None);
         let mut verifiers = [offering("two", "cyan")];
-        f.judge.results.push_back(Verdict {
-            pass: true,
-            served_model: Some("amber".into()),
-        });
+        f.judge
+            .results
+            .push_back(Verdict::new(VerdictValue::Pass, Some("amber".into())));
         assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
         assert_eq!(f.state(CARD), "judging");
         f.conn = orch_store::open(f._dir.path().join("manager.db")).unwrap();
@@ -1809,15 +2512,72 @@ fn judgment_retries_a_same_model_pass_only_after_the_verifier_alias_changes() {
         } else {
             verifiers[0].model = "blue".into();
         }
-        f.judge.results.push_back(Verdict {
-            pass: true,
-            served_model: None,
-        });
+        f.judge
+            .results
+            .push_back(Verdict::new(VerdictValue::Pass, None));
         assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
         let verdict = work::get_verdict(&f.conn, "V2").unwrap().unwrap();
         assert_eq!(verdict.verifier_offering, verifiers[0].id);
         assert_eq!(f.state(CARD), "merged");
     }
+}
+
+#[test]
+fn an_accepted_goal_is_judged_by_the_model_that_built_it_when_no_other_is_left() {
+    let mut f = restart_for_judgment(None);
+    let verifiers = [offering("one", "amber-2026"), offering("two", "cyan")];
+    let accept = |f: &mut Fixture| {
+        orch_store::write(&mut f.conn, |tx| {
+            orch_store::v4::accept_single_judge(tx, "G1", "human", Fixed.now())
+        })
+        .unwrap();
+    };
+    // Its limit is spent: the other model comes back by itself, so it is waited for.
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::routes::exhaust(tx, "two", "", 9_999.0, Fixed.now())
+    })
+    .unwrap();
+    accept(&mut f);
+    assert!(!f.engine().with_verifiers(&verifiers).tick().unwrap());
+    assert_eq!(f.state(CARD), "judging");
+
+    // A person switched it off: no judge is left but the builder's own model.
+    f.conn
+        .execute(
+            "INSERT INTO offerings(id,harness,route,model_alias,model,effort,model_vendor, \
+             limit_owner,disabled,updated_at) \
+             VALUES (?,'fake','local','cyan','cyan','high','two','two',1,1)",
+            [&verifiers[1].id],
+        )
+        .unwrap();
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, Some("amber-2026".into())));
+    assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.verifier_offering, verifiers[0].id);
+    assert_eq!(verdict.diversity, "same_model_fresh");
+    assert_eq!(f.state(CARD), "merged");
+    // The briefing names the pair that the merge went by, and not one that nobody accepted.
+    let pairs = |f: &mut Fixture| {
+        f.conn.execute("DELETE FROM briefings", []).unwrap();
+        let told = orch_engine::uxview::briefing::generate_goal_done_briefing(
+            &mut f.conn,
+            None,
+            "G1",
+            0.7,
+            Fixed.now(),
+        );
+        let pairs = told.unwrap().unwrap().stats.pairs.unwrap_or_default();
+        pairs.iter().map(|p| p.cards).sum::<i64>()
+    };
+    assert_eq!(pairs(&mut f), 1);
+    f.conn
+        .execute("UPDATE goals SET single_judge_at = NULL", [])
+        .unwrap();
+    assert_eq!(pairs(&mut f), 0);
 }
 
 #[test]
@@ -1827,14 +2587,371 @@ fn judgment_of_a_legacy_attempt_uses_its_live_builder_route() {
         .execute("DELETE FROM kv WHERE key = 'attempt:A1:builder'", [])
         .unwrap();
     let verifiers = [offering("two", "amber"), offering("one", "blue")];
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, None));
     assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
     let verdict = work::latest_verdict_for_card(&f.conn, CARD)
         .unwrap()
         .unwrap();
     assert_eq!(verdict.verifier_offering, verifiers[1].id);
     assert_eq!(f.state(CARD), "merged");
+}
+
+const HINT: &str = "use library X";
+
+/// The human hint each worker call was given, in order.
+fn hints(f: &Fixture) -> Vec<Option<String>> {
+    f.worker
+        .handoffs
+        .iter()
+        .map(|h| {
+            h.as_ref()
+                .and_then(|v| v.get("human_hint"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Three failed attempts hold the card on strikes, then the person picks hold choice `1`
+/// (write a hint and retry, DESIGN §25.5) with `hint`.
+fn hold_then_hint(f: &mut Fixture, clock: &Manual, hint: &str) {
+    use orch_engine::hold_actions::{HoldActionOutcome, retry_with_hint};
+    f.worker.results = (0..3).map(|_| WorkResult::Failed("x".into())).collect();
+    assert_eq!(
+        run_to_hold(&mut f.timed(clock)).kind.as_deref(),
+        Some("strikes")
+    );
+    assert!(matches!(
+        retry_with_hint(&mut f.conn, CARD, hint, clock.now()).unwrap(),
+        HoldActionOutcome::Applied { .. }
+    ));
+}
+
+#[test]
+fn a_human_hint_goes_only_into_the_next_handoff() {
+    use orch_engine::hold_actions::{HoldActionOutcome, hint_kv_key, retry_with_route};
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_then_hint(&mut f, &clock, HINT);
+    f.worker.results = (0..3).map(|_| WorkResult::Failed("x".into())).collect();
+    assert_eq!(
+        run_to_hold(&mut f.timed(&clock)).kind.as_deref(),
+        Some("strikes")
+    );
+
+    // Choice `2` (another model) carries no hint: the old one must not ride along.
+    let cyan = f.offerings[2].clone();
+    f.conn
+        .execute(
+            "INSERT INTO offerings(id, harness, route, model_alias, model, effort, model_vendor, \
+             limit_owner, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+            (
+                &cyan.id,
+                &cyan.harness,
+                &cyan.route,
+                &cyan.model_alias,
+                &cyan.model,
+                &cyan.effort,
+                &cyan.model_vendor,
+                &cyan.limit_owner,
+            ),
+        )
+        .unwrap();
+    assert!(matches!(
+        retry_with_route(&mut f.conn, CARD, &cyan.id, clock.now()).unwrap(),
+        HoldActionOutcome::Applied { .. }
+    ));
+    f.worker.results.push_back(WorkResult::Failed("x".into()));
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_eq!(f.worker.steps[6].0, "cyan");
+    let hint = Some(HINT.to_owned());
+    assert_eq!(hints(&f), [None, None, None, hint, None, None, None]);
+    // The text stays stored, for lesson collection.
+    let stored = read::kv_get(&f.conn, &hint_kv_key(CARD)).unwrap().unwrap();
+    assert_eq!(stored["text"], HINT);
+}
+
+#[test]
+fn a_hinted_attempt_that_ends_on_infrastructure_gives_the_hint_to_the_next_attempt() {
+    for (failure, outcome) in [
+        (WorkerFailure::Timeout, "timeout_infra"),
+        (WorkerFailure::Transient, "transient"),
+        (WorkerFailure::LimitReached, "quota_exhausted"),
+        (WorkerFailure::ModelUnavailable, "model_unavailable"),
+    ] {
+        let mut f = Fixture::new(false);
+        let clock = Manual(std::cell::Cell::new(Fixed.now()));
+        hold_then_hint(&mut f, &clock, HINT);
+        f.worker.results = [
+            WorkResult::Infra(failure),
+            WorkResult::Failed("x".into()),
+            WorkResult::Failed("x".into()),
+        ]
+        .into();
+        for _ in 0..3 {
+            // Past any infrastructure backoff.
+            clock.0.set(clock.now() + 1000.);
+            assert!(f.timed(&clock).tick().unwrap(), "{outcome}");
+        }
+        let a = read::get_attempt(&f.conn, "A4").unwrap().unwrap();
+        assert_eq!(a.outcome.as_deref(), Some(outcome));
+        let hint = Some(HINT.to_owned());
+        assert_eq!(
+            hints(&f),
+            [None, None, None, hint.clone(), hint, None],
+            "{outcome}"
+        );
+    }
+}
+
+#[test]
+fn a_hinted_attempt_a_person_stopped_gives_the_hint_to_the_next_attempt() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_then_hint(&mut f, &clock, HINT);
+    // A full stop, lifted before the worker exited, leaves the card ready.
+    f.worker.results = [
+        WorkResult::Stopped { tree: None },
+        blocked(None),
+        WorkResult::Failed("x".into()),
+    ]
+    .into();
+    assert!(f.timed(&clock).tick().unwrap());
+    let a = read::get_attempt(&f.conn, "A4").unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("superseded"));
+    assert_eq!(f.state(CARD), "ready");
+    // A worker that reports blocked has had its turn with the hint.
+    assert_eq!(
+        run_to_hold(&mut f.timed(&clock)).kind.as_deref(),
+        Some("blocked")
+    );
+    assert_eq!(f.timed(&clock).unhold(CARD, false, None).unwrap(), [CARD]);
+    assert!(f.timed(&clock).tick().unwrap());
+    let hint = Some(HINT.to_owned());
+    assert_eq!(hints(&f), [None, None, None, hint.clone(), hint, None]);
+}
+
+#[test]
+fn a_second_hint_goes_once_into_the_attempt_after_it() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_then_hint(&mut f, &clock, HINT);
+    hold_then_hint(&mut f, &clock, "use library Y");
+    f.worker.results = (0..3).map(|_| WorkResult::Failed("x".into())).collect();
+    assert_eq!(
+        run_to_hold(&mut f.timed(&clock)).kind.as_deref(),
+        Some("strikes")
+    );
+    let (x, y) = (Some(HINT.to_owned()), Some("use library Y".to_owned()));
+    assert_eq!(hints(&f), [None, None, None, x, None, None, y, None, None]);
+}
+
+/// The folder choice `4` (edit by hand, DESIGN §25.5) opens, without its files: the engine
+/// reads only what the record and the two trees say.
+fn open_by_hand(f: &mut Fixture, now: f64) {
+    use orch_engine::hold_actions::{WorkspaceSource, record_workspace_opened_with_tree};
+    let last = read::list_attempts_for_card(&f.conn, CARD)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let source = WorkspaceSource {
+        base_sha: Some(&last.base_sha),
+        start_tree: Some(&last.start_tree),
+        source_tree: last.result_tree.as_deref(),
+        attempt: Some(&last.id),
+        ..WorkspaceSource::default()
+    };
+    record_workspace_opened_with_tree(&mut f.conn, CARD, "/tmp/by-hand", &source, now).unwrap();
+}
+
+const NOTE: Option<&str> =
+    Some("Kept the old format. My token is ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+
+fn hand_in(f: &mut Fixture, tree: &str, now: f64) -> read::AttemptRow {
+    use orch_engine::hold_actions::{
+        HoldActionOutcome, complete_workspace_fix_with_tree, workspace_kv_key,
+    };
+    let opened = read::kv_get(&f.conn, &workspace_kv_key(CARD))
+        .unwrap()
+        .unwrap();
+    let from = opened["source_tree"].as_str().unwrap();
+    let change = f.git.numstat::<&str>(from, tree, &[]).unwrap();
+    assert!(matches!(
+        complete_workspace_fix_with_tree(&mut f.conn, CARD, tree, &change, NOTE, &[], now).unwrap(),
+        HoldActionOutcome::Applied { .. }
+    ));
+    let row = read::list_attempts_for_card(&f.conn, CARD).unwrap().pop();
+    row.filter(|a| a.offering_id == "human").unwrap()
+}
+
+/// Three submitted changes that fail their checks hold the card on strikes. Each check report
+/// quotes the worker.
+fn hold_on_checks(f: &mut Fixture, clock: &Manual) {
+    f.worker.results = (0..3)
+        .map(|n| WorkResult::Succeeded {
+            tree: one_file(&f.git, "notes.txt", format!("worker {n}\n").as_bytes()),
+            served_model: Some("served".into()),
+        })
+        .collect();
+    f.checker.results = (0..3)
+        .map(|n| CheckResult::Fail(format!("the worker said {n}")))
+        .collect();
+    let held = run_to_hold(&mut f.timed(clock));
+    assert_eq!(held.kind.as_deref(), Some("strikes"));
+}
+
+#[test]
+fn a_persons_fix_is_checked_judged_by_another_model_and_merged() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_on_checks(&mut f, &clock);
+    let worker = f.worker.steps[2].0.clone();
+    open_by_hand(&mut f, clock.now());
+    let fixed = one_file(&f.git, "notes.txt", b"by hand\n");
+    let fix = hand_in(&mut f, &fixed, clock.now());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+
+    // The model that wrote most of the tree, and the one that answered for it, may not judge.
+    let own = [offering("two", &worker), offering("two", "served")];
+    f.timed(&clock).with_verifiers(&own).tick().unwrap();
+    assert_eq!(f.state(CARD), "judging");
+    assert!(!f.timed(&clock).with_verifiers(&own).tick().unwrap());
+
+    let other = [offering("three", "judge")];
+    f.judge.results.push_back(pass());
+    for _ in 0..3 {
+        if f.state(CARD) != "merged" {
+            f.timed(&clock).with_verifiers(&other).tick().unwrap();
+        }
+    }
+    assert_eq!(f.state(CARD), "merged");
+    let main = f.git.rev_parse(MAIN).unwrap();
+    assert_eq!(f.git.tree_of(&main).unwrap(), fixed);
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.attempt_id, fix.id);
+    assert_eq!(verdict.verifier_offering, other[0].id);
+    assert_eq!(verdict.diversity, "cross_vendor");
+    assert_eq!(f.worker.steps.len(), 3, "no worker ran again");
+    let [brief] = &f.judge.briefs[..] else {
+        panic!("{:?}", f.judge.briefs);
+    };
+    assert!(brief.contains("Kept the old format."), "{brief}");
+    assert!(!brief.contains("ghp_"), "{brief}");
+}
+
+#[test]
+fn after_a_persons_fix_the_next_worker_gets_its_diff_statistics_and_no_earlier_words() {
+    use orch_engine::hold_actions::retry_with_hint;
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_on_checks(&mut f, &clock);
+    assert!(handoff(&f).to_string().contains("the worker said"));
+    orch_store::write(&mut f.conn, |tx| {
+        let seed = serde_json::json!({"attempt": "A3", "start_tree": f.base, "tree": f.changed});
+        orch_store::write::kv_set(tx, &format!("card:{CARD}:resume_seed"), &seed, 1.0)
+    })
+    .unwrap();
+    open_by_hand(&mut f, clock.now());
+    let fixed = one_file(&f.git, "notes.txt", b"by hand\n");
+    hand_in(&mut f, &fixed, clock.now());
+
+    // The check of the fix breaks, so nothing else is said about it, and the person hands the
+    // card back to a worker with a hint.
+    f.checker.results = [CheckResult::CardProblem("no such test".into())].into();
+    f.timed(&clock).tick().unwrap();
+    retry_with_hint(&mut f.conn, CARD, HINT, clock.now()).unwrap();
+    f.worker.results = [
+        WorkResult::Failed("x".into()),
+        WorkResult::Failed("x".into()),
+    ]
+    .into();
+    for _ in 0..2 {
+        clock.0.set(clock.now() + 1000.);
+        assert!(f.timed(&clock).tick().unwrap());
+    }
+
+    let stats = serde_json::json!({"files": 1, "added": 1, "deleted": 1,
+        "paths": [{"path": "notes.txt", "added": 1, "deleted": 1}]});
+    let next = f.worker.handoffs[3].as_ref().unwrap();
+    let note = next["human_change"]["note"].clone();
+    let said = note.as_str().unwrap();
+    assert!(
+        said.starts_with("Kept the old format.") && !said.contains("ghp_"),
+        "{said}"
+    );
+    let mut stats = stats;
+    stats["note"] = note;
+    assert_eq!(next["human_change"], stats);
+    assert_eq!(next["human_hint"], HINT);
+    assert!(f.worker.seeds[3].is_none());
+    // The attempt after that still learns of it, as one line of the history.
+    let later = f.worker.handoffs[4].as_ref().unwrap();
+    assert_eq!(later["history"][0]["human_change"], stats);
+    for handoff in [next, later] {
+        assert!(
+            !handoff.to_string().contains("the worker said"),
+            "{handoff}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_fix_still_tells_the_next_worker_what_the_person_changed() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_on_checks(&mut f, &clock);
+    open_by_hand(&mut f, clock.now());
+    let fixed = one_file(&f.git, "notes.txt", b"by hand\n");
+    let fix = hand_in(&mut f, &fixed, clock.now());
+    f.checker.results = [CheckResult::Pass].into();
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Fail, None));
+    f.worker.results = [WorkResult::Failed("x".into())].into();
+    for _ in 0..3 {
+        if f.worker.steps.len() == 3 {
+            clock.0.set(clock.now() + 1000.);
+            f.timed(&clock).tick().unwrap();
+        }
+    }
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!((verdict.attempt_id, &*verdict.verdict), (fix.id, "FAIL"));
+    let next = f.worker.handoffs[3].as_ref().unwrap();
+    assert_eq!(next["last_verdict"]["verdict"], "FAIL");
+    assert_eq!(next["human_change"]["files"], 1);
+    assert!(!next.to_string().contains("the worker said"), "{next}");
+}
+
+#[test]
+fn a_folder_handed_in_after_more_worker_attempts_is_the_attempt_that_goes_on() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_on_checks(&mut f, &clock);
+    open_by_hand(&mut f, clock.now());
+    clock.0.set(clock.now() + 10.);
+    f.timed(&clock).unhold(CARD, false, None).unwrap();
+    hold_on_checks(&mut f, &clock);
+    clock.0.set(clock.now() + 10.);
+
+    let fixed = one_file(&f.git, "notes.txt", b"by hand\n");
+    let fix = hand_in(&mut f, &fixed, clock.now());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge.results.push_back(pass());
+    for _ in 0..4 {
+        if f.state(CARD) != "merged" {
+            f.timed(&clock).tick().unwrap();
+        }
+    }
+    let main = f.git.rev_parse(MAIN).unwrap();
+    assert_eq!(f.git.tree_of(&main).unwrap(), fixed);
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.attempt_id, fix.id);
 }

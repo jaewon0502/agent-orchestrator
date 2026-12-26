@@ -28,6 +28,7 @@
 //! - [`pytest_output_problem`] returns the outcome and the id; the reference's Korean
 //!   sentence is not built.
 
+pub mod own;
 pub mod xml;
 #[path = "xml_names.rs"]
 mod xml_names;
@@ -61,6 +62,9 @@ pub const VITEST: &str = "vitest";
 pub const GOTESTSUM: &str = "gotestsum";
 pub const NEXTEST: &str = "nextest";
 pub const GENERIC: &str = "generic";
+/// The runner's own words, read by [`own`]: no JUnit file is written.
+pub const GO: &str = "go";
+pub const CARGO: &str = "cargo";
 
 const RUNNER_FORMAT: &[(&str, &str)] = &[
     ("pytest", PYTEST),

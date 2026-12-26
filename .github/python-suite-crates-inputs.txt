@@ -1,0 +1,5 @@
+# The files under crates/ that the frozen Python suite reads. CI skips that suite on a pull
+# request that changes nothing but other files under crates/ (xtask/src/python_suite.rs).
+# tests/conftest.py fails a test that reads a crates/ file not listed here: add the path.
+crates/orch-contract/status_schema.json
+crates/orch/src/workers.rs

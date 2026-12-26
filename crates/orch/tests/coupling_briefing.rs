@@ -64,6 +64,9 @@ fn goal_done_briefing() -> Briefing {
             limits: Vec::new(),
             api_usd_est: None,
             models: Vec::new(),
+            check_counts: None,
+            change_size: None,
+            pairs: None,
         },
         outputs: Vec::new(),
         landing: None,
@@ -99,6 +102,7 @@ fn goal_done_briefing() -> Briefing {
         trusted_base: None,
         amendments: Vec::new(),
         one_way: Vec::new(),
+        one_way_left_out: None,
         lessons: vec![LessonCandidate {
             lesson_id: "N1".into(),
             source: "recurrence".into(),
@@ -115,6 +119,8 @@ fn goal_done_briefing() -> Briefing {
             target: 0.7,
             actual: Some(0.75),
         },
+        requirements: None,
+        judge_notes: None,
     }
 }
 
@@ -135,6 +141,9 @@ fn morning_briefing() -> Briefing {
             limits: Vec::new(),
             api_usd_est: None,
             models: Vec::new(),
+            check_counts: None,
+            change_size: None,
+            pairs: None,
         },
         outputs: Vec::new(),
         landing: None,
@@ -145,12 +154,15 @@ fn morning_briefing() -> Briefing {
         trusted_base: None,
         amendments: Vec::new(),
         one_way: Vec::new(),
+        one_way_left_out: None,
         lessons: Vec::new(),
         idle_rules: Vec::new(),
         verify_share: VerifyShare {
             target: 0.7,
             actual: None,
         },
+        requirements: None,
+        judge_notes: None,
     }
 }
 
@@ -171,6 +183,9 @@ fn read_away_briefing() -> Briefing {
             limits: Vec::new(),
             api_usd_est: None,
             models: Vec::new(),
+            check_counts: None,
+            change_size: None,
+            pairs: None,
         },
         outputs: Vec::new(),
         landing: None,
@@ -181,12 +196,15 @@ fn read_away_briefing() -> Briefing {
         trusted_base: None,
         amendments: Vec::new(),
         one_way: Vec::new(),
+        one_way_left_out: None,
         lessons: Vec::new(),
         idle_rules: Vec::new(),
         verify_share: VerifyShare {
             target: 0.7,
             actual: None,
         },
+        requirements: None,
+        judge_notes: None,
     }
 }
 
@@ -375,7 +393,8 @@ fn briefing_queries_and_mark_read_flow_between_tui_and_engine() {
     let engine = LiveEngine::start();
     let mut link = engine.connect();
 
-    // Initial snapshot reflects both unread briefings: B1 in todo.fyi + goal row, B2 as banner.
+    // Initial snapshot reflects both unread briefings: B1 in todo.fyi + goal row, both as
+    // banners.
     let snap = link.snapshot().unwrap();
     assert_eq!(snap.unread_briefings, 2);
     assert_eq!(snap.goals.len(), 1);
@@ -387,9 +406,12 @@ fn briefing_queries_and_mark_read_flow_between_tui_and_engine() {
     assert_eq!(fyi.kind, TodoKind::BriefingUnread);
     assert_eq!(fyi.urgency, Urgency::Fyi);
     assert_eq!(fyi.actions[0].query.as_deref(), Some("briefing"));
-    assert_eq!(snap.banners.len(), 1);
-    assert_eq!(snap.banners[0].banner_id, "morning:B2");
-    assert_eq!(snap.banners[0].kind, "morning");
+    let banners = snap.banners.iter();
+    let banners: Vec<_> = banners
+        .map(|b| (b.banner_id.as_str(), b.kind.as_str()))
+        .collect();
+    let both = [("morning:B2", "morning"), ("briefing:B1", "briefing_ready")];
+    assert_eq!(banners, both);
 
     // `briefings` returns newest-first and honors `limit`.
     let top2 = link.briefings(2).unwrap();

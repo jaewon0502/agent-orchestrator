@@ -33,20 +33,20 @@ fn valid_relative_path(path: &str) -> bool {
 }
 
 // Read-only views that share the typed query checks below.
-mod history;
+pub(crate) mod history;
 mod insights;
 mod planning;
 pub use history::DiffTarget;
 
 mod autocomplete;
-mod briefing;
+pub(crate) mod briefing;
 mod decisions;
 mod diagnosis;
 mod doctor;
 mod feedback;
 mod folder;
 mod inspect;
-mod peek;
+pub(crate) mod peek;
 mod proof;
 mod proof_failure;
 mod screenshot;
@@ -67,9 +67,10 @@ pub use feedback::{FeedbackState, FeedbackUpdate};
 pub use peek::LivePeek;
 pub use proof::ProofTarget;
 pub use proof_failure::ProofDecision;
-pub use session::ExitChoice;
+pub use session::{ExitChoice, Left, left};
 use validate::{Confirmation, Pending};
 pub use watch::{ForegroundFrame, ForegroundWatch};
+pub(crate) use workflow::design_failed;
 
 pub use screenshot::{ProofOpen, VerifiedProofPath};
 
@@ -84,6 +85,10 @@ pub enum LinkError {
     StaleSkills,
     NoConfirmation,
     Expired,
+    /// The request went out and no answer came. It may have been carried out. Never sent again.
+    NoAnswer,
+    /// A lookup got no answer in time. Nothing was sent that changes anything.
+    Late,
 }
 
 /// The two choices after a hillclimb goal exhausts its experiment budget (§25.4).
@@ -237,6 +242,16 @@ impl<C: EngineClient> EngineLink<C> {
         self.cancel();
     }
 
+    /// Void every open confirmation and every input admitted so far. The access stays.
+    fn retire_input(&mut self) {
+        self.cancel();
+        let grant = self
+            .input_grant
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        grant.1 = Arc::new(());
+    }
+
     fn receive<T>(&mut self, result: Result<T, ClientError>) -> Result<T, LinkError> {
         // A transport can revoke access without changing the event cursor.
         // Restoring it must never restore consent from the previous session state.
@@ -338,6 +353,11 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::ReadOnly);
         }
         let reply = self.client.query(name, args);
+        // As for an action, silence on a connection of its own says nothing about the
+        // subscription.
+        if matches!(reply, Err(ClientError::Offline(_))) {
+            return self.receive(Ok(())).and(Err(LinkError::Late));
+        }
         self.receive(reply)
     }
 
@@ -589,6 +609,15 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::NoConfirmation);
         }
         let reply = self.client.act(request);
+        // An action has a connection of its own, so silence there says nothing about the
+        // subscription: the next poll tells whether that is alive. A busy engine is no
+        // different, because it can also say so after it started. Consent given before is
+        // void as after a loss. An exit still ends its session.
+        if request.action != ActionKind::ExitChoice && matches!(reply, Err(ClientError::Offline(_)))
+        {
+            self.retire_input();
+            return Err(LinkError::NoAnswer);
+        }
         let response = self.receive(reply)?;
         if response.request_id != request.request_id
             || matches!(&request.params, ActionParams::CliRecheck { harness } if !inspect::valid_recheck(harness, &response))
@@ -620,7 +649,13 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::Protocol);
         }
         if response.status == ActionStatus::Stale {
-            self.connect()?;
+            // `Offline` means that nothing was sent.
+            self.connect().map_err(|e| match e {
+                LinkError::Offline if request.action != ActionKind::ExitChoice => {
+                    LinkError::NoAnswer
+                }
+                e => e,
+            })?;
         } else if let Some(challenge) = &response.challenge {
             if !self.writable() || grant.strong_count() == 0 {
                 return Err(LinkError::ReadOnly);

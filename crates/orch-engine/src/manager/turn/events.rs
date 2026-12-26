@@ -2,34 +2,54 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind::NotFound;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::time::{Duration, SystemTime};
 
+use orch_contract::{Ecosystem, PackageChange};
 use orch_harness::{
     ErrorKind, EventBody, Launch, RateStatus, ResultEvent, Role, ToolResult, ToolUse, WorkerAdapter,
 };
 use serde_json::{Value, json};
 
+use super::deadline::NOT_STARTED;
+use super::watch::call_cap;
 use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerFailure};
 use crate::gitops::glob_text;
+use crate::manager::blind::FINDING_KINDS;
 use crate::manager::cli::Usage;
-use crate::manager::worker_status::{BLOCKED_REASONS, parse_worker_status};
+use crate::manager::live;
+use crate::manager::ports::ModelWindow;
+use crate::manager::worker_status::{BLOCKED_REASONS, PREMISE_BROKEN, parse_worker_status};
+use crate::problem_codes::MCP_NOT_CONNECTED;
 use crate::router::same_model;
 
-// The longest provider window is a month. A later reset (a millisecond
-// value, a wrong clock) is no evidence of one and takes the default.
-const MAX_RESET_AHEAD: Duration = Duration::from_secs(32 * 24 * 3600);
-
-// Match the worker report and the subset of verdicts accepted by blind::run.
+// Match the worker report and the verdicts blind::run accepts.
 pub(super) fn schema(role: Role) -> String {
     let string = json!({"type":"string"});
     if role == Role::R1 {
         json!({
             "type":"object","additionalProperties":false,"required":["status","claims"],
             "properties":{
-                "status":{"type":"string","enum":["done","blocked"]},
+                "status":{"type":"string","enum":["done","blocked",PREMISE_BROKEN]},
                 "blocked_reason":{"type":"string","enum":BLOCKED_REASONS},
+                "missing_dependency":{"type":"object","additionalProperties":false,
+                    "required":["ecosystem","name","change","reason"],
+                    "properties":{
+                        "ecosystem":{"type":"string","enum":Ecosystem::ALL},
+                        "name":string,"version_spec":string,
+                        "change":{"type":"string","enum":PackageChange::ALL},
+                        "reason":string}},
+                PREMISE_BROKEN:{"type":"object","additionalProperties":false,
+                    "required":["premise","evidence","proposal","weakens_acceptance"],
+                    "properties":{
+                        "premise":string,"evidence":string,"proposal":string,
+                        "counterexample":{"type":"object","additionalProperties":false,
+                            "required":["argv","observed","required"],
+                            "properties":{"argv":{"type":"array","items":string},
+                                "observed":string,"required":string}},
+                        "weakens_acceptance":{"type":"boolean"}}},
                 "claims":{"type":"object","additionalProperties":false,
                     "required":["done","remaining","caution","ruled_out"],
                     "properties":{"done":string,"remaining":string,"caution":string,
@@ -41,10 +61,11 @@ pub(super) fn schema(role: Role) -> String {
         json!({
             "type":"object","additionalProperties":false,"required":["verdict","findings","repro_tests"],
             "properties":{
-                "verdict":{"type":"string","enum":["PASS","FAIL"]},
+                "verdict":{"type":"string","enum":["PASS","PASS_CONDITIONAL","FAIL"]},
                 "findings":{"type":"array","maxItems":100,"items":{
                     "type":"object","additionalProperties":false,"required":["text","severity"],
                     "properties":{"text":text(4000),"path":text(1000),
+                        "kind":{"type":"string","enum":FINDING_KINDS},
                         "severity":{"type":"string","enum":["high","medium","low"]}}}},
                 "repro_tests":{"type":"array","maxItems":20,"items":text(20000)}
             }
@@ -358,15 +379,73 @@ pub(super) fn contains_registered_secret(text: &str, live: &crate::redact::Redac
     live.has_secrets() && string_has_registered_secret(text, live, 3)
 }
 
+/// The counts of a result, with the served model that answers for `model`.
+fn usage(result: &ResultEvent, model: &str, past_limit: Option<WorkerFailure>) -> Usage {
+    let u = result.usage.unwrap_or_default();
+    let served = &result.served_models;
+    let cost = result.cost_usd.filter(|usd| (0.0..1e9).contains(usd));
+    Usage {
+        served_model: served
+            .iter()
+            .find(|m| m.as_str() == model)
+            .or_else(|| served.iter().find(|m| same_model(m, model)))
+            .or_else(|| served.first())
+            .cloned(),
+        input: u.input_tokens,
+        output: u.output_tokens,
+        cache_read: u.cache_read_tokens,
+        cache_write: u.cache_write_tokens,
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        usd_micros: cost.map(|usd| (usd * 1e6).round() as u64),
+        past_limit: past_limit.map(Box::new),
+    }
+}
+
+/// By a SIGKILL, which the turn's own deadline process passes on.
+fn killed(status: ExitStatus) -> bool {
+    status.signal() == Some(libc::SIGKILL) || status.code() == Some(128 + libc::SIGKILL)
+}
+
+/// By any signal, seen here or passed on.
+pub(super) fn signalled(status: ExitStatus) -> bool {
+    matches!(status.code(), None | Some(129..=159))
+}
+
+/// Whether one run of this CLI may take another turn after its result. A Claude worker's does
+/// when a command that it left in the background ends: the same session starts again, with an
+/// init and a result of its own.
+fn goes_on(harness: &str, launch: &Launch) -> bool {
+    harness == "claude" && launch.role == Some(Role::R1)
+}
+
+/// Whether the CLI calls its turn a success.
+fn succeeded(result: &ResultEvent) -> bool {
+    !result.is_error && matches!(result.subtype.as_deref(), None | Some("success"))
+}
+
+/// Whether the result carries a worker's report.
+fn reports(result: &ResultEvent) -> bool {
+    let report = result.structured.as_ref();
+    report.is_some_and(|report| parse_worker_status(report).is_some())
+}
+
 #[derive(Default)]
 pub(super) struct Stream {
     pub initialized: bool,
+    /// The session of the accepted init.
+    session: Option<String>,
     result: Option<ResultEvent>,
+    /// A tool was called after the result: the run is at work again.
+    resumed: bool,
+    /// A later turn failed before it called a tool, and the answer before it stands.
+    failed_later: bool,
     upgrade: bool,
     auth: bool,
     unavailable: bool,
     billing: bool,
     limit: Option<WorkerFailure>,
+    /// The limit it goes on past, on bought credits.
+    past_limit: Option<WorkerFailure>,
     blocked: bool,
     rate: bool,
     transient: bool,
@@ -385,14 +464,11 @@ pub(super) struct Stream {
 impl Stream {
     pub fn new(role: Role, timeout: Duration) -> Self {
         // attempt.tool_call_cap and judge.JUDGE_MAX_TOOL_CALLS (§7.2).
-        let minutes = timeout
-            .as_nanos()
-            .div_ceil(Duration::from_secs(60).as_nanos()) as u64;
         Self {
             tool_limit: if role == Role::R0 {
                 200
             } else {
-                500.max(minutes * 12)
+                call_cap(timeout)
             },
             ..Self::default()
         }
@@ -407,7 +483,56 @@ impl Stream {
             .or(self.blocked.then_some(WorkerFailure::PolicyBlock))
     }
 
+    /// What the CLI reported it used, if it came to its result.
+    pub fn spent(&self, model: &str) -> Option<Usage> {
+        let result = self.result.as_ref()?;
+        result.usage?;
+        Some(usage(result, model, self.past_limit)).filter(|u| u.ledger().is_some())
+    }
+
+    /// Whether the CLI gave its answer and does nothing for this turn any more. What ends the
+    /// CLI after that says nothing about the work.
+    pub fn delivered(&self) -> bool {
+        let answer = |r: &ResultEvent| succeeded(r) && r.structured.is_some();
+        !self.resumed && self.result.as_ref().is_some_and(answer)
+    }
+
+    /// Whether this exit tells of what came after a delivered answer: of the signal that
+    /// ended the CLI, or of a later turn that failed.
+    pub fn delivered_before(&self, exit: ExitStatus) -> bool {
+        self.delivered() && (self.failed_later || signalled(exit))
+    }
+
+    /// A line of a CLI that is being stopped. Of its result only what the turn used counts.
+    pub fn late(
+        &mut self,
+        adapter: &impl WorkerAdapter,
+        line: &str,
+        live: &crate::redact::Redactor,
+    ) {
+        if contains_registered_secret(line, live) {
+            return;
+        }
+        for event in adapter.parse_stdout_line(line) {
+            if let EventBody::Result(late) = event.body
+                && late.usage.is_some()
+            {
+                let result = self.result.get_or_insert_with(|| ResultEvent {
+                    is_error: true,
+                    ..Default::default()
+                });
+                result.usage = late.usage;
+                result.served_models = late.served_models;
+            }
+        }
+    }
+
     pub fn failure(&self, error: WorkerFailure) -> Failure {
+        // Printing past a cap is a runaway turn, whatever it had done. An account
+        // refusal it had already reported still explains it.
+        if error == WorkerFailure::OutputCap {
+            return self.refusal().map_or(Failure::Task, Failure::Infra);
+        }
         // The process supervisor interrupts both deadlines and runaway
         // turns with SIGINT. Neither a pre-init timeout nor a zero-tool
         // timeout counts as a task failure.
@@ -429,7 +554,8 @@ impl Stream {
         stderr: &str,
         headroom: impl FnOnce() -> Option<bool>,
     ) -> Failure {
-        if error == Timeout {
+        // A turn cut for its time or its output may still have been refused by its account.
+        if matches!(error, Timeout | WorkerFailure::OutputCap) {
             if adapter.login_prompt(stderr) {
                 self.auth = true;
             }
@@ -453,10 +579,7 @@ impl Stream {
     }
 
     fn tool(&mut self, launch: &Launch, tool: &ToolUse) -> Result<(), WorkerFailure> {
-        if !self.initialized
-            || self.result.is_some()
-            || (launch.role == Some(Role::R0) && !read_only(launch, tool))
-        {
+        if !self.initialized || (launch.role == Some(Role::R0) && !read_only(launch, tool)) {
             return Err(Drift);
         }
         let reads = launch.role == Some(Role::R0) && READS.contains(&tool.name.as_str());
@@ -525,19 +648,36 @@ impl Stream {
             return Err(WorkerFailure::SensitiveOutput);
         }
         for event in adapter.parse_stdout_line(line) {
+            let over = self.result.is_some();
+            let again = over && self.initialized && goes_on(adapter.harness(), launch);
             match event.body {
                 EventBody::Init(init) => {
-                    if self.initialized
-                        || self.result.is_some()
-                        || !adapter.check_init(&init, launch).is_empty()
-                    {
+                    let expected = if again {
+                        init.session_id == self.session
+                    } else {
+                        !self.initialized && !over
+                    };
+                    if !expected {
+                        return Err(Drift);
+                    }
+                    // A server that did not come up is the run's own trouble.
+                    let problems = adapter.check_init(&init, launch);
+                    if problems.iter().any(|p| p.code != MCP_NOT_CONNECTED) {
+                        return Err(WorkerFailure::WrongVersion);
+                    }
+                    if !problems.is_empty() {
                         return Err(Drift);
                     }
                     self.initialized = true;
+                    self.session = init.session_id;
                 }
-                EventBody::ToolUse(tool) => self.tool(launch, &tool)?,
+                EventBody::ToolUse(_) if over && !again => return Err(Drift),
+                EventBody::ToolUse(tool) => {
+                    self.resumed = over;
+                    self.tool(launch, &tool)?;
+                }
                 EventBody::ToolResult(done) => self.done(done)?,
-                EventBody::Result(result) => {
+                EventBody::Result(mut result) => {
                     if live.has_secrets()
                         && result
                             .structured
@@ -549,7 +689,32 @@ impl Stream {
                     if result.structured.is_some() {
                         unambiguous(line, adapter.harness() == "agy")?;
                     }
-                    if self.result.replace(result).is_some() {
+                    // The last report counts: it is about the files as the run leaves them.
+                    // A later turn that only says a few words takes nothing back, nor does
+                    // one that failed before it could change a file.
+                    let delivered = self.delivered();
+                    self.failed_later = false;
+                    if let Some(earlier) = self.result.take()
+                        && again
+                    {
+                        if delivered && !succeeded(&result) {
+                            self.failed_later = true;
+                            if result.usage.is_none() {
+                                (result.usage, result.served_models) =
+                                    (earlier.usage, earlier.served_models);
+                            }
+                            result = ResultEvent {
+                                usage: result.usage,
+                                served_models: result.served_models,
+                                ..earlier
+                            };
+                        } else if !reports(&result) {
+                            result.structured = earlier.structured;
+                        }
+                    }
+                    self.result = Some(result);
+                    self.resumed = false;
+                    if over && !again {
                         return Err(Drift);
                     }
                 }
@@ -559,35 +724,39 @@ impl Stream {
         Ok(())
     }
 
+    /// Every exhausted window must reset before a retry, so keep the latest valid reset
+    /// seen. A window without one adds none. The whole account's limit covers one model's.
+    fn exhausted(&mut self, window: Option<ModelWindow>, reset: Option<i64>) {
+        use WorkerFailure::{LimitReached, LimitUntil, ModelLimit};
+        self.limit = Some(match (self.limit, window) {
+            (Some(account @ LimitUntil(_)), Some(_)) => account,
+            (Some(ModelLimit(seen, until)), Some(window)) if seen == window => {
+                ModelLimit(window, until.max(reset))
+            }
+            (_, Some(window)) => ModelLimit(window, reset),
+            (Some(LimitUntil(seen)), None) => LimitUntil(reset.map_or(seen, |t| seen.max(t))),
+            (_, None) => reset.map_or(LimitReached, LimitUntil),
+        });
+    }
+
     fn signal(&mut self, event: EventBody) -> Result<(), WorkerFailure> {
         match event {
-            EventBody::RateLimit(rate)
-                if rate.status == RateStatus::Rejected
-                    || (rate.utilization.is_some_and(|u| u >= 1.)
-                        && rate.using_overage != Some(true)) =>
-            {
-                // Every exhausted window must reset before a retry, so keep
-                // the latest valid reset seen. A window without one adds none.
+            EventBody::RateLimit(rate) => {
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let reset = rate
-                    .resets_at
-                    .filter(|t| {
-                        t.is_finite() && *t > 0. && *t <= (now + MAX_RESET_AHEAD).as_secs_f64()
-                    })
-                    .map(|t| t.ceil() as i64);
-                self.limit = Some(match (self.limit, reset) {
-                    (Some(WorkerFailure::LimitUntil(seen)), Some(t)) => {
-                        WorkerFailure::LimitUntil(seen.max(t))
-                    }
-                    (Some(until @ WorkerFailure::LimitUntil(_)), None) => until,
-                    (_, Some(t)) => WorkerFailure::LimitUntil(t),
-                    (_, None) => WorkerFailure::LimitReached,
-                });
+                    .unwrap_or_default()
+                    .as_secs_f64();
+                self.past_limit = self.past_limit.or_else(|| live::past_plan(&rate, now));
+                if rate.status == RateStatus::Rejected
+                    || (rate.utilization.is_some_and(|u| u >= 1.)
+                        && rate.using_overage != Some(true))
+                {
+                    let reset = live::reset(rate.resets_at, now);
+                    self.exhausted(rate.window.as_deref().and_then(ModelWindow::new), reset);
+                }
             }
             EventBody::Error(error) => match error.kind {
-                ErrorKind::Harness => return Err(Drift),
+                ErrorKind::Harness => return Err(WorkerFailure::WrongVersion),
                 ErrorKind::Auth => self.auth = true,
                 ErrorKind::ModelNotFound => self.unavailable = true,
                 ErrorKind::Billing => self.billing = true,
@@ -641,11 +810,10 @@ impl Stream {
         let missing = self.result.is_none();
         let subtype = self.result.as_ref().and_then(|r| r.subtype.as_deref());
         let runaway = matches!(subtype, Some("error_max_turns" | "error_max_budget_usd"));
-        let ok = self.result.as_ref().is_some_and(|r| !r.is_error)
-            && matches!(subtype, None | Some("success"));
+        let ok = self.result.as_ref().is_some_and(succeeded);
         self.timed_out |= subtype == Some("print_timeout");
         if self.upgrade && !ok {
-            return Err(Failure::Infra(Transient));
+            return Err(Failure::Infra(WorkerFailure::UpgradeRequired));
         }
         if success && !self.initialized {
             return Err(Failure::Infra(Drift));
@@ -659,6 +827,7 @@ impl Stream {
             if ok {
                 // No free-form fallback. A report must be the final structured
                 // answer, not an intermediate tool message or model prose.
+                let usage = usage(&result, model, self.past_limit);
                 let report = result.structured.ok_or(Failure::Task)?;
                 if launch.role == Some(Role::R1) && parse_worker_status(&report).is_none() {
                     return Err(Failure::Task);
@@ -666,21 +835,6 @@ impl Stream {
                 let message = match report {
                     Value::String(s) => s,
                     obj => obj.to_string(),
-                };
-                let served = &result.served_models;
-                let served_model = served
-                    .iter()
-                    .find(|m| m.as_str() == model)
-                    .or_else(|| served.iter().find(|m| same_model(m, model)))
-                    .or_else(|| served.first())
-                    .cloned();
-                let u = result.usage.unwrap_or_default();
-                let usage = Usage {
-                    served_model,
-                    input: u.input_tokens,
-                    output: u.output_tokens,
-                    cache_read: u.cache_read_tokens,
-                    cache_write: u.cache_write_tokens,
                 };
                 if usage.ledger().is_none() {
                     return Err(Failure::Infra(Drift));
@@ -704,7 +858,11 @@ impl Stream {
             return Err(self.failure(Timeout));
         } else if runaway {
             return Err(Failure::Task);
-        } else if self.rate || self.transient || matches!(status.code(), None | Some(129..=159)) {
+        } else if !self.initialized && status.code() == Some(NOT_STARTED.into()) {
+            WorkerFailure::NotStarted
+        } else if !self.rate && !self.transient && killed(status) {
+            WorkerFailure::Killed
+        } else if self.rate || self.transient || signalled(status) {
             Transient
         } else if !self.initialized || (success && missing) {
             Drift
@@ -717,10 +875,12 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use WorkerFailure::{AgyQuotaLeft, LimitReached, LimitUntil, PolicyBlock};
+    use WorkerFailure::{
+        AgyQuotaLeft, LimitReached, LimitUntil, ModelLimit, OutputCap, PolicyBlock,
+    };
     use orch_harness::{ApiRetry, ErrorEvent, ErrorSource, RateLimit};
     use std::fs;
-    use std::os::unix::{fs::symlink, process::ExitStatusExt};
+    use std::os::unix::fs::symlink;
 
     fn launch(role: Role) -> Launch {
         let mut launch = Launch::new(Vec::new(), Default::default(), ".");
@@ -760,20 +920,83 @@ mod tests {
             error(ErrorKind::Server, None),
             error(ErrorKind::Overloaded, None),
             error(ErrorKind::Unknown, Some(529)),
-            error(ErrorKind::UpgradeRequired, None),
         ] {
             let mut s = Stream::default();
             s.signal(body).unwrap();
             assert!(matches!(classify(s, 1), Err(Failure::Infra(Transient))));
         }
+        // The vendor asks for another version of the CLI: no other run of this one helps.
+        let mut s = Stream::default();
+        s.signal(error(ErrorKind::UpgradeRequired, None)).unwrap();
         assert!(matches!(
-            classify(Stream::default(), 137),
+            classify(s, 1),
+            Err(Failure::Infra(WorkerFailure::UpgradeRequired))
+        ));
+        assert!(matches!(
+            classify(Stream::default(), 143),
             Err(Failure::Infra(Transient))
         ));
+        assert!(matches!(
+            classify(Stream::default(), 137),
+            Err(Failure::Infra(WorkerFailure::Killed))
+        ));
+        // The turn's own deadline process could not start the CLI. A CLI that ran does not
+        // end with that status, and once it began it is no such end.
+        assert!(matches!(
+            classify(Stream::default(), 125),
+            Err(Failure::Infra(WorkerFailure::NotStarted))
+        ));
+        assert!(matches!(
+            classify(stream(), 125),
+            Err(Failure::Infra(Transient))
+        ));
+        // What the vendor said before explains the end better.
+        let mut s = Stream::default();
+        s.signal(error(ErrorKind::Overloaded, None)).unwrap();
+        assert!(matches!(classify(s, 137), Err(Failure::Infra(Transient))));
         assert!(matches!(
             classify(Stream::default(), 1),
             Err(Failure::Infra(Drift))
         ));
+    }
+
+    #[test]
+    fn a_result_tells_what_the_turn_used_however_it_is_classified() {
+        let mut s = stream();
+        assert!(s.spent("model").is_none());
+        s.result = Some(ResultEvent {
+            is_error: true,
+            ..ResultEvent::default()
+        });
+        assert!(s.spent("model").is_none());
+        let result = s.result.as_mut().unwrap();
+        result.served_models = vec!["helper".into(), "model".into()];
+        result.usage = Some(orch_harness::Usage {
+            input_tokens: 7,
+            output_tokens: 4,
+            cache_read_tokens: 5,
+            ..Default::default()
+        });
+        let used = s.spent("model").unwrap();
+        assert_eq!((used.input, used.output, used.cache_read), (7, 4, 5));
+        assert_eq!(used.served_model.as_deref(), Some("model"));
+        assert_eq!(used.past_limit, None);
+        // Bought credits, which the turn goes on with past its plan (§12).
+        s.signal(EventBody::RateLimit(RateLimit {
+            status: RateStatus::Allowed,
+            utilization: None,
+            using_overage: Some(true),
+            resets_at: Some(42.),
+            window: Some("seven_day".into()),
+            overage_enabled: None,
+        }))
+        .unwrap();
+        let used = s.spent("model").unwrap();
+        assert_eq!(used.past_limit, Some(Box::new(LimitUntil(42))));
+        // Counts the ledger cannot hold are not known.
+        let result = s.result.as_mut().unwrap();
+        result.usage.as_mut().unwrap().input_tokens = u64::MAX;
+        assert!(s.spent("model").is_none());
     }
 
     #[test]
@@ -792,7 +1015,10 @@ mod tests {
             ),
             (vec![ErrorKind::Auth, ErrorKind::Quota], LoginRequired),
             (vec![ErrorKind::CreditsRequired], LimitReached),
-            (vec![ErrorKind::UpgradeRequired], Transient),
+            (
+                vec![ErrorKind::UpgradeRequired],
+                WorkerFailure::UpgradeRequired,
+            ),
         ] {
             let mut s = stream();
             s.result = Some(ResultEvent {
@@ -912,6 +1138,17 @@ mod tests {
             let reason = s.tool(&launch, &tool).unwrap_err();
             assert!(matches!(s.failure(reason), Failure::Task));
         }
+    }
+
+    #[test]
+    fn printing_past_a_cap_is_a_task_failure_unless_the_account_was_refused() {
+        let mut s = Stream::new(Role::R1, Duration::from_secs(600));
+        assert!(matches!(s.failure(WorkerFailure::OutputCap), Failure::Task));
+        s.auth = true;
+        assert!(matches!(
+            s.failure(WorkerFailure::OutputCap),
+            Failure::Infra(LoginRequired)
+        ));
     }
 
     #[test]
@@ -1416,6 +1653,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_full_window_of_one_model_is_told_from_the_account() {
+        let window = |name| ModelWindow::new(name).unwrap();
+        for (seen, expected) in [
+            (
+                vec![(Some("seven_day_opus"), Some(100.))],
+                ModelLimit(window("seven_day_opus"), Some(100)),
+            ),
+            (
+                vec![
+                    (Some("seven_day_opus"), Some(100.)),
+                    (Some("seven_day_opus"), None),
+                ],
+                ModelLimit(window("seven_day_opus"), Some(100)),
+            ),
+            (vec![(Some("seven_day"), Some(100.))], LimitUntil(100)),
+            (vec![(Some("Seven day!"), Some(100.))], LimitUntil(100)),
+            (
+                vec![
+                    (Some("five_hour"), Some(50.)),
+                    (Some("seven_day_opus"), Some(100.)),
+                ],
+                LimitUntil(50),
+            ),
+            (
+                vec![
+                    (Some("seven_day_opus"), Some(100.)),
+                    (Some("five_hour"), Some(50.)),
+                ],
+                LimitUntil(50),
+            ),
+        ] {
+            let mut s = stream();
+            // The CLI's error text names no window and hides none.
+            s.signal(error(ErrorKind::Quota, None)).unwrap();
+            for (window, resets_at) in &seen {
+                s.signal(EventBody::RateLimit(RateLimit {
+                    status: RateStatus::Rejected,
+                    utilization: None,
+                    using_overage: None,
+                    resets_at: *resets_at,
+                    window: window.map(str::to_owned),
+                    overage_enabled: None,
+                }))
+                .unwrap();
+            }
+            assert!(
+                matches!(classify(s, 1), Err(Failure::Infra(reason)) if reason == expected),
+                "{seen:?}"
+            );
+        }
+    }
+
     struct StubAdapter {
         harness: &'static str,
         stderr_events: Vec<ErrorKind>,
@@ -1446,8 +1736,26 @@ mod tests {
             Vec::new()
         }
 
-        fn parse_stdout_line(&self, _: &str) -> Vec<orch_harness::Event> {
-            Vec::new()
+        fn parse_stdout_line(&self, line: &str) -> Vec<orch_harness::Event> {
+            let line: Value = serde_json::from_str(line).unwrap_or_default();
+            let body = match line["type"].as_str() {
+                Some("init") => EventBody::Init(orch_harness::Init {
+                    session_id: line["session"].as_str().map(str::to_owned),
+                    ..Default::default()
+                }),
+                Some("tool") => EventBody::ToolUse(read(json!({}))),
+                Some("result") => EventBody::Result(ResultEvent {
+                    structured: line.get("structured_output").cloned(),
+                    is_error: line["is_error"] == true,
+                    usage: Some(orch_harness::Usage {
+                        input_tokens: line["used"].as_u64().unwrap_or_default(),
+                        ..Default::default()
+                    }),
+                    ..ResultEvent::default()
+                }),
+                _ => return Vec::new(),
+            };
+            vec![orch_harness::Event::new(self.harness, body)]
         }
 
         fn parse_stderr(&self, stderr: &str) -> Vec<orch_harness::Event> {
@@ -1475,6 +1783,159 @@ mod tests {
 
         fn check_init(&self, _: &orch_harness::Init, _: &Launch) -> Vec<orch_harness::Problem> {
             Vec::new()
+        }
+    }
+
+    /// The lines of a run, as the engine takes them, up to the first refusal.
+    fn run_of(
+        harness: &'static str,
+        role: Role,
+        lines: &[Value],
+    ) -> (Stream, Result<(), WorkerFailure>) {
+        let adapter = StubAdapter {
+            harness,
+            stderr_events: Vec::new(),
+            login_text: None,
+        };
+        let launch = launch(role);
+        let none = crate::redact::Redactor::new([], []).unwrap();
+        let mut s = Stream::new(role, Duration::from_secs(600));
+        let ended = lines
+            .iter()
+            .try_for_each(|line| s.line(&adapter, &launch, &line.to_string(), &none));
+        (s, ended)
+    }
+
+    fn answer(used: u64, done: Option<&str>) -> Value {
+        let mut line = json!({"type":"result","used":used});
+        if let Some(done) = done {
+            line["structured_output"] = json!({"status":"done",
+                "claims":{"done":done,"remaining":"","caution":"","ruled_out":[]}});
+        }
+        line
+    }
+
+    /// The order a real run printed its lines in when a command in the background ended after
+    /// the first result (Claude Code 2.1.353).
+    #[test]
+    fn a_claude_worker_may_go_on_after_its_result_and_its_last_report_counts() {
+        let init = json!({"type":"init","session":"a"});
+        let tool = json!({"type":"tool"});
+        let run = |last: Value| {
+            let first = answer(4, Some("first"));
+            let lines = [
+                init.clone(),
+                tool.clone(),
+                first,
+                init.clone(),
+                tool.clone(),
+                last,
+            ];
+            let (s, ended) = run_of("claude", Role::R1, &lines);
+            assert_eq!(ended, Ok(()));
+            classify(s, 0)
+        };
+        for (last, report) in [(Some("last"), "last"), (None, "first")] {
+            let response = run(answer(8, last)).ok().unwrap();
+            assert!(response.message.contains(report), "{}", response.message);
+            // The CLI counts over all turns of the run.
+            assert_eq!(response.usage.input, 8);
+        }
+        let mut failed = answer(8, None);
+        failed["is_error"] = json!(true);
+        assert!(run(failed).is_err());
+    }
+
+    #[test]
+    fn a_later_turn_that_failed_before_it_called_a_tool_takes_no_report_back() {
+        let init = json!({"type":"init","session":"a"});
+        let mut failed = answer(8, None);
+        failed["is_error"] = json!(true);
+        let [clean, error] = [0, 1].map(|code| ExitStatus::from_raw(code << 8));
+        for (tool, kept) in [(false, true), (true, false)] {
+            let mut lines = vec![init.clone(), answer(4, Some("first")), init.clone()];
+            lines.extend(tool.then(|| json!({"type":"tool"})));
+            lines.push(failed.clone());
+            let (s, ended) = run_of("claude", Role::R1, &lines);
+            assert_eq!(ended, Ok(()));
+            // The CLI ends with the error of its last turn.
+            assert_eq!(s.delivered_before(error), kept);
+            let response = classify(s, 0);
+            assert_eq!(response.is_ok(), kept);
+            if let Ok(response) = response {
+                assert!(response.message.contains("first"), "{}", response.message);
+                assert_eq!(response.usage.input, 8);
+            }
+        }
+        // Without a later turn an error stays the CLI's own.
+        let (s, _) = run_of("claude", Role::R1, &[init, answer(4, Some("first"))]);
+        assert!(s.delivered() && !s.delivered_before(clean) && !s.delivered_before(error));
+    }
+
+    #[test]
+    fn an_answer_is_delivered_until_the_run_calls_a_tool_again() {
+        let init = json!({"type":"init","session":"a"});
+        let tool = json!({"type":"tool"});
+        let first = answer(4, Some("first"));
+        let mut failed = answer(4, None);
+        failed["is_error"] = json!(true);
+        for (delivered, lines) in [
+            (false, vec![&init, &tool]),
+            (true, vec![&init, &tool, &first]),
+            (true, vec![&init, &first, &init]),
+            (false, vec![&init, &first, &init, &tool]),
+            (true, vec![&init, &first, &init, &tool, &first]),
+            (true, vec![&init, &first, &init, &failed]),
+            (false, vec![&init, &first, &init, &tool, &failed]),
+        ] {
+            let lines: Vec<_> = lines.into_iter().cloned().collect();
+            let (s, ended) = run_of("claude", Role::R1, &lines);
+            assert_eq!((ended, s.delivered()), (Ok(()), delivered), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn the_result_of_an_interrupted_turn_says_what_it_used_and_nothing_else() {
+        let none = crate::redact::Redactor::new([], []).unwrap();
+        let init = json!({"type":"init"});
+        let tool = json!({"type":"tool"});
+        let first = answer(4, Some("first"));
+        for (delivered, lines) in [
+            (false, vec![init.clone(), tool.clone()]),
+            (true, vec![init, tool, first]),
+        ] {
+            let (mut s, ended) = run_of("agy", Role::R1, &lines);
+            assert_eq!(ended, Ok(()));
+            let adapter = StubAdapter {
+                harness: "agy",
+                stderr_events: Vec::new(),
+                login_text: None,
+            };
+            s.late(&adapter, &answer(10112, Some("late")).to_string(), &none);
+            assert_eq!(s.spent("model").unwrap().input, 10112);
+            assert_eq!(s.delivered(), delivered);
+            assert!(matches!(s.failure(Timeout), Failure::Task));
+        }
+    }
+
+    #[test]
+    fn only_the_same_session_of_a_claude_worker_goes_on_after_a_result() {
+        let init = json!({"type":"init","session":"a"});
+        let other = json!({"type":"init","session":"b"});
+        let tool = json!({"type":"tool"});
+        let first = answer(4, Some("first"));
+        for (harness, role, lines) in [
+            ("claude", Role::R1, vec![&init, &init]),
+            ("claude", Role::R1, vec![&init, &first, &other]),
+            ("claude", Role::R0, vec![&init, &first, &init]),
+            ("claude", Role::R0, vec![&init, &first, &first]),
+            ("agy", Role::R1, vec![&init, &first, &init]),
+            ("agy", Role::R1, vec![&init, &first, &tool]),
+            ("agy", Role::R1, vec![&init, &first, &first]),
+        ] {
+            let lines: Vec<_> = lines.into_iter().cloned().collect();
+            let (_, ended) = run_of(harness, role, &lines);
+            assert_eq!(ended, Err(Drift), "{harness} {role:?} {lines:?}");
         }
     }
 
@@ -1547,15 +2008,24 @@ mod tests {
                 None,
                 LoginRequired,
             ),
-            (vec![ErrorKind::Harness], None, None, Drift),
+            (
+                vec![ErrorKind::Harness],
+                None,
+                None,
+                WorkerFailure::WrongVersion,
+            ),
             (
                 vec![ErrorKind::Harness],
                 Some("waiting for authentication"),
                 None,
-                Drift,
+                WorkerFailure::WrongVersion,
             ),
         ];
-        for (stderr_events, login_text, headroom, expected) in cases {
+        // A turn cut for its output was as refused by its account as one cut for its time.
+        for (cut, (stderr_events, login_text, headroom, expected)) in [Timeout, OutputCap]
+            .iter()
+            .flat_map(|cut| cases.iter().map(move |case| (*cut, case.clone())))
+        {
             let adapter = StubAdapter {
                 harness: "agy",
                 stderr_events,
@@ -1564,10 +2034,10 @@ mod tests {
             let mut s = stream();
             s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
             let stderr = login_text.unwrap_or("AGY_ERROR");
-            let result = s.finish_error(&adapter, Timeout, stderr, || headroom);
+            let result = s.finish_error(&adapter, cut, stderr, || headroom);
             assert!(
                 matches!(result, Failure::Infra(reason) if reason == expected),
-                "expected {expected:?}"
+                "{cut:?}: expected {expected:?}"
             );
         }
         // Without account or login evidence on stderr, post-tool timeout remains Failure::Task.
@@ -1576,11 +2046,13 @@ mod tests {
             stderr_events: Vec::new(),
             login_text: Some("waiting for authentication"),
         };
-        let mut s = stream();
-        s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
-        assert!(matches!(
-            s.finish_error(&adapter, Timeout, "ordinary timeout", || None),
-            Failure::Task
-        ));
+        for cut in [Timeout, OutputCap] {
+            let mut s = stream();
+            s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
+            assert!(matches!(
+                s.finish_error(&adapter, cut, "ordinary timeout", || None),
+                Failure::Task
+            ));
+        }
     }
 }

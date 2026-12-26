@@ -62,6 +62,13 @@ unicode-ident = "1"
 [workspace.lints.cargo]
 unused_dependencies = "allow"
 
+# Line tables only: backtraces and panic messages keep file and line, while compiling and
+# linking the many test binaries costs less than with full debug info. The test profile
+# inherits this. A debugger sees no local variables; for a session that needs them, set
+# CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
 # The merge-queue model explores every interleaving in `cargo test`; unoptimized it is several
 # times slower. Only the model and the state machine it drives get opt-level 2, so the rest
 # of the workspace keeps fast debug builds.

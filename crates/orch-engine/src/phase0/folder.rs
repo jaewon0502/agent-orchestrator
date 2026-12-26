@@ -16,13 +16,15 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orch_contract::{FolderInfo, FolderKind};
 
 use super::git::{self, Limits, Opts};
+use crate::gitops::CommitIdentity;
 
 /// Maximum entries read per directory when scanning for manifests and languages.
 const MAX_SCAN_ENTRIES: usize = 256;
@@ -212,6 +214,9 @@ fn refused(path_display: String) -> FolderInfo {
     }
 }
 
+/// A screen waits two seconds for a query (`orch-client`), the way there and back included.
+const ANSWER_WITHIN: Duration = Duration::from_millis(1500);
+
 /// Inspect `raw_path` and classify it for Phase 0 (`ux_query("folder", {path})`).
 ///
 /// Relative paths, paths containing NUL bytes, non-directories, directories owned by another
@@ -219,6 +224,22 @@ fn refused(path_display: String) -> FolderInfo {
 /// [`FolderKind::Refused`].
 #[must_use]
 pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
+    inspect_within(raw_path, guard, git::STATUS.timeout)
+}
+
+/// [`inspect`] for somebody who waits for the answer: the changed files of a large work tree
+/// stay unknown when they are not counted by then.
+pub(crate) fn inspect_soon(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
+    inspect_within(raw_path, guard, ANSWER_WITHIN)
+}
+
+/// [`inspect`], with the changed files counted only until `count_within` after it began.
+pub(crate) fn inspect_within(
+    raw_path: &str,
+    guard: &FolderGuard,
+    count_within: Duration,
+) -> FolderInfo {
+    let began = Instant::now();
     if raw_path.trim().is_empty() || raw_path.contains('\0') {
         return refused(sanitize_display(raw_path));
     }
@@ -250,8 +271,14 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
             return refused(display);
         }
         let default_branch = git_default_branch(&canon);
-        let dirty_files = git_dirty_files(&canon, git::STATUS);
         let (manifests, languages) = scan_project(&canon);
+        let limits = Limits {
+            timeout: count_within.saturating_sub(began.elapsed()),
+            ..git::STATUS
+        };
+        let dirty_files = (!limits.timeout.is_zero())
+            .then(|| git_dirty_files(&canon, limits, guard.home.as_deref()))
+            .flatten();
         return FolderInfo {
             path_display: display,
             kind: FolderKind::Git,
@@ -342,6 +369,7 @@ fn repository_allowed(dir: &Path, toplevel: &Path, guard: &FolderGuard) -> bool 
         && reaches_no_orch_root(&git_dir, &common_dir, guard, MAX_GIT_DIR_ENTRIES, deadline)
         && writes_in_place_stay_in_place(&git_dir, &common_dir, MAX_GIT_DIR_ENTRIES, deadline)
         && is_partial_clone(dir) == Some(false)
+        && is_shallow(dir) == Some(false)
 }
 
 /// Whether the files git writes in place, not through a lock file it renames over them, are
@@ -706,8 +734,8 @@ fn git_lookup(dir: &Path, args: &[&str]) -> Option<Option<String>> {
     }
 }
 
-/// What `origin/HEAD` names when it points at a commit, else the branch `HEAD` is on, else
-/// `main` or `master`. A ref git says is not there moves on to the next; a lookup that fails
+/// What `origin/HEAD` names when the repository has that branch itself, else the branch `HEAD` is
+/// on, else `main` or `master`. A ref git says is not there moves on to the next; a lookup that fails
 /// leaves the branch unknown (`None`), since moving on would name a lower-ranked branch.
 fn git_default_branch(dir: &Path) -> Option<String> {
     let origin_head = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"];
@@ -715,7 +743,9 @@ fn git_default_branch(dir: &Path) -> Option<String> {
         && let Some(branch) = full.strip_prefix("refs/remotes/origin/")
         && !branch.is_empty()
     {
-        let commit = format!("{full}^{{commit}}");
+        // The Seed and a landing use the branch itself: after `git clone -b develop` there is
+        // only the remote's `main`.
+        let commit = format!("refs/heads/{branch}^{{commit}}");
         if git_lookup(dir, &["rev-parse", "--verify", "--quiet", &commit])?.is_some() {
             return Some(branch.to_owned());
         }
@@ -772,11 +802,274 @@ fn is_partial_clone(dir: &Path) -> Option<bool> {
     )
 }
 
+/// Whether the repository at `dir` is a shallow clone. git refuses to take its branch into the
+/// canonical repository, so nothing could be prepared from it. `None` when git fails.
+fn is_shallow(dir: &Path) -> Option<bool> {
+    let answer = git_lookup(dir, &["rev-parse", "--is-shallow-repository"])??;
+    Some(answer != "false")
+}
+
+/// The top of the work tree `dir` is in, for a folder [`inspect`] called a Git repository.
+pub(crate) fn toplevel(dir: &Path) -> Option<PathBuf> {
+    git_toplevel(dir)?.canonicalize().ok()
+}
+
+/// Whether the repository at `dir` has a commit on its branch `branch`.
+pub(crate) fn has_branch(dir: &Path, branch: &str) -> bool {
+    let commit = format!("refs/heads/{branch}^{{commit}}");
+    let args = ["rev-parse", "--verify", "--quiet", &commit];
+    git_lookup(dir, &args).flatten().is_some()
+}
+
+/// Whether git says that the repository at `dir` holds no commit, on its `HEAD` or on any
+/// branch. `false` when git fails: that is no sign of an empty project.
+pub(crate) fn has_no_commit(dir: &Path) -> bool {
+    let head = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
+    let branches = ["for-each-ref", "--count=1", "refs/heads"];
+    git_lookup(dir, &head) == Some(None)
+        && git_lookup(dir, &branches).flatten().as_deref() == Some("")
+}
+
+/// The person's own ignore file, which `git add` by them would follow: the last
+/// `core.excludesFile` of the global config files under `home`, else git's default place. The
+/// manager's git reads no global config, so it has to be named. `None` when a config file
+/// cannot be read.
+fn global_excludes(dir: &Path, home: &Path, xdg: Option<OsString>) -> Option<OsString> {
+    let xdg = xdg
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("git");
+    let home_env = [("HOME", home.to_str()?)];
+    // git reads both, `~/.gitconfig` last.
+    for file in [home.join(".gitconfig"), xdg.join("config")] {
+        if !file.exists() {
+            continue;
+        }
+        let args = [
+            "config",
+            "-z",
+            "--includes",
+            "--type=path",
+            "--file",
+            file.to_str()?,
+            "--get",
+            "core.excludesFile",
+        ];
+        let opts = Opts {
+            limits: git::REF,
+            read_only: true,
+            config: &[],
+            env: &home_env,
+        };
+        match git::outcome(dir, &args, opts)? {
+            Ok(out) => {
+                let value = out.strip_suffix(b"\0").unwrap_or(&out);
+                return Some(OsString::from_vec(value.to_vec()));
+            }
+            Err(1) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(xdg.join("ignore").into_os_string())
+}
+
+/// Who the commits are by that land in the repository `repo` (DESIGN.md §9.1): the `user.name`
+/// and `user.email` its git config gives, with the config of the person at `home` below its
+/// own. [`CommitIdentity::manager`] when git knows none.
+pub(crate) fn person_identity(repo: &Path, home: Option<&Path>) -> CommitIdentity {
+    identity_under(repo, home, std::env::var_os("XDG_CONFIG_HOME"))
+}
+
+fn identity_under(repo: &Path, home: Option<&Path>, xdg: Option<OsString>) -> CommitIdentity {
+    // Each read has the repository's own config over one of the two files of the person, the
+    // stronger one first. Without any, the repository's own config is left.
+    let home = home.and_then(Path::to_str).unwrap_or_default();
+    let mut files = Vec::new();
+    if !home.is_empty() {
+        let xdg = xdg
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| Path::new(home).join(".config"), PathBuf::from);
+        files.extend([Path::new(home).join(".gitconfig"), xdg.join("git/config")]);
+    }
+    let mut reads: Vec<_> = files
+        .iter()
+        .filter(|file| file.exists())
+        .filter_map(|file| Some(vec![("HOME", home), ("GIT_CONFIG_GLOBAL", file.to_str()?)]))
+        .collect();
+    if reads.is_empty() {
+        reads.push(Vec::new());
+    }
+    let (mut name, mut email) = (None, None);
+    for env in &reads {
+        let args = ["config", "-z", "--get-regexp", "^user\\.(name|email)$"];
+        let opts = Opts {
+            env,
+            ..screen0_opts(git::REF, &[])
+        };
+        let out = git::run(repo, &args, opts).unwrap_or_default();
+        let (mut its_name, mut its_email) = (None, None);
+        // The last value of a key is the one that counts.
+        for entry in String::from_utf8_lossy(&out).split('\0') {
+            match entry.split_once('\n') {
+                Some(("user.name", v)) => its_name = Some(v.to_owned()),
+                Some(("user.email", v)) => its_email = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+        name = name.or(its_name);
+        email = email.or(its_email);
+    }
+    name.zip(email)
+        .and_then(|(name, email)| CommitIdentity::person(&name, &email))
+        .unwrap_or_else(CommitIdentity::manager)
+}
+
+/// The files that hold secrets by their name and that a project's `.gitignore` usually lists,
+/// as git pathspecs. A Keynote file is a `*.key` too: to leave one out, and say so, is better
+/// than to commit the key of a server.
+const SECRET_FILES: &[&str] = &[
+    ":(glob)**/.env",
+    ":(glob)**/.env.*",
+    ":(glob)**/.envrc",
+    ":(glob)**/.git-credentials",
+    ":(glob)**/.netrc",
+    ":(glob)**/.npmrc",
+    ":(glob)**/.pypirc",
+    ":(glob)**/credentials.json",
+    ":(glob)**/*.key",
+    ":(glob)**/*.pem",
+    ":(glob)**/*.p12",
+    ":(glob)**/*.pfx",
+    ":(glob)**/id_dsa",
+    ":(glob)**/id_rsa",
+    ":(glob)**/id_ecdsa",
+    ":(glob)**/id_ed25519",
+    ":(exclude,glob)**/.env.example",
+    ":(exclude,glob)**/.env.sample",
+    ":(exclude,glob)**/.env.template",
+];
+
+/// Keep the [`SECRET_FILES`] of the new repository at `dir` out of git with its own exclude
+/// file, and give their paths. `None` when that cannot be done.
+fn leave_out_secrets(dir: &Path, opts: Opts<'_>) -> Option<Vec<String>> {
+    let mut args = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
+    args.extend_from_slice(SECRET_FILES);
+    let found = git::run(dir, &args, opts)?;
+    let (mut rules, mut names) = (Vec::new(), Vec::new());
+    for path in found.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+        // The exclude file has one rule on each line.
+        if path.iter().any(u8::is_ascii_control) {
+            return None;
+        }
+        rules.push(b'/');
+        for &b in path {
+            if b"\\*?[ ".contains(&b) {
+                rules.push(b'\\');
+            }
+            rules.push(b);
+        }
+        rules.push(b'\n');
+        names.push(String::from_utf8_lossy(path).into_owned());
+    }
+    let info = dir.join(".git/info");
+    fs::create_dir_all(&info).ok()?;
+    fs::write(info.join("exclude"), rules).ok()?;
+    Some(names)
+}
+
+/// Make the plain folder `dir` a repository whose one commit on `main` holds its files (§25.1
+/// `git_init`), but neither those that the ignore file of the person at `home` lists nor the
+/// [`SECRET_FILES`], whose paths it gives. `None` when git failed: the folder is then as it was.
+pub(crate) fn make_repository(dir: &Path, home: Option<&Path>) -> Option<Vec<String>> {
+    let dot_git = dir.join(".git");
+    if dot_git.symlink_metadata().is_ok() {
+        return None;
+    }
+    let excludes =
+        match home.map(|home| global_excludes(dir, home, std::env::var_os("XDG_CONFIG_HOME"))) {
+            None => None,
+            // Committing what the person keeps out of git (a `.env`) is worse than no commit.
+            Some(None) => return None,
+            Some(Some(file)) => Some(format!("core.excludesFile={}", file.to_str()?)),
+        };
+    let excludes: Vec<&str> = excludes.as_deref().into_iter().collect();
+    let who = person_identity(dir, home).env(None);
+    let env: Vec<(&str, &str)> = SCREEN0_ENV
+        .iter()
+        .copied()
+        .chain(who.iter().map(|(key, value)| (*key, value.as_str())))
+        .collect();
+    let opts = |limits, config| Opts {
+        limits,
+        read_only: false,
+        config,
+        env: &env,
+    };
+    let init = ["init", "-q", "--template=", "-b", "main"];
+    // A `.gitignore` in the folder outranks the exclude file, and may take a secret back in.
+    let unstage = ["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--"];
+    let unstage = [&unstage[..], SECRET_FILES].concat();
+    let commit = ["commit", "-q", "--allow-empty", "-m", "Start"];
+    let made = git::run(dir, &init, opts(git::PLUMBING, &[]))
+        .and_then(|_| leave_out_secrets(dir, opts(git::STATUS, &excludes)))
+        .filter(|_| git::run(dir, &["add", "-A"], opts(git::WHOLE_REPO, &excludes)).is_some())
+        .filter(|_| git::run(dir, &unstage, opts(git::WHOLE_REPO, &[])).is_some())
+        .filter(|_| git::run(dir, &commit, opts(git::WHOLE_REPO, &[])).is_some());
+    if made.is_none() {
+        let _ = fs::remove_dir_all(&dot_git);
+    }
+    made
+}
+
+/// Make the folder `dir` a repository without a commit, whose files stay as they are and
+/// untracked. `false` when git failed.
+pub(crate) fn begin_repository(dir: &Path, branch: &str) -> bool {
+    let args = ["init", "-q", "--template=", "-b", branch];
+    git::run(
+        dir,
+        &args,
+        Opts {
+            limits: git::PLUMBING,
+            read_only: false,
+            config: &[],
+            env: SCREEN0_ENV,
+        },
+    )
+    .is_some()
+}
+
+/// Make a new empty folder in the plain folder `dir` for the project (§25.1 `subdir`), at a
+/// path that is not `known` as the folder of another project, there or gone.
+///
+/// # Errors
+/// It cannot be made, or every name is taken.
+pub(crate) fn make_subfolder(
+    dir: &Path,
+    known: impl Fn(&Path) -> bool,
+) -> std::io::Result<PathBuf> {
+    for n in 1..100 {
+        let name = match n {
+            1 => "orch-project".to_owned(),
+            n => format!("orch-project-{n}"),
+        };
+        let path = dir.join(name);
+        if known(&path) {
+            continue;
+        }
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
 /// The Screen 0 dirty count of the work tree at `dir` ([`git_dirty_files`] under
 /// [`git::STATUS`]), for everyone who counts the person's changes: it runs no program the
 /// folder names and writes nothing. `None` when unknown.
-pub(crate) fn dirty_files(dir: &Path) -> Option<i64> {
-    git_dirty_files(dir, git::STATUS)
+pub(crate) fn dirty_files(dir: &Path, guard: &FolderGuard) -> Option<i64> {
+    git_dirty_files(dir, git::STATUS, guard.home.as_deref())
 }
 
 /// Whether the config of the repository at `dir`, includes followed, defines any filter driver,
@@ -797,8 +1090,15 @@ pub(crate) fn defines_filter_driver(dir: &Path) -> Option<bool> {
 /// the repository's `submodule.<name>.ignore` cannot override, keeps git from running a status
 /// inside each populated submodule, with that submodule's own filters: a submodule checked out
 /// at another commit still counts, changes inside one do not.
-fn git_dirty_files(dir: &Path, limits: Limits) -> Option<i64> {
-    let overrides = filter_overrides(dir)?;
+///
+/// What the ignore file of the person at `home` lists is no change to them (a `.DS_Store`), as
+/// in their own `git status`. It counts when that file cannot be found out.
+fn git_dirty_files(dir: &Path, limits: Limits, home: Option<&Path>) -> Option<i64> {
+    let mut overrides = filter_overrides(dir)?;
+    let excludes = home
+        .and_then(|home| global_excludes(dir, home, std::env::var_os("XDG_CONFIG_HOME")))
+        .and_then(|file| file.into_string().ok());
+    overrides.extend(excludes.map(|file| format!("core.excludesFile={file}")));
     let out = screen0_outcome(
         dir,
         &[
@@ -1024,9 +1324,9 @@ fn scan_extensions(dir: &Path, languages: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_program::install;
     use std::os::unix::fs::symlink;
     use std::process::Command;
-    use std::time::{Duration, Instant};
 
     fn run_git(dir: &Path, args: &[&str]) {
         let out = git::run(
@@ -1179,7 +1479,7 @@ mod tests {
         let tagged = inspect(repo.to_str().unwrap(), &guard);
         assert_eq!(tagged.default_branch.as_deref(), Some("master"));
 
-        // Dangling refs/remotes/origin/HEAD pointing to a nonexistent branch falls back to HEAD.
+        // refs/remotes/origin/HEAD naming a branch that is not here falls back to HEAD.
         run_git(
             &repo,
             &[
@@ -1317,6 +1617,23 @@ mod tests {
             other_head_before
         );
         assert_eq!(fs::read(&index_path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_folder_is_known_before_its_changed_files_are_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        committed_repo(&repo, &[("old.txt", "x")]);
+        fs::write(repo.join("new.txt"), "x").unwrap();
+        let (path, guard) = (repo.to_str().unwrap(), guard_in(tmp.path()));
+        let counted = inspect(path, &guard);
+        assert_eq!(counted.dirty_files, Some(1), "{counted:?}");
+        let in_time = inspect_within(path, &guard, Duration::ZERO);
+        let unknown = FolderInfo {
+            dirty_files: None,
+            ..counted
+        };
+        assert_eq!(in_time, unknown);
     }
 
     #[test]
@@ -1460,6 +1777,27 @@ mod tests {
     }
 
     #[test]
+    fn dirty_count_leaves_out_what_the_person_ignores_everywhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, home) = (tmp.path().join("repo"), tmp.path().join("home"));
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join(".DS_Store"), "x\n").unwrap();
+        fs::write(home.join("ignored"), ".DS_Store\n").unwrap();
+        let config = home.join(".gitconfig");
+        fs::write(&config, "[core]\n\texcludesFile = ~/ignored\n").unwrap();
+        let count = |home| git_dirty_files(&repo, git::STATUS, home);
+        assert_eq!(count(Some(&home)), Some(0));
+        assert_eq!(count(None), Some(1));
+        fs::write(repo.join("new.md"), "x\n").unwrap();
+        assert_eq!(count(Some(&home)), Some(1));
+        // A config git cannot read: which files are ignored is not known.
+        fs::write(&config, "[core\n").unwrap();
+        assert_eq!(count(Some(&home)), Some(2));
+    }
+
+    #[test]
     fn dirty_count_is_unknown_when_status_prints_past_its_cap_or_never_exits() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -1469,13 +1807,13 @@ mod tests {
             fs::write(repo.join(format!("u{i:02}.txt")), "x\n").unwrap();
         }
         // Twenty `?? uNN.txt\0` records of 11 bytes: exactly 220 bytes fit, 219 do not.
-        assert_eq!(git_dirty_files(&repo, git::STATUS), Some(20));
+        assert_eq!(git_dirty_files(&repo, git::STATUS, None), Some(20));
         let cap = |max_stdout| Limits {
             max_stdout,
             ..git::STATUS
         };
-        assert_eq!(git_dirty_files(&repo, cap(220)), Some(20));
-        assert_eq!(git_dirty_files(&repo, cap(219)), None);
+        assert_eq!(git_dirty_files(&repo, cap(220), None), Some(20));
+        assert_eq!(git_dirty_files(&repo, cap(219), None), None);
 
         // A FIFO named .gitignore: git status blocks opening it, as no writer ever comes.
         let fifo = repo.join(".gitignore");
@@ -1486,7 +1824,7 @@ mod tests {
             ..git::STATUS
         };
         let started = Instant::now();
-        assert_eq!(git_dirty_files(&repo, limits), None);
+        assert_eq!(git_dirty_files(&repo, limits, None), None);
         let took = started.elapsed();
         assert!(
             took >= limits.timeout && took < limits.timeout + Duration::from_secs(8),
@@ -1497,8 +1835,6 @@ mod tests {
 
     #[test]
     fn inspect_never_runs_the_fsmonitor_or_hooks_the_folder_config_names() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let guard = guard_in(tmp.path());
         let repo = tmp.path().join("repo");
@@ -1510,12 +1846,10 @@ mod tests {
 
         let marker = tmp.path().join("ran.log");
         let program = tmp.path().join("program.sh");
-        fs::write(
+        install(
             &program,
-            format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 1\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 1\n", marker.display()),
+        );
         let hooks = tmp.path().join("hooks");
         fs::create_dir_all(&hooks).unwrap();
         for hook in ["post-index-change", "reference-transaction"] {
@@ -1549,15 +1883,11 @@ mod tests {
     /// A program that appends its arguments to `marker`, then runs `then` (`exec cat` passes a
     /// filter's input through unchanged, so a git that runs it still answers).
     fn marker_program(dir: &Path, marker: &Path, then: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = dir.join("program.sh");
-        fs::write(
+        install(
             &path,
-            format!("#!/bin/sh\necho \"$*\" >> '{}'\n{then}\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\n{then}\n", marker.display()),
+        );
         path.to_str().unwrap().to_owned()
     }
 
@@ -1780,6 +2110,25 @@ mod tests {
         }
     }
 
+    /// git takes no branch of a shallow clone into the canonical repository, and says so only
+    /// on a terminal: the goal would be planned for nothing.
+    #[test]
+    fn refuses_a_shallow_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let whole = tmp.path().join("whole");
+        committed_repo(&whole, &[("a.txt", "a\n")]);
+        fs::write(whole.join("a.txt"), "b\n").unwrap();
+        run_git(&whole, &["commit", "-q", "-a", "-m", "second"]);
+        let url = format!("file://{}", whole.display());
+        for (depth, kind) in [("1", FolderKind::Refused), ("9", FolderKind::Git)] {
+            let clone = tmp.path().join(depth);
+            let to = clone.to_str().unwrap();
+            run_git(tmp.path(), &["clone", "-q", "--depth", depth, &url, to]);
+            assert_eq!(inspect(to, &guard).kind, kind, "depth {depth}");
+        }
+    }
+
     #[test]
     fn inspect_never_fetches_a_missing_object_from_the_folder_promisor_remote() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1842,7 +2191,7 @@ mod tests {
             let info = inspect(repo.to_str().unwrap(), &guard);
             assert_eq!(info.kind, FolderKind::Refused, "{name}: {info:?}");
             assert_eq!(git_default_branch(&repo).as_deref(), Some("main"), "{name}");
-            assert_eq!(git_dirty_files(&repo, git::STATUS), None, "{name}");
+            assert_eq!(git_dirty_files(&repo, git::STATUS, None), None, "{name}");
             if marker.exists() {
                 ran.push(name);
             }
@@ -2464,5 +2813,94 @@ mod tests {
             let info = inspect(repo.to_str().unwrap(), &guard);
             assert_eq!(info.kind, expected, "{name}: {info:?}");
         }
+    }
+
+    #[test]
+    fn the_first_commit_follows_the_persons_ignore_file_wherever_git_keeps_it() {
+        // (file under home, its text): how the person names or places the ignore file.
+        let cases: [(&str, &str, &str); 4] = [
+            (".gitconfig", "[core]\n\texcludesFile = ~/mine\n", "mine"),
+            (
+                ".config/git/config",
+                "[core]\n\texcludesFile = ~/mine\n",
+                "mine",
+            ),
+            (".gitconfig", "[user]\n\tname = x\n", ".config/git/ignore"),
+            ("unrelated", "", ".config/git/ignore"),
+        ];
+        for (config, text, ignore) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let dir = tmp.path().join("project");
+            fs::create_dir_all(home.join(".config/git")).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(home.join(config), text).unwrap();
+            fs::write(home.join(ignore), ".env\n").unwrap();
+            let found = global_excludes(&dir, &home, None).expect("readable");
+            assert_eq!(PathBuf::from(found), home.join(ignore), "{config}: {text}");
+        }
+    }
+
+    #[test]
+    fn commits_are_by_the_person_git_knows_in_that_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dir = tmp.path().join("project");
+        fs::create_dir_all(home.join(".config/git")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let who = || {
+            let who = identity_under(&dir, Some(&home), None);
+            format!("{} <{}>", who.name(), who.email())
+        };
+        let nobody = "agent-orchestrator <orch@localhost>";
+        assert_eq!(who(), nobody);
+        fs::write(home.join(".config/git/config"), "[user]\n\tname = Xdg\n").unwrap();
+        assert_eq!(who(), nobody, "a name without an address");
+        fs::write(home.join(".gitconfig"), "[user]\n\temail = a@b.kr\n").unwrap();
+        assert_eq!(who(), "Xdg <a@b.kr>");
+        let both = "[user]\n\temail = a@b.kr\n\tname = 김 영희\n";
+        fs::write(home.join(".gitconfig"), both).unwrap();
+        assert_eq!(who(), "김 영희 <a@b.kr>");
+        assert!(make_repository(&dir, Some(&home)).is_some());
+        let log = ["log", "-1", "--format=%an <%ae>"];
+        let out = git::run(&dir, &log, screen0_opts(git::REF, &[])).unwrap();
+        assert_eq!(out, "김 영희 <a@b.kr>\n".as_bytes());
+        run_git(&dir, &["config", "user.name", "Work"]);
+        assert_eq!(who(), "Work <a@b.kr>");
+    }
+
+    #[test]
+    fn a_global_config_git_cannot_read_makes_no_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dir = tmp.path().join("project");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(home.join(".gitconfig"), "[core\n").unwrap();
+        fs::write(dir.join(".env"), "KEY=1\n").unwrap();
+        assert_eq!(make_repository(&dir, Some(&home)), None);
+        assert!(!dir.join(".git").exists());
+        fs::remove_file(home.join(".gitconfig")).unwrap();
+        let left_out = make_repository(&dir, Some(&home));
+        assert_eq!(left_out.as_deref(), Some(&[".env".to_owned()][..]));
+    }
+
+    /// What the person is told was left out is not in the commit, whatever the folder's rules.
+    #[test]
+    fn a_secret_the_folders_own_rules_take_back_in_is_left_out_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join(".gitignore"), ".env*\n!.env.production\n").unwrap();
+        for name in [".env", ".env.production", "app.py"] {
+            fs::write(dir.join(name), "KEY=1\n").unwrap();
+        }
+        let left_out = make_repository(dir, None);
+        assert_eq!(
+            left_out.as_deref(),
+            Some(&[".env.production".to_owned()][..])
+        );
+        let files = git_lookup(dir, &["ls-files"]).flatten();
+        assert_eq!(files.as_deref(), Some(".gitignore\napp.py"));
+        assert!(dir.join(".env.production").exists());
     }
 }

@@ -12,10 +12,11 @@ use serde_json::{Value, json};
 
 use super::engine::{Error, Result};
 use crate::junit::{
-    CaseResult, CaseStatus, GENERIC, GOTESTSUM, JEST, JunitReport, NEXTEST, PYTEST, VITEST,
+    CARGO, CaseResult, CaseStatus, GENERIC, GO, GOTESTSUM, JEST, JunitReport, NEXTEST, PYTEST,
+    VITEST,
 };
 
-const FORMATS: &[&str] = &[PYTEST, JEST, VITEST, GOTESTSUM, NEXTEST, GENERIC];
+const FORMATS: &[&str] = &[PYTEST, JEST, VITEST, GOTESTSUM, NEXTEST, GENERIC, GO, CARGO];
 
 /// r2places `junit_to_json`: statuses only, messages stay out.
 fn to_json(r: &JunitReport) -> Value {

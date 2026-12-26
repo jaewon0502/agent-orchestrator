@@ -283,6 +283,18 @@ impl Locale {
             Locale::En => "en",
         }
     }
+
+    /// The system's language as `LANG` names it: Korean for `ko` and `ko_KR.UTF-8`, English for
+    /// any other and for none (DESIGN.md §32.2, U3).
+    #[must_use]
+    pub fn of_system(lang: Option<&str>) -> Self {
+        let language = lang.and_then(|l| l.split(['_', '-', '.', '@']).next());
+        if language.is_some_and(|l| l.eq_ignore_ascii_case("ko")) {
+            Locale::Ko
+        } else {
+            Locale::En
+        }
+    }
 }
 
 /// DESIGN.md §27.3 `PlaybookKind`.
@@ -382,6 +394,22 @@ pub struct OneWayFlag {
     pub undo: MessageRef,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub judge_note: Option<DisplayText>,
+    /// Who approved this change and when. `None`: not known, which a screen must not show as
+    /// approved nor as waiting. Added after the contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ConfirmInfo>,
+    /// How many more files are in the change than `paths` names. `None` writes no key: `paths`
+    /// names every file, or the engine that found the change did not count. Added after the
+    /// contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths_left_out: Option<i64>,
+}
+
+impl OneWayFlag {
+    /// The most `paths`; `paths_left_out` counts the rest.
+    pub const PATHS_MAX: usize = 20;
+    /// The most flags of one list, the most important first.
+    pub const LIST_MAX: usize = 20;
 }
 
 /// DESIGN.md §27.3 `Modes`.
@@ -594,6 +622,45 @@ pub struct GoalRow {
     pub preview_ready: bool,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub briefing_id: Option<String>,
+    /// How long the rest of the goal takes. Added after the contract was fixed, as the two
+    /// fields below are (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta: Option<EtaEstimate>,
+    /// What the engine does for the goal itself and not for one card, such as collecting the
+    /// proofs of a milestone: a `stage.*` line without text arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<MessageRef>,
+    /// The person accepted that one model writes and judges this goal
+    /// (`goal_accept_single_judge`): who and when. It then lands on a branch at most (§23.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_judge: Option<ConfirmInfo>,
+    /// How the goal began. `None`: not recorded, as for every goal older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<GoalOrigin>,
+}
+
+/// DESIGN.md §27.3 `GoalOrigin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum GoalOrigin {
+    /// A sentence on screen 0 (`phase0_start`).
+    #[serde(rename = "sentence")]
+    Sentence,
+    /// One card the person wrote (`card_start`): there were no questions, design or plan.
+    #[serde(rename = "single_card")]
+    SingleCard,
+}
+
+impl GoalOrigin {
+    pub const ALL: [GoalOrigin; 2] = [GoalOrigin::Sentence, GoalOrigin::SingleCard];
+
+    /// The JSON value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GoalOrigin::Sentence => "sentence",
+            GoalOrigin::SingleCard => "single_card",
+        }
+    }
 }
 
 /// DESIGN.md §27.3 `ActivityVerb`.
@@ -732,6 +799,79 @@ pub struct CardRow {
     pub elapsed_s: Option<u64>,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub hold: Option<HoldBrief>,
+    /// Why the card is held, as the engine stored it: secrets masked, at most
+    /// [`CardRow::HOLD_REASON_MAX_CHARS`]. It may quote a worker or a test, so `origin = worker`.
+    /// `None` writes no key (§27.1), here and in the next two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<DisplayText>,
+    /// The time before which the engine does not try the card again: its stored back-off, or for a
+    /// card in judging the earliest end of a judge's exclusion. `stall.reason = retry_at` always
+    /// comes with it. The engine sends a stored 0 or a time already past as `None`.
+    #[serde(serialize_with = "crate::json::finite_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<f64>,
+    /// Why the card does not move; `None` while a worker is on it or its turn is next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<StallReason>,
+    /// How long the rest of the card takes. Added after the contract was fixed, as the two
+    /// fields below are (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta: Option<EtaEstimate>,
+    /// The size the change really has, when it is above the planned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_raised: Option<SizeRaise>,
+    /// How far the question of `hold_ask_ai` is; `FailureDiagnosis.cause_ask` has the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause_ask: Option<CauseAskState>,
+}
+
+/// DESIGN.md §27.3 `CardSize` (§8.3), smallest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum CardSize {
+    #[serde(rename = "trivial")]
+    Trivial,
+    #[serde(rename = "small")]
+    Small,
+    #[serde(rename = "standard")]
+    Standard,
+    #[serde(rename = "large")]
+    Large,
+}
+
+impl CardSize {
+    pub const ALL: [CardSize; 4] = [
+        CardSize::Trivial,
+        CardSize::Small,
+        CardSize::Standard,
+        CardSize::Large,
+    ];
+
+    /// The JSON value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CardSize::Trivial => "trivial",
+            CardSize::Small => "small",
+            CardSize::Standard => "standard",
+            CardSize::Large => "large",
+        }
+    }
+}
+
+/// DESIGN.md §27.3 `SizeRaise`: the real change is larger than the plan said, so the card is
+/// checked and judged as the larger size.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeRaise {
+    pub from: CardSize,
+    pub to: CardSize,
+    /// `size.*` lines, at least one and each key once.
+    pub reasons: Vec<MessageRef>,
+}
+
+impl CardRow {
+    /// The longest `hold_reason`, in characters.
+    pub const HOLD_REASON_MAX_CHARS: usize = 300;
 }
 
 /// DESIGN.md §27.3 `PlaceRow`.
@@ -749,6 +889,11 @@ pub struct PlaceRow {
     pub pressure: Option<String>,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub blocked_reason: Option<MessageRef>,
+    /// Free disk where the place keeps its work, as `free_gib` is free memory. `None`: not
+    /// measured. Added after the contract was fixed (§27.1).
+    #[serde(serialize_with = "crate::json::finite_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_disk_gib: Option<f64>,
 }
 
 /// DESIGN.md §27.3 `ModelConfidence`.

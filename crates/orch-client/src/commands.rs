@@ -7,9 +7,9 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
-pub use sentence::submit_goal;
+pub use sentence::{GoalError, release, standing, submit_goal};
 pub use status::{StatusReport, status};
-pub use stop::{StopOutcome, stop};
+pub use stop::{StopOutcome, act, stop};
 
 use crate::{ClientError, local};
 use std::{

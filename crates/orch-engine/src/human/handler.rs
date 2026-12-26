@@ -38,54 +38,76 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
+use orch_contract::text::strip_terminal_controls;
 use orch_contract::{
-    ActionError, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, ApprovalMode, AttachmentIn, Banner, BlueprintRef, Briefing, CliDetect,
-    ConfirmState, DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind,
-    JudgeDiversity, LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey, MessageRef,
-    Milestone, OrchestrationView, PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView,
-    RouteOption, RunMode, Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, UxEvent,
-    UxEventBody,
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice,
+    ApprovalMode, AttachmentIn, Blueprint, BlueprintRef, Briefing, CliDetect, ConfirmState,
+    DetectReport, DisplayText, DockerDetect, DoctorReport, EventPage, FolderInfo, FolderKind,
+    JudgeDiversity, LandingTarget, LeaseState, Locale, LoginState, MessageKey, MessageRef,
+    Milestone, PersonalSkill, PlanPreview, PromoteStep, RoleRouteView, RouteOption, RunMode,
+    Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, TodoItem, TodoKind, UxEvent,
+    UxEventBody, Violation,
 };
 use orch_store::Connection;
+use orch_store::read::{EventFilter, LEVELS};
 use serde_json::{Map, Value};
 
-use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
+mod accepted;
+
+use self::accepted::{Job, Refusal, Task, refuse_undo};
+use super::confirm::{Admit, Ask, ConfirmGate, Known, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
-use super::wire::{ErrorCode, WireError};
-use crate::diff::{DiffError, diff_view, valid_relative_path};
+use super::wire::{ErrorCode, MAX_MESSAGE_BYTES, WireError};
+use crate::diff::{DiffError, diff_view, name_cards, valid_relative_path};
 use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_attempt_id};
 use crate::hold_actions::{
-    HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS, accept_replan,
-    complete_workspace_fix_with_tree, edit_card, record_workspace_opened_with_tree,
-    retry_with_hint, retry_with_route, skip_card, workspace_kv_key,
+    EnableOutcome, HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS,
+    WorkspaceSource, accept_replan, complete_workspace_fix_with_tree, edit_card, folder_open,
+    record_workspace_opened_with_tree, refuse_workspace, retry_group, retry_with_hint,
+    retry_with_route, skip_card, workspace_kv_key,
 };
 use crate::manager::apply::ApplyFailure;
+use crate::manager::cancel;
+use crate::manager::finish::{self, End, Start};
+use crate::manager::install::{follow_branch, move_into};
 use crate::manager::landing::{
-    FallbackReason, LandingError, LandingOutcome, LandingRequest, land as run_landing,
+    LandingError, first_commit_count, is_goal_branch,
+    preview_commit_count as preview_landing_commit_count,
 };
+use crate::manager::nonexec;
+use crate::manager::oneway::{self, Answered};
+use crate::manager::packages::{self, Decided};
+use crate::manager::stall::Stall;
 use crate::manager::undo::{
-    RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
-    execute_undo_goal_with_check, execute_undo_last_merge_with_check, load_configured_undo_checks,
-    plan_undo_goal, plan_undo_last_merge,
+    LandingBlockReason, RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan,
+    UndoLastOutcome, UndoLastPlan, load_configured_undo_checks, plan_undo_goal,
+    plan_undo_last_merge, prepare_undo_goal, prepare_undo_last_merge,
 };
+use crate::model::parse_kind;
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
-    load_blueprint, set_playbook,
+    load_blueprint, set_approval_mode, set_field, set_playbook,
 };
 use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
-use crate::phase0::folder::{FolderGuard, dirty_files, inspect as inspect_folder};
+use crate::phase0::folder::{
+    FolderGuard, begin_repository, dirty_files, has_branch, inspect_soon as inspect_folder,
+    make_repository, make_subfolder,
+};
 use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
-    parse_artifact_id, valid_id as valid_proof_id,
+    parse_artifact_id, proof_picture, valid_id as valid_proof_id,
 };
 use crate::phase0::session::{
     LaunchMode, SessionError, StartSessionRequest, answer_question, cancel_session,
-    finish_questions, launch_goal, prepare_back_to_blueprint, prepare_retry, start_session,
+    finish_questions, launch_goal, open_draft, prepare_back_to_blueprint, prepare_retry,
+    start_prompt, start_session,
 };
+use crate::phase0::{drive, gate};
+use crate::platform::promote::Platform;
+use crate::platform::secrets::{self, WEBHOOK};
 use crate::policy::control::{ControlConfig, JUDGED_ROLES, RUBRIC_DIR};
 use crate::policy::schema::Policy;
 use crate::policy::snapshot::ApplyPlan;
@@ -93,18 +115,19 @@ use crate::router::Diversity;
 use crate::skills::{
     ConfirmOutcome, confirm_skills, list_catalog as load_skills_catalog, set_skill_excluded,
 };
+use crate::state::StatePaths;
 use crate::uxview::briefing::{
     DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
 use crate::uxview::diagnosis::{load_diagnosis, route_option};
 use crate::uxview::doctor::load_last_report as load_doctor_report;
-use crate::uxview::orchestration::build_orchestration_view;
 use crate::uxview::peek::PeekStore;
 use crate::uxview::settings::{
     SettingsInputs, op_label as setting_op_label, promote_pending, refusal as setting_refusal,
     setting_change, settings_view, subscription_vendors,
 };
 use crate::uxview::{Catchup, EngineFacts, Feed, HEARTBEAT_S, PendingApply, SnapshotError};
+use crate::uxview::{card_spec, event_log};
 
 /// How long an action waits for the manager thread (the reference's `HUMAN_TIMEOUT_S`).
 pub const HUMAN_WAIT: Duration = Duration::from_secs(4);
@@ -118,6 +141,10 @@ pub const HEARTBEAT: Duration = Duration::from_millis((HEARTBEAT_S * 1000.0) as 
 /// A finished answer is kept by the gate instead, the newest
 /// [`ANSWERS_KEPT`](crate::human::confirm::ANSWERS_KEPT).
 const TAKEN_KEPT: usize = 256;
+
+/// The longest text of `card_spec`, as it is written in a message: more could neither be answered
+/// nor come back in the action that takes it.
+const MAX_CARD_SPEC_BYTES: usize = MAX_MESSAGE_BYTES - 4096;
 
 /// What the manager thread receives besides worker completions.
 pub enum Inbox {
@@ -196,6 +223,11 @@ struct Lease {
     holder: Option<(u64, Instant)>,
     next: u64,
     state: Option<LeaseState>,
+    /// The holder's stream ended without an exit choice: another screen may take over at
+    /// once, else the lease is lost when it runs out (§22.3).
+    left: bool,
+    /// A person chose how to leave (`exit_choice`): the end of the stream releases the lease.
+    let_go: bool,
 }
 
 /// Callback invoked by `ActionParams::CliRecheck` to probe a single CLI harness.
@@ -221,8 +253,8 @@ pub struct Board {
     room: usize,
     landed: Condvar,
     /// Held while a full stop leaves its file and hands its ticket on, and while the
-    /// manager reads that file ([`Self::stop_file`]).
-    stop_file: Mutex<()>,
+    /// manager reads that file ([`Self::stop_file`]). The file's path, once a desk has it.
+    stop_file: Mutex<Option<PathBuf>>,
     /// The control folder whose plan `control_apply` and `settings_*` apply (DESIGN.md §23.3,
     /// §27.4). Without one those actions are refused and `settings` is not served.
     control: Option<Control>,
@@ -238,16 +270,16 @@ pub struct Board {
     /// [`Self::feed`]. `None` before first publish. Lock after `Board::feed` whenever both
     /// are taken.
     skills: Mutex<Option<Vec<PersonalSkill>>>,
-    /// Latest orchestration status view derived from the store and applied control routes,
-    /// refreshed with [`Self::feed`]. Lock after `Board::feed` whenever both are taken.
-    orchestration: Mutex<Option<OrchestrationView>>,
     /// Cached onboarding detection report served by `ux_query("detect")` and updated by
     /// `cli_recheck`. Lock after `Board::feed` whenever both are taken.
     detect: Mutex<Option<DetectReport>>,
     /// Optional explicit CLI probe invoked on `cli_recheck` actions.
     cli_probe: Option<CliProbe>,
+    platform: Option<Arc<Platform>>,
     /// Optional deterministic check hook invoked during `undo_last_merge` / `undo_goal`.
     undo_check: Option<UndoCheck>,
+    /// The accepted undo or finished workspace whose checks run aside, one at a time.
+    checks: Mutex<Option<Task>>,
     /// The database's counters when the briefings, the doctor report and the skills were
     /// last loaded: while they stay, those are what the database holds. Only the manager
     /// thread takes it.
@@ -257,6 +289,8 @@ pub struct Board {
     /// Optional installation state root used to read proof files (`proofs/<goal_id>/...`) for
     /// `ux_query("proof_text")`. Falls back to `db_path.parent()` when unset.
     state_root: Option<PathBuf>,
+    /// The repository the manager serves: where `phase0_start` without a target starts.
+    repo: Option<String>,
     /// Bounded in-memory attempt timeline and cleaned raw-log buffer served by
     /// `ux_query("peek")` and `ux_query("raw_log")`. Never hold `Board::feed` while locking this.
     peek_store: Arc<Mutex<PeekStore>>,
@@ -335,30 +369,17 @@ impl LiveSettings {
     }
 }
 
-/// The offerings that can actually run for `role`, accounting for `[parser.pins]`.
-/// When `role` is pinned, only the matching offering is selectable.
-fn effective_role_offerings<'a>(
-    config: &'a ControlConfig,
-    role: &str,
-) -> Vec<&'a crate::router::Offering> {
-    let all = config.role(role);
-    match config.policy.parser.pins.get(role) {
-        Some(pin_id) => all.iter().filter(|o| o.id == *pin_id).collect(),
-        None => all.iter().collect(),
-    }
-}
-
 /// The least best-case judge diversity over every judged worker offering (§8.4, §23.1),
 /// respecting `[parser.pins]` on both judged worker roles and `verify`.
-fn judge_diversity(config: &ControlConfig) -> JudgeDiversity {
-    let verifiers = effective_role_offerings(config, "verify");
+pub(crate) fn judge_diversity(config: &ControlConfig) -> JudgeDiversity {
+    let verifiers: Vec<_> = config.selectable("verify").collect();
     if verifiers.is_empty() {
         return JudgeDiversity::None;
     }
     let mut best: Option<Diversity> = None;
     for role in JUDGED_ROLES {
         let configured = config.role(role);
-        let workers = effective_role_offerings(config, role);
+        let workers: Vec<_> = config.selectable(role).collect();
         if !configured.is_empty() && workers.is_empty() {
             return JudgeDiversity::None;
         }
@@ -412,9 +433,9 @@ struct Control {
     planned: Mutex<Option<KeptPlan>>,
 }
 
-/// The folder's plan, `None` when it cannot be read, kept with the database's counters and
-/// the folder's [`Folder`] it was read from.
-type KeptPlan = Kept<(Written, Folder), Option<ApplyPlan>>;
+/// The folder's plan, `None` when it cannot be read, or what refuses its files, kept with the
+/// database's counters and the folder's [`Folder`] it was read from.
+type KeptPlan = Kept<(Written, Folder), Result<Option<ApplyPlan>, Vec<Violation>>>;
 
 impl Control {
     /// `f` of the last applied bundle, `None` before any or when it cannot be read. It is
@@ -436,9 +457,9 @@ impl Control {
 
     /// `facts` with the settings and judge diversity of the last applied bundle (§32.2), or
     /// before any the language of the default `auto`, the plan the folder holds now, and the
-    /// matching `SettingsView`. Changes not applied yet show only in the plan. A plan shown
+    /// matching `SettingsView`, and the applied routes. Changes not applied yet show only in the plan. A plan shown
     /// already keeps the time it was first shown; one that cannot be read, or changes nothing,
-    /// is no row.
+    /// is no row. Files that are refused after a bundle was applied are the row that says why.
     ///
     /// What the database and the folder held when they were last read is used again while
     /// `written` and [`Folder::of`] say neither moved.
@@ -448,10 +469,10 @@ impl Control {
         written: Option<&Written>,
         facts: &EngineFacts,
         now: f64,
-    ) -> (EngineFacts, SettingsView, Vec<RoleRouteView>) {
+    ) -> (EngineFacts, SettingsView) {
         // Looked at before it is read, so that a change made meanwhile shows next time.
         let folder = Folder::of(&self.dir);
-        let (live, mut read) = self.with_applied(conn, written, |config| {
+        let (live, mut read, applied) = self.with_applied(conn, written, |config| {
             let live = LiveSettings::from_config(config);
             let read = match config {
                 Some(c) => {
@@ -460,22 +481,38 @@ impl Control {
                     f
                 }
                 // Nothing applied yet: the defaults, the language as `auto` gives it.
-                None => facts.clone().with_language(self.lang.as_deref()),
+                None => EngineFacts {
+                    no_route: true,
+                    ..facts.clone().with_language(self.lang.as_deref())
+                },
             };
-            (live, read)
+            (live, read, config.is_some())
         });
         let mut planned = lock(&self.planned);
         let plan = Kept::reuse(&mut planned, written.cloned().zip(folder), || {
             #[cfg(test)]
             tests::PLANS.with(|n| n.set(n.get() + 1));
-            crate::manager::apply::plan(conn, &self.dir).ok()
+            match crate::manager::apply::plan(conn, &self.dir) {
+                Ok(plan) => Ok(Some(plan)),
+                Err(ApplyFailure::Refused(problems)) if applied => {
+                    Err(crate::manager::apply::refusals(&problems))
+                }
+                Err(_) => Ok(None),
+            }
         });
         let mut shown = lock(&self.shown);
         read.pending_apply = shown.take();
-        read.note_plan(plan.as_ref(), now);
+        match plan {
+            Ok(plan) => read.note_plan(plan.as_ref(), now),
+            Err(refused) => read.note_refusal(refused, now),
+        }
+        // Files that wait to be applied bring the routes: confirming them comes first, not a
+        // login.
+        read.no_route &= read.pending_apply.is_none();
         shown.clone_from(&read.pending_apply);
         let view = live.view();
-        (read, view, live.roles)
+        read.roles = live.roles;
+        (read, view)
     }
 }
 
@@ -676,21 +713,23 @@ impl Default for Board {
             taken: Mutex::default(),
             room: TAKEN_KEPT,
             landed: Condvar::new(),
-            stop_file: Mutex::new(()),
+            stop_file: Mutex::new(None),
             control: None,
             briefings: Mutex::default(),
             doctor: Mutex::default(),
             skills: Mutex::default(),
-            orchestration: Mutex::default(),
             detect: Mutex::default(),
             cli_probe: None,
+            platform: None,
             undo_check: None,
+            checks: Mutex::default(),
             loaded: Mutex::default(),
             folder_guard: FolderGuard {
                 forbidden_roots: Vec::new(),
                 home: std::env::var_os("HOME").map(PathBuf::from),
             },
             state_root: None,
+            repo: None,
             peek_store: Arc::new(Mutex::new(PeekStore::new())),
         }
     }
@@ -773,6 +812,13 @@ impl Board {
         self
     }
 
+    /// Set the repository a `phase0_start` without a target starts in.
+    #[must_use]
+    pub fn with_repo(mut self, repo: &str) -> Self {
+        self.repo = Some(repo.to_owned());
+        self
+    }
+
     /// Emit live events (such as `Receipt` or `Banner`) onto the feed and wake subscribed
     /// streams. Returns how many events were accepted by the contract reducer.
     pub fn emit_events(&self, bodies: Vec<UxEventBody>, now: f64) -> usize {
@@ -813,6 +859,38 @@ impl Board {
         self
     }
 
+    /// The operating system around this manager, which the promotion to unattended mode
+    /// registers its background jobs with (§23.2).
+    #[must_use]
+    pub fn with_platform(mut self, platform: Arc<Platform>) -> Self {
+        self.platform = Some(platform);
+        self
+    }
+
+    /// The system's `LANG`, which `[ui] locale = "auto"` follows.
+    pub(crate) fn lang(&self) -> Option<&str> {
+        self.control.as_ref()?.lang.as_deref()
+    }
+
+    /// All to-do rows, as the screens were last shown them.
+    pub(crate) fn rows(&self) -> Vec<TodoItem> {
+        lock(&self.feed).as_ref().map_or_else(Vec::new, |feed| {
+            let todo = &feed.snapshot().todo;
+            todo.decide_now.iter().chain(&todo.fyi).cloned().collect()
+        })
+    }
+
+    /// Those of [`Self::rows`] that wait for a decision.
+    pub(crate) fn decide_now(&self) -> Vec<TodoItem> {
+        lock(&self.feed)
+            .as_ref()
+            .map_or_else(Vec::new, |feed| feed.snapshot().todo.decide_now.clone())
+    }
+
+    pub(crate) fn platform(&self) -> Option<&Arc<Platform>> {
+        self.platform.as_ref()
+    }
+
     /// Override the screen-lease renewal TTL (defaults to [`LEASE_TTL`]).
     #[must_use]
     pub fn with_lease_ttl(mut self, ttl: Duration) -> Self {
@@ -844,7 +922,7 @@ impl Board {
     /// file and hands its ticket to the manager under the same lock, so a stop recorded
     /// from its file has its ticket waiting already, and the manager answers it before it
     /// ends.
-    pub fn stop_file(&self) -> MutexGuard<'_, ()> {
+    pub fn stop_file(&self) -> MutexGuard<'_, Option<PathBuf>> {
         lock(&self.stop_file)
     }
 
@@ -869,14 +947,14 @@ impl Board {
         let written = Written::of(conn);
         let read;
         let mut view = None;
-        let mut live_roles = Vec::new();
         let facts = match &self.control {
             Some(control) => {
-                let (next_facts, next_view, roles) =
-                    control.read(conn, written.as_ref(), facts, now);
+                let (next_facts, mut next_view) = control.read(conn, written.as_ref(), facts, now);
+                if let Some(platform) = &self.platform {
+                    next_view.promote = platform.steps();
+                }
                 read = next_facts;
                 view = Some(next_view);
-                live_roles = roles;
                 &read
             }
             None => facts,
@@ -889,14 +967,16 @@ impl Board {
                 load_recent_briefings(conn)?,
                 load_doctor_report(conn)?,
                 load_skills_catalog(conn)?,
-                build_orchestration_view(conn, facts, &live_roles)?,
             ))
         } else {
             None
         };
         let mut feed = lock(&self.feed);
         let sent = match feed.as_mut() {
-            Some(feed) => feed.refresh(conn, facts, now)?,
+            Some(feed) => {
+                let sent = feed.refresh(conn, facts, now)?;
+                sent + feed.emit(accepted::past_holds(feed.snapshot()), now)
+            }
             None => {
                 *feed = Some(Feed::start(conn, facts, now)?);
                 *lock(&self.sent) = Instant::now();
@@ -906,7 +986,7 @@ impl Board {
         if let (Some(control), Some(next_view)) = (&self.control, view) {
             *lock(&control.settings) = Some(next_view);
         }
-        if let Some(((recent, max_rowid), doctor, skills, orchestration)) = loads {
+        if let Some(((recent, max_rowid), doctor, skills)) = loads {
             *lock(&self.briefings) = Some(BriefingsCache {
                 recent,
                 max_rowid,
@@ -914,14 +994,7 @@ impl Board {
             });
             *lock(&self.doctor) = Some(doctor);
             *lock(&self.skills) = Some(skills);
-            *lock(&self.orchestration) = Some(orchestration);
             *lock(&self.loaded) = written;
-        } else if let Some(orch) = lock(&self.orchestration).as_mut() {
-            orch.engine_version.clone_from(&facts.engine_version);
-            orch.run_mode = facts.modes.run_mode;
-            if facts.verify_share_target.is_finite() {
-                orch.verify_share.target = facts.verify_share_target.clamp(0.0, 1.0);
-            }
         }
         if sent > 0 {
             *lock(&self.sent) = Instant::now();
@@ -944,6 +1017,10 @@ impl Board {
     /// up to date before the answer is kept by `request_id` (§27.5) and returned, so whoever
     /// gets it, its asker or a copy of the request, sees what it did: an applied plan has left
     /// its row. A request kept already gets its answer without running again.
+    ///
+    /// An undo and `hold_workspace_done` run the repository's own checks, which take minutes.
+    /// They are refused at once as anything else, or answered `accepted` when their checks
+    /// start; [`Self::settle_action`] applies them once those have ended.
     ///
     /// # Errors
     /// A database failure, or a control folder that cannot be read, answered `internal` and
@@ -1007,7 +1084,7 @@ impl Board {
         if matches!(
             req.params,
             ActionParams::RecoveryResume { .. } | ActionParams::ExitChoice { .. }
-        ) && facts.modes.run_mode != RunMode::Foreground
+        ) && self.live_run_mode(conn, facts) != RunMode::Foreground
         {
             let response = crate::control::rejected(
                 req.request_id.clone(),
@@ -1017,8 +1094,20 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        // The row of the missing background jobs offers the step that registers them, no other.
+        let promotes_elsewhere = match &req.params {
+            ActionParams::SettingsPromote { step } => {
+                let row = req.item_id.as_deref();
+                req.target.is_some()
+                    || row.is_some_and(|id| {
+                        id != crate::manager::DAEMON_MISSING || *step != PromoteStep::Daemon
+                    })
+            }
+            _ => false,
+        };
         if matches!(req.params, ActionParams::Resume { .. })
             && !crate::control::resume_request_valid(req)
+            || promotes_elsewhere
         {
             let response = crate::control::rejected(
                 req.request_id.clone(),
@@ -1028,17 +1117,29 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
-        if let ActionParams::LandingApply { goal_id, target } = &req.params
+        if matches!(req.params, ActionParams::SettingsPromote { .. }) && self.row_moved(req) {
+            let response = crate::control::stale(req.request_id.clone());
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
+        if let ActionParams::LandingApply {
+            goal_id,
+            target,
+            branch,
+        } = &req.params
             && let Some(response) = self
-                .landing_preflight_rejection(conn, req, goal_id, *target)
+                .landing_preflight_rejection(conn, req, goal_id, *target, branch.as_deref())
                 .map_err(|()| WireError::new(ErrorCode::Internal))?
         {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
         if matches!(req.params, ActionParams::BlueprintCancel {})
-            && let Err(response) = blueprint_cancel_preflight(conn, req)
-                .map_err(|()| WireError::new(ErrorCode::Internal))?
+            && let Err(response) = match self.recovery_row(req) {
+                Ok(plain) => blueprint_cancel_preflight(conn, plain.as_ref().unwrap_or(req))
+                    .map_err(|()| WireError::new(ErrorCode::Internal))?,
+                Err(refused) => Err(*refused),
+            }
         {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
@@ -1053,6 +1154,49 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if !self
+            .repository_intact(conn, req, now)
+            .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, conflict_response(req)));
+        }
+        if let ActionParams::OfferingEnable { offering_id }
+        | ActionParams::OfferingDisable { offering_id } = &req.params
+            && let Some(response) = offering_rejection(conn, req, offering_id)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
+        if let ActionParams::GoalSetApprovalMode { goal_id, mode } = &req.params
+            && let Some(response) = approval_mode_rejection(conn, req, goal_id, *mode)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
+        if let ActionParams::GoalAcceptSingleJudge { goal_id } = &req.params
+            && let Some(response) = self
+                .single_judge_rejection(conn, req, goal_id, now)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
+        if let ActionParams::GoalCancel { goal_id } = &req.params
+            && let Some(response) = goal_cancel_rejection(conn, req, goal_id)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
+        if let ActionParams::HoldRetryGroup { card_ids } = &req.params
+            && let Some(response) = self.hold_group_rejection(req, card_ids)
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         if is_hold_action(&req.params)
             && let Some(response) = self
                 .hold_preflight_rejection(conn, req)
@@ -1061,63 +1205,102 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if let Some(card_id) = one_way_card_id(&req.params)
+            && let Some(response) = self
+                .one_way_rejection(conn, req, card_id)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         let has_full_stop =
             crate::control::has_full_stop(conn).map_err(|_| WireError::new(ErrorCode::Internal))?;
+        let confirm_label = if let ActionParams::LandingApply {
+            goal_id,
+            target,
+            branch,
+        } = &req.params
+        {
+            match self
+                .landing_confirm_label(conn, goal_id, *target, branch.as_deref())
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+            {
+                Some(label) => Some(label),
+                None => {
+                    let response = crate::control::rejected(
+                        req.request_id.clone(),
+                        ErrorCode::Conflict.as_str(),
+                        MessageKey::ErrorConflict,
+                    );
+                    let _ = self.publish(conn, facts, now);
+                    return Ok(lock(&self.gate).finish(req, response));
+                }
+            }
+        } else {
+            confirm_label(conn, req, has_full_stop)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        };
+        // Going on with a changed repository takes a person's confirmation as well (§26.4), of
+        // the state they were shown (§7.1).
+        let repository = crate::control::repository_stop(conn)
+            .map_err(|_| WireError::new(ErrorCode::Internal))?;
+        if repository.is_some()
+            && matches!(&req.params, ActionParams::Resume { scope, .. } if scope == "repo")
+        {
+            // The row of an earlier state may still be on screen.
+            self.publish(conn, facts, now)
+                .map_err(|_| WireError::new(ErrorCode::Internal))?;
+            let shown = req
+                .item_id
+                .as_deref()
+                .and_then(|row| self.shown_version(row));
+            if shown.is_none() || shown != req.expect.item_version {
+                let response = crate::control::stale(req.request_id.clone());
+                return Ok(lock(&self.gate).finish(req, response));
+            }
+        }
+        let releases_one_way = match &req.params {
+            ActionParams::OneWayApprove { card_id } => orch_store::read::get_card(conn, card_id)
+                .map_err(|_| WireError::new(ErrorCode::Internal))?
+                .is_some_and(|card| oneway::held(&card)),
+            _ => false,
+        };
+        // Read here first, so that a database that cannot be read asks nothing.
+        one_way_change(conn, &req.params).map_err(|()| WireError::new(ErrorCode::Internal))?;
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
             let admitted = lock(&self.gate).admit(
                 req,
-                |original| ConfirmState {
-                    lifts_full_stop: matches!(
-                        &original.params,
-                        ActionParams::Resume { scope, .. } if scope == "all"
-                    ) && has_full_stop,
-                    setting: match &live {
-                        Some(l) => setting_change(&l.inputs(), &original.params),
-                        None if is_settings_action(&original.params) => SettingChange::Weakens,
-                        None => SettingChange::Neutral,
-                    },
-                    ..ConfirmState::default()
+                |original| {
+                    let resumes = |of: &str| {
+                        matches!(&original.params, ActionParams::Resume { scope, .. } if scope == of)
+                    };
+                    let accepts = resumes("repo") && repository.is_some();
+                    Known {
+                        state: ConfirmState {
+                            lifts_full_stop: accepts || resumes("all") && has_full_stop,
+                            setting: match &live {
+                                Some(l) => setting_change(&l.inputs(), &original.params),
+                                None if is_settings_action(&original.params) => {
+                                    SettingChange::Weakens
+                                }
+                                None => SettingChange::Neutral,
+                            },
+                            releases_one_way_hold: releases_one_way,
+                        },
+                        about: repository
+                            .filter(|_| accepts)
+                            .or_else(|| one_way_change(conn, &original.params).ok().flatten()),
+                    }
                 },
                 now,
                 || {
-                    let op_label = match &req.params {
-                        ActionParams::ControlApply { .. } => {
-                            message(MessageKey::ActionControlApplyLabel)
-                        }
-                        ActionParams::Resume { .. } => message(MessageKey::ActionResumeLabel),
-                        ActionParams::LandingApply { .. } => {
-                            message(MessageKey::ActionLandingApplyLabel)
-                        }
-                        ActionParams::BlueprintCancel {} => {
-                            message(MessageKey::ActionBlueprintCancelLabel)
-                        }
-                        ActionParams::UndoLastMerge { .. } => {
-                            message(MessageKey::ActionUndoLastMergeLabel)
-                        }
-                        ActionParams::UndoGoal { .. } => message(MessageKey::ActionUndoGoalLabel),
-                        ActionParams::HoldRetryHint { .. } => {
-                            message(MessageKey::ActionHoldRetryHintLabel)
-                        }
-                        ActionParams::HoldRetryRoute { .. } => {
-                            message(MessageKey::ActionHoldRetryRouteLabel)
-                        }
-                        ActionParams::HoldEditCard { .. } => {
-                            message(MessageKey::ActionHoldEditCardLabel)
-                        }
-                        ActionParams::HoldAcceptReplan { .. } => {
-                            message(MessageKey::ActionHoldAcceptReplanLabel)
-                        }
-                        ActionParams::HoldSkipCard { .. } => {
-                            message(MessageKey::ActionHoldSkipCardLabel)
-                        }
-                        ActionParams::HoldWorkspaceDone { .. } => {
-                            message(MessageKey::ActionHoldWorkspaceDoneLabel)
-                        }
-                        _ => live
-                            .as_ref()
-                            .and_then(|l| setting_op_label(&l.inputs(), &req.params))
-                            .unwrap_or_else(|| message(MessageKey::ActionSettingsSetLabel)),
-                    };
+                    let op_label = confirm_label
+                        .clone()
+                        .or_else(|| {
+                            live.as_ref()
+                                .and_then(|l| setting_op_label(&l.inputs(), &req.params))
+                        })
+                        .unwrap_or_else(|| message(MessageKey::ActionSettingsSetLabel));
                     Ask {
                         challenge_id: fresh_challenge_id(),
                         op_label,
@@ -1125,7 +1308,12 @@ impl Board {
                 },
             );
             match admitted {
-                Admit::Answer(answer) => return Ok(*answer),
+                Admit::Answer(answer) => {
+                    if answer.status == ActionStatus::NeedsConfirm {
+                        self.asked_again(&req.params, now);
+                    }
+                    return Ok(*answer);
+                }
                 Admit::Run(run) => Some(run),
             }
         } else {
@@ -1139,6 +1327,9 @@ impl Board {
             Some(Err(())) => return Err(WireError::new(ErrorCode::Internal)),
             None => (refused(req), Vec::new()),
         };
+        if self.checking() && crate::control::has_full_stop(conn).unwrap_or(true) {
+            self.end_checks();
+        }
         // A feed that cannot be read now is brought up to date after the step.
         let _ = self.publish(conn, facts, now);
         if !live_events.is_empty() {
@@ -1147,10 +1338,20 @@ impl Board {
         Ok(lock(&self.gate).finish(req, response))
     }
 
+    /// The run mode in force: the applied policy's when a control folder is read, since the
+    /// facts of this step were built before a policy applied during it.
+    pub(crate) fn live_run_mode(&self, conn: &Connection, facts: &EngineFacts) -> RunMode {
+        self.control
+            .as_ref()
+            .and_then(|_| crate::manager::apply::applied_policy(conn))
+            .map_or(facts.modes.run_mode, |policy| policy.run.mode)
+    }
+
     /// Whether this manager runs `params`: control actions (`stop`, `pause`, `resume`,
     /// `recovery_resume`, `exit_choice`), Phase 0 Screen 0–3 actions, `landing_apply`,
-    /// `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
-    /// `cli_recheck`, and `control_apply` or `settings_*` with a control folder.
+    /// `goal_accept_single_judge`, `goal_cancel`, `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
+    /// `cli_recheck`, `cred_connect`, `offering_enable`, `offering_disable`, and `control_apply` or
+    /// `settings_*` with a control folder.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. }
@@ -1163,12 +1364,23 @@ impl Board {
             | ActionParams::Phase0QuestionsDone {}
             | ActionParams::Phase0Cancel {}
             | ActionParams::BlueprintConfirm {}
+            | ActionParams::BlueprintSet { .. }
             | ActionParams::BlueprintSetPlaybook { .. }
+            | ActionParams::BlueprintRevise { .. }
+            | ActionParams::BlueprintExport {}
+            | ActionParams::BlueprintReplace { .. }
             | ActionParams::BlueprintCancel {}
+            | ActionParams::BlueprintHold { .. }
             | ActionParams::PrepareRetry {}
+            | ActionParams::ProofRerun { .. }
+            | ActionParams::ProofFixCard { .. }
+            | ActionParams::PackageDecide { .. }
+            | ActionParams::PrepareFixAuto {}
             | ActionParams::PrepareBackToBlueprint {}
             | ActionParams::PrepareCancel {}
             | ActionParams::LaunchNow {}
+            | ActionParams::LaunchRevise { .. }
+            | ActionParams::LaunchReplaceCards { .. }
             | ActionParams::LaunchHold {}
             | ActionParams::LaunchSeedOnly {}
             | ActionParams::LandingApply { .. }
@@ -1181,15 +1393,31 @@ impl Board {
             | ActionParams::HoldSkipCard { .. }
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
+            | ActionParams::HoldAskAi { .. }
+            | ActionParams::OneWayApprove { .. }
+            | ActionParams::OneWayHold { .. }
+            | ActionParams::HoldRetryGroup { .. }
+            | ActionParams::GoalFollowup { .. }
+            | ActionParams::GoalSetApprovalMode { .. }
+            | ActionParams::GoalCancel { .. }
+            | ActionParams::ProofOpen { .. }
+            | ActionParams::TodoDismiss { .. }
             | ActionParams::BriefingMarkRead { .. }
             | ActionParams::SkillsConfirm { .. }
             | ActionParams::SkillSetExcluded { .. }
             | ActionParams::FeedbackSubmit { .. }
-            | ActionParams::CliRecheck { .. } => true,
+            | ActionParams::CliRecheck { .. }
+            | ActionParams::CredConnect { .. }
+            | ActionParams::GoalAcceptSingleJudge { .. }
+            | ActionParams::OfferingEnable { .. }
+            | ActionParams::OfferingDisable { .. } => true,
             ActionParams::ControlApply { .. }
             | ActionParams::SettingsSet { .. }
             | ActionParams::SettingsSetList { .. }
             | ActionParams::SettingsPin { .. } => self.control.is_some(),
+            ActionParams::SettingsPromote { .. } => {
+                self.control.is_some() && self.platform.is_some()
+            }
             _ => false,
         }
     }
@@ -1206,17 +1434,69 @@ impl Board {
         if let Some(done) = crate::control::act(conn, req, running, now) {
             return done.map(|r| (r, Vec::new())).map_err(drop);
         }
-        if let Some(done) = self.phase0_action(conn, req, now) {
+        if let Some(done) = self.phase0_action(conn, req, live, now) {
             return done.map(|r| (r, Vec::new()));
         }
-        if let ActionParams::LandingApply { goal_id, target } = &req.params {
-            return self.landing_apply_action(conn, req, goal_id, *target, now);
+        if let ActionParams::BlueprintHold { goal_id } = &req.params {
+            return blueprint_hold_action(conn, req, goal_id);
+        }
+        if let ActionParams::LaunchHold {} = &req.params {
+            return launch_hold_action(conn, req);
+        }
+        if !self.repository_intact(conn, req, now)? {
+            return Ok((conflict_response(req), Vec::new()));
+        }
+        if let ActionParams::LandingApply {
+            goal_id,
+            target,
+            branch,
+        } = &req.params
+        {
+            let to = (*target, branch.as_deref());
+            return self.landing_apply_action(conn, req, goal_id, to, now);
         }
         if let Some(done) = self.undo_action(conn, req, now) {
             return done;
         }
         if let Some(done) = self.hold_action(conn, req, now) {
-            return done.map(|r| (r, Vec::new()));
+            return done;
+        }
+        if one_way_card_id(&req.params).is_some() {
+            return one_way_action(conn, req, now).map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::OfferingEnable { offering_id }
+        | ActionParams::OfferingDisable { offering_id } = &req.params
+        {
+            return offering_action(conn, req, offering_id, now).map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::GoalAcceptSingleJudge { goal_id } = &req.params {
+            return self
+                .single_judge_action(conn, req, goal_id, now)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::GoalCancel { goal_id } = &req.params {
+            return self
+                .goal_cancel_action(conn, req, goal_id, now)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::GoalFollowup { goal_id } = &req.params {
+            return self
+                .goal_followup_action(conn, req, goal_id, now)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::GoalSetApprovalMode { goal_id, mode } = &req.params {
+            return goal_set_approval_mode_action(conn, req, goal_id, *mode, now)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::ProofOpen { artifact_id } = &req.params {
+            return self
+                .proof_open_action(conn, req, artifact_id)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::TodoDismiss { item_id } = &req.params {
+            return self
+                .todo_dismiss_action(conn, req, item_id, now)
+                .map(|r| (r, Vec::new()));
         }
         if let ActionParams::BriefingMarkRead { briefing_id } = &req.params {
             return mark_briefing_read(conn, req, briefing_id, now).map(|r| (r, Vec::new()));
@@ -1234,9 +1514,20 @@ impl Board {
             return submit_feedback_action(conn, req, goal_id, text, now);
         }
         if let ActionParams::CliRecheck { harness } = &req.params {
-            return Ok((self.cli_recheck_action(req, harness, now), Vec::new()));
+            return Ok((
+                self.cli_recheck_action(conn, req, harness, now)?,
+                Vec::new(),
+            ));
+        }
+        if let ActionParams::CredConnect { harness } = &req.params {
+            return Ok((self.cred_connect_action(req, harness), Vec::new()));
         }
         if let Some(dir) = self.control() {
+            if let ActionParams::SettingsPromote { step } = &req.params {
+                return self
+                    .promote_action(conn, dir, req, *step, now)
+                    .map(|r| (r, Vec::new()));
+            }
             if let Some(done) = crate::manager::apply::act(conn, dir, req, now) {
                 return done.map(|r| (r, Vec::new())).map_err(drop);
             }
@@ -1249,12 +1540,80 @@ impl Board {
         Ok((refused(req), Vec::new()))
     }
 
+    /// A recovery choice made on its to-do row (§26.4), as the same choice without the row.
+    /// `None` if the request names no row of a recovery menu. The row must be the one on
+    /// screen now, for the goal or package request that `req` names.
+    fn recovery_row(
+        &self,
+        req: &ActionRequest,
+    ) -> Result<Option<ActionRequest>, Box<ActionResponse>> {
+        if !matches!(
+            req.params,
+            ActionParams::BlueprintRevise { .. }
+                | ActionParams::BlueprintExport {}
+                | ActionParams::BlueprintCancel {}
+                | ActionParams::PrepareFixAuto {}
+                | ActionParams::PrepareRetry {}
+                | ActionParams::PrepareBackToBlueprint {}
+                | ActionParams::PrepareCancel {}
+                | ActionParams::LaunchRevise { .. }
+                | ActionParams::LaunchReplaceCards { .. }
+                | ActionParams::ProofRerun { .. }
+                | ActionParams::ProofFixCard { .. }
+                | ActionParams::PackageDecide { .. }
+        ) {
+            return Ok(None);
+        }
+        let Some(item_id) = &req.item_id else {
+            return Ok(None);
+        };
+        let (subject, kinds): (_, &[_]) = match req.params {
+            ActionParams::ProofRerun { .. } | ActionParams::ProofFixCard { .. } => {
+                (Kind::Goal, &[TodoKind::ProofFailed])
+            }
+            ActionParams::PackageDecide { .. } => {
+                (Kind::PackageRequest, &[TodoKind::PackageRequest])
+            }
+            _ => (Kind::Goal, &[TodoKind::PrepFailed, TodoKind::PlanFailed]),
+        };
+        let of_row = req.target.as_ref().is_some_and(|t| {
+            t.kind == subject
+                && kinds
+                    .iter()
+                    .any(|k| *item_id == format!("{}:{}", k.as_str(), t.id))
+        });
+        if !of_row {
+            return Err(Box::new(bad_request_response(req)));
+        }
+        if let Some(version) = req.expect.item_version {
+            let current = lock(&self.feed).as_ref().and_then(|feed| {
+                let rows = &feed.snapshot().todo.decide_now;
+                rows.iter()
+                    .find(|i| i.item_id == *item_id)
+                    .map(|i| i.version)
+            });
+            if current != Some(version) {
+                return Err(Box::new(crate::control::stale(req.request_id.clone())));
+            }
+        }
+        let mut plain = req.clone();
+        plain.item_id = None;
+        plain.expect.item_version = None;
+        Ok(Some(plain))
+    }
+
     fn phase0_action(
         &self,
         conn: &mut Connection,
         req: &ActionRequest,
+        live: Option<&LiveSettings>,
         now: f64,
     ) -> Option<Result<ActionResponse, ()>> {
+        let plain = match self.recovery_row(req) {
+            Ok(plain) => plain,
+            Err(refused) => return Some(Ok(*refused)),
+        };
+        let req = plain.as_ref().unwrap_or(req);
         match &req.params {
             ActionParams::Phase0Start {
                 text,
@@ -1267,7 +1626,8 @@ impl Board {
                 text,
                 attachments,
                 folder_choice,
-                *approval_mode,
+                // A start that names no mode takes the applied setting (§32.2).
+                approval_mode.or_else(|| live.map(|l| l.policy.approval.default)),
                 now,
             )),
             ActionParams::Phase0Answer {
@@ -1285,34 +1645,113 @@ impl Board {
             ActionParams::Phase0QuestionsDone {} => {
                 Some(phase0_questions_done_action(conn, req, now))
             }
-            ActionParams::Phase0Cancel {} => Some(phase0_cancel_action(
+            ActionParams::Phase0Cancel {} => {
+                Some(self.phase0_cancel_action(conn, req, &["intake", "questioning"], now))
+            }
+            ActionParams::BlueprintConfirm {} => Some(blueprint_confirm_action(conn, req, now)),
+            ActionParams::BlueprintSet { field, value } => {
+                Some(blueprint_change(conn, req, |conn, goal_id, shown| {
+                    set_field(conn, goal_id, shown, (field, value), now)
+                }))
+            }
+            ActionParams::BlueprintSetPlaybook { playbook } => {
+                Some(blueprint_change(conn, req, |conn, goal_id, shown| {
+                    let reason = message(MessageKey::PlaybookSignalPersonChose);
+                    set_playbook(conn, goal_id, shown, *playbook, reason, now)
+                }))
+            }
+            ActionParams::BlueprintRevise { text } => {
+                Some(blueprint_revise_action(conn, req, text, now))
+            }
+            ActionParams::BlueprintExport {} => Some(blueprint_export_action(conn, req)),
+            ActionParams::BlueprintReplace {
+                base_version,
+                toml,
+                markdown,
+            } => {
+                Some(self.blueprint_replace_action(conn, req, (*base_version, toml, markdown), now))
+            }
+            ActionParams::BlueprintCancel {} => Some(self.blueprint_cancel_action(conn, req, now)),
+            ActionParams::PrepareFixAuto {} => Some(phase0_step_action(
                 conn,
                 req,
-                &["intake", "questioning"],
-                now,
+                &["prep_failed"],
+                |conn, goal| drive::fix_preparation(conn, goal, now),
             )),
-            ActionParams::BlueprintConfirm {} => Some(blueprint_confirm_action(conn, req, now)),
-            ActionParams::BlueprintSetPlaybook { playbook } => {
-                Some(blueprint_set_playbook_action(conn, req, *playbook, now))
+            ActionParams::LaunchRevise { text } => Some(phase0_step_action(
+                conn,
+                req,
+                &["planning", "launching"],
+                |conn, goal| drive::revise_plan(conn, goal, text, now),
+            )),
+            ActionParams::LaunchReplaceCards {
+                cards_json,
+                base_hash,
+            } => {
+                let base = base_hash.as_deref();
+                Some(self.launch_replace_cards_action(conn, req, cards_json, base, now))
             }
-            ActionParams::BlueprintCancel {} => Some(blueprint_cancel_action(conn, req, now)),
             ActionParams::PrepareRetry {} => Some(prepare_retry_action(conn, req, now)),
             ActionParams::PrepareBackToBlueprint {} => {
                 Some(prepare_back_to_blueprint_action(conn, req, now))
             }
             ActionParams::PrepareCancel {} => {
-                Some(phase0_cancel_action(conn, req, &["prep_failed"], now))
+                Some(self.phase0_cancel_action(conn, req, &["prep_failed"], now))
             }
+            ActionParams::ProofRerun { bundle_id } => {
+                Some(failed_proof_action(conn, req, bundle_id, |tx, bundle| {
+                    gate::request_rerun(tx, bundle, now)
+                }))
+            }
+            ActionParams::ProofFixCard { bundle_id } => {
+                Some(failed_proof_action(conn, req, bundle_id, |tx, bundle| {
+                    gate::request_fix(tx, bundle, now)
+                }))
+            }
+            ActionParams::PackageDecide {
+                request_id,
+                decision,
+            } => Some(package_decide_action(conn, req, request_id, decision, now)),
             ActionParams::LaunchNow {} => {
                 Some(phase0_launch_action(conn, req, LaunchMode::Now, now))
-            }
-            ActionParams::LaunchHold {} => {
-                Some(phase0_launch_action(conn, req, LaunchMode::Hold, now))
             }
             ActionParams::LaunchSeedOnly {} => {
                 Some(phase0_launch_action(conn, req, LaunchMode::SeedOnly, now))
             }
             _ => None,
+        }
+    }
+
+    fn launch_replace_cards_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        cards_json: &str,
+        base_hash: Option<&str>,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        let goal_id = match resolve_phase0_goal(conn, req, &["planning", "launching"], false)? {
+            Ok(gid) => gid,
+            Err(resp) => return Ok(resp),
+        };
+        if base_hash.is_some() {
+            let shown = card_spec::plan(conn, &goal_id).map_err(drop)?;
+            if shown.as_ref().map(|s| s.hash.as_str()) != base_hash {
+                return Ok(crate::control::stale(req.request_id.clone()));
+            }
+        }
+        let Some(goal) = orch_store::read::get_goal(conn, &goal_id).map_err(drop)? else {
+            return Ok(not_found_response(req));
+        };
+        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
+            return Ok(not_found_response(req));
+        };
+        let git = canonical_of(&self.resolve_abs_state_root(conn)?, &repo)?;
+        match crate::manager::planning::replace_cards(conn, &git, &goal_id, cards_json, now) {
+            Ok(violations) if violations.is_empty() => Ok(done_with_goal_effect(req, goal_id)),
+            Ok(violations) => Ok(violations_response(req, violations)),
+            Err(crate::manager::engine::Error::Invalid(_)) => Ok(bad_request_response(req)),
+            Err(_) => Err(()),
         }
     }
 
@@ -1345,7 +1784,17 @@ impl Board {
             return Ok(refused(req));
         }
         let repo_id = if let Some(target) = &req.target {
+            // One manager works on one repository: a goal elsewhere would never move.
+            if self
+                .repo
+                .as_ref()
+                .is_some_and(|served| *served != target.id)
+            {
+                return Ok(refused(req));
+            }
             target.id.clone()
+        } else if let Some(repo) = &self.repo {
+            repo.clone()
         } else {
             let mut stmt = conn
                 .prepare("SELECT id FROM repos ORDER BY created_at ASC, id ASC LIMIT 1")
@@ -1369,8 +1818,43 @@ impl Board {
             None if attachments.is_empty() => PathBuf::from("."),
             None => return Err(()),
         };
-        let folder = inspect_folder(&repo.source_path, &self.folder_guard);
-        match start_session(
+        let mut folder = inspect_folder(&repo.source_path, &self.folder_guard);
+        // Checked first: a start that is refused changes nothing in the person's folder.
+        if let Err(err) = start_prompt(text, attachments) {
+            return map_session_error(req, err);
+        }
+        let mut left_out = Vec::new();
+        match (folder.kind, folder_choice) {
+            (FolderKind::Plain, "git_init") => {
+                let source = Path::new(&repo.source_path);
+                match make_repository(source, self.folder_guard.home.as_deref()) {
+                    Some(secrets) => left_out = secrets,
+                    None => return Ok(refused(req)),
+                }
+            }
+            (FolderKind::Plain, "subdir") => {
+                // The canonical `main` of a repository that has one came from this folder.
+                if has_branch(Path::new(&repo.canonical_path), "main") {
+                    return Ok(refused(req));
+                }
+                let repos = orch_store::work::list_repos(conn).map_err(drop)?;
+                let known = |path: &Path| repos.iter().any(|r| Path::new(&r.source_path) == path);
+                let Ok(made) = make_subfolder(Path::new(&repo.source_path), known) else {
+                    return Ok(refused(req));
+                };
+                let path = made.to_str().ok_or(())?;
+                move_into(conn, &repo, path, now).map_err(drop)?;
+                folder = inspect_folder(path, &self.folder_guard);
+            }
+            (FolderKind::Plain, _) => return Ok(bad_request_response(req)),
+            (FolderKind::Git, _) => {
+                if let Some(seen) = &mut folder.default_branch {
+                    *seen = follow_branch(conn, &repo, seen).map_err(drop)?;
+                }
+            }
+            _ => {}
+        }
+        let started = start_session(
             conn,
             &root_path,
             &StartSessionRequest {
@@ -1380,10 +1864,18 @@ impl Board {
                 folder,
                 approval_mode: approval_mode.unwrap_or(ApprovalMode::ReviewImportant),
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             now,
-        ) {
+        );
+        if let Ok((session, _)) = &started
+            && !left_out.is_empty()
+        {
+            orch_store::write(conn, |tx| {
+                drive::note_left_out(tx, &session.goal_id, &left_out, now)
+            })
+            .map_err(drop)?;
+        }
+        match started {
             Ok((session, _selection)) => Ok(ActionResponse {
                 request_id: req.request_id.clone(),
                 status: ActionStatus::Done,
@@ -1402,14 +1894,139 @@ impl Board {
         }
     }
 
+    /// `goal_followup` (§25.6 `[3]`): opens screen 0 for the finished goal's repository as a
+    /// draft goal without text. The next `phase0_start` there fills it.
+    fn goal_followup_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+            || req.item_id.is_some()
+            || req.expect.item_version.is_some()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+            || req
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kind != Kind::Goal || t.id != goal_id)
+        {
+            return Ok(bad_request_response(req));
+        }
+        if orch_store::user_version(conn).map_err(drop)? < 4 {
+            return Ok(refused(req));
+        }
+        let Some(goal) = orch_store::read::get_goal(conn, goal_id).map_err(drop)? else {
+            return Ok(not_found_response(req));
+        };
+        let meta = orch_store::v4::get_goal_v4_meta(conn, goal_id).map_err(drop)?;
+        if !meta.is_some_and(|m| matches!(m.phase.as_str(), "briefing" | "landed" | "done")) {
+            return Ok(crate::control::stale(req.request_id.clone()));
+        }
+        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
+            return Ok(not_found_response(req));
+        };
+        let folder = inspect_folder(&repo.source_path, &self.folder_guard);
+        match open_draft(conn, &repo.id, &folder, now) {
+            Ok(goal_id) => {
+                let mut response = done_with_goal_effect(req, goal_id.clone());
+                response.result = Some(ActionResult::Goal { goal_id });
+                Ok(response)
+            }
+            Err(err) => map_session_error(req, err),
+        }
+    }
+
+    /// `proof_open` (§27.5): the picture's path for the screen to hand to the OS viewer.
+    fn proof_open_action(
+        &self,
+        conn: &Connection,
+        req: &ActionRequest,
+        artifact_id: &str,
+    ) -> Result<ActionResponse, ()> {
+        if req.expect.blueprint.is_some() || req.expect.merge_id.is_some() {
+            return Ok(bad_request_response(req));
+        }
+        let Some(root) = &self.state_root else {
+            return Ok(refused(req));
+        };
+        match proof_picture(conn, root, artifact_id) {
+            Ok(path) => {
+                let Some(path) = path.to_str().map(str::to_owned) else {
+                    return Ok(not_found_response(req));
+                };
+                let mut response = done_response(req);
+                response.result = Some(ActionResult::ProofFilePath { path });
+                Ok(response)
+            }
+            Err(ProofTextError::NotText) => Ok(bad_request_response(req)),
+            Err(ProofTextError::NotFound) => Ok(not_found_response(req)),
+            Err(ProofTextError::Store(_)) => Err(()),
+        }
+    }
+
+    /// `todo_dismiss` (§27.5): hides an `fyi` row until it changes. The version recorded is
+    /// the one the feed shows, so a row that moved on since the person saw it is `stale`.
+    fn todo_dismiss_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        item_id: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if item_id.trim().is_empty()
+            || req.item_id.as_deref().is_some_and(|id| id != item_id)
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return Ok(bad_request_response(req));
+        }
+        let (version, decide) = {
+            let feed = lock(&self.feed);
+            let todo = feed.as_ref().map(|f| &f.snapshot().todo);
+            let find = |rows: &[orch_contract::TodoItem]| {
+                rows.iter()
+                    .find(|i| i.item_id == item_id)
+                    .map(|i| i.version)
+            };
+            (
+                todo.and_then(|t| find(&t.fyi)),
+                todo.is_some_and(|t| find(&t.decide_now).is_some()),
+            )
+        };
+        let Some(version) = version else {
+            return Ok(if decide {
+                bad_request_response(req)
+            } else {
+                not_found_response(req)
+            });
+        };
+        if req.expect.item_version.is_some_and(|v| v != version) {
+            return Ok(crate::control::stale(req.request_id.clone()));
+        }
+        let version = u64::try_from(version).map_err(drop)?;
+        orch_store::write(conn, |tx| {
+            orch_store::v4::dismiss_todo(tx, item_id, version, now)
+        })
+        .map_err(drop)?;
+        Ok(done_response(req))
+    }
+
     fn landing_preflight_rejection(
         &self,
         conn: &Connection,
         req: &ActionRequest,
         goal_id: &str,
         target: LandingTarget,
+        branch: Option<&str>,
     ) -> Result<Option<ActionResponse>, ()> {
-        if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+        // Another branch is only for a landing on one, and only a name orch may have offered.
+        let named =
+            branch.is_none_or(|b| target == LandingTarget::Branch && is_goal_branch(goal_id, b));
+        if !named
+            || parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
             || req.expect.blueprint.is_some()
             || req.expect.merge_id.is_some()
         {
@@ -1441,30 +2058,43 @@ impl Board {
         if !matches!(target, LandingTarget::Branch | LandingTarget::Main) {
             return Ok(Some(refused(req)));
         }
-        if let Some(expected_version) = req.expect.item_version {
-            let current_version = lock(&self.feed).as_ref().and_then(|feed| {
-                let todo = &feed.snapshot().todo;
-                todo.fyi
-                    .iter()
-                    .chain(&todo.decide_now)
-                    .find(|item| item.item_id == expected_item)
-                    .map(|item| item.version)
-            });
-            if current_version != Some(expected_version) {
-                return Ok(Some(crate::control::stale(req.request_id.clone())));
-            }
+        if let Some(expected_version) = req.expect.item_version
+            && self.shown_version(&expected_item) != Some(expected_version)
+        {
+            return Ok(Some(crate::control::stale(req.request_id.clone())));
         }
         if orch_store::user_version(conn).map_err(drop)? < 4 {
             return Ok(Some(refused(req)));
         }
-        if orch_store::read::get_goal(conn, goal_id)
-            .map_err(drop)?
-            .is_none()
-        {
+        let Some(goal) = orch_store::read::get_goal(conn, goal_id).map_err(drop)? else {
             return Ok(Some(crate::control::rejected(
                 req.request_id.clone(),
                 ErrorCode::NotFound.as_str(),
                 MessageKey::ErrorNotFound,
+            )));
+        };
+        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::NotFound.as_str(),
+                MessageKey::ErrorNotFound,
+            )));
+        };
+        if target == LandingTarget::Main && repo.default_branch.trim().is_empty() {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            )));
+        }
+        // A goal that one model was let write and judge goes to a branch, with a person there,
+        // also when another model is back since (§23.1, §27.5).
+        let alone = orch_store::v4::single_judges(conn).map_err(drop)?;
+        if alone.contains_key(goal_id) && (target != LandingTarget::Branch || unattended(conn)) {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::Refused.as_str(),
+                MessageKey::ErrorSingleJudge,
             )));
         }
         let phase: Option<String> = conn
@@ -1479,7 +2109,201 @@ impl Board {
                 MessageKey::ErrorConflict,
             )));
         }
-        Ok(None)
+        self.checks_refusal(conn, req, Some(&goal.repo_id))
+    }
+
+    /// Whether a person may still be looking at a confirmation.
+    pub(crate) fn confirming(&self, now: f64) -> bool {
+        lock(&self.gate).open(now) > 0
+    }
+
+    /// The version of the to-do row `item_id` in the snapshot the screens have.
+    pub(crate) fn shown_version(&self, item_id: &str) -> Option<i64> {
+        let feed = lock(&self.feed);
+        let todo = &feed.as_ref()?.snapshot().todo;
+        todo.fyi
+            .iter()
+            .chain(&todo.decide_now)
+            .find(|item| item.item_id == item_id)
+            .map(|item| item.version)
+    }
+
+    /// The answer of a `goal_accept_single_judge` that does nothing. The question has to be
+    /// there: a card of the goal waits because no other model can judge it.
+    fn single_judge_rejection(
+        &self,
+        conn: &Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<Option<ActionResponse>, ()> {
+        let expected_item = format!("{}:{goal_id}", TodoKind::NoCrossVerifier.as_str());
+        if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+            || req.item_id.as_ref().is_some_and(|id| *id != expected_item)
+            || req
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kind != Kind::Goal || t.id != goal_id)
+        {
+            return Ok(Some(bad_request_response(req)));
+        }
+        if unattended(conn) {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::Refused.as_str(),
+                MessageKey::ErrorSingleJudge,
+            )));
+        }
+        let accepted = orch_store::v4::single_judges(conn).map_err(drop)?;
+        if accepted.contains_key(goal_id) {
+            return Ok(Some(done_response(req)));
+        }
+        if req.expect.item_version.is_some()
+            && req.expect.item_version != self.shown_version(&expected_item)
+        {
+            return Ok(Some(crate::control::stale(req.request_id.clone())));
+        }
+        let stalls = crate::manager::stall::stalls(conn, now).map_err(drop)?;
+        let cards = orch_store::read::list_card_heads(conn).map_err(drop)?;
+        let asked = cards.iter().any(|c| {
+            c.goal_id == goal_id
+                && stalls
+                    .get(&c.id)
+                    .is_some_and(|s| s.why == Stall::NoCrossVerifier)
+        });
+        Ok((!asked).then(|| conflict_response(req)))
+    }
+
+    /// The answer of a `one_way_approve` or `one_way_hold` that does nothing: a malformed
+    /// request, or one about a row the person was not shown as it is now (§27.5).
+    fn one_way_rejection(
+        &self,
+        conn: &Connection,
+        req: &ActionRequest,
+        card_id: &str,
+    ) -> Result<Option<ActionResponse>, ()> {
+        let of_row = |kind: TodoKind| {
+            let id = format!("{}:{card_id}", kind.as_str());
+            req.item_id.as_ref() == Some(&id)
+        };
+        let approves = matches!(req.params, ActionParams::OneWayApprove { .. });
+        if parse_canonical_id(card_id, Some(Kind::Card)).is_err()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+            || !(of_row(TodoKind::OneWayReview) || approves && of_row(TodoKind::Unhold))
+            || req
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kind != Kind::Card || t.id != card_id)
+        {
+            return Ok(Some(bad_request_response(req)));
+        }
+        let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
+            return Ok(Some(not_found_response(req)));
+        };
+        let stale = self.row_moved(req) || of_row(TodoKind::Unhold) != oneway::held(&card);
+        Ok(stale.then(|| crate::control::stale(req.request_id.clone())))
+    }
+
+    fn single_judge_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if let Some(rejection) = self.single_judge_rejection(conn, req, goal_id, now)? {
+            return Ok(rejection);
+        }
+        orch_store::write(conn, |tx| {
+            orch_store::v4::accept_single_judge(tx, goal_id, "human", now)
+        })
+        .map_err(drop)?;
+        Ok(done_with_goal_effect(req, goal_id.to_owned()))
+    }
+
+    /// `goal_cancel` (§27.5). Its cards that are worked on now end in the steps after this one.
+    fn goal_cancel_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if let Some(rejection) = goal_cancel_rejection(conn, req, goal_id)? {
+            return Ok(rejection);
+        }
+        let Some(ended) = cancel::cancel_goal(conn, goal_id, now).map_err(drop)? else {
+            return Ok(conflict_response(req));
+        };
+        // The goal is cancelled whether or not this works.
+        let _ = self.drop_ended(conn, goal_id, &ended);
+        Ok(ActionResponse {
+            status: ActionStatus::Accepted,
+            ..done_with_goal_effect(req, goal_id.to_owned())
+        })
+    }
+
+    fn drop_ended(&self, conn: &Connection, goal_id: &str, cards: &[String]) -> Result<(), ()> {
+        let goal = orch_store::read::get_goal(conn, goal_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let repo = orch_store::work::get_repo(conn, &goal.repo_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let git = canonical_of(&self.resolve_abs_state_root(conn)?, &repo)?;
+        cancel::drop_snapshots(conn, &git, cards);
+        Ok(())
+    }
+
+    fn landing_confirm_label(
+        &self,
+        conn: &Connection,
+        goal_id: &str,
+        target: LandingTarget,
+        branch: Option<&str>,
+    ) -> Result<Option<MessageRef>, ()> {
+        let mut start = Start::of(conn, goal_id, &self.folder_guard)
+            .map_err(drop)?
+            .ok_or(())?;
+        if let Some(branch) = branch {
+            start = start.on(conn, branch).map_err(drop)?;
+        }
+        let count = if start.filled_up {
+            first_commit_count(Path::new(&start.repo.canonical_path))
+        } else {
+            preview_landing_commit_count(&start.request(target, &self.folder_guard))
+        };
+        let Some(commits) = count.map(|n| i64::try_from(n).unwrap_or(i64::MAX)) else {
+            return Ok(None);
+        };
+        let mut args = BTreeMap::new();
+        args.insert("commits".to_owned(), Scalar::Int(commits));
+        match target {
+            LandingTarget::Branch => {
+                args.insert("ref".to_owned(), Scalar::Str(start.branch));
+                Ok(Some(MessageRef {
+                    key: MessageKey::ConfirmLandingBranch,
+                    args,
+                    text_args: BTreeMap::new(),
+                }))
+            }
+            LandingTarget::Main => {
+                let mut text_args = BTreeMap::new();
+                text_args.insert(
+                    "branch".to_owned(),
+                    DisplayText::new(start.repo.default_branch, TextOrigin::Human),
+                );
+                Ok(Some(MessageRef {
+                    key: MessageKey::ConfirmLandingMain,
+                    args,
+                    text_args,
+                }))
+            }
+            _ => Err(()),
+        }
     }
 
     fn landing_apply_action(
@@ -1487,291 +2311,82 @@ impl Board {
         conn: &mut Connection,
         req: &ActionRequest,
         goal_id: &str,
-        target: LandingTarget,
+        (target, branch): (LandingTarget, Option<&str>),
         now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
-        if let Some(rejection) = self.landing_preflight_rejection(conn, req, goal_id, target)? {
+        if let Some(rejection) =
+            self.landing_preflight_rejection(conn, req, goal_id, target, branch)?
+        {
             return Ok((rejection, Vec::new()));
         }
-        let Some(goal) = orch_store::read::get_goal(conn, goal_id).map_err(drop)? else {
-            return Ok((
-                crate::control::rejected(
-                    req.request_id.clone(),
-                    ErrorCode::NotFound.as_str(),
-                    MessageKey::ErrorNotFound,
-                ),
-                Vec::new(),
-            ));
+        let guard = &self.folder_guard;
+        let Some(mut start) = Start::of(conn, goal_id, guard).map_err(drop)? else {
+            return Ok((not_found_response(req), Vec::new()));
         };
-        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
-            return Ok((
-                crate::control::rejected(
-                    req.request_id.clone(),
-                    ErrorCode::NotFound.as_str(),
-                    MessageKey::ErrorNotFound,
-                ),
-                Vec::new(),
-            ));
-        };
-        let existing_landings = orch_store::v4::list_landings(conn, goal_id).map_err(drop)?;
-        let branch_ref = format!("orch/{goal_id}");
-        let last_landed_branch_sha = existing_landings
-            .iter()
-            .rev()
-            .find(|row| {
-                matches!(row.state.as_str(), "landed" | "reverted")
-                    && row.branch == branch_ref
-                    && row.sha.is_some()
-            })
-            .and_then(|row| row.sha.as_deref());
-        let outcome = run_landing(&LandingRequest {
-            goal_id,
-            canonical_repo: Path::new(&repo.canonical_path),
-            source_repo: Path::new(&repo.source_path),
-            default_branch: &repo.default_branch,
-            target,
-            last_landed_branch_sha,
-            guard: &self.folder_guard,
-        });
-        match outcome {
-            Ok(LandingOutcome::Landed { ref_name, sha, .. }) => {
-                let landing_seq = orch_store::write(conn, |tx| {
-                    orch_store::v4::insert_landing(
-                        tx,
-                        &orch_store::v4::NewLanding {
-                            goal_id,
-                            repo_id: &goal.repo_id,
-                            target: target.as_str(),
-                            branch: &ref_name,
-                            remote: None,
-                            sha: Some(&sha),
-                            state: "landed",
-                            undo_of_merge_id: None,
-                            now,
-                        },
-                    )?;
-                    orch_store::v4::set_goal_phase(tx, goal_id, "landed", now)?;
-                    let count: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM landings WHERE goal_id = ?1",
-                        [goal_id],
-                        |r| r.get(0),
-                    )?;
-                    Ok(count)
-                })
-                .map_err(drop)?;
-                let banner_msg = match target {
-                    LandingTarget::Main => MessageRef {
-                        key: MessageKey::BriefLandingDoneMain,
-                        args: BTreeMap::new(),
-                        text_args: BTreeMap::from([(
-                            "branch".to_owned(),
-                            DisplayText::new(&ref_name, TextOrigin::Engine),
-                        )]),
-                    },
-                    _ => MessageRef {
-                        key: MessageKey::BriefLandingDoneBranch,
-                        args: BTreeMap::from([("ref".to_owned(), Scalar::Str(ref_name))]),
-                        text_args: BTreeMap::new(),
-                    },
-                };
-                let events = vec![
-                    UxEventBody::Landing {
-                        goal_id: goal_id.to_owned(),
-                        landing_seq,
-                        target,
-                        state: LandingStateKind::Landed,
-                    },
-                    UxEventBody::Banner {
-                        banner: Banner {
-                            banner_id: format!("landing:{goal_id}"),
-                            kind: "landing".to_owned(),
-                            message: banner_msg,
-                            expires_at: None,
-                        },
-                    },
-                ];
-                Ok((crate::control::done(req.request_id.clone()), events))
-            }
-            Ok(LandingOutcome::FellBackToBranch {
-                reason,
-                skipped_default,
-                ref_name,
-                sha,
-                ..
-            }) => {
-                let (failed_seq, landed_seq) = orch_store::write(conn, |tx| {
-                    orch_store::v4::insert_landing(
-                        tx,
-                        &orch_store::v4::NewLanding {
-                            goal_id,
-                            repo_id: &goal.repo_id,
-                            target: LandingTarget::Main.as_str(),
-                            branch: &skipped_default,
-                            remote: None,
-                            sha: None,
-                            state: "failed",
-                            undo_of_merge_id: None,
-                            now,
-                        },
-                    )?;
-                    let failed_seq: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM landings WHERE goal_id = ?1",
-                        [goal_id],
-                        |r| r.get(0),
-                    )?;
-                    orch_store::v4::insert_landing(
-                        tx,
-                        &orch_store::v4::NewLanding {
-                            goal_id,
-                            repo_id: &goal.repo_id,
-                            target: LandingTarget::Branch.as_str(),
-                            branch: &ref_name,
-                            remote: None,
-                            sha: Some(&sha),
-                            state: "landed",
-                            undo_of_merge_id: None,
-                            now,
-                        },
-                    )?;
-                    orch_store::v4::set_goal_phase(tx, goal_id, "landed", now)?;
-                    let landed_seq: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM landings WHERE goal_id = ?1",
-                        [goal_id],
-                        |r| r.get(0),
-                    )?;
-                    Ok((failed_seq, landed_seq))
-                })
-                .map_err(drop)?;
-                let banner_msg = match reason {
-                    FallbackReason::DirtyWorktree => {
-                        let dirty_files = count_dirty_files(Path::new(&repo.source_path));
-                        MessageRef {
-                            key: MessageKey::BriefLandingFallbackDirty,
-                            args: BTreeMap::from([
-                                ("dirty_files".to_owned(), Scalar::Int(dirty_files)),
-                                ("fallback".to_owned(), Scalar::Str(ref_name)),
-                            ]),
-                            text_args: BTreeMap::new(),
-                        }
-                    }
-                    FallbackReason::NotFastForward => MessageRef {
-                        key: MessageKey::BriefLandingFallbackNotFf,
-                        args: BTreeMap::from([("fallback".to_owned(), Scalar::Str(ref_name))]),
-                        text_args: BTreeMap::new(),
-                    },
-                };
-                let events = vec![
-                    UxEventBody::Landing {
-                        goal_id: goal_id.to_owned(),
-                        landing_seq: failed_seq,
-                        target: LandingTarget::Main,
-                        state: LandingStateKind::Failed,
-                    },
-                    UxEventBody::Landing {
-                        goal_id: goal_id.to_owned(),
-                        landing_seq: landed_seq,
-                        target: LandingTarget::Branch,
-                        state: LandingStateKind::Landed,
-                    },
-                    UxEventBody::Banner {
-                        banner: Banner {
-                            banner_id: format!("landing:{goal_id}"),
-                            kind: "landing".to_owned(),
-                            message: banner_msg,
-                            expires_at: None,
-                        },
-                    },
-                ];
-                Ok((crate::control::done(req.request_id.clone()), events))
-            }
-            Ok(LandingOutcome::BranchDiverged {
-                ref_name,
-                suggested_ref,
-                ..
-            }) => {
-                let landing_seq = orch_store::write(conn, |tx| {
-                    orch_store::v4::insert_landing(
-                        tx,
-                        &orch_store::v4::NewLanding {
-                            goal_id,
-                            repo_id: &goal.repo_id,
-                            target: LandingTarget::Branch.as_str(),
-                            branch: &ref_name,
-                            remote: None,
-                            sha: None,
-                            state: "failed",
-                            undo_of_merge_id: None,
-                            now,
-                        },
-                    )?;
-                    let count: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM landings WHERE goal_id = ?1",
-                        [goal_id],
-                        |r| r.get(0),
-                    )?;
-                    Ok(count)
-                })
-                .map_err(drop)?;
-                let events = vec![
-                    UxEventBody::Landing {
-                        goal_id: goal_id.to_owned(),
-                        landing_seq,
-                        target: LandingTarget::Branch,
-                        state: LandingStateKind::Failed,
-                    },
-                    UxEventBody::Banner {
-                        banner: Banner {
-                            banner_id: format!("landing:{goal_id}"),
-                            kind: "landing".to_owned(),
-                            message: MessageRef {
-                                key: MessageKey::BriefLandingBranchMoved,
-                                args: BTreeMap::from([
-                                    ("ref".to_owned(), Scalar::Str(ref_name)),
-                                    ("suggest".to_owned(), Scalar::Str(suggested_ref)),
-                                ]),
-                                text_args: BTreeMap::new(),
-                            },
-                            expires_at: None,
-                        },
-                    },
-                ];
-                Ok((
-                    crate::control::rejected(
-                        req.request_id.clone(),
-                        ErrorCode::Conflict.as_str(),
-                        MessageKey::ErrorConflict,
-                    ),
-                    events,
-                ))
-            }
-            Err(LandingError::UnsupportedTarget) => Ok((refused(req), Vec::new())),
-            Err(LandingError::InvalidGoalId | LandingError::InvalidDefaultBranch) => Ok((
-                crate::control::rejected(
-                    req.request_id.clone(),
-                    ErrorCode::BadRequest.as_str(),
-                    MessageKey::ErrorBadRequest,
-                ),
-                Vec::new(),
-            )),
-            Err(LandingError::InvalidRepository(_) | LandingError::GitFailed(_)) => Ok((
-                crate::control::rejected(
-                    req.request_id.clone(),
-                    ErrorCode::Conflict.as_str(),
-                    MessageKey::ErrorConflict,
-                ),
-                Vec::new(),
-            )),
+        if let Some(branch) = branch {
+            start = start.on(conn, branch).map_err(drop)?;
         }
+        let folder = Path::new(&start.repo.source_path);
+        let (end, events) =
+            if start.filled_up && !begin_repository(folder, &start.repo.default_branch) {
+                let why = LandingError::GitFailed("git init of the folder failed");
+                (End::Refused(why), Vec::new())
+            } else {
+                finish::land(conn, &start, target, guard, now).map_err(drop)?
+            };
+        let rejected = |code: ErrorCode, key| {
+            crate::control::rejected(req.request_id.clone(), code.as_str(), key)
+        };
+        let response = match end {
+            End::Landed => crate::control::done(req.request_id.clone()),
+            End::Refused(LandingError::UnsupportedTarget) => refused(req),
+            End::Refused(LandingError::InvalidGoalId | LandingError::InvalidDefaultBranch) => {
+                rejected(ErrorCode::BadRequest, MessageKey::ErrorBadRequest)
+            }
+            End::BranchMoved
+            | End::Refused(LandingError::InvalidRepository(_) | LandingError::GitFailed(_)) => {
+                rejected(ErrorCode::Conflict, MessageKey::ErrorConflict)
+            }
+        };
+        Ok((response, events))
     }
 
-    fn resolve_undo_repo_id(conn: &Connection, req: &ActionRequest) -> Result<Option<String>, ()> {
+    /// Whether the canonical repository a landing or an undo works on is the one last accepted.
+    /// One that is not is a stop, and only the person's resume lets either go on (§7.1).
+    fn repository_intact(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        now: f64,
+    ) -> Result<bool, ()> {
+        let Some(repo_id) = Self::repository_of(conn, req)? else {
+            return Ok(true);
+        };
+        self.canonical_intact(conn, &repo_id, now)
+    }
+
+    fn canonical_intact(&self, conn: &mut Connection, repo_id: &str, now: f64) -> Result<bool, ()> {
+        let Some(repo) = orch_store::work::get_repo(conn, repo_id).map_err(drop)? else {
+            return Ok(true);
+        };
+        let gitconfig = self.resolve_abs_state_root(conn)?.join("gitconfig");
+        let git = Git::new(&gitconfig, GitOptions::default()).map_err(drop)?;
+        let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
+        crate::manager::repository_intact(conn, &canonical, repo_id, now).map_err(drop)
+    }
+
+    /// The repository whose `main` a landing or an undo uses, if the request names one.
+    fn repository_of(conn: &Connection, req: &ActionRequest) -> Result<Option<String>, ()> {
         match &req.params {
             ActionParams::UndoLastMerge {
                 goal_id: Some(gid), ..
             }
-            | ActionParams::UndoGoal { goal_id: gid } => Ok(orch_store::read::get_goal(conn, gid)
-                .map_err(drop)?
-                .map(|g| g.repo_id)),
+            | ActionParams::UndoGoal { goal_id: gid }
+            | ActionParams::LandingApply { goal_id: gid, .. } => {
+                Ok(orch_store::read::get_goal(conn, gid)
+                    .map_err(drop)?
+                    .map(|g| g.repo_id))
+            }
             ActionParams::UndoLastMerge {
                 repo_id: Some(rid), ..
             } => Ok(Some(rid.clone())),
@@ -1787,18 +2402,13 @@ impl Board {
         if let Some(rejection) = undo_preflight_rejection(conn, req)? {
             return Ok(Some(rejection));
         }
-        if self.undo_check.is_none() {
-            let Some(repo_id) = Self::resolve_undo_repo_id(conn, req)? else {
-                return Ok(Some(refused(req)));
-            };
-            if load_configured_undo_checks(conn, &repo_id)
-                .map_err(drop)?
-                .is_none()
-            {
-                return Ok(Some(refused(req)));
-            }
+        let Some(repo_id) = Self::repository_of(conn, req)? else {
+            return Ok(Some(refused(req)));
+        };
+        if self.undo_checks(conn, &repo_id)?.is_none() {
+            return Ok(Some(no_undo_checks(req)));
         }
-        Ok(None)
+        self.checks_refusal(conn, req, Some(&repo_id))
     }
 
     fn undo_action(
@@ -1832,84 +2442,49 @@ impl Board {
         let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
             return Ok((not_found_response(req), Vec::new()));
         };
-        let configured = if self.undo_check.is_none() {
-            match load_configured_undo_checks(conn, &goal.repo_id).map_err(drop)? {
-                Some(cfg) => Some(cfg),
-                None => return Ok((refused(req), Vec::new())),
-            }
-        } else {
-            None
+        if let Some(refusal) = self.checks_refusal(conn, req, Some(&goal.repo_id))? {
+            return Ok((refusal, Vec::new()));
+        }
+        let Some(checks) = self.undo_checks(conn, &goal.repo_id)? else {
+            return Ok((no_undo_checks(req), Vec::new()));
         };
-        match execute_undo_last_merge_with_check(
+        let canonical = PathBuf::from(&repo.canonical_path);
+        let source = PathBuf::from(&repo.source_path);
+        let guard = &self.folder_guard;
+        match prepare_undo_last_merge(
             conn,
-            Path::new(&repo.canonical_path),
+            &canonical,
+            Some(&source),
+            guard,
             &goal_id,
             &expected_merge_id,
-            now,
-            |wt, scope| match (&self.undo_check, &configured) {
-                (Some(hook), _) => hook(wt, scope),
-                (None, Some(cfg)) => cfg.run(wt, scope),
-                (None, None) => Ok(false),
-            },
         ) {
-            Ok(UndoLastOutcome::Undone {
-                revert_merge_id,
-                card_id,
-                ..
-            }) => {
-                let events = vec![UxEventBody::Undo {
-                    goal_id: goal_id.clone(),
-                    merge_id: revert_merge_id.clone(),
-                    state: "done".to_owned(),
-                }];
-                Ok((
-                    ActionResponse {
-                        request_id: req.request_id.clone(),
-                        status: ActionStatus::Done,
-                        receipt: None,
-                        error: None,
-                        challenge: None,
-                        effects: vec![
-                            TargetRef {
-                                kind: Kind::Goal,
-                                id: goal_id,
-                            },
-                            TargetRef {
-                                kind: Kind::Card,
-                                id: card_id,
-                            },
-                            TargetRef {
-                                kind: Kind::Merge,
-                                id: revert_merge_id,
-                            },
-                        ],
-                        result: None,
-                    },
-                    events,
-                ))
+            Ok(Ok(ready)) => {
+                let job = Job::UndoLast {
+                    ready,
+                    canonical,
+                    source,
+                };
+                self.accept_undo(req, job, checks)
             }
-            Ok(UndoLastOutcome::Stale) => {
-                Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
-            }
-            Ok(UndoLastOutcome::ChecksFailed) => Ok((
-                conflict_response(req),
-                vec![UxEventBody::Undo {
-                    goal_id,
-                    merge_id: expected_merge_id,
-                    state: "failed".to_owned(),
-                }],
-            )),
-            Ok(UndoLastOutcome::Conflict { merge_id, .. }) => Ok((
-                conflict_response(req),
+            Ok(Err(UndoLastOutcome::Conflict { merge_id, card_id })) => Ok((
+                undo_conflict(req, card_id),
                 vec![UxEventBody::Undo {
                     goal_id,
                     merge_id,
                     state: "conflict".to_owned(),
                 }],
             )),
-            Err(UndoError::Invalid(_)) => Ok((bad_request_response(req), Vec::new())),
-            Err(UndoError::GitFailed(_)) => Ok((conflict_response(req), Vec::new())),
-            Err(UndoError::Store(_) | UndoError::Io(_)) => Err(()),
+            Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason })) => {
+                let why = Refusal::LandingBlocked { branch, reason };
+                Ok(refuse_undo(conn, req, &goal_id, &goal.repo_id, &why, now))
+            }
+            Ok(Err(UndoLastOutcome::MainMoved)) => {
+                let why = Refusal::MainMoved;
+                Ok(refuse_undo(conn, req, &goal_id, &goal.repo_id, &why, now))
+            }
+            Ok(Err(_)) => Ok((crate::control::stale(req.request_id.clone()), Vec::new())),
+            Err(error) => undo_error(req, &error),
         }
     }
 
@@ -1929,84 +2504,67 @@ impl Board {
         let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
             return Ok((not_found_response(req), Vec::new()));
         };
-        let configured = if self.undo_check.is_none() {
-            match load_configured_undo_checks(conn, &goal.repo_id).map_err(drop)? {
-                Some(cfg) => Some(cfg),
-                None => return Ok((refused(req), Vec::new())),
-            }
-        } else {
-            None
+        let Some(checks) = self.undo_checks(conn, &goal.repo_id)? else {
+            return Ok((no_undo_checks(req), Vec::new()));
         };
-        match execute_undo_goal_with_check(
-            conn,
-            Path::new(&repo.canonical_path),
-            Some(Path::new(&repo.source_path)),
-            &self.folder_guard,
-            goal_id,
-            now,
-            |wt, scope| match (&self.undo_check, &configured) {
-                (Some(hook), _) => hook(wt, scope),
-                (None, Some(cfg)) => cfg.run(wt, scope),
-                (None, None) => Ok(false),
-            },
-        ) {
-            Ok(UndoGoalOutcome::Undone {
-                revert_merge_ids,
-                held_card_ids,
-                ..
-            }) => {
-                let mut effects =
-                    Vec::with_capacity(1 + held_card_ids.len() + revert_merge_ids.len());
-                effects.push(TargetRef {
-                    kind: Kind::Goal,
-                    id: goal_id.to_owned(),
-                });
-                for cid in held_card_ids {
-                    effects.push(TargetRef {
-                        kind: Kind::Card,
-                        id: cid,
-                    });
-                }
-                let mut events = Vec::new();
-                if let Some(last_revert) = revert_merge_ids.last() {
-                    events.push(UxEventBody::Undo {
-                        goal_id: goal_id.to_owned(),
-                        merge_id: last_revert.clone(),
-                        state: "done".to_owned(),
-                    });
-                }
-                for mid in revert_merge_ids {
-                    effects.push(TargetRef {
-                        kind: Kind::Merge,
-                        id: mid,
-                    });
-                }
-                Ok((
-                    ActionResponse {
-                        request_id: req.request_id.clone(),
-                        status: ActionStatus::Done,
-                        receipt: None,
-                        error: None,
-                        challenge: None,
-                        effects,
-                        result: None,
-                    },
-                    events,
-                ))
+        let canonical = PathBuf::from(&repo.canonical_path);
+        let source = PathBuf::from(&repo.source_path);
+        match prepare_undo_goal(conn, &canonical, Some(&source), &self.folder_guard, goal_id) {
+            Ok(Ok(ready)) => {
+                let job = Job::UndoGoal {
+                    ready,
+                    canonical,
+                    source,
+                };
+                self.accept_undo(req, job, checks)
             }
-            Ok(UndoGoalOutcome::Stale) => {
+            Ok(Err(UndoGoalOutcome::Stale)) => {
                 Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
             }
-            Ok(
-                UndoGoalOutcome::ChecksFailed
-                | UndoGoalOutcome::Conflict { .. }
-                | UndoGoalOutcome::LandingBlocked { .. }
-                | UndoGoalOutcome::LandingSyncFailed { .. },
-            ) => Ok((conflict_response(req), Vec::new())),
-            Err(UndoError::Invalid(_)) => Ok((bad_request_response(req), Vec::new())),
-            Err(UndoError::GitFailed(_)) => Ok((conflict_response(req), Vec::new())),
-            Err(UndoError::Store(_) | UndoError::Io(_)) => Err(()),
+            Ok(Err(UndoGoalOutcome::LandingBlocked { branch, reason })) => {
+                let why = Refusal::LandingBlocked { branch, reason };
+                Ok(refuse_undo(conn, req, goal_id, &goal.repo_id, &why, now))
+            }
+            Ok(Err(UndoGoalOutcome::MainMoved)) => {
+                let why = Refusal::MainMoved;
+                Ok(refuse_undo(conn, req, goal_id, &goal.repo_id, &why, now))
+            }
+            Ok(Err(UndoGoalOutcome::Conflict {
+                card_id: Some(card_id),
+                ..
+            })) => Ok((undo_conflict(req, card_id), Vec::new())),
+            Ok(Err(_)) => Ok((undo_in_progress(req), Vec::new())),
+            Err(error) => undo_error(req, &error),
         }
+    }
+
+    /// The answer of a `hold_retry_group` that does nothing. The cards are those of the row the
+    /// person saw, still held for its cause (§27.5).
+    fn hold_group_rejection(
+        &self,
+        req: &ActionRequest,
+        card_ids: &[String],
+    ) -> Option<ActionResponse> {
+        let named = card_ids.first().is_some_and(|first| {
+            req.item_id.as_ref() == Some(&format!("{}:{first}", TodoKind::Unhold.as_str()))
+                && req
+                    .target
+                    .as_ref()
+                    .is_none_or(|t| t.kind == Kind::Card && t.id == *first)
+        });
+        if !named
+            || req.expect.item_version.is_none()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return Some(bad_request_response(req));
+        }
+        let shown = self.decide_now().into_iter().any(|row| {
+            Some(&row.item_id) == req.item_id.as_ref()
+                && Some(row.version) == req.expect.item_version
+                && row.covers.as_deref() == Some(card_ids)
+        });
+        (!shown).then(|| crate::control::stale(req.request_id.clone()))
     }
 
     fn hold_preflight_rejection(
@@ -2072,9 +2630,6 @@ impl Board {
         if card.state != "held" {
             return Ok(Some(crate::control::stale(req.request_id.clone())));
         }
-        if card.hold_kind.as_deref() == Some("one_way") {
-            return Ok(Some(refused(req)));
-        }
         match &req.params {
             ActionParams::HoldRetryRoute { offering_id, .. } => {
                 let row: Option<(String, i64, i64)> = conn
@@ -2095,42 +2650,45 @@ impl Board {
                     (s.scope == "offering" && s.target.as_deref() == Some(offering_id))
                         || (s.scope == "vendor" && s.target.as_deref() == Some(vendor.as_str()))
                 });
-                if stopped {
+                let other_role = crate::manager::apply::card_routes(conn, &card.kind)
+                    .is_some_and(|routes| routes.iter().all(|o| o.id != *offering_id));
+                if stopped || other_role {
                     return Ok(Some(bad_request_response(req)));
+                }
+            }
+            ActionParams::HoldEditCard {
+                base_hash: Some(base),
+                ..
+            } => {
+                let shown = card_spec::card(conn, card_id).map_err(drop)?;
+                if shown.is_none_or(|s| s.hash != *base) {
+                    return Ok(Some(crate::control::stale(req.request_id.clone())));
                 }
             }
             ActionParams::HoldAcceptReplan { .. } => {
                 if orch_store::user_version(conn).map_err(drop)? < 4 {
                     return Ok(Some(bad_request_response(req)));
                 }
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT premise_json FROM attempts \
-                         WHERE card_id = ?1 AND premise_json IS NOT NULL \
-                         ORDER BY started_at DESC, rowid DESC LIMIT 1",
-                        [card_id],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                    .flatten();
-                let has_replan = raw
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<orch_contract::PremiseReport>(s).ok())
-                    .is_some_and(|p| p.card_id == card_id && p.replan.is_some());
-                if !has_replan {
+                let report = crate::hold_actions::premise_report(conn, card_id).map_err(drop)?;
+                if report.is_none_or(|p| p.replan.is_none()) {
                     return Ok(Some(bad_request_response(req)));
                 }
             }
+            ActionParams::HoldWorkspaceDone {
+                note: Some(note), ..
+            } if note.chars().count() > ActionParams::WORKSPACE_NOTE_MAX_CHARS => {
+                return Ok(Some(bad_request_response(req)));
+            }
+            // Nothing changed on the screen: there is no folder with a fix in it yet.
             ActionParams::HoldWorkspaceDone { .. }
-                if orch_store::read::kv_get(conn, &workspace_kv_key(card_id))
-                    .map_err(drop)?
-                    .is_none() =>
+                if !folder_open(conn, card_id).map_err(drop)? =>
             {
-                return Ok(Some(crate::control::stale(req.request_id.clone())));
+                let why = message(MessageKey::HoldWorkspaceNoChanges);
+                return Ok(Some(refused_for(req, ErrorCode::Conflict, why)));
             }
             _ => {}
         }
-        Ok(None)
+        self.checks_refusal(conn, req, None)
     }
 
     fn hold_action(
@@ -2138,11 +2696,28 @@ impl Board {
         conn: &mut Connection,
         req: &ActionRequest,
         now: f64,
-    ) -> Option<Result<ActionResponse, ()>> {
+    ) -> Option<Result<(ActionResponse, Vec<UxEventBody>), ()>> {
         if !is_hold_action(&req.params) {
             return None;
         }
-        Some(self.execute_hold_action(conn, req, now))
+        if let ActionParams::HoldRetryGroup { card_ids } = &req.params {
+            let answer = match self.hold_group_rejection(req, card_ids) {
+                Some(rejection) => Ok(rejection),
+                None => match retry_group(conn, card_ids, now) {
+                    Ok(true) => Ok(done_response(req)),
+                    Ok(false) => Ok(crate::control::stale(req.request_id.clone())),
+                    Err(_) => Err(()),
+                },
+            };
+            return Some(answer.map(|r| (r, Vec::new())));
+        }
+        if let ActionParams::HoldWorkspaceDone { card_id, note } = &req.params {
+            return Some(self.workspace_done_action(conn, req, card_id, note.as_deref(), now));
+        }
+        Some(
+            self.execute_hold_action(conn, req, now)
+                .map(|r| (r, Vec::new())),
+        )
     }
 
     fn execute_hold_action(
@@ -2154,6 +2729,17 @@ impl Board {
         if let Some(rejection) = self.hold_preflight_rejection(conn, req)? {
             return Ok(rejection);
         }
+        if let ActionParams::HoldAskAi { card_id } = &req.params {
+            // The model is asked in a step of the manager, which a full stop has ended.
+            if crate::control::has_full_stop(conn).map_err(drop)? {
+                return Ok(refused(req));
+            }
+            crate::cause_ask::ask(conn, card_id, now).map_err(drop)?;
+            return Ok(ActionResponse {
+                status: ActionStatus::Accepted,
+                ..crate::control::done(req.request_id.clone())
+            });
+        }
         let outcome = match &req.params {
             ActionParams::HoldRetryHint { card_id, hint } => {
                 retry_with_hint(conn, card_id, hint, now)
@@ -2162,54 +2748,36 @@ impl Board {
                 card_id,
                 offering_id,
             } => retry_with_route(conn, card_id, offering_id, now),
-            ActionParams::HoldEditCard { card_id, card_json } => {
-                edit_card(conn, card_id, card_json, now)
-            }
+            ActionParams::HoldEditCard {
+                card_id,
+                card_json,
+                base_hash,
+            } => edit_card(conn, card_id, card_json, base_hash.is_some(), now),
             ActionParams::HoldAcceptReplan { card_id } => accept_replan(conn, card_id, now),
             ActionParams::HoldSkipCard { card_id } => skip_card(conn, card_id, now),
             ActionParams::HoldOpenWorkspace { card_id } => {
                 self.open_human_workspace(conn, card_id, now)?
             }
-            ActionParams::HoldWorkspaceDone { card_id } => {
-                self.finish_human_workspace(conn, card_id, now)?
-            }
             _ => return Ok(refused(req)),
         };
-        match outcome {
-            Ok(HoldActionOutcome::Applied { card_id, .. }) => Ok(ActionResponse {
-                request_id: req.request_id.clone(),
-                status: ActionStatus::Done,
-                receipt: None,
-                error: None,
-                challenge: None,
-                effects: vec![TargetRef {
-                    kind: Kind::Card,
-                    id: card_id,
-                }],
-                result: None,
-            }),
-            Ok(HoldActionOutcome::WorkspaceOpened {
-                card_id,
-                workspace_path,
-            }) => Ok(ActionResponse {
-                request_id: req.request_id.clone(),
-                status: ActionStatus::Done,
-                receipt: None,
-                error: None,
-                challenge: None,
-                effects: vec![TargetRef {
-                    kind: Kind::Card,
-                    id: card_id,
-                }],
-                result: Some(ActionResult::WorkspacePath {
-                    path: workspace_path,
-                }),
-            }),
-            Ok(HoldActionOutcome::CheckFailed { .. }) => Ok(conflict_response(req)),
-            Ok(HoldActionOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
-            Ok(HoldActionOutcome::NotFound) => Ok(not_found_response(req)),
-            Err(HoldActionError::Invalid(_)) => Ok(bad_request_response(req)),
-            Err(HoldActionError::Store(_) | HoldActionError::Emit(_)) => Err(()),
+        hold_answer(req, outcome)
+    }
+
+    fn workspace_done_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        card_id: &str,
+        note: Option<&str>,
+        now: f64,
+    ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+        if let Some(rejection) = self.hold_preflight_rejection(conn, req)? {
+            return Ok((rejection, Vec::new()));
+        }
+        match self.finish_human_workspace(conn, req, card_id, note, now)? {
+            Finish::Now(outcome) => Ok((hold_answer(req, outcome)?, Vec::new())),
+            Finish::Refused(why) => Ok((refused_for(req, ErrorCode::Conflict, why), Vec::new())),
+            Finish::Accepted(answer) => Ok(*answer),
         }
     }
 
@@ -2229,6 +2797,115 @@ impl Board {
         }
     }
 
+    fn phase0_cancel_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        allowed_phases: &[&str],
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        match resolve_phase0_goal(conn, req, allowed_phases, false)? {
+            Ok(goal_id) => self.cancel_goal(conn, req, goal_id, now),
+            Err(resp) => Ok(resp),
+        }
+    }
+
+    /// `blueprint_replace`: the edited files as the next version (§25.2).
+    fn blueprint_replace_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        (base, toml, markdown): (i64, &str, &str),
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        let shown = match shown_blueprint(conn, req)? {
+            Ok(bp) => bp,
+            Err(resp) => return Ok(resp),
+        };
+        let id = shown.goal_id;
+        let paths = StatePaths::new(self.resolve_abs_state_root(conn)?);
+        match crate::manager::planning::replace_design(conn, &paths, &id, base, toml, markdown, now)
+        {
+            Ok(None) => Ok(crate::control::stale(req.request_id.clone())),
+            Ok(Some(Err(violations))) => Ok(violations_response(req, violations)),
+            // A saved design that breaks a rule shows it on screen 1 and cannot be confirmed.
+            Ok(Some(Ok(saved))) => Ok(ActionResponse {
+                result: (!saved.violations.is_empty()).then_some(ActionResult::Violations {
+                    violations: saved.violations,
+                }),
+                ..done_with_goal_effect(req, id)
+            }),
+            Err(crate::manager::engine::Error::Invalid(_)) => Ok(bad_request_response(req)),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn blueprint_cancel_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        match blueprint_cancel_preflight(conn, req)? {
+            Ok(goal_id) => self.cancel_goal(conn, req, goal_id, now),
+            Err(resp) => Ok(resp),
+        }
+    }
+
+    fn cancel_goal(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: String,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        match cancel_session(conn, &goal_id, now) {
+            Ok(()) => {
+                // The goal is cancelled whether or not this works: the next preparation goes on
+                // from whatever `main` it finds.
+                let _ = self.empty_unused_canonical(conn, &goal_id);
+                Ok(done_with_goal_effect(req, goal_id))
+            }
+            Err(err) => map_session_error(req, err),
+        }
+    }
+
+    /// A cancelled preparation leaves nothing in the canonical repository when only it used
+    /// that (§25.3). The person's folder is not touched.
+    fn empty_unused_canonical(&self, conn: &Connection, goal_id: &str) -> Result<(), ()> {
+        let goal = orch_store::read::get_goal(conn, goal_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let repo = orch_store::work::get_repo(conn, &goal.repo_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let used: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM goals WHERE repo_id = ?1 AND phase NOT IN \
+                 ('intake', 'questioning', 'blueprint', 'cancelled')) \
+                 OR EXISTS(SELECT 1 FROM attempts JOIN cards ON cards.id = attempts.card_id \
+                 WHERE cards.repo_id = ?1)",
+                [&repo.id],
+                |r| r.get(0),
+            )
+            .map_err(drop)?;
+        let root = self.resolve_abs_state_root(conn)?;
+        let path = Path::new(&repo.canonical_path)
+            .canonicalize()
+            .map_err(drop)?;
+        let own = root.join("repos").canonicalize().map_err(drop)?;
+        if used || path.parent() != Some(&own) {
+            return Ok(());
+        }
+        let git = Git::new(&root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
+        let canonical = Canonical::new(git, &path);
+        let _lock = canonical.lock(Duration::from_secs(1)).map_err(drop)?;
+        if !canonical.list_refs("refs").map_err(drop)?.is_empty() {
+            canonical.empty().map_err(drop)?;
+        }
+        Ok(())
+    }
+
     fn open_human_workspace(
         &self,
         conn: &mut Connection,
@@ -2238,33 +2915,54 @@ impl Board {
         let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
             return Ok(Ok(HoldActionOutcome::NotFound));
         };
-        if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
+        if card.state != "held" {
             return Ok(Ok(HoldActionOutcome::Stale));
         }
         let Some(repo) = orch_store::work::get_repo(conn, &card.repo_id).map_err(drop)? else {
             return Ok(Ok(HoldActionOutcome::NotFound));
         };
         let abs_root = self.resolve_abs_state_root(conn)?;
-        let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
-        let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
-        let (base_sha, start_tree, source_tree) =
-            match orch_store::read::list_attempts_for_card(conn, card_id)
-                .map_err(drop)?
-                .pop()
-            {
-                Some(attempt) => {
-                    let source = attempt
-                        .result_tree
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or_else(|| attempt.start_tree.clone());
-                    (attempt.base_sha, attempt.start_tree, source)
-                }
-                None => {
-                    let main_sha = canonical.rev_parse("refs/heads/main").map_err(drop)?;
-                    let main_tree = canonical.tree_of(&main_sha).map_err(drop)?;
-                    (main_sha, main_tree.clone(), main_tree)
-                }
-            };
+        let canonical = canonical_of(&abs_root, &repo)?;
+        let last = orch_store::read::list_attempts_for_card(conn, card_id)
+            .map_err(drop)?
+            .pop();
+        let (base_sha, start_tree) = match &last {
+            Some(attempt) => (attempt.base_sha.clone(), attempt.start_tree.clone()),
+            None => {
+                let main_sha = canonical.rev_parse("refs/heads/main").map_err(drop)?;
+                let main_tree = canonical.tree_of(&main_sha).map_err(drop)?;
+                (main_sha, main_tree)
+            }
+        };
+        let submitted = last
+            .as_ref()
+            .and_then(|a| a.result_tree.as_deref())
+            .filter(|t| !t.trim().is_empty());
+        let record = orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?;
+        let recorded = |name: &str| record.as_ref()?.get(name)?.as_str();
+        // What the person was told when the folder was made.
+        let put_back: Vec<String> = record
+            .as_ref()
+            .and_then(|r| r.get("put_back")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.as_str().map(str::to_owned))
+            .collect();
+        // An attempt by hand was made in the folder of the record. What a person changed still
+        // counts from the worker's tree that folder was first filled with.
+        let by_hand = last.as_ref().is_some_and(|a| a.offering_id == "human");
+        let mut source = WorkspaceSource {
+            base_sha: Some(&base_sha),
+            start_tree: Some(&start_tree),
+            source_tree: recorded("source_tree").filter(|_| by_hand),
+            attempt: if by_hand {
+                recorded("source_attempt")
+            } else {
+                last.as_ref().map(|a| a.id.as_str())
+            },
+            put_back: &put_back,
+            moved_to: recorded("moved_to"),
+        };
 
         let human_root = abs_root.join("human");
         if human_root.exists() {
@@ -2279,74 +2977,130 @@ impl Board {
         }
         let ws_dir = human_root.join(card_id);
         let ws_str = ws_dir.to_str().ok_or(())?;
-        // Reuse an already-open, incomplete human repair workspace so pressing `4` a second time
-        // (which has no confirmation modal) never wipes unsaved edits.
-        if let Some(Value::Object(existing)) =
-            orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?
-            && existing.get("completed_at").is_none_or(Value::is_null)
-            && existing
-                .get("path")
-                .and_then(Value::as_str)
-                .is_some_and(|p| p == ws_str)
-            && existing.get("base_sha").and_then(Value::as_str).is_some()
-            && existing.get("start_tree").and_then(Value::as_str).is_some()
-            && let Ok(meta) = fs::symlink_metadata(&ws_dir)
-            && !meta.file_type().is_symlink()
-            && meta.is_dir()
+        let folder = fs::symlink_metadata(&ws_dir).ok();
+        if folder.as_ref().is_some_and(|m| !m.is_dir()) {
+            return Err(());
+        }
+        // Reuse the folder so pressing `4` a second time (which has no confirmation modal)
+        // never wipes unsaved edits. It is the last attempt's as long as no worker ran since.
+        if folder.is_some()
+            && recorded("path") == Some(ws_str)
+            && recorded("base_sha").is_some()
+            && recorded("start_tree").is_some()
+            && recorded("source_attempt") == source.attempt
         {
+            let handed_back = record
+                .as_ref()
+                .and_then(|r| r.get("completed_at"))
+                .is_some_and(|at| !at.is_null());
+            if handed_back {
+                return Ok(record_workspace_opened_with_tree(
+                    conn, card_id, ws_str, &source, now,
+                ));
+            }
             return Ok(Ok(HoldActionOutcome::WorkspaceOpened {
                 card_id: card_id.to_owned(),
                 workspace_path: ws_str.to_owned(),
+                moved_to: source.moved_to.map(str::to_owned),
+                put_back,
             }));
         }
-        if let Ok(meta) = fs::symlink_metadata(&ws_dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(());
+        // An editor may run a file such as `.vscode/tasks.json` as soon as the folder opens.
+        let (cleaned, put_back) = match submitted {
+            Some(tree) => {
+                let rules = hand_over_rules(conn, &card)?;
+                crate::manager::checker::put_back_protected(
+                    &canonical,
+                    &rules.card.spec,
+                    &start_tree,
+                    tree,
+                    &rules.acceptance_paths,
+                    rules.full_test.as_ref(),
+                )
+                .map_err(drop)?
             }
-            fs::remove_dir_all(&ws_dir).map_err(drop)?;
+            None => (start_tree.clone(), Vec::new()),
+        };
+        source.source_tree = source.source_tree.or(Some(&cleaned));
+        let put_back: Vec<_> = put_back
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        source.put_back = &put_back;
+        // Made beside the person's folder, which stays where it is unless this one is whole. A
+        // manager that ended in between leaves half a folder, which is nobody's work.
+        let new = human_root.join(format!("{card_id}.new"));
+        let _ = fs::remove_dir_all(&new);
+        let made = canonical
+            .materialize(&cleaned, &new, &format!("human-{card_id}"), None)
+            .map_err(drop)
+            .and_then(|_| {
+                fs::set_permissions(&new, fs::Permissions::from_mode(0o700)).map_err(drop)
+            });
+        if made.is_err() {
+            let _ = fs::remove_dir_all(&new);
+            return Err(());
         }
-        let branch = format!("human-{card_id}");
-        canonical
-            .materialize(&source_tree, &ws_dir, &branch, None)
-            .map_err(drop)?;
-        fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).map_err(drop)?;
-        Ok(record_workspace_opened_with_tree(
-            conn,
-            card_id,
-            ws_str,
-            Some(&base_sha),
-            Some(&start_tree),
-            Some(&source_tree),
-            now,
-        ))
+        // What the person wrote in a folder of an older attempt stays beside the new one.
+        let mut aside = None;
+        if folder.is_some() {
+            let free = (1u32..)
+                .map(|n| format!("{card_id}.{n}"))
+                .find(|name| fs::symlink_metadata(human_root.join(name)).is_err())
+                .ok_or(())?;
+            fs::rename(&ws_dir, human_root.join(&free)).map_err(drop)?;
+            aside = Some(free);
+        }
+        let moved_to = aside
+            .as_ref()
+            .map(|name| human_root.join(name).to_string_lossy().into_owned());
+        source.moved_to = moved_to.as_deref();
+        let opened = fs::rename(&new, &ws_dir)
+            .map_err(drop)
+            .map(|()| record_workspace_opened_with_tree(conn, card_id, ws_str, &source, now));
+        if matches!(opened, Ok(Ok(HoldActionOutcome::WorkspaceOpened { .. }))) {
+            if let Some(aside) = &aside {
+                accepted::log_folder_kept(conn, &card, aside, now);
+            }
+        } else {
+            // The person's own folder goes back to its place: they were not told of another.
+            let _ = fs::remove_dir_all(&new);
+            let _ = fs::remove_dir_all(&ws_dir);
+            if let Some(aside) = &aside {
+                let _ = fs::rename(human_root.join(aside), &ws_dir);
+            }
+        }
+        opened
     }
 
     fn finish_human_workspace(
         &self,
         conn: &mut Connection,
+        req: &ActionRequest,
         card_id: &str,
+        note: Option<&str>,
         now: f64,
-    ) -> Result<Result<HoldActionOutcome, HoldActionError>, ()> {
+    ) -> Result<Finish, ()> {
         let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
-            return Ok(Ok(HoldActionOutcome::NotFound));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::NotFound)));
         };
-        if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
-            return Ok(Ok(HoldActionOutcome::Stale));
+        if card.state != "held" {
+            return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         }
-        let Some(Value::Object(ws)) =
-            orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?
-        else {
-            return Ok(Ok(HoldActionOutcome::Stale));
+        let opened = orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?;
+        let Some(Value::Object(ws)) = &opened else {
+            return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         };
         if ws.get("completed_at").is_some_and(|v| !v.is_null()) {
-            return Ok(Ok(HoldActionOutcome::Stale));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         }
         let Some(ws_path) = ws.get("path").and_then(Value::as_str) else {
-            return Ok(Ok(HoldActionOutcome::Stale));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         };
         let Some(start_tree) = ws.get("start_tree").and_then(Value::as_str) else {
-            return Ok(Ok(HoldActionOutcome::Stale));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         };
+        let source_tree = ws.get("source_tree").and_then(Value::as_str);
         let abs_root = self.resolve_abs_state_root(conn)?;
         let ws_dir = PathBuf::from(ws_path);
         let human_root = fs::canonicalize(abs_root.join("human")).map_err(drop)?;
@@ -2359,10 +3113,9 @@ impl Board {
             return Err(());
         }
         let Some(repo) = orch_store::work::get_repo(conn, &card.repo_id).map_err(drop)? else {
-            return Ok(Ok(HoldActionOutcome::NotFound));
+            return Ok(Finish::Now(Ok(HoldActionOutcome::NotFound)));
         };
-        let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
-        let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
+        let canonical = canonical_of(&abs_root, &repo)?;
         let result_tree = canonical
             .collect_tree(
                 &ws_canon,
@@ -2373,65 +3126,73 @@ impl Board {
             )
             .map_err(drop)?;
 
-        let card_obj = crate::manager::codec::card_from_row(&card).map_err(drop)?;
-        let goal_card_rows = orch_store::read::list_cards(
-            conn,
-            orch_store::read::CardFilter {
-                goal_id: Some(&card.goal_id),
-                ..orch_store::read::CardFilter::default()
-            },
-        )
-        .map_err(drop)?;
-        let mut goal_cards = Vec::with_capacity(goal_card_rows.len());
-        for row in &goal_card_rows {
-            if let Ok(parsed) = crate::manager::codec::card_from_row(row) {
-                goal_cards.push(parsed);
-            }
-        }
-        let (acceptance_paths, test_ids) =
-            crate::manager::attempt::goal_inputs(&card_obj, &goal_cards);
-        let full_test: Option<crate::model::DoneCriterion> =
-            orch_store::read::kv_get(conn, &format!("repo:{}:full_test", card.repo_id))
-                .map_err(drop)?
-                .and_then(|v| crate::manager::codec::criterion(&v).ok());
+        let change = canonical
+            .numstat::<&str>(source_tree.unwrap_or(start_tree), &result_tree, &[])
+            .map_err(drop)?;
+        let rules = hand_over_rules(conn, &card)?;
         let inspection = crate::manager::checker::inspect(
             &canonical,
-            &card_obj.spec,
+            &rules.card.spec,
             start_tree,
             &result_tree,
-            &acceptance_paths,
-            &test_ids,
-            full_test.as_ref(),
+            &rules.acceptance_paths,
+            &rules.test_ids,
+            rules.full_test.as_ref(),
             None,
         )
         .map_err(drop)?;
-        let mut failures: Vec<String> =
-            inspection.failures.into_iter().map(str::to_owned).collect();
+        let mut failures: Vec<String> = inspection
+            .failures
+            .iter()
+            .map(|&code| code.to_owned())
+            .collect();
         if !inspection.complete {
             failures.push("incomplete_inspection".to_owned());
         }
+        // Nothing to check, nothing to wait for: an unchanged tree is refused as it is.
         if failures.is_empty()
-            && let Some(configured) =
-                load_configured_undo_checks(conn, &card.repo_id).map_err(drop)?
+            && result_tree != start_tree
+            && source_tree != Some(result_tree.as_str())
+            && let Some(checks) = load_configured_undo_checks(conn, &card.repo_id).map_err(drop)?
         {
-            let scratch = tempfile::tempdir().map_err(drop)?;
-            canonical
-                .write_files(&result_tree, scratch.path())
-                .map_err(drop)?;
-            if !configured
-                .run(scratch.path(), RevertCheckScope::TreeChanged)
-                .map_err(drop)?
-            {
-                failures.push("verification_failed".to_owned());
-            }
+            let job = Job::Workspace {
+                card_id: card_id.to_owned(),
+                tree: result_tree,
+                change,
+                note: note.map(str::to_owned),
+                opened: opened.clone().unwrap_or_default(),
+            };
+            let of = (card.goal_id, card.repo_id);
+            return self
+                .accept_workspace(req, job, of, canonical, checks)
+                .map(|answer| Finish::Accepted(Box::new(answer)));
         }
-        Ok(complete_workspace_fix_with_tree(
+        let outcome = complete_workspace_fix_with_tree(
             conn,
             card_id,
             &result_tree,
+            &change,
+            note,
             &failures,
             now,
-        ))
+        );
+        // The hold's row keeps why, as it does for a fix refused after its checks.
+        let why = match &outcome {
+            Ok(HoldActionOutcome::CheckFailed { failures, .. }) => failures
+                .first()
+                .map(|check| format!("check_failed:{check}")),
+            Ok(HoldActionOutcome::NoChanges { .. }) => Some("no_changes".to_owned()),
+            _ => None,
+        };
+        if let Some(why) = why {
+            orch_store::write(conn, |tx| refuse_workspace(tx, card_id, &why, now)).map_err(drop)?;
+        }
+        Ok(match outcome {
+            Ok(HoldActionOutcome::CheckFailed { failures, .. }) => {
+                Finish::Refused(broken_rule(&failures, &inspection.paths))
+            }
+            outcome => Finish::Now(outcome),
+        })
     }
 
     fn confirm_skills_action(
@@ -2526,7 +3287,115 @@ impl Board {
         }
     }
 
-    fn cli_recheck_action(&self, req: &ActionRequest, harness: &str, now: f64) -> ActionResponse {
+    /// One step of the promotion (§23.2), which the person has just confirmed. The run mode
+    /// changes before the last step is recorded, so that a policy that cannot be written
+    /// leaves the list open.
+    fn promote_action(
+        &self,
+        conn: &mut Connection,
+        dir: &Path,
+        req: &ActionRequest,
+        step: PromoteStep,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        let Some(platform) = &self.platform else {
+            return Ok(refused(req));
+        };
+        // The jobs may be back since the person was asked.
+        if self.row_moved(req) {
+            return Ok(crate::control::stale(req.request_id.clone()));
+        }
+        if step == PromoteStep::Finish {
+            let id = req.request_id.clone();
+            let applied =
+                crate::manager::settings::set_unattended(conn, dir, id, now).map_err(drop)?;
+            if applied.status != ActionStatus::Done {
+                return Ok(applied);
+            }
+        }
+        let found = match step {
+            PromoteStep::SetupToken => self
+                .cli_probe
+                .as_ref()
+                .is_some_and(|probe| probe("claude").login == LoginState::Ok),
+            PromoteStep::Webhook => {
+                let policy = crate::manager::apply::applied_policy(conn).ok_or(())?;
+                let named = &policy.alerts.webhook_url_keychain_ref;
+                let account = if named.is_empty() { WEBHOOK } else { named };
+                let locale = crate::uxview::locale_of(policy.ui.locale, self.lang());
+                let Some(sent) = platform.try_webhook(account, locale).map_err(drop)? else {
+                    // Nothing is kept yet: the step waits and says what comes first.
+                    return Ok(guide(req, platform));
+                };
+                if sent && named.is_empty() {
+                    let id = req.request_id.clone();
+                    let applied =
+                        crate::manager::settings::set_webhook(conn, dir, id, account, now)
+                            .map_err(drop)?;
+                    if applied.status != ActionStatus::Done {
+                        return Ok(applied);
+                    }
+                }
+                sent
+            }
+            _ => false,
+        };
+        platform.run(step, found).map_err(drop)?;
+        if step == PromoteStep::Daemon && platform.registered() {
+            orch_store::write(conn, |tx| {
+                orch_store::notices::clear(tx, crate::manager::DAEMON_MISSING)
+            })
+            .map_err(drop)?;
+        }
+        Ok(guide(req, platform))
+    }
+
+    /// Whether `req` names a row that is not on the screen now as the person saw it.
+    fn row_moved(&self, req: &ActionRequest) -> bool {
+        let Some(id) = &req.item_id else {
+            return false;
+        };
+        let rows = self.decide_now();
+        let row = rows.iter().find(|r| &r.item_id == id);
+        req.expect.item_version.is_none() || row.map(|r| r.version) != req.expect.item_version
+    }
+
+    /// The command that logs a CLI in or asks for a value at the person's own terminal, which
+    /// the screen steps aside for (§26.13). The manager runs none of it and sees no value.
+    fn cred_connect_action(&self, req: &ActionRequest, harness: &str) -> ActionResponse {
+        let known = CONNECTS.contains(&harness) || secrets::KINDS.contains(&harness);
+        if !known
+            || req.target.is_some()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return bad_request_response(req);
+        }
+        let Some(platform) = &self.platform else {
+            return refused(req);
+        };
+        if self.row_moved(req) {
+            return crate::control::stale(req.request_id.clone());
+        }
+        let mut hint = message(MessageKey::OnboardSuspendLogin);
+        hint.args
+            .insert("harness".to_owned(), Scalar::Str(harness.to_owned()));
+        let mut argv = platform.connect.clone();
+        argv.push(harness.to_owned());
+        ActionResponse {
+            result: Some(ActionResult::SuspendCommand { argv, hint }),
+            ..done_response(req)
+        }
+    }
+
+    /// `cli_recheck`: look at one CLI again. Its login counts at once for its routes (§6.3).
+    fn cli_recheck_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        harness: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
         if !valid_harness_name(harness)
             || req.target.is_some()
             || req.item_id.is_some()
@@ -2534,16 +3403,13 @@ impl Board {
             || req.expect.blueprint.is_some()
             || req.expect.merge_id.is_some()
         {
-            return crate::control::rejected(
-                req.request_id.clone(),
-                ErrorCode::BadRequest.as_str(),
-                MessageKey::ErrorBadRequest,
-            );
+            return Ok(bad_request_response(req));
         }
         let Some(probe) = &self.cli_probe else {
-            return refused(req);
+            return Ok(refused(req));
         };
         let mut detect = probe(harness);
+        crate::manager::logins::settle(conn, harness, detect.login, true, now).map_err(drop)?;
         detect.harness = harness.to_owned();
         if detect.model_tiers.is_some_and(|n| n < 0) {
             detect.model_tiers = None;
@@ -2556,7 +3422,7 @@ impl Board {
             report.clis.push(detect.clone());
         }
         report.at = now;
-        ActionResponse {
+        Ok(ActionResponse {
             request_id: req.request_id.clone(),
             status: ActionStatus::Done,
             receipt: None,
@@ -2564,7 +3430,7 @@ impl Board {
             challenge: None,
             effects: Vec::new(),
             result: Some(ActionResult::CliDetect { detect }),
-        }
+        })
     }
 
     /// What a request gets before it does anything (§27.5). The same request gets the answer
@@ -2659,12 +3525,35 @@ impl Board {
         lease.state.unwrap_or(LeaseState::NotUsed)
     }
 
-    fn take_lease(&self) -> Result<u64, WireError> {
+    #[cfg(test)]
+    pub(crate) fn shown(&self) -> Option<orch_contract::Snapshot> {
+        lock(&self.feed).as_ref().map(|f| f.snapshot().clone())
+    }
+
+    /// The events the screens were sent after `seq`.
+    #[cfg(test)]
+    pub(crate) fn sent_after(&self, seq: i64) -> Vec<orch_contract::UxEvent> {
+        match lock(&self.feed).as_ref().map(|f| f.since(seq)) {
+            Some(Catchup::Events(events)) => events,
+            _ => Vec::new(),
+        }
+    }
+
+    /// The lease in the feed the screens read.
+    #[cfg(test)]
+    pub(crate) fn shown_lease(&self) -> Option<LeaseState> {
+        let feed = lock(&self.feed);
+        feed.as_ref().map(|f| f.snapshot().engine.lease)
+    }
+
+    pub(crate) fn take_lease(&self) -> Result<u64, WireError> {
         let mut lease = lock(&self.lease);
         let now = Instant::now();
-        if lease.holder.is_some_and(|(_, until)| until > now) {
+        if !lease.left && lease.holder.is_some_and(|(_, until)| until > now) {
             return Err(WireError::new(ErrorCode::Conflict));
         }
+        lease.left = false;
+        lease.let_go = false;
         lease.next += 1;
         let id = lease.next;
         lease.holder = Some((id, now + self.ttl));
@@ -2691,10 +3580,20 @@ impl Board {
 
     fn release_lease(&self, id: u64) {
         let mut lease = lock(&self.lease);
-        if lease.holder.is_some_and(|(held, _)| held == id) {
+        if !lease.holder.is_some_and(|(held, _)| held == id) {
+            return;
+        }
+        if lease.let_go {
             lease.holder = None;
             lease.state = Some(LeaseState::Released);
+        } else {
+            lease.left = true;
         }
+    }
+
+    /// The person chose how to leave the screen that holds the lease.
+    fn let_go(&self) {
+        lock(&self.lease).let_go = true;
     }
 }
 
@@ -2725,6 +3624,19 @@ impl EngineHandler {
             human_wait: HUMAN_WAIT,
             stop_wait: STOP_WAIT,
         }
+    }
+
+    /// The database of the snapshot on screen, to read only.
+    fn read_only(&self) -> Result<Connection, WireError> {
+        let cache = lock(&self.board.briefings);
+        let cache = cache
+            .as_ref()
+            .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+        let db_path = cache
+            .db_path
+            .as_ref()
+            .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+        orch_store::open_read_only(db_path).map_err(|_| WireError::new(ErrorCode::Internal))
     }
 
     fn forward(
@@ -2795,8 +3707,18 @@ impl EngineHandler {
                 None => Err(WireError::new(ErrorCode::Busy)),
             };
         }
-        self.forward(req, self.human_wait)
-            .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)))
+        let leaving = matches!(req.params, ActionParams::ExitChoice { .. });
+        let answer = self
+            .forward(req, self.human_wait)
+            .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)));
+        if leaving
+            && answer
+                .as_ref()
+                .is_ok_and(|a| a.status == ActionStatus::Done)
+        {
+            self.board.let_go();
+        }
+        answer
     }
 }
 
@@ -2836,6 +3758,42 @@ fn full_stop(req: &ActionRequest) -> bool {
         && matches!(&req.params, ActionParams::Stop { scope, target: None } if scope == "all")
 }
 
+/// What decides which paths of a held card's folder are protected (§9.3).
+struct HandOverRules {
+    card: crate::model::Card,
+    acceptance_paths: Vec<String>,
+    test_ids: Vec<String>,
+    full_test: Option<crate::model::DoneCriterion>,
+}
+
+fn hand_over_rules(
+    conn: &Connection,
+    row: &orch_store::read::CardRow,
+) -> Result<HandOverRules, ()> {
+    let card = crate::manager::codec::card_from_row(row).map_err(drop)?;
+    let goal_cards: Vec<_> = orch_store::read::list_cards(
+        conn,
+        orch_store::read::CardFilter {
+            goal_id: Some(&row.goal_id),
+            ..orch_store::read::CardFilter::default()
+        },
+    )
+    .map_err(drop)?
+    .iter()
+    .filter_map(|r| crate::manager::codec::card_from_row(r).ok())
+    .collect();
+    let (acceptance_paths, test_ids) = crate::manager::attempt::goal_inputs(&card, &goal_cards);
+    let full_test = orch_store::read::kv_get(conn, &format!("repo:{}:full_test", row.repo_id))
+        .map_err(drop)?
+        .and_then(|v| crate::manager::codec::criterion(&v).ok());
+    Ok(HandOverRules {
+        card,
+        acceptance_paths,
+        test_ids,
+        full_test,
+    })
+}
+
 fn is_hold_action(params: &ActionParams) -> bool {
     matches!(
         params,
@@ -2846,7 +3804,47 @@ fn is_hold_action(params: &ActionParams) -> bool {
             | ActionParams::HoldSkipCard { .. }
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
+            | ActionParams::HoldAskAi { .. }
+            | ActionParams::HoldRetryGroup { .. }
     )
+}
+
+fn one_way_card_id(params: &ActionParams) -> Option<&str> {
+    match params {
+        ActionParams::OneWayApprove { card_id } | ActionParams::OneWayHold { card_id } => {
+            Some(card_id)
+        }
+        _ => None,
+    }
+}
+
+/// What `one_way_approve` lets in: the attempt and what is hard to undo in it. By the time the
+/// person confirms, the card can have another attempt, or main can have moved so that the same one
+/// does more. They were shown neither.
+fn one_way_change(conn: &Connection, params: &ActionParams) -> Result<Option<Value>, ()> {
+    let ActionParams::OneWayApprove { card_id } = params else {
+        return Ok(None);
+    };
+    let last = orch_store::v4::last_one_way(conn, card_id).map_err(drop)?;
+    Ok(last.map(|(attempt, flags)| serde_json::json!([attempt, flags])))
+}
+
+/// `one_way_approve` and `one_way_hold` (§25.5): the person's word on a hard-to-undo change.
+fn one_way_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let answered = match &req.params {
+        ActionParams::OneWayApprove { card_id } => oneway::approve(conn, card_id, now),
+        ActionParams::OneWayHold { card_id } => oneway::hold(conn, card_id, now),
+        _ => return Ok(refused(req)),
+    };
+    Ok(match answered.map_err(drop)? {
+        Answered::Done => done_response(req),
+        Answered::Stale => crate::control::stale(req.request_id.clone()),
+        Answered::NotFound => not_found_response(req),
+    })
 }
 
 fn hold_card_id(params: &ActionParams) -> Option<&str> {
@@ -2857,7 +3855,8 @@ fn hold_card_id(params: &ActionParams) -> Option<&str> {
         | ActionParams::HoldAcceptReplan { card_id }
         | ActionParams::HoldSkipCard { card_id }
         | ActionParams::HoldOpenWorkspace { card_id }
-        | ActionParams::HoldWorkspaceDone { card_id } => Some(card_id.as_str()),
+        | ActionParams::HoldWorkspaceDone { card_id, .. }
+        | ActionParams::HoldAskAi { card_id } => Some(card_id.as_str()),
         _ => None,
     }
 }
@@ -2989,7 +3988,7 @@ fn undo_preflight_rejection(
             match plan_undo_goal(conn, goal_id) {
                 Ok(UndoGoalPlan::Ready(_)) => Ok(None),
                 Ok(UndoGoalPlan::Stale) => Ok(Some(crate::control::stale(req.request_id.clone()))),
-                Ok(UndoGoalPlan::Conflict) => Ok(Some(conflict_response(req))),
+                Ok(UndoGoalPlan::Conflict) => Ok(Some(undo_in_progress(req))),
                 Err(UndoError::Invalid(_)) => Ok(Some(bad_request_response(req))),
                 Err(_) => Err(()),
             }
@@ -3041,6 +4040,182 @@ fn parse_plan_args(args: &Map<String, Value>) -> Result<&str, WireError> {
     Ok(goal_id.as_str())
 }
 
+/// The one goal or card of `card_spec{goal_id | card_id}`.
+fn parse_card_spec_args(args: &Map<String, Value>) -> Result<(Kind, &str), WireError> {
+    let bad = || WireError::new(ErrorCode::BadRequest);
+    let mut args = args.iter();
+    let (Some((key, Value::String(id))), None) = (args.next(), args.next()) else {
+        return Err(bad());
+    };
+    let kind = match key.as_str() {
+        "goal_id" => Kind::Goal,
+        "card_id" => Kind::Card,
+        _ => return Err(bad()),
+    };
+    parse_canonical_id(id, Some(kind)).map_err(|_| bad())?;
+    Ok((kind, id))
+}
+
+/// `events{goal_id?, card_id?, level?, before?, limit?}`.
+fn parse_events_args(args: &Map<String, Value>) -> Result<(EventFilter<'_>, usize), WireError> {
+    let bad = || WireError::new(ErrorCode::BadRequest);
+    let mut filter = EventFilter::default();
+    let mut limit = EventPage::ROWS_MAX;
+    for (key, value) in args {
+        let id = |kind| {
+            let id = value.as_str().ok_or_else(bad)?;
+            parse_canonical_id(id, Some(kind)).map_err(|_| bad())?;
+            Ok(Some(id))
+        };
+        let number = || value.as_i64().filter(|n| *n >= 1).ok_or_else(bad);
+        match key.as_str() {
+            "goal_id" => filter.goal_id = id(Kind::Goal)?,
+            "card_id" => filter.card_id = id(Kind::Card)?,
+            "level" => {
+                let level = value.as_str().filter(|l| LEVELS.contains(l));
+                filter.level = Some(level.ok_or_else(bad)?);
+            }
+            "before" => filter.before = Some(number()?),
+            "limit" => {
+                let n = usize::try_from(number()?).map_err(|_| bad())?;
+                limit = Some(n)
+                    .filter(|n| *n <= EventPage::ROWS_MAX)
+                    .ok_or_else(bad)?;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok((filter, limit))
+}
+
+/// What became of a manual fix the person said is done.
+enum Finish {
+    /// Decided without running the repository's checks.
+    Now(Result<HoldActionOutcome, HoldActionError>),
+    /// It breaks a rule, and this says which.
+    Refused(MessageRef),
+    /// Its checks run aside.
+    Accepted(Box<(ActionResponse, Vec<UxEventBody>)>),
+}
+
+/// orch's own copy of `repo`, read with the git settings of the state root.
+fn canonical_of(abs_root: &Path, repo: &orch_store::work::RepoRow) -> Result<Canonical, ()> {
+    let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
+    Ok(Canonical::new(git, Path::new(&repo.canonical_path)))
+}
+
+/// The answer to a hold action that is decided at once.
+fn hold_answer(
+    req: &ActionRequest,
+    outcome: Result<HoldActionOutcome, HoldActionError>,
+) -> Result<ActionResponse, ()> {
+    match outcome {
+        Ok(HoldActionOutcome::Applied { card_id, .. }) => Ok(ActionResponse {
+            request_id: req.request_id.clone(),
+            status: ActionStatus::Done,
+            receipt: None,
+            error: None,
+            challenge: None,
+            effects: vec![TargetRef {
+                kind: Kind::Card,
+                id: card_id,
+            }],
+            result: None,
+        }),
+        Ok(HoldActionOutcome::WorkspaceOpened {
+            card_id,
+            workspace_path,
+            put_back,
+            moved_to,
+        }) => Ok(ActionResponse {
+            request_id: req.request_id.clone(),
+            status: ActionStatus::Done,
+            receipt: None,
+            error: None,
+            challenge: None,
+            effects: vec![TargetRef {
+                kind: Kind::Card,
+                id: card_id,
+            }],
+            result: Some(ActionResult::WorkspacePath {
+                path: workspace_path,
+                put_back_left_out: put_back
+                    .len()
+                    .checked_sub(ActionResult::PUT_BACK_MAX)
+                    .and_then(|more| i64::try_from(more).ok())
+                    .filter(|&more| more > 0),
+                put_back: (!put_back.is_empty()).then(|| {
+                    put_back
+                        .iter()
+                        .take(ActionResult::PUT_BACK_MAX)
+                        .map(|path| strip_terminal_controls(path).into_owned())
+                        .collect()
+                }),
+                moved_to,
+            }),
+        }),
+        Ok(HoldActionOutcome::CheckFailed { .. }) => Ok(conflict_response(req)),
+        Ok(HoldActionOutcome::NoChanges { .. }) => Ok(refused_for(
+            req,
+            ErrorCode::Conflict,
+            message(MessageKey::HoldWorkspaceNoChanges),
+        )),
+        Ok(HoldActionOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
+        Ok(HoldActionOutcome::NotFound) => Ok(not_found_response(req)),
+        Err(HoldActionError::Invalid(_)) => Ok(bad_request_response(req)),
+        Err(HoldActionError::Store(_) | HoldActionError::Emit(_)) => Err(()),
+    }
+}
+
+/// The first rule a fix breaks, of all its `failures`, with the first files when it is a rule
+/// about `paths`.
+fn broken_rule(failures: &[String], paths: &[(&'static str, String)]) -> MessageRef {
+    const NAMED: usize = 3;
+    let code = failures.first().map_or("", String::as_str);
+    let mut files = paths.iter().filter(|(of, _)| *of == code);
+    let named: Vec<_> = files
+        .by_ref()
+        .take(NAMED)
+        .map(|(_, path)| strip_terminal_controls(path))
+        .collect();
+    let code = Scalar::Str(code.to_owned());
+    if named.is_empty() {
+        let mut why = message(MessageKey::PrepareDetailCheckFailed);
+        why.args.insert("check_id".to_owned(), code);
+        return why;
+    }
+    let names = named.join(", ");
+    let max = Violation::REASON_MAX_CHARS;
+    let short: String = names.chars().take(max).collect();
+    let cut = short.len() < names.len();
+    let mut told = DisplayText::new(short, TextOrigin::Human);
+    told.truncated = cut || files.next().is_some();
+    let mut why = message(MessageKey::HoldWorkspaceBrokenRule);
+    why.args.insert("code".to_owned(), code);
+    why.text_args.insert("paths".to_owned(), told);
+    why
+}
+
+/// The answer to an undo whose reverted tree could not be made.
+fn undo_error(
+    req: &ActionRequest,
+    error: &UndoError,
+) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+    match error {
+        UndoError::Invalid(_) => Ok((bad_request_response(req), Vec::new())),
+        UndoError::GitFailed(_) => Ok((git_failed_response(req), Vec::new())),
+        UndoError::Store(_) | UndoError::Io(_) => Err(()),
+    }
+}
+
+fn git_failed_response(req: &ActionRequest) -> ActionResponse {
+    crate::control::rejected(
+        req.request_id.clone(),
+        ErrorCode::Conflict.as_str(),
+        MessageKey::PrepareDetailGitError,
+    )
+}
+
 fn bad_request_response(req: &ActionRequest) -> ActionResponse {
     crate::control::rejected(
         req.request_id.clone(),
@@ -3063,6 +4238,265 @@ fn conflict_response(req: &ActionRequest) -> ActionResponse {
         ErrorCode::Conflict.as_str(),
         MessageKey::ErrorConflict,
     )
+}
+
+/// `req` is refused for a reason the person can act on.
+fn refused_for(req: &ActionRequest, code: ErrorCode, why: MessageRef) -> ActionResponse {
+    let mut answer = crate::control::rejected(req.request_id.clone(), code.as_str(), why.key);
+    if let Some(error) = &mut answer.error {
+        error.message = why;
+    }
+    answer
+}
+
+/// No check could tell whether what the undo leaves works.
+fn no_undo_checks(req: &ActionRequest) -> ActionResponse {
+    refused_for(
+        req,
+        ErrorCode::Refused,
+        message(MessageKey::UndoRefusedNoChecks),
+    )
+}
+
+/// A revert of the goal is on its way.
+fn undo_in_progress(req: &ActionRequest) -> ActionResponse {
+    refused_for(
+        req,
+        ErrorCode::Conflict,
+        message(MessageKey::UndoRefusedInProgress),
+    )
+}
+
+/// The merge of `card_id` cannot be taken out of what was merged since.
+fn undo_conflict(req: &ActionRequest, card_id: String) -> ActionResponse {
+    let mut why = message(MessageKey::UndoRefusedConflict);
+    why.args.insert("card_id".to_owned(), Scalar::Str(card_id));
+    refused_for(req, ErrorCode::Conflict, why)
+}
+
+/// Why the `branch` of the person's repository that the goal landed on cannot take the undo.
+fn blocked(branch: &str, reason: LandingBlockReason) -> MessageRef {
+    use LandingBlockReason as R;
+    match reason {
+        R::BranchCheckedOut => about_branch(MessageKey::UndoRefusedBranchCheckedOut, branch),
+        R::DirtyWorktree => about_branch(MessageKey::UndoRefusedUnsavedChanges, branch),
+        R::BranchMissing => about_branch(MessageKey::UndoRefusedBranchMissing, branch),
+        R::BranchDiverged | R::NotFastForward => {
+            about_branch(MessageKey::UndoRefusedBranchMoved, branch)
+        }
+        R::EarlierUndoWaits => message(MessageKey::UndoRefusedInProgress),
+        R::OtherWorkNotLanded => about_branch(MessageKey::UndoRefusedOtherWork, branch),
+        R::SourceRepoMissing | R::InvalidRepository | R::SymbolicRef => {
+            message(MessageKey::UndoRefusedRepository)
+        }
+        R::GitFailed => message(MessageKey::PrepareDetailGitError),
+    }
+}
+
+/// `key` about a `branch` of the person's repository.
+fn about_branch(key: MessageKey, branch: &str) -> MessageRef {
+    let mut line = message(key);
+    line.text_args.insert(
+        "branch".to_owned(),
+        DisplayText::new(branch, TextOrigin::Human),
+    );
+    line
+}
+
+/// What the modal of an action other than `landing_apply` and the settings says it does
+/// (§27.5 `ConfirmChallenge.op_label`), with the targets read from the database.
+fn confirm_label(
+    conn: &Connection,
+    req: &ActionRequest,
+    has_full_stop: bool,
+) -> Result<Option<MessageRef>, ()> {
+    let with = |key, args: Vec<(&str, Scalar)>| {
+        let mut label = message(key);
+        label.args = args.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        label
+    };
+    Ok(Some(match &req.params {
+        ActionParams::ControlApply { .. } => message(MessageKey::ActionControlApplyLabel),
+        ActionParams::Resume { scope, .. } if scope == "all" && has_full_stop => {
+            message(MessageKey::ConfirmResumeAll)
+        }
+        ActionParams::Resume {
+            scope,
+            target: Some(repo),
+        } if scope == "repo" => with(
+            MessageKey::ConfirmResumeRepo,
+            vec![("repo_id", Scalar::Str(repo.clone()))],
+        ),
+        ActionParams::Resume { .. } => message(MessageKey::ActionResumeLabel),
+        ActionParams::BlueprintCancel {} => message(MessageKey::ActionBlueprintCancelLabel),
+        ActionParams::GoalSetApprovalMode {
+            goal_id,
+            mode: ApprovalMode::Auto,
+        } => with(
+            MessageKey::ConfirmGoalSetAuto,
+            vec![("goal_id", Scalar::Str(goal_id.clone()))],
+        ),
+        ActionParams::GoalSetApprovalMode { .. } => {
+            message(MessageKey::ActionGoalSetApprovalModeLabel)
+        }
+        ActionParams::UndoLastMerge { .. } => {
+            let merge_id = req.expect.merge_id.as_deref().ok_or(())?;
+            let card_id: String = conn
+                .query_row(
+                    "SELECT card_id FROM merges WHERE id = ?1",
+                    [merge_id],
+                    |r| r.get(0),
+                )
+                .map_err(drop)?;
+            with(
+                MessageKey::ConfirmUndoLastMerge,
+                vec![
+                    ("card_id", Scalar::Str(card_id)),
+                    ("merge_id", Scalar::Str(merge_id.to_owned())),
+                ],
+            )
+        }
+        ActionParams::UndoGoal { goal_id } => match plan_undo_goal(conn, goal_id) {
+            Ok(UndoGoalPlan::Ready(targets)) => with(
+                MessageKey::ConfirmUndoGoal,
+                vec![
+                    ("goal_id", Scalar::Str(goal_id.clone())),
+                    (
+                        "merges",
+                        Scalar::Int(i64::try_from(targets.len()).unwrap_or(i64::MAX)),
+                    ),
+                ],
+            ),
+            Ok(_) => message(MessageKey::ActionUndoGoalLabel),
+            Err(_) => return Err(()),
+        },
+        ActionParams::HoldRetryGroup { card_ids } => with(
+            MessageKey::ConfirmUnholdGroup,
+            vec![(
+                "count",
+                Scalar::Int(i64::try_from(card_ids.len()).unwrap_or(i64::MAX)),
+            )],
+        ),
+        ActionParams::HoldSkipCard { .. } => message(MessageKey::ActionHoldSkipCardLabel),
+        ActionParams::OneWayApprove { .. } => message(MessageKey::ActionOneWayApproveLabel),
+        ActionParams::SettingsPromote { step } => message(match step {
+            PromoteStep::Daemon => MessageKey::OnboardPromoteStepDaemon,
+            PromoteStep::SetupToken => MessageKey::OnboardPromoteStepSetupToken,
+            PromoteStep::Remote => MessageKey::OnboardPromoteStepRemote,
+            PromoteStep::Webhook => MessageKey::OnboardPromoteStepWebhook,
+            PromoteStep::Finish => MessageKey::OnboardPromoteStepFinish,
+            _ => MessageKey::ActionSettingsPromoteLabel,
+        }),
+        ActionParams::OfferingEnable { .. } => message(MessageKey::ActionOfferingEnableLabel),
+        ActionParams::OfferingDisable { .. } => message(MessageKey::ActionOfferingDisableLabel),
+        ActionParams::GoalCancel { goal_id } => with(
+            MessageKey::ConfirmGoalCancel,
+            vec![("goal_id", Scalar::Str(goal_id.clone()))],
+        ),
+        ActionParams::GoalAcceptSingleJudge { goal_id } => with(
+            MessageKey::ConfirmSingleJudge,
+            vec![("goal_id", Scalar::Str(goal_id.clone()))],
+        ),
+        other => match hold_card_id(other) {
+            Some(card_id) => with(
+                MessageKey::ConfirmUnhold,
+                vec![("card_id", Scalar::Str(card_id.to_owned()))],
+            ),
+            None => return Ok(None),
+        },
+    }))
+}
+
+/// Whether the applied policy runs with nobody there.
+fn unattended(conn: &Connection) -> bool {
+    crate::manager::apply::applied_policy(conn)
+        .is_some_and(|policy| policy.run.mode == RunMode::Unattended)
+}
+
+/// The answer of an `offering_enable` or `offering_disable` that does nothing: a malformed
+/// request, an unknown offering, or turning on one that is off after a leak, which needs an
+/// identity this socket cannot verify.
+fn offering_rejection(
+    conn: &Connection,
+    req: &ActionRequest,
+    offering_id: &str,
+) -> Result<Option<ActionResponse>, ()> {
+    if req.item_id.is_some()
+        || req.target.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.blueprint.is_some()
+        || req.expect.merge_id.is_some()
+    {
+        return Ok(Some(bad_request_response(req)));
+    }
+    // NULL when there is no such offering.
+    let off: Option<bool> = conn
+        .query_row(
+            "SELECT MAX(disabled) FROM offerings WHERE id = ?1",
+            [offering_id],
+            |r| r.get(0),
+        )
+        .map_err(drop)?;
+    Ok(match off {
+        None => Some(not_found_response(req)),
+        Some(true)
+            if matches!(req.params, ActionParams::OfferingEnable { .. })
+                && crate::hold_actions::leak_disabled(conn, offering_id).map_err(drop)? =>
+        {
+            Some(refused(req))
+        }
+        Some(_) => None,
+    })
+}
+
+fn offering_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    offering_id: &str,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    if let Some(rejection) = offering_rejection(conn, req, offering_id)? {
+        return Ok(rejection);
+    }
+    if matches!(req.params, ActionParams::OfferingDisable { .. }) {
+        let off = crate::hold_actions::disable_offering(conn, offering_id, now).map_err(drop)?;
+        return Ok(if off {
+            done_response(req)
+        } else {
+            not_found_response(req)
+        });
+    }
+    Ok(
+        match crate::hold_actions::enable_offering(conn, offering_id, now).map_err(drop)? {
+            EnableOutcome::On => done_response(req),
+            EnableOutcome::Leaked => refused(req),
+            EnableOutcome::NotFound => not_found_response(req),
+        },
+    )
+}
+
+/// The CLIs `orch cred add` logs in; it asks for the value of every other name.
+const CONNECTS: [&str; 3] = ["claude", "agy", "codex"];
+
+fn guide(req: &ActionRequest, platform: &Platform) -> ActionResponse {
+    ActionResponse {
+        result: Some(ActionResult::PromoteGuide {
+            steps: platform.steps(),
+        }),
+        ..done_response(req)
+    }
+}
+
+fn done_response(req: &ActionRequest) -> ActionResponse {
+    ActionResponse {
+        request_id: req.request_id.clone(),
+        status: ActionStatus::Done,
+        receipt: None,
+        error: None,
+        challenge: None,
+        effects: Vec::new(),
+        result: None,
+    }
 }
 
 fn done_with_goal_effect(req: &ActionRequest, goal_id: String) -> ActionResponse {
@@ -3261,22 +4695,6 @@ fn phase0_questions_done_action(
     }
 }
 
-fn phase0_cancel_action(
-    conn: &mut Connection,
-    req: &ActionRequest,
-    allowed_phases: &[&str],
-    now: f64,
-) -> Result<ActionResponse, ()> {
-    let goal_id = match resolve_phase0_goal(conn, req, allowed_phases, false)? {
-        Ok(gid) => gid,
-        Err(resp) => return Ok(resp),
-    };
-    match cancel_session(conn, &goal_id, now) {
-        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
-        Err(err) => map_session_error(req, err),
-    }
-}
-
 fn blueprint_confirm_action(
     conn: &mut Connection,
     req: &ActionRequest,
@@ -3292,28 +4710,335 @@ fn blueprint_confirm_action(
     match confirm_blueprint(conn, &goal_id, expect_bp, "human", now) {
         Ok(ConfirmBlueprintOutcome::Confirmed(_)) => Ok(done_with_goal_effect(req, goal_id)),
         Ok(ConfirmBlueprintOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
+        Ok(ConfirmBlueprintOutcome::Due) => Ok(conflict_response(req)),
         Ok(ConfirmBlueprintOutcome::NotFound) => Ok(not_found_response(req)),
-        Ok(ConfirmBlueprintOutcome::Violations(violations)) => Ok(ActionResponse {
-            request_id: req.request_id.clone(),
-            status: ActionStatus::Rejected,
-            receipt: None,
-            error: Some(ActionError {
-                code: ErrorCode::BadRequest.as_str().to_owned(),
-                message: message(MessageKey::ErrorBadRequest),
-            }),
-            challenge: None,
-            effects: Vec::new(),
-            result: Some(ActionResult::Violations { violations }),
-        }),
+        Ok(ConfirmBlueprintOutcome::Violations(violations)) => {
+            Ok(violations_response(req, violations))
+        }
         Err(err) => map_blueprint_error(req, err),
     }
 }
 
-fn blueprint_set_playbook_action(
+/// `blueprint_hold` (§27.5): Auto no longer confirms this design by itself. The goal is the one
+/// of the parameters; the stop is a countdown without a deadline, which the engine never starts
+/// again before the person confirmed.
+fn blueprint_hold_action(
     conn: &mut Connection,
     req: &ActionRequest,
-    playbook: PlaybookKind,
+    goal_id: &str,
+) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+    let only = |response| Ok((response, Vec::new()));
+    let named = TargetRef {
+        kind: Kind::Goal,
+        id: goal_id.to_owned(),
+    };
+    if req.target.as_ref().is_some_and(|t| *t != named) {
+        return only(bad_request_response(req));
+    }
+    let named = ActionRequest {
+        target: Some(named),
+        ..req.clone()
+    };
+    let goal_id = match resolve_phase0_goal(conn, &named, &["blueprint"], true)? {
+        Ok(gid) => gid,
+        Err(resp) => return only(resp),
+    };
+    let design = match load_blueprint(conn, &goal_id, None) {
+        Ok(design) => design,
+        Err(err) => return map_blueprint_error(req, err).and_then(only),
+    };
+    let auto = orch_store::v4::get_goal_v4_meta(conn, &goal_id)
+        .map_err(drop)?
+        .is_some_and(|m| m.approval_mode.as_deref() == Some(ApprovalMode::Auto.as_str()));
+    if design.is_none() || !auto {
+        return only(refused(req));
+    }
+    stop_countdown(conn, req, goal_id, "blueprint", "blueprint")
+}
+
+/// `launch_hold` (§25.4 `p`): the plan of screen 3 no longer starts by itself. No card is made
+/// before the person starts the goal (`launch_now`).
+fn launch_hold_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+    match resolve_phase0_goal(conn, req, &["launching"], false)? {
+        Ok(goal_id) => stop_countdown(conn, req, goal_id, "launching", "launch"),
+        Err(resp) => Ok((resp, Vec::new())),
+    }
+}
+
+/// Stop the countdown of a goal in `phase` and tell the screens (§27.6 `countdown`).
+fn stop_countdown(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    goal_id: String,
+    phase: &str,
+    purpose: &str,
+) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+    if let Err(err) = drive::set_countdown(conn, &goal_id, phase, Some((purpose, None))) {
+        return map_session_error(req, err).map(|r| (r, Vec::new()));
+    }
+    let stopped = UxEventBody::Countdown {
+        goal_id: goal_id.clone(),
+        purpose: purpose.to_owned(),
+        deadline_at: None,
+    };
+    Ok((done_with_goal_effect(req, goal_id), vec![stopped]))
+}
+
+/// The person's design or card file breaks a rule of the engine; nothing changed.
+fn violations_response(req: &ActionRequest, violations: Vec<Violation>) -> ActionResponse {
+    ActionResponse {
+        result: Some(ActionResult::Violations { violations }),
+        ..bad_request_response(req)
+    }
+}
+
+fn blueprint_revise_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    text: &str,
     now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["blueprint"], true)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    let expect = req.expect.blueprint.as_ref();
+    match drive::revise_blueprint(conn, &goal_id, expect, text, now) {
+        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+/// The answer of a `goal_set_approval_mode` that does nothing: a malformed request, an unknown
+/// goal, or one with no step left for the mode. A finished goal has only its landing left, which
+/// the person does from the briefing: Auto would do it the moment it is chosen (§24.3).
+fn approval_mode_rejection(
+    conn: &Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+    mode: ApprovalMode,
+) -> Result<Option<ActionResponse>, ()> {
+    if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+        || req.item_id.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.merge_id.is_some()
+        || req
+            .target
+            .as_ref()
+            .is_some_and(|t| t.kind != Kind::Goal || t.id != goal_id)
+    {
+        return Ok(Some(bad_request_response(req)));
+    }
+    if orch_store::user_version(conn).map_err(drop)? < 4 {
+        return Ok(Some(refused(req)));
+    }
+    let Some(meta) = orch_store::v4::get_goal_v4_meta(conn, goal_id).map_err(drop)? else {
+        return Ok(Some(not_found_response(req)));
+    };
+    let over = match meta.phase.as_str() {
+        "cancelled" | "done" | "landed" | "seed_only" => true,
+        "briefing" => mode == ApprovalMode::Auto,
+        _ => false,
+    };
+    Ok(over.then(|| conflict_response(req)))
+}
+
+/// The answer of a `goal_cancel` that does nothing: a malformed request, an unknown goal, or one
+/// that is still planned or already over (§27.5).
+fn goal_cancel_rejection(
+    conn: &Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+) -> Result<Option<ActionResponse>, ()> {
+    if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+        || req.item_id.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.merge_id.is_some()
+        || req.expect.blueprint.is_some()
+        || req
+            .target
+            .as_ref()
+            .is_some_and(|t| t.kind != Kind::Goal || t.id != goal_id)
+    {
+        return Ok(Some(bad_request_response(req)));
+    }
+    if orch_store::user_version(conn).map_err(drop)? < 4 {
+        return Ok(Some(refused(req)));
+    }
+    let Some(meta) = orch_store::v4::get_goal_v4_meta(conn, goal_id).map_err(drop)? else {
+        return Ok(Some(not_found_response(req)));
+    };
+    Ok((meta.phase != "running").then(|| conflict_response(req)))
+}
+
+/// `goal_set_approval_mode` (§24.3): who approves the steps of this goal from here on.
+fn goal_set_approval_mode_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+    mode: ApprovalMode,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    if let Some(rejection) = approval_mode_rejection(conn, req, goal_id, mode)? {
+        return Ok(rejection);
+    }
+    match set_approval_mode(conn, goal_id, req.expect.blueprint.as_ref(), mode, now) {
+        Ok(true) => Ok(done_with_goal_effect(req, goal_id.to_owned())),
+        Ok(false) => Ok(crate::control::stale(req.request_id.clone())),
+        Err(err) => map_blueprint_error(req, err),
+    }
+}
+
+/// The design on screen 1, if it is the one the request names, or the empty form where there is
+/// none.
+fn shown_blueprint(
+    conn: &Connection,
+    req: &ActionRequest,
+) -> Result<Result<Blueprint, ActionResponse>, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["blueprint"], true)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(Err(resp)),
+    };
+    let latest = match load_blueprint(conn, &goal_id, None) {
+        Ok(None) => drive::empty_form(conn, &goal_id).map_err(drop)?,
+        Ok(bp) => bp,
+        Err(err) => return map_blueprint_error(req, err).map(Err),
+    };
+    let Some(shown) = latest else {
+        return Ok(Err(not_found_response(req)));
+    };
+    let named = req.expect.blueprint.as_ref();
+    if named.is_some_and(|e| e.version != shown.version || e.hash != shown.hash) {
+        return Ok(Err(crate::control::stale(req.request_id.clone())));
+    }
+    Ok(Ok(shown))
+}
+
+/// `blueprint_export`: the design as the files the editor opens (§25.2).
+fn blueprint_export_action(conn: &Connection, req: &ActionRequest) -> Result<ActionResponse, ()> {
+    let shown = match shown_blueprint(conn, req)? {
+        Ok(bp) => bp,
+        Err(resp) => return Ok(resp),
+    };
+    let (toml, markdown) = crate::manager::planning::export_design(&shown).map_err(drop)?;
+    Ok(ActionResponse {
+        result: Some(ActionResult::BlueprintExport {
+            version: shown.version,
+            toml,
+            markdown,
+        }),
+        ..done_with_goal_effect(req, shown.goal_id)
+    })
+}
+
+/// An action of screens 2 and 3 that only sends the goal to another step.
+fn phase0_step_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    phases: &[&str],
+    act: impl FnOnce(&mut Connection, &str) -> Result<(), SessionError>,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, phases, false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match act(conn, &goal_id) {
+        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+/// A choice on the `proof_failed` row (§27.5), for the bundle the row is about now. The
+/// manager does the work later, so the answer only says that it took the request.
+fn failed_proof_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    bundle_id: &str,
+    ask: impl FnOnce(
+        &orch_store::Transaction<'_>,
+        &orch_contract::ProofBundle,
+    ) -> Result<(), orch_store::StoreError>,
+) -> Result<ActionResponse, ()> {
+    if req.expect.item_version.is_some()
+        || req.expect.merge_id.is_some()
+        || req.expect.blueprint.is_some()
+        || !valid_proof_id(bundle_id)
+    {
+        return Ok(bad_request_response(req));
+    }
+    let named = load_proof_bundle(conn, ProofSelector::Bundle(bundle_id)).map_err(drop)?;
+    let Some(named) = named else {
+        return Ok(not_found_response(req));
+    };
+    if req
+        .target
+        .as_ref()
+        .is_some_and(|t| t.kind != Kind::Goal || t.id != named.goal_id)
+    {
+        return Ok(bad_request_response(req));
+    }
+    let meta = orch_store::v4::get_goal_v4_meta(conn, &named.goal_id).map_err(drop)?;
+    let running = meta.is_some_and(|m| m.phase == "running");
+    let failing = gate::failing(conn, &named.goal_id).map_err(drop)?;
+    if !running || failing.is_none_or(|b| b.bundle_id != named.bundle_id) {
+        return Ok(crate::control::stale(req.request_id.clone()));
+    }
+    orch_store::write(conn, |tx| ask(tx, &named)).map_err(drop)?;
+    Ok(ActionResponse {
+        status: ActionStatus::Accepted,
+        ..crate::control::done(req.request_id.clone())
+    })
+}
+
+/// Take or refuse the package change a worker asked for (§25.5).
+fn package_decide_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    request_id: &str,
+    decision: &str,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let approve = match decision {
+        "approve" => true,
+        "reject" => false,
+        _ => return Ok(bad_request_response(req)),
+    };
+    if req.expect.merge_id.is_some()
+        || req.expect.blueprint.is_some()
+        || parse_id(request_id, Some(Kind::PackageRequest)).is_err()
+        || req
+            .target
+            .as_ref()
+            .is_some_and(|t| t.kind != Kind::PackageRequest || t.id != request_id)
+    {
+        return Ok(bad_request_response(req));
+    }
+    Ok(
+        match packages::decide(conn, request_id, approve, now).map_err(drop)? {
+            Decided::Done if approve => ActionResponse {
+                // The installation comes now.
+                status: ActionStatus::Accepted,
+                ..crate::control::done(req.request_id.clone())
+            },
+            Decided::Done => crate::control::done(req.request_id.clone()),
+            Decided::NotFound => not_found_response(req),
+            Decided::Stale => crate::control::stale(req.request_id.clone()),
+        },
+    )
+}
+
+/// A key of screen 1 that saves the design on it as its next version.
+fn blueprint_change(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    change: impl FnOnce(
+        &mut Connection,
+        &str,
+        &BlueprintRef,
+    ) -> Result<UpdateBlueprintOutcome, BlueprintError>,
 ) -> Result<ActionResponse, ()> {
     let goal_id = match resolve_phase0_goal(conn, req, &["blueprint"], true)? {
         Ok(gid) => gid,
@@ -3334,33 +5059,11 @@ fn blueprint_set_playbook_action(
             hash: latest.hash,
         }
     };
-    match set_playbook(
-        conn,
-        &goal_id,
-        &expect_bp,
-        playbook,
-        message(MessageKey::PlaybookSignalPersonChose),
-        now,
-    ) {
+    match change(conn, &goal_id, &expect_bp) {
         Ok(UpdateBlueprintOutcome::Updated(_)) => Ok(done_with_goal_effect(req, goal_id)),
         Ok(UpdateBlueprintOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
         Ok(UpdateBlueprintOutcome::NotFound) => Ok(not_found_response(req)),
         Err(err) => map_blueprint_error(req, err),
-    }
-}
-
-fn blueprint_cancel_action(
-    conn: &mut Connection,
-    req: &ActionRequest,
-    now: f64,
-) -> Result<ActionResponse, ()> {
-    let goal_id = match blueprint_cancel_preflight(conn, req)? {
-        Ok(gid) => gid,
-        Err(resp) => return Ok(resp),
-    };
-    match cancel_session(conn, &goal_id, now) {
-        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
-        Err(err) => map_session_error(req, err),
     }
 }
 
@@ -3491,8 +5194,8 @@ fn parse_raw_log_args(args: &Map<String, Value>) -> Result<(&str, i64), WireErro
 /// at least 1, as the banner says there are such files, and 1 when the count is unknown (git
 /// failed, or only a filter the folder names could tell whether a file changed): that is all the
 /// fallback itself claims, while a larger number would make files up.
-fn count_dirty_files(source_repo: &Path) -> i64 {
-    dirty_files(source_repo).map_or(1, |n| n.max(1))
+pub(crate) fn count_dirty_files(source_repo: &Path, guard: &FolderGuard) -> i64 {
+    dirty_files(source_repo, guard).map_or(1, |n| n.max(1))
 }
 
 fn parse_folder_path_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
@@ -3587,7 +5290,9 @@ fn map_diff_error(err: DiffError) -> WireError {
         DiffError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
             WireError::new(ErrorCode::NotFound)
         }
-        DiffError::GitFailed { .. } | DiffError::Io(_) => WireError::new(ErrorCode::Internal),
+        DiffError::GitFailed { .. } | DiffError::Io(_) | DiffError::Store(_) => {
+            WireError::new(ErrorCode::Internal)
+        }
     }
 }
 
@@ -3637,7 +5342,9 @@ fn query_diff(
             let (Some(base), Some(head)) = (first_base, last_head) else {
                 return Err(WireError::new(ErrorCode::NotFound));
             };
-            diff_view(&repo_path, &base, &head, path).map_err(map_diff_error)
+            let mut view = diff_view(&repo_path, &base, &head, path).map_err(map_diff_error)?;
+            name_cards(&ro, &repo_path, goal_id, &mut view).map_err(map_diff_error)?;
+            Ok(view)
         }
         DiffSelector::Card(card_id) => {
             let card = orch_store::read::get_card(&ro, card_id)
@@ -3648,13 +5355,17 @@ fn query_diff(
             if !repo_path.exists() {
                 return Err(WireError::new(ErrorCode::NotFound));
             }
+            // An undone merge is no longer the card's change, and its revert never was (§26.4).
             let merge_pair: Option<(String, String)> = {
                 let mut stmt = ro
                     .prepare(
                         "SELECT expected_old_sha, candidate_sha \
-                         FROM merges \
+                         FROM merges m \
                          WHERE card_id = ?1 \
                            AND status IN ('merged', 'committing') \
+                           AND revert_of IS NULL \
+                           AND NOT EXISTS (SELECT 1 FROM merges r \
+                                           WHERE r.revert_of = m.id AND r.status = 'merged') \
                            AND expected_old_sha IS NOT NULL AND expected_old_sha != '' \
                            AND candidate_sha IS NOT NULL AND candidate_sha != '' \
                          ORDER BY CASE WHEN status = 'merged' THEN 0 ELSE 1 END ASC, \
@@ -3684,24 +5395,30 @@ fn query_diff(
             }
             let mut stmt = ro
                 .prepare(
-                    "SELECT id, base_sha FROM attempts \
-                     WHERE card_id = ?1 AND base_sha != '' \
+                    "SELECT id, base_sha, \
+                            iif(offering_id = 'human' AND outcome = 'succeeded', result_tree, NULL) \
+                     FROM attempts WHERE card_id = ?1 AND base_sha != '' \
                      ORDER BY started_at DESC, rowid DESC",
                 )
                 .map_err(|_| WireError::new(ErrorCode::Internal))?;
             let attempts = stmt
                 .query_map([card_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
                 })
                 .map_err(|_| WireError::new(ErrorCode::Internal))?;
             for item in attempts {
-                let (attempt_id, base_sha) =
+                let (attempt_id, base_sha, own_fix) =
                     item.map_err(|_| WireError::new(ErrorCode::Internal))?;
                 let Ok(checked) = check_attempt_id(&attempt_id) else {
                     continue;
                 };
-                let wip_ref = format!("{WIP_PREFIX}{checked}");
-                match diff_view(&repo_path, &base_sha, &wip_ref, path) {
+                // Only a worker's snapshot has a ref. A person's fix is the tree they handed in.
+                let head = own_fix.unwrap_or_else(|| format!("{WIP_PREFIX}{checked}"));
+                match diff_view(&repo_path, &base_sha, &head, path) {
                     Ok(view) => return Ok(view),
                     Err(DiffError::InvalidRevision(_)) => continue,
                     Err(err) => return Err(map_diff_error(err)),
@@ -3710,6 +5427,23 @@ fn query_diff(
             Err(WireError::new(ErrorCode::NotFound))
         }
     }
+}
+
+/// How many edits of protected files (§9.3) are in the change of `card` that `diff` shows.
+/// `None`: git could not tell.
+fn protected_edits(
+    abs_root: &Path,
+    conn: &Connection,
+    card: &orch_store::read::CardRow,
+    diff: &orch_contract::DiffView,
+) -> Option<i64> {
+    let repo = orch_store::work::get_repo(conn, &card.repo_id).ok()??;
+    let git = canonical_of(abs_root, &repo).ok()?;
+    let changes = git
+        .changes::<&str>(&diff.base_short, &diff.head_short, &[])
+        .ok()?;
+    let edits = nonexec::protected_edits(&git, &changes, parse_kind(&card.kind)?).ok()?;
+    i64::try_from(edits).ok()
 }
 
 fn parse_briefing_id_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
@@ -3944,7 +5678,9 @@ fn parse_proof_text_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
     Ok(id.as_str())
 }
 
-fn diagnosis_routes_from_db(conn: &Connection) -> Vec<RouteOption> {
+/// The routes a held card of `kind` can go on with: neither off nor stopped, and of the card's
+/// own role once a policy is applied.
+fn diagnosis_routes_from_db(conn: &Connection, kind: &str) -> Vec<RouteOption> {
     let stops = orch_store::read::active_stops(conn).unwrap_or_default();
     let is_stopped = |id: &str, vendor: &str| {
         stops.iter().any(|s| {
@@ -3952,20 +5688,6 @@ fn diagnosis_routes_from_db(conn: &Connection) -> Vec<RouteOption> {
                 || (s.scope == "vendor" && s.target.as_deref() == Some(vendor))
         })
     };
-    if let Some(config) = crate::manager::apply::applied_config(conn) {
-        let mut seen = std::collections::HashSet::new();
-        let mut routes = Vec::new();
-        for role in ["build", "tests", "fix"] {
-            for offering in config.role(role) {
-                if !is_stopped(&offering.id, &offering.model_vendor)
-                    && seen.insert(offering.id.clone())
-                {
-                    routes.push(route_option(&offering.id, &offering.model_vendor));
-                }
-            }
-        }
-        return routes;
-    }
     let Ok(mut stmt) = conn.prepare(
         "SELECT id, model_vendor FROM offerings \
          WHERE in_config = 1 AND disabled = 0 \
@@ -3977,9 +5699,19 @@ fn diagnosis_routes_from_db(conn: &Connection) -> Vec<RouteOption> {
     else {
         return Vec::new();
     };
-    rows.flatten()
+    let mut open: Vec<_> = rows
+        .flatten()
         .filter(|(id, vendor)| !is_stopped(id, vendor))
-        .map(|(id, vendor)| route_option(&id, &vendor))
+        .collect();
+    if let Some(routes) = crate::manager::apply::card_routes(conn, kind) {
+        open = routes
+            .into_iter()
+            .map(|o| (o.id, o.model_vendor))
+            .filter(|route| open.contains(route))
+            .collect();
+    }
+    open.iter()
+        .map(|(id, vendor)| route_option(id, vendor))
         .collect()
 }
 
@@ -4057,9 +5789,13 @@ impl Handler for EngineHandler {
                     .control
                     .as_ref()
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
-                let view = lock(&control.settings)
+                let mut view = lock(&control.settings)
                     .clone()
                     .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                // A recheck changes the CLIs without a change of the settings.
+                if let Some(report) = lock(&self.board.detect).as_ref() {
+                    view.clis.clone_from(&report.clis);
+                }
                 serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             "briefing" => {
@@ -4194,8 +5930,15 @@ impl Handler for EngineHandler {
                 let ro = orch_store::open_read_only(&db_path)
                     .map_err(|_| WireError::new(ErrorCode::Internal))?;
                 let diff = query_diff(&db_path, DiffSelector::Card(card_id), None).ok();
-                let routes = diagnosis_routes_from_db(&ro);
-                let report = load_diagnosis(&ro, card_id, diff, routes)
+                let card = orch_store::read::get_card(&ro, card_id)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                let routes = diagnosis_routes_from_db(&ro, &card.kind);
+                let edits = diff.as_ref().and_then(|diff| {
+                    let root = self.board.resolve_abs_state_root(&ro).ok()?;
+                    protected_edits(&root, &ro, &card, diff)
+                });
+                let report = load_diagnosis(&ro, card_id, diff, edits, routes)
                     .map_err(|_| WireError::new(ErrorCode::Internal))?
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
                 serde_json::to_value(report).map_err(|_| WireError::new(ErrorCode::Internal))
@@ -4278,22 +6021,29 @@ impl Handler for EngineHandler {
                 if !args.is_empty() {
                     return Err(WireError::new(ErrorCode::BadRequest));
                 }
-                if feed.is_none() {
-                    return Err(WireError::new(ErrorCode::Busy));
-                }
-                let cached = lock(&self.board.orchestration);
-                let view = cached
+                let view = &feed
                     .as_ref()
-                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                    .snapshot()
+                    .orchestration;
                 serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             "peek" => {
                 let (attempt_id, since_index) = parse_peek_args(args)?;
-                if feed.is_none() {
-                    return Err(WireError::new(ErrorCode::Busy));
-                }
+                let model = feed
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                    .snapshot()
+                    .cards
+                    .iter()
+                    .find(|c| c.attempt_id.as_deref() == Some(attempt_id))
+                    .and_then(|c| c.model.clone());
                 drop(feed);
-                let view = lock(&self.board.peek_store)
+                let mut peek = lock(&self.board.peek_store);
+                if model.is_some() {
+                    peek.set_model(attempt_id, model);
+                }
+                let view = peek
                     .peek_view(attempt_id, since_index)
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
                 serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
@@ -4374,6 +6124,37 @@ impl Handler for EngineHandler {
                     return Err(WireError::new(ErrorCode::NotFound));
                 }
                 serde_json::to_value(plan).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "card_spec" => {
+                let subject = parse_card_spec_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                drop(feed);
+                let ro = self.read_only()?;
+                let view = match subject {
+                    (Kind::Card, id) => card_spec::card(&ro, id),
+                    (_, id) => card_spec::plan(&ro, id),
+                }
+                .map_err(|_| WireError::new(ErrorCode::Internal))?
+                .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                let sent = Value::from(view.cards_json.as_str()).to_string();
+                if sent.len() > MAX_CARD_SPEC_BYTES
+                    || view.card_id.is_some() && view.cards_json.len() > MAX_CARD_JSON_BYTES
+                {
+                    return Err(WireError::new(ErrorCode::Refused));
+                }
+                serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "events" => {
+                let (filter, limit) = parse_events_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                drop(feed);
+                let page = event_log::page(&self.read_only()?, filter, limit)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                serde_json::to_value(page).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }
@@ -4489,6 +6270,12 @@ impl EventSource for Stream {
     fn renew_lease(&mut self) -> bool {
         self.lease.is_some_and(|id| self.board.renew_lease(id))
     }
+
+    fn on_peer_gone(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        // The release on drop then changes nothing.
+        let (board, id) = (Arc::clone(&self.board), self.lease?);
+        Some(Box::new(move || board.release_lease(id)))
+    }
 }
 
 impl Drop for Stream {
@@ -4516,6 +6303,7 @@ impl Desk {
     #[must_use]
     pub fn pair_with(stop_file: PathBuf, now: fn() -> f64, board: Board) -> (EngineHandler, Self) {
         let (send, inbox) = mpsc::channel();
+        *board.stop_file() = Some(stop_file.clone());
         let board = Arc::new(board);
         (
             EngineHandler::new(Arc::clone(&board), send, stop_file, now),
@@ -4711,6 +6499,95 @@ mod tests {
         }
     }
 
+    /// §7.1: the new baseline is what the person was shown. What came to it since, before
+    /// they confirmed or before they pressed the row, waits for them again.
+    #[test]
+    fn a_resume_counts_only_for_the_changed_repository_the_person_was_shown() {
+        let f = Fixture::new();
+        let mut conn = f.conn();
+        let board = Board::new();
+        let see = |conn: &mut Connection, hooks: &str, now| {
+            let seen = serde_json::json!({ "hooks": hooks });
+            orch_store::write(conn, |tx| {
+                crate::control::stop_for_repository(
+                    tx,
+                    "R1",
+                    &[format!("hooks: added {hooks}")],
+                    Some(&seen),
+                    now,
+                )
+                .map_err(|_| orch_store::StoreError::Invalid("pause"))
+            })
+            .unwrap();
+        };
+        let ask = |id: &str, version| ActionRequest {
+            request_id: id.into(),
+            item_id: Some("resume_scope:R1".into()),
+            expect: Expect {
+                item_version: Some(version),
+                ..pause().expect
+            },
+            ..request(
+                ActionKind::Resume,
+                ActionParams::Resume {
+                    scope: "repo".into(),
+                    target: Some("R1".into()),
+                },
+            )
+        };
+        let confirm = |id: &str, asked: ActionResponse| ActionRequest {
+            request_id: id.into(),
+            ..request(
+                ActionKind::Confirm,
+                ActionParams::Confirm {
+                    challenge_id: asked.challenge.expect("a challenge").challenge_id,
+                },
+            )
+        };
+        let accepted =
+            |conn: &Connection| read::kv_get(conn, &crate::control::integrity_key("R1")).unwrap();
+        see(&mut conn, "post-checkout", 1.0);
+        // A resume of everything is not told as one that lifted this.
+        let all = ActionRequest {
+            request_id: "r-0".into(),
+            ..request(
+                ActionKind::Resume,
+                ActionParams::Resume {
+                    scope: "all".into(),
+                    target: None,
+                },
+            )
+        };
+        let nothing = answer(&mut conn, &board, &all, 0, 1.0).unwrap();
+        assert_eq!(nothing.error.expect("a reason").code, "not_found");
+        board
+            .publish(&conn, &EngineFacts::new("run-1", 1.0), 1.0)
+            .unwrap();
+        let shown = board.shown_version("resume_scope:R1").expect("a row");
+        let asked = answer(&mut conn, &board, &ask("r-1", shown), 0, 2.0).unwrap();
+        assert_eq!(asked.status, ActionStatus::NeedsConfirm);
+        see(&mut conn, "pre-commit", 3.0);
+        let late = answer(&mut conn, &board, &confirm("r-2", asked), 0, 4.0).unwrap();
+        assert_eq!(late.status, ActionStatus::Stale);
+        assert!(crate::control::repository_changed(&conn).unwrap());
+        assert_eq!(accepted(&conn), None);
+
+        see(&mut conn, "pre-push", 5.0);
+        let old = answer(&mut conn, &board, &ask("r-3", shown), 0, 6.0).unwrap();
+        assert_eq!(old.status, ActionStatus::Stale);
+        let shown = board.shown_version("resume_scope:R1").expect("a row");
+        let asked = answer(&mut conn, &board, &ask("r-4", shown), 0, 7.0).unwrap();
+        // The same look again changes nothing.
+        see(&mut conn, "pre-push", 8.0);
+        let done = answer(&mut conn, &board, &confirm("r-5", asked), 0, 9.0).unwrap();
+        assert_eq!(done.status, ActionStatus::Done);
+        assert!(!crate::control::repository_changed(&conn).unwrap());
+        assert_eq!(
+            accepted(&conn),
+            Some(serde_json::json!({ "hooks": "pre-push" }))
+        );
+    }
+
     mod control_folder {
         use std::fs;
 
@@ -4779,8 +6656,32 @@ mod tests {
             })
         }
 
+        /// Whether the board's feed says that no route exists (§23.1).
+        fn no_route(board: &Board) -> bool {
+            let feed = lock(&board.feed);
+            let todo = &feed.as_ref().expect("a feed").snapshot().todo;
+            todo.decide_now
+                .iter()
+                .any(|i| i.kind == orch_contract::TodoKind::CredentialMissing)
+        }
+
         fn code(r: &ActionResponse) -> Option<&str> {
             r.error.as_ref().map(|e| e.code.as_str())
+        }
+
+        #[test]
+        fn a_missing_route_is_named_until_files_wait_to_be_applied() {
+            let dir = folder(HOSTS, ROUTES);
+            let (routes, away) = (dir.path().join("routes.toml"), dir.path().join("away"));
+            fs::rename(&routes, &away).unwrap();
+            let board = Board::reading(dir.path().to_owned(), None);
+            let conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            board.publish(&conn, &facts, NOW).unwrap();
+            assert!(no_route(&board) && shown(&board).is_none());
+            fs::rename(&away, &routes).unwrap();
+            board.publish(&conn, &facts, NOW + 1.0).unwrap();
+            assert!(!no_route(&board) && shown(&board).is_some());
         }
 
         #[test]
@@ -4793,6 +6694,8 @@ mod tests {
             board.publish(&conn, &facts, NOW).unwrap();
             let hash = plan(&conn, dir.path()).unwrap().hash;
             assert_eq!(shown(&board).as_deref(), Some(hash.as_str()));
+            // The plan brings the routes, so it is the one thing to do.
+            assert!(!no_route(&board));
 
             let asked = board
                 .answer(&mut conn, &facts, &apply("r-1", &hash), 0, NOW)
@@ -4834,6 +6737,7 @@ mod tests {
             assert!(!plan(&conn, dir.path()).unwrap().changed);
             // The answer is given once the feed no longer shows the plan.
             assert_eq!(shown(&board), None);
+            assert!(!no_route(&board));
             // A challenge is spent once.
             let late = board
                 .answer(
@@ -4915,6 +6819,44 @@ mod tests {
             let feed = lock(&board.feed);
             let modes = &feed.as_ref().expect("a feed").snapshot().modes;
             (modes.human_reserve_pct, modes.locale)
+        }
+
+        #[test]
+        fn files_that_are_refused_after_an_apply_say_where_to_mend_them() {
+            let dir = folder(HOSTS, ROUTES);
+            let board = Board::reading(dir.path().to_owned(), None);
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            let hash = plan(&conn, dir.path()).unwrap().hash;
+            crate::manager::apply::apply(&mut conn, dir.path(), &hash, NOW).unwrap();
+            let row = |conn: &Connection, at: f64| {
+                board.publish(conn, &facts, at).unwrap();
+                let todo = board.shown().expect("a feed").todo;
+                let mut rows = todo.decide_now.into_iter().chain(todo.fyi);
+                rows.find(|i| i.kind == TodoKind::ControlApply)
+            };
+            assert_eq!(row(&conn, NOW + 1.0), None);
+
+            let policy = dir.path().join("policy.toml");
+            fs::write(&policy, "[quota]\nhuman_reserve_pct = 'my secret'\n").unwrap();
+            let refused = row(&conn, NOW + 2.0).expect("a row");
+            assert_eq!(refused.title.key, MessageKey::TodoControlApplyRefusedTitle);
+            assert_eq!(refused.title.args["problems"], Scalar::Int(1));
+            assert!(refused.actions.is_empty() && refused.control_apply.is_none());
+            let [problem] = &refused.violations.as_ref().expect("the problems")[..] else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(problem.field_path, "quota.human_reserve_pct");
+            assert_eq!(problem.message.key, MessageKey::ViolationControlFile);
+            assert_eq!(problem.message.text_args["file"].text(), "policy.toml");
+            assert!(!format!("{refused:?}").contains("my secret"));
+
+            // Mended, the same row offers the plan.
+            fs::write(&policy, "[quota]\nhuman_reserve_pct = 30\n").unwrap();
+            let mended = row(&conn, NOW + 3.0).expect("a row");
+            assert_eq!(mended.item_id, refused.item_id);
+            assert!(mended.control_apply.is_some() && mended.violations.is_none());
+            assert_eq!(mended.created_at, refused.created_at);
         }
 
         #[test]
@@ -5242,6 +7184,72 @@ mod tests {
                 .unwrap()
         }
 
+        /// The facts of a step may still say `foreground` when the policy that made the run
+        /// unattended was applied during it, and the other way round.
+        #[test]
+        fn exit_choice_needs_the_foreground_mode_of_the_applied_policy() {
+            for (mode, stale, want) in [
+                ("unattended", RunMode::Foreground, ActionStatus::Rejected),
+                ("foreground", RunMode::Unattended, ActionStatus::Done),
+            ] {
+                let dir = folder(HOSTS, ROUTES);
+                let policy = dir.path().join("policy.toml");
+                let text = fs::read_to_string(&policy).unwrap_or_default();
+                fs::write(&policy, format!("{text}\n[run]\nmode = \"{mode}\"\n")).unwrap();
+                let board = Board::reading(dir.path().to_owned(), None);
+                let mut conn = db();
+                let mut facts = EngineFacts::new("run-1", NOW);
+                apply_now(&mut conn, &board, dir.path(), &facts, NOW);
+                facts.modes.run_mode = stale;
+                let choice = ActionParams::ExitChoice {
+                    choice: "pause".into(),
+                };
+                let answer = board
+                    .answer(&mut conn, &facts, &act("x-1", choice), 0, NOW + 1.0)
+                    .unwrap();
+                assert_eq!(answer.status, want, "{mode}");
+            }
+        }
+
+        #[test]
+        fn settings_query_lists_the_clis_of_the_last_check() {
+            let f = super::Fixture::new();
+            let dir = folder(HOSTS, ROUTES);
+            let board = Board::reading(dir.path().to_owned(), None).with_cli_probe(|harness| {
+                serde_json::from_value(serde_json::json!({
+                    "harness": harness,
+                    "path_display": null,
+                    "version": "2.1.0",
+                    "tested": true,
+                    "adapter": "available",
+                    "login": "ok",
+                    "credential": "ok",
+                    "model_tiers": null,
+                    "quota_source": "none",
+                    "catalog_source": "none",
+                }))
+                .unwrap()
+            });
+            let (handler, desk) = Desk::pair_with(f.stop_file.clone(), || NOW, board);
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            desk.board().publish(&conn, &facts, NOW).unwrap();
+            assert!(query_settings(&handler).clis.is_empty());
+
+            let recheck = ActionParams::CliRecheck {
+                harness: "claude".into(),
+            };
+            let done = desk
+                .board()
+                .answer(&mut conn, &facts, &act("r-1", recheck), 0, NOW + 1.0)
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            let clis = query_settings(&handler).clis;
+            assert_eq!(clis.len(), 1);
+            assert_eq!(clis[0].harness, "claude");
+            assert_eq!(clis[0].version.as_deref(), Some("2.1.0"));
+        }
+
         #[test]
         fn settings_query_tracks_publish_and_applied_changes() {
             let f = super::Fixture::new();
@@ -5307,6 +7315,65 @@ mod tests {
                 .snapshot()
                 .clone();
             assert_eq!(snap.modes.judge_diversity, JudgeDiversity::CrossVendor);
+        }
+
+        #[test]
+        fn a_start_without_an_approval_mode_follows_the_applied_setting() {
+            let f = super::Fixture::new();
+            let dir = folder(HOSTS, ROUTES);
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[approval]\ndefault = \"auto\"\n",
+            )
+            .unwrap();
+            let source = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let board = Board::reading(dir.path().to_owned(), None)
+                .with_state_root(state.path().to_owned())
+                .with_repo("R1");
+            let (_handler, desk) = Desk::pair_with(f.stop_file.clone(), || NOW, board);
+            let mut conn = db();
+            conn.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, '/can', 'main', 1.0)",
+                [source.path().to_str().unwrap()],
+            )
+            .unwrap();
+            let facts = EngineFacts::new("run-1", NOW);
+            apply_now(&mut conn, desk.board(), dir.path(), &facts, NOW);
+
+            let mut mode_of_start = |id: &str, approval_mode| {
+                let start = act(
+                    id,
+                    ActionParams::Phase0Start {
+                        text: format!("add a login page {id}"),
+                        attachments: Vec::new(),
+                        folder_choice: "here".into(),
+                        approval_mode,
+                    },
+                );
+                let done = desk
+                    .board()
+                    .answer(&mut conn, &facts, &start, 0, NOW + 1.0)
+                    .unwrap();
+                assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+                let Some(ActionResult::Goal { goal_id }) = done.result else {
+                    panic!("no goal: {done:?}");
+                };
+                conn.query_row(
+                    "SELECT approval_mode FROM goals WHERE id = ?1",
+                    [goal_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+            };
+
+            assert_eq!(mode_of_start("s-1", None), "auto");
+            // A mode the screen names wins over the setting.
+            assert_eq!(
+                mode_of_start("s-2", Some(ApprovalMode::ReviewImportant)),
+                "review_important"
+            );
         }
 
         #[test]
@@ -5459,6 +7526,204 @@ mod tests {
                     .unwrap()
                     .contains("human_reserve_pct = 30")
             );
+        }
+
+        /// §23.2: each step asks the person first, does its work once and shows in the settings;
+        /// the last one changes the run mode, which no other action can.
+        #[test]
+        fn the_promotion_registers_the_jobs_and_ends_in_unattended_mode() {
+            use crate::platform::promote::tests::{launchctl, platform};
+            use orch_contract::StepStatus::{Ok as Done, Pending, Skipped};
+            let state = tempfile::tempdir().unwrap();
+            let tools = launchctl(true);
+            let dir = folder(HOSTS, ROUTES);
+            let login = |harness: &str| CliDetect {
+                harness: harness.to_owned(),
+                path_display: None,
+                version: None,
+                tested: true,
+                adapter: "available".to_owned(),
+                login: LoginState::Ok,
+                credential: "cli_login".to_owned(),
+                model_tiers: None,
+                quota_source: orch_contract::QuotaSource::None,
+                catalog_source: "none".to_owned(),
+            };
+            let board = Board::reading(dir.path().to_owned(), None)
+                .with_cli_probe(login)
+                .with_platform(Arc::new(platform(state.path(), tools.clone())));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW);
+            orch_store::write(&mut conn, |tx| {
+                let notice = orch_store::notices::NewNotice {
+                    key: crate::manager::DAEMON_MISSING,
+                    kind: crate::manager::DAEMON_MISSING,
+                    level: "high",
+                    target_id: None,
+                    text_ko: "",
+                    op: None,
+                    args: None,
+                };
+                orch_store::notices::set(tx, &notice, NOW)
+            })
+            .unwrap();
+            let mut n = 0;
+            let mut step = |conn: &mut Connection, step: PromoteStep| -> ActionResponse {
+                n += 1;
+                let req = act(&format!("p-{n}"), ActionParams::SettingsPromote { step });
+                let at = NOW + f64::from(n);
+                let asked = board.answer(conn, &facts, &req, 0, at).unwrap();
+                let ch = asked.challenge.expect("a challenge");
+                assert!(ch.human_only);
+                let yes = confirm(&format!("p-{n}c"), &ch.challenge_id);
+                board.answer(conn, &facts, &yes, 0, at + 0.1).unwrap()
+            };
+            let done = step(&mut conn, PromoteStep::Daemon);
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert!(tools.taken().iter().any(|c| c.contains("launchctl")));
+            assert_eq!(
+                orch_store::notices::get(&conn, crate::manager::DAEMON_MISSING).unwrap(),
+                None
+            );
+            step(&mut conn, PromoteStep::SetupToken);
+            let mode = |conn: &Connection| {
+                crate::manager::apply::applied_policy(conn)
+                    .unwrap()
+                    .run
+                    .mode
+            };
+            assert_eq!(mode(&conn), RunMode::Foreground);
+            let done = step(&mut conn, PromoteStep::Finish);
+            let Some(ActionResult::PromoteGuide { steps }) = done.result else {
+                panic!("no guide: {done:?}");
+            };
+            let states: Vec<_> = steps.iter().map(|s| s.status).collect();
+            assert_eq!(states, [Done, Skipped, Skipped, Skipped, Done]);
+            assert_eq!(mode(&conn), RunMode::Unattended);
+            let shown = lock(&board.control.as_ref().unwrap().settings).clone();
+            assert_eq!(shown.unwrap().promote, steps);
+
+            // A folder with another change waiting is not applied along with the mode.
+            fs::write(dir.path().join("policy.toml"), "# mine\n").unwrap();
+            let refused = step(&mut conn, PromoteStep::Finish);
+            assert_eq!(code(&refused), Some("conflict"));
+            assert!(!steps.iter().any(|s| s.status == Pending));
+        }
+
+        /// §26.4: the row of the missing jobs offers its own action, which names the row. It
+        /// registers the jobs and takes no other step.
+        #[test]
+        fn the_row_of_the_missing_jobs_registers_them() {
+            use crate::platform::promote::tests::{launchctl, platform};
+            let state = tempfile::tempdir().unwrap();
+            let dir = folder(HOSTS, ROUTES);
+            let platform = Arc::new(platform(state.path(), launchctl(true)));
+            let board =
+                Board::reading(dir.path().to_owned(), None).with_platform(Arc::clone(&platform));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW);
+            orch_store::write(&mut conn, |tx| {
+                let notice = orch_store::notices::NewNotice {
+                    key: crate::manager::DAEMON_MISSING,
+                    kind: crate::manager::DAEMON_MISSING,
+                    level: "high",
+                    target_id: None,
+                    text_ko: "",
+                    op: None,
+                    args: None,
+                };
+                orch_store::notices::set(tx, &notice, NOW)
+            })
+            .unwrap();
+            board.publish(&conn, &facts, NOW).unwrap();
+            let row = board.decide_now().pop().expect("a row");
+            assert_eq!(row.kind, orch_contract::TodoKind::DaemonMissing);
+            let ask = |conn: &mut Connection, id: &str, step, version| {
+                let mut req = act(id, ActionParams::SettingsPromote { step });
+                req.item_id = Some(row.item_id.clone());
+                req.expect.item_version = version;
+                board.answer(conn, &facts, &req, 0, NOW).unwrap()
+            };
+            let seen = Some(row.version);
+            let other = ask(&mut conn, "r-1", PromoteStep::Finish, seen);
+            assert_eq!(code(&other), Some("bad_request"));
+            for old in [None, Some(row.version + 1)] {
+                let late = ask(&mut conn, &format!("r-2{old:?}"), PromoteStep::Daemon, old);
+                assert_eq!(late.status, ActionStatus::Stale);
+            }
+            let twice = ["r-3", "r-4"].map(|id| {
+                let asked = ask(&mut conn, id, PromoteStep::Daemon, seen);
+                asked.challenge.expect("a challenge").challenge_id
+            });
+            assert!(!platform.registered());
+            let yes = |conn: &mut Connection, n: usize| {
+                let req = confirm(&format!("r-{n}c"), &twice[n]);
+                board.answer(conn, &facts, &req, 0, NOW + 1.0).unwrap()
+            };
+            assert_eq!(yes(&mut conn, 0).status, ActionStatus::Done);
+            assert!(platform.registered());
+            assert!(board.decide_now().is_empty());
+            // The row went while the second question was open.
+            assert_eq!(yes(&mut conn, 1).status, ActionStatus::Stale);
+        }
+
+        /// The manager names the command and runs nothing: the person logs in at their own
+        /// terminal, and the free check afterwards lets the routes run again.
+        #[test]
+        fn a_login_is_a_command_for_the_terminal_and_the_recheck_brings_its_routes_back() {
+            use crate::platform::promote::tests::{launchctl, platform};
+            let state = tempfile::tempdir().unwrap();
+            let tools = launchctl(true);
+            let board = Board::reading(folder(HOSTS, ROUTES).path().to_owned(), None)
+                .with_cli_probe(|harness| CliDetect {
+                    harness: harness.to_owned(),
+                    path_display: None,
+                    version: None,
+                    tested: true,
+                    adapter: "available".to_owned(),
+                    login: LoginState::Ok,
+                    credential: "cli_login".to_owned(),
+                    model_tiers: None,
+                    quota_source: orch_contract::QuotaSource::None,
+                    catalog_source: "none".to_owned(),
+                })
+                .with_platform(Arc::new(platform(state.path(), tools.clone())));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            let connect = |conn: &mut Connection, id: &str, harness: &str| {
+                let harness = harness.to_owned();
+                let req = act(id, ActionParams::CredConnect { harness });
+                board.answer(conn, &facts, &req, 0, NOW).unwrap()
+            };
+            let done = connect(&mut conn, "c-1", "agy");
+            let Some(ActionResult::SuspendCommand { argv, hint }) = done.result else {
+                panic!("no command: {done:?}");
+            };
+            assert_eq!(argv, ["/opt/orch", "cred", "add", "agy"]);
+            assert_eq!(hint.key, MessageKey::OnboardSuspendLogin);
+            assert_eq!(hint.args["harness"], Scalar::Str("agy".to_owned()));
+            let refused = connect(&mut conn, "c-2", "/bin/sh");
+            assert_eq!(code(&refused), Some("bad_request"));
+            assert!(tools.taken().is_empty());
+
+            conn.execute(
+                "INSERT INTO offerings (id, harness, route, model_alias, model, model_vendor, \
+                 limit_owner, in_config, disabled, disabled_reason, updated_at) \
+                 VALUES ('a1', 'agy', 'r', 'm', 'm', 'v', 'o:subscription', 1, 1, ?1, 0)",
+                [crate::hold_actions::LOGIN_REASON],
+            )
+            .unwrap();
+            let harness = "agy".to_owned();
+            let req = act("c-3", ActionParams::CliRecheck { harness });
+            board.answer(&mut conn, &facts, &req, 0, NOW).unwrap();
+            let off: bool = conn
+                .query_row("SELECT disabled FROM offerings WHERE id = 'a1'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(!off);
         }
 
         #[test]
@@ -6243,6 +8508,22 @@ mod tests {
     }
 
     #[test]
+    fn one_card_without_a_goal_is_refused_until_the_engine_starts_it() {
+        let mut conn = Fixture::new().conn();
+        let req = request(
+            ActionKind::CardStart,
+            ActionParams::CardStart {
+                card_json: "{}".into(),
+                folder_choice: "current".into(),
+                approval_mode: None,
+            },
+        );
+        let response = answer(&mut conn, &Board::new(), &req, 0, 2_000.0).unwrap();
+        assert_eq!(response.error.expect("an error").code, "refused");
+        assert!(response.challenge.is_none());
+    }
+
+    #[test]
     fn the_snapshot_waits_for_the_first_publish() {
         let f = Fixture::new();
         let (handler, desk) = f.pair();
@@ -6776,7 +9057,17 @@ mod tests {
         let mut watching = handler.subscribe(None, false, &peer()).unwrap();
         assert!(!watching.renew_lease());
         assert!(held.renew_lease());
+        // A closed terminal is no choice to go on in the background: another screen may take
+        // over at once, else the lease is lost.
         drop(held);
+        assert_eq!(board.lease_state(), LeaseState::Held);
+        let next = handler.subscribe(None, true, &peer()).unwrap();
+        drop(next);
+        std::thread::sleep(SHORT * 2);
+        assert_eq!(board.lease_state(), LeaseState::Lost);
+        let leaving = handler.subscribe(None, true, &peer()).unwrap();
+        board.let_go();
+        drop(leaving);
         assert_eq!(board.lease_state(), LeaseState::Released);
         let mut lapsing = handler.subscribe(None, true, &peer()).unwrap();
         std::thread::sleep(SHORT * 2);
@@ -6790,6 +9081,65 @@ mod tests {
         std::thread::sleep(SHORT * 2);
         assert!(!next.renew_lease());
         assert_eq!(board.lease_state(), LeaseState::Lost);
+    }
+
+    #[test]
+    fn a_closed_screen_frees_the_lease_while_its_stream_still_waits() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixStream;
+
+        use super::super::server::{HumanServer, ServerOptions};
+
+        let f = Fixture::new();
+        let (send, _inbox) = mpsc::channel();
+        let board = Arc::new(Board::default());
+        let handler = EngineHandler::new(Arc::clone(&board), send, f.stop_file.clone(), || 1.0);
+        board
+            .publish(&f.conn(), &EngineFacts::new("run-1", 1.0), 1.0)
+            .unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("hl")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("sock/human/orch.sock");
+        let opts = ServerOptions::new(Arc::new(|_: &UnixStream| peer()));
+        let server = HumanServer::bind(&path, Arc::new(handler), opts).unwrap();
+        let stopper = server.stopper();
+        let serving = std::thread::spawn(move || server.serve());
+
+        let mut screen = UnixStream::connect(&path).unwrap();
+        screen
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        screen
+            .write_all(
+                b"{\"v\":1,\"id\":\"s\",\"op\":\"ux_subscribe\",\"args\":{\"lease\":true}}\n",
+            )
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(&screen).read_line(&mut reply).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["lease"], true, "{reply}");
+        // The stream's writer waits for the next event behind a publish under way, as it can
+        // for a whole poll; the screen's terminal closes meanwhile.
+        let feed = lock(&board.feed);
+        drop(screen);
+        // The next screen, often the next `orch` in the same terminal, takes over at once
+        // (§22.3), not only once that writer looks again.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let taken = loop {
+            if board.take_lease().is_ok() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(feed);
+        stopper.stop();
+        serving.join().unwrap().unwrap();
+        assert!(taken, "the closed screen still holds the lease");
     }
 
     fn sample_briefing(
@@ -6815,6 +9165,9 @@ mod tests {
                 limits: Vec::new(),
                 api_usd_est: None,
                 models: Vec::new(),
+                check_counts: None,
+                change_size: None,
+                pairs: None,
             },
             outputs: Vec::new(),
             landing: None,
@@ -6825,12 +9178,15 @@ mod tests {
             trusted_base: None,
             amendments: Vec::new(),
             one_way: Vec::new(),
+            one_way_left_out: None,
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share: orch_contract::VerifyShare {
                 target: 0.7,
                 actual: None,
             },
+            requirements: None,
+            judge_notes: None,
         }
     }
 
@@ -7147,7 +9503,10 @@ mod tests {
                 .unwrap();
         assert_eq!(snap.unread_briefings, 1);
         assert_eq!(snap.goals[0].briefing_id.as_deref(), Some("B1"));
-        assert!(snap.banners.is_empty());
+        let [banner] = &snap.banners[..] else {
+            panic!("{:?}", snap.banners)
+        };
+        assert_eq!(banner.banner_id, "briefing:B1");
 
         let got_b1: Briefing = serde_json::from_value(
             handler
@@ -7396,6 +9755,117 @@ mod tests {
     }
 
     #[test]
+    fn the_event_log_is_read_back_a_page_at_a_time() {
+        use crate::events::{Level, emit};
+        use orch_store::work;
+
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        let mut conn = f.conn();
+        for goal in ["G1", "G2"] {
+            seed_goal(&mut conn, goal, 100.0);
+        }
+        let spec = serde_json::json!({});
+        orch_store::write(&mut conn, |tx| {
+            work::insert_lineage(tx, "L1", "R1", &[], &[], 100.0)?;
+            let card = work::NewCard {
+                id: "C00001",
+                goal_id: "G1",
+                repo_id: "R1",
+                lineage_id: "L1",
+                slug: "a",
+                kind: "chore",
+                spec: &spec,
+                depends_on: &[],
+                state: "ready",
+                acceptance_ref: None,
+                acceptance_hashes: &[],
+                hold_reason: None,
+                hold_kind: None,
+                created_at: None,
+            };
+            work::insert_cards(tx, &[card], 100.0)?;
+            tx.execute("DELETE FROM events", [])?;
+            for (kind, level, subjects, payload) in [
+                ("goal_state", Level::Info, vec![("goal", "G1")], serde_json::json!({"state": "active"})),
+                ("goal_state", Level::Info, vec![("goal", "G2")], serde_json::json!({"state": "active"})),
+                (
+                    "held",
+                    Level::High,
+                    vec![("card", "C00001")],
+                    serde_json::json!({"kind": "infra", "reason": format!("a\nb {}", "x".repeat(400))}),
+                ),
+                (
+                    "offering_disabled",
+                    Level::Warn,
+                    vec![("offering", "claude-build")],
+                    serde_json::json!({"reason": "policy_block", "note": null}),
+                ),
+            ] {
+                let subjects = subjects
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
+                emit(tx, kind, level, &subjects, payload.as_object().unwrap(), 101.0).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 102.0), 102.0)
+            .unwrap();
+        let ask = |args: Value| handler.query("events", args.as_object().unwrap(), &peer());
+        let page =
+            |args: Value| -> EventPage { serde_json::from_value(ask(args).unwrap()).unwrap() };
+        let kinds =
+            |p: &EventPage| -> Vec<String> { p.rows.iter().map(|r| r.kind.clone()).collect() };
+
+        let all = page(serde_json::json!({}));
+        assert_eq!((all.rows.len(), all.before), (4, None));
+        assert_eq!(all.rows[0].text.text, "state: active");
+        assert_eq!(
+            all.rows[3].text.text,
+            "offering: claude-build, reason: policy_block"
+        );
+        // The events of a card are its goal's as well.
+        let goal = page(serde_json::json!({"goal_id": "G1"}));
+        assert_eq!(kinds(&goal), ["goal_state", "held"]);
+        let held = &goal.rows[1];
+        assert!(
+            held.text
+                .text
+                .starts_with("C00001: kind: infra, reason: a b x")
+        );
+        assert_eq!(held.text.text.chars().count(), 300);
+        assert!(held.text.truncated);
+        assert_eq!(
+            held.targets,
+            [TargetRef::new(Kind::Card, "C00001").unwrap()]
+        );
+        let warned = serde_json::json!({"level": "warn", "goal_id": "G1", "card_id": "C00001"});
+        assert_eq!(kinds(&page(warned)), ["held"]);
+        // Back from the newest, page by page.
+        let last = page(serde_json::json!({"limit": 3}));
+        assert_eq!(last.before, Some(last.rows[0].n));
+        let first = page(serde_json::json!({"limit": 3, "before": last.before}));
+        assert_eq!((first.rows.len(), first.before), (1, None));
+        assert_eq!(first.rows[0], all.rows[0]);
+        for bad in [
+            serde_json::json!({"limit": 0}),
+            serde_json::json!({"limit": 101}),
+            serde_json::json!({"level": "loud"}),
+            serde_json::json!({"goal_id": "C00001"}),
+            serde_json::json!({"since": 1}),
+        ] {
+            assert_eq!(
+                ask(bad.clone()).unwrap_err().code,
+                ErrorCode::BadRequest,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn folder_and_doctor_queries_validate_args_and_isolate_corrupt_doctor_kv() {
         let f = Fixture::new();
         let (handler, desk) = f.pair();
@@ -7601,6 +10071,181 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn a_diagnosis_counts_the_protected_edits_the_check_refused_in_the_change() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        let mut conn = f.conn();
+        seed_goal(&mut conn, "G1", 90.0);
+        let root = f.db.parent().unwrap();
+        let git = Git::new(&root.join("gitconfig"), GitOptions::default()).unwrap();
+        git.init_canonical(&root.join("demo.git"), "main").unwrap();
+        let git = Canonical::new(git, &root.join("demo.git"));
+        let commit = |files: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                fs::write(dir.path().join(name), text).unwrap();
+            }
+            let tree = git.collect_tree(dir.path(), &CollectOpts::default());
+            git.commit_for_tree(&tree.unwrap(), None).unwrap()
+        };
+        let hook = "import pytest\n\n\ndef pytest_configure(config):\n    pass\n";
+        let settings = "[tool.pytest.ini_options]\naddopts = ";
+        let base = commit(&[
+            ("conftest.py", hook),
+            ("pyproject.toml", &format!("{settings}'-q'\n")),
+        ]);
+        // One protected file moved away, and the test settings in another file changed.
+        let head = commit(&[
+            ("helpers.py", hook),
+            ("pyproject.toml", &format!("{settings}'-x'\n")),
+        ]);
+        git.set_ref(&format!("{WIP_PREFIX}A00001"), &head).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "UPDATE repos SET canonical_path = ?1",
+                [root.join("demo.git").to_str().unwrap()],
+            )?;
+            tx.execute(
+                "INSERT INTO lineages (id, repo_id, owns_paths, test_ids, strikes, held, \
+                 created_at, updated_at) VALUES ('L1', 'R1', '[]', '[]', 3, 1, 1, 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 hold_kind, created_at, updated_at) VALUES ('C00001', 'G1', 'R1', 'L1', 'held', \
+                 'build', '{}', 'held', 'strikes', 1, 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
+                 base_sha, start_tree, started_at, ended_at, outcome) VALUES ('A00001', \
+                 'C00001', 'L1', 'build', 'claude.claude_plan.default.high', 'local', ?1, 't', \
+                 1, 2, 'succeeded')",
+                [&base],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 100.0), 100.0)
+            .unwrap();
+
+        let args = serde_json::json!({"card_id": "C00001"});
+        let answer = handler.query("diagnosis", args.as_object().unwrap(), &peer());
+        let report: orch_contract::FailureDiagnosis =
+            serde_json::from_value(answer.unwrap()).unwrap();
+        let size = report.summary.2;
+        assert_eq!(size.key, MessageKey::DiagnosisDiffSize);
+        assert_eq!(size.args["files"], Scalar::Int(2));
+        assert_eq!(size.args["protected_edits"], Scalar::Int(2));
+    }
+
+    /// With the shipped `routes.toml` each kind of card has routes of its own. The diagnosis
+    /// offers those alone, in their order, and a route of another role is refused.
+    #[test]
+    fn a_held_card_is_offered_and_takes_only_the_routes_of_its_own_role() {
+        use crate::manager::apply::{applied_config, apply, plan};
+        for kind in ["chore", "test", "build"] {
+            let f = Fixture::new();
+            let (handler, desk) = f.pair();
+            let mut conn = f.conn();
+            let control = tempfile::tempdir().unwrap();
+            std::fs::create_dir(control.path().join("rubrics")).unwrap();
+            crate::policy::init::write_templates(control.path()).unwrap();
+            // The one name the person has to fill in.
+            let aliases = control.path().join("aliases.toml");
+            let shipped = std::fs::read_to_string(&aliases).unwrap();
+            let filled = shipped.replace("\nmodel = \"\"", "\nmodel = \"agy-model\"");
+            std::fs::write(&aliases, filled).unwrap();
+            let hash = plan(&conn, control.path()).unwrap().hash;
+            apply(&mut conn, control.path(), &hash, 90.0).unwrap();
+            seed_goal(&mut conn, "G1", 90.0);
+            orch_store::write(&mut conn, |tx| {
+                orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], 90.0)?;
+                orch_store::work::insert_cards(
+                    tx,
+                    &[orch_store::work::NewCard {
+                        id: "C00001",
+                        goal_id: "G1",
+                        repo_id: "R1",
+                        lineage_id: "L1",
+                        slug: "held",
+                        kind,
+                        spec: &serde_json::json!({}),
+                        depends_on: &[],
+                        state: "held",
+                        acceptance_ref: None,
+                        acceptance_hashes: &[],
+                        hold_reason: Some("three strikes"),
+                        hold_kind: Some("strikes"),
+                        created_at: Some(90.0),
+                    }],
+                    90.0,
+                )
+            })
+            .unwrap();
+            desk.board()
+                .publish(&conn, &EngineFacts::new("run-1", 100.0), 100.0)
+                .unwrap();
+            let config = applied_config(&conn).unwrap();
+            let role: Vec<_> = config.role(kind).iter().map(|o| o.id.clone()).collect();
+            let offered = || -> Vec<String> {
+                let args = serde_json::json!({"card_id": "C00001"});
+                let answer = handler
+                    .query("diagnosis", args.as_object().unwrap(), &peer())
+                    .unwrap();
+                let report: orch_contract::FailureDiagnosis =
+                    serde_json::from_value(answer).unwrap();
+                report.routes.into_iter().map(|r| r.offering_id).collect()
+            };
+            assert_eq!(offered(), role, "{kind}");
+
+            let pick = |id: &str| {
+                request(
+                    ActionKind::HoldRetryRoute,
+                    ActionParams::HoldRetryRoute {
+                        card_id: "C00001".into(),
+                        offering_id: id.into(),
+                    },
+                )
+            };
+            let board = desk.board();
+            let others: Vec<_> = config
+                .offerings()
+                .into_iter()
+                .filter(|o| !role.contains(&o.id))
+                .collect();
+            assert!(!others.is_empty());
+            for other in others {
+                let refused = board
+                    .hold_preflight_rejection(&conn, &pick(&other.id))
+                    .unwrap()
+                    .expect("a route of another role");
+                assert_eq!(refused.error.unwrap().code, "bad_request");
+                assert!(retry_with_route(&mut conn, "C00001", &other.id, 101.0).is_err());
+            }
+            let card = read::get_card(&conn, "C00001").unwrap().unwrap();
+            assert_eq!(card.state, "held");
+            let fields = orch_store::v4::get_card_v4_fields(&conn, "C00001").unwrap();
+            assert_eq!(fields.unwrap().pinned_offering, None);
+
+            conn.execute(
+                "UPDATE offerings SET disabled = 1 WHERE id = ?1",
+                [&role[0]],
+            )
+            .unwrap();
+            assert_eq!(offered(), role[1..], "{kind}: one is off");
+            assert!(
+                board
+                    .hold_preflight_rejection(&conn, &pick(&role[1]))
+                    .unwrap()
+                    .is_none()
+            );
+            retry_with_route(&mut conn, "C00001", &role[1], 101.0).unwrap();
+        }
     }
 
     #[test]
@@ -7831,7 +10476,13 @@ mod tests {
             let l = work_tree(lure);
             l.check_site(
                 // The status fails on the missing HEAD commit: an unknown count, said as one.
-                || assert_eq!(count_dirty_files(&l.repo), 1, "{lure:?}"),
+                || {
+                    assert_eq!(
+                        count_dirty_files(&l.repo, &FolderGuard::default()),
+                        1,
+                        "{lure:?}"
+                    )
+                },
                 // The count's git goes through phase0, which hands no `Command` out: this is
                 // the same status through the manager's runner, whose environment phase0's
                 // starts from, to show a status here reaches the promisor once that is gone.
@@ -7867,7 +10518,7 @@ mod tests {
             for name in ["n1.md", "n2.md"] {
                 std::fs::write(folder.source.join(name), "n\n").unwrap();
             }
-            let count = count_dirty_files(&folder.source);
+            let count = count_dirty_files(&folder.source, &folder.guard);
             wrong.extend(folder.trespasses("dirty count"));
             let unknown = matches!(
                 lure,
@@ -7887,7 +10538,7 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
         // A clean work tree gives 1 too: the banner says there are uncommitted files.
         let folder = Folder::new(Lure::Fsmonitor);
-        assert_eq!(count_dirty_files(&folder.source), 1);
+        assert_eq!(count_dirty_files(&folder.source, &folder.guard), 1);
         assert_eq!(folder.trespasses("dirty count"), Vec::<String>::new());
     }
 }

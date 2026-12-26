@@ -12,8 +12,13 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
+#[path = "process/plan.rs"]
+mod plan;
 #[path = "process/schema.rs"]
 mod schema;
+
+#[path = "process/live.rs"]
+mod live;
 
 /// Compile the synthetic CLI once per test binary.
 fn compiled_fake() -> &'static Path {
@@ -706,6 +711,20 @@ fn login_requires_consistent_route_evidence_from_both_streams() {
     assert!(!f.login.join("worker-ran").exists());
 }
 
+/// DESIGN.md §6.3: a check that fails for another reason does not say that the login is gone.
+#[test]
+fn a_failed_login_probe_means_no_login_only_when_it_says_so() {
+    let f = Fixture::new();
+    let change = f.login.join("probe-change");
+    for (probe, reason) in [
+        ("signed-out", Failure::LoginRequired),
+        ("broken", Failure::Transient),
+    ] {
+        fs::write(&change, probe).unwrap();
+        assert_eq!(f.spec().check_login(TIME), Err(reason), "{probe}");
+    }
+}
+
 #[test]
 fn login_never_discards_conflicting_evidence_before_a_long_stderr_tail() {
     let f = Fixture::new();
@@ -856,6 +875,36 @@ fn a_refusal_keeps_only_completed_turn_counts_for_accounting() {
         assert_eq!(error.usage, expected, "{mode}");
         assert!(error.limits.is_empty(), "{mode}");
         assert!(!error.rollout_reports_chatgpt, "{mode}");
+    }
+}
+
+#[test]
+fn a_worker_that_was_killed_is_told_from_one_that_failed() {
+    let f = Fixture::new();
+    for (mode, reason, killed) in [
+        ("killed", Failure::TaskFailed, true),
+        ("killed-status", Failure::TaskFailed, true),
+        ("failed", Failure::TaskFailed, false),
+        ("auth", Failure::LoginRequired, false),
+    ] {
+        let failure = f.spec().run_with_limits(mode, TIME).err().unwrap();
+        assert_eq!((failure.reason, failure.killed), (reason, killed), "{mode}");
+    }
+}
+
+/// Nothing ran, so nothing was spent: a caller must not count it as a started run.
+#[test]
+fn a_supervisor_that_could_not_start_the_cli_is_told_from_a_cli_that_failed() {
+    let f = Fixture::new();
+    for (mode, not_started) in [
+        ("not-started", true),
+        ("started-then-125", false),
+        ("failed", false),
+        ("auth", false),
+    ] {
+        let failure = f.spec().run_with_limits(mode, TIME).err().unwrap();
+        assert_eq!(failure.not_started, not_started, "{mode}");
+        assert!(!failure.killed, "{mode}");
     }
 }
 

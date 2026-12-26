@@ -1,7 +1,7 @@
 //! DN-15: persist the classification before applying it. A restart can finish
 //! the same attempt without running its worker or counting a failure twice.
 
-use orch_contract::Outcome;
+use orch_contract::{AttemptMode, Outcome, PremiseBroken};
 use orch_store::work::{self, Finish, Usage};
 use orch_store::{Connection, StoreError, Transaction, read, write::kv_set};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,8 @@ use super::codec::enum_text;
 use super::engine::{event, key, state};
 use super::handoff::Handoff;
 use super::holds::{hold, strike};
+use super::worker_failure::CONTENT_REFUSED;
+use super::worker_status::MissingDependency;
 use crate::events::Level;
 use crate::model::{Card, HoldKind};
 use crate::pystr::py_prefix;
@@ -37,13 +39,59 @@ pub(super) struct EndMark {
     pub result_tree: Option<String>,
     pub changed: bool,
     pub claims: Value,
+    /// The package change a blocked worker asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<MissingDependency>,
+    /// What a premise review found to be wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premise: Option<PremiseBroken>,
     pub at: f64,
 }
 
+/// What made the end known. Each says what the run used: `None` when its CLI never started,
+/// zeros when it started and did not say (§10).
 pub(super) enum Source<'a> {
-    Worker(Usage<'a>),
-    PolicyBlock(&'a str, &'a [Offering]),
-    Restart,
+    Worker(Option<Usage<'a>>),
+    PolicyBlock(&'a str, &'a [Offering], Option<Usage<'a>>),
+    /// Whether the manager had recorded the run's process group.
+    Restart(bool),
+}
+
+/// The counts an attempt row stores: an end with no reported usage has none, not zeros (§12).
+pub(super) fn measured<'a>(used: Option<&Usage<'a>>) -> Option<Usage<'a>> {
+    used.filter(|u| **u != Usage::default()).cloned()
+}
+
+/// What a run used, with its cost only when bought credits `paid` for it: the plan's own use is
+/// counted in tokens (§12).
+pub(super) fn priced(mut used: Usage<'_>, paid: bool) -> Usage<'_> {
+    used.usd_est = used.usd_est.filter(|_| paid);
+    used
+}
+
+/// §12: one ledger row per run, however it ended. Its role is the card's kind, or that of the
+/// review the run was.
+pub(super) fn charge(
+    tx: &Transaction<'_>,
+    a: &read::AttemptRow,
+    usage: Usage<'_>,
+    duration_s: Option<f64>,
+    now: f64,
+) -> Result<(), StoreError> {
+    let row = work::LedgerRow {
+        attempt_id: Some(&a.id),
+        offering_id: &a.offering_id,
+        usage,
+        duration_s,
+    };
+    let id = work::ledger_append(tx, &row, now)?;
+    if orch_store::user_version(tx)? >= 4 {
+        let review = orch_store::v4::get_attempt_v4_fields(tx, &a.id)?
+            .is_some_and(|f| f.mode == AttemptMode::PremiseReview.as_str());
+        let role = if review { "premise" } else { &a.role };
+        orch_store::v4::set_ledger_role_tag(tx, id, Some(role))?;
+    }
+    Ok(())
 }
 
 impl EndMark {
@@ -63,6 +111,20 @@ impl EndMark {
 
     pub fn blocked(&self) -> bool {
         self.outcome == Outcome::Succeeded && self.worker_status.as_deref() == Some("blocked")
+    }
+
+    /// Whether the card now waits for the package its worker asked for (§25.5).
+    pub fn waits_for_package(
+        &self,
+        tx: &Transaction<'_>,
+        c: &Card,
+        id: &str,
+        now: f64,
+    ) -> Result<bool, StoreError> {
+        match &self.package {
+            Some(wanted) => super::packages::request(tx, c, id, wanted, now),
+            None => Ok(false),
+        }
     }
 
     pub fn replayable(&self) -> bool {
@@ -88,8 +150,7 @@ impl EndMark {
             .as_deref()
             .map(|s| py_prefix(&redact(s), 500).to_owned());
         let outcome = enum_text(&self.outcome);
-        let worker = matches!(&source, Source::Worker(u) if *u != Usage::default());
-        let (level, payload) = match source {
+        let (level, mut payload) = match source {
             // `_after_attempt`: a counted failure or a dropped leak is a warning.
             Source::Worker(_) | Source::PolicyBlock(..) => (
                 if self.leaked || self.counts_as_failure {
@@ -99,7 +160,7 @@ impl EndMark {
                 },
                 json!({"outcome":outcome,"changed":self.changed}),
             ),
-            Source::Restart => (
+            Source::Restart(_) => (
                 Level::Warn,
                 json!({
                     "outcome":outcome, "counts":self.counts_as_failure, "recovered":true,
@@ -107,11 +168,19 @@ impl EndMark {
                 }),
             ),
         };
-        let (usage, policy) = match source {
-            Source::Worker(served) => (served, None),
-            Source::PolicyBlock(vendor, routes) => (Usage::default(), Some((vendor, routes))),
-            Source::Restart => (Usage::default(), None),
+        // How long a run went on that ended while no manager watched is unknown.
+        let seen = !matches!(source, Source::Restart(_));
+        let (used, policy) = match source {
+            Source::Worker(used) => (used, None),
+            Source::PolicyBlock(vendor, routes, used) => (used, Some((vendor, routes))),
+            Source::Restart(started) => (started.then(Usage::default), None),
         };
+        let attempt = read::get_attempt(tx, id)?;
+        let paid = match &attempt {
+            Some(a) => orch_store::routes::spends_credits(tx, &a.offering_id, now)?,
+            None => false,
+        };
+        let used = used.map(|u| priced(u, paid));
         if !work::finish_attempt(
             tx,
             id,
@@ -120,22 +189,21 @@ impl EndMark {
                 reason: reason.as_deref(),
                 result_tree: self.result_tree.as_deref(),
                 counts_as_failure: self.counts_as_failure,
-                // An end with no reported usage stores no counts, not zeros (§12).
-                usage: worker.then(|| usage.clone()),
+                usage: measured(used.as_ref()),
                 ended_at: now,
             },
         )? {
             return Ok(());
         }
-        // §12: one ledger row per worker turn that reported usage, as in the reference.
-        if worker && let Some(a) = read::get_attempt(tx, id)? {
-            let row = work::LedgerRow {
-                attempt_id: Some(id),
-                offering_id: &a.offering_id,
-                usage: usage.clone(),
-                duration_s: Some((now - a.started_at).max(0.0)),
-            };
-            work::ledger_append(tx, &row, now)?;
+        if seen {
+            super::worker_failure::note_route(tx, &c.id, id, self, now)?;
+        }
+        if paid {
+            payload["paid"] = true.into();
+        }
+        if let (Some(a), Some(usage)) = (&attempt, &used) {
+            let duration = seen.then(|| (now - a.started_at).max(0.0));
+            charge(tx, a, usage.clone(), duration, now)?;
         }
         if self.result_tree.as_ref().is_some_and(|s| !s.is_empty())
             && read::kv_get(tx, &key(c, "resume_seed"))?.is_some()
@@ -154,7 +222,7 @@ impl EndMark {
             return state(tx, c, "checking", now);
         }
         if let Some((mut h, why)) = handoff {
-            h.spent(&usage);
+            h.spent(&used.unwrap_or_default());
             h.save(tx, &why, now)?;
         }
         if let Some((vendor, routes)) = policy {
@@ -162,15 +230,17 @@ impl EndMark {
             // subscription can carry models from more than one vendor.
             let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
             retry.blocked_vendors.insert(vendor.into());
-            if !routes
-                .iter()
-                .any(|o| !retry.blocked_vendors.contains(&o.model_vendor))
-            {
+            // A person's pick is not swapped for another vendor without them.
+            let pin = super::claim::pinned(tx, c)?;
+            if !routes.iter().any(|o| {
+                pin.as_ref().is_none_or(|id| *id == o.id)
+                    && !retry.blocked_vendors.contains(&o.model_vendor)
+            }) {
                 return hold(
                     tx,
                     c,
                     HoldKind::Infra,
-                    "provider refused the content and no other vendor is configured",
+                    &format!("{CONTENT_REFUSED} and no other route is left for this card"),
                     None,
                     None,
                     now,
@@ -183,6 +253,9 @@ impl EndMark {
         }
         super::engine::reset_infra(tx, c, now)?;
         if self.blocked() {
+            if self.waits_for_package(tx, c, id, now)? {
+                return Ok(());
+            }
             let reason = self.blocked_reason.as_deref().unwrap_or_default();
             hold(
                 tx,
@@ -194,15 +267,11 @@ impl EndMark {
                 now,
             )
         } else {
-            strike(
-                tx,
-                c,
-                cards,
-                reason.as_deref().unwrap_or_default(),
-                Some(id),
-                None,
-                now,
-            )
+            let why = reason.as_deref().unwrap_or_default();
+            match &self.premise {
+                Some(said) => super::premise::broken(tx, c, cards, id, said, why, now),
+                None => strike(tx, c, cards, why, Some(id), None, now),
+            }
         }
     }
 

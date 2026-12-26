@@ -9,8 +9,10 @@
 mod commands;
 #[cfg(unix)]
 pub use commands::{
-    StatusReport, StopOutcome, human_socket, state_root, status, stop, submit_goal,
+    GoalError, StatusReport, StopOutcome, act, human_socket, release, standing, state_root, status,
+    stop, submit_goal,
 };
+pub mod intent;
 #[cfg(unix)]
 pub mod local;
 pub mod process;
@@ -39,6 +41,9 @@ pub enum ClientError {
     ResponseTooLarge,
     /// The engine reported a failure while servicing the request.
     ServerInternal,
+    /// The engine has another contract major. It did not get the action, or its answer to a
+    /// full stop cannot be read.
+    Incompatible,
     /// The engine refused this peer. Reconnecting cannot change its permissions.
     AccessDenied,
 }
@@ -61,6 +66,7 @@ impl fmt::Display for ClientError {
             Self::UnknownQuery(what) => write!(f, "unknown query: {what}"),
             Self::ResponseTooLarge => f.write_str("engine response too large"),
             Self::ServerInternal => f.write_str("internal engine error"),
+            Self::Incompatible => f.write_str("the engine has another contract version"),
             Self::AccessDenied => f.write_str("human socket access denied"),
         }
     }

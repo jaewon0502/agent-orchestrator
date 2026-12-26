@@ -1,117 +1,183 @@
-//! The light paths of DESIGN §22.4: `orch status [--json]` and `orch stop`.
-//! Both call `orch-client` only. They start no screen, engine or model and
-//! leave the terminal mode alone (§29 boundary test 2). They never print text
+//! The light paths of DESIGN §22.4: `orch status [--json]`, `orch stop`, `orch pause` and
+//! `orch resume` while a manager answers. They call `orch-client` only. They start no screen,
+//! engine or model and leave the terminal mode alone (§29 boundary test 2). They never print text
 //! the manager or the store supplied: ids and enum names pass a strict check.
-//! What they say comes from `messages/{ko,en}.toml`, so this file holds no
+//! What they say, and what `entry` says, comes from `messages/{ko,en}.toml`, so this file holds no
 //! sentence of either language.
 
 use orch_client::{ClientError, StatusReport, StopOutcome};
-use orch_contract::{ActionResponse, ActionStatus, Locale, StatusJson};
+use orch_contract::{
+    ActionParams, ActionResponse, ActionStatus, EngineState, Locale, StatusJson, TodoItem,
+};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub(crate) const USAGE: &str = "orch status [--json]\norch stop";
+pub(crate) const USAGE: &str = "orch [--mouse | --no-mouse]\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop [--card <id> | --offering <id> | --vendor <name>]\norch pause\norch resume [--card <id> | --offering <id> | --vendor <name>]";
 
-/// The settings' default (§32.2), for what is said before any status is read.
-const DEFAULT_LOCALE: Locale = Locale::Ko;
-
-/// Every message the light paths print, by its key in `messages/*.toml`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Msg {
-    StatusUnread,
-    StatusNotInstalled,
-    StatusNotJson,
-    StopDone,
-    StopAccepted,
-    StopRefused,
-    StopUnclear,
-    StopRequested,
-    StopAlreadyRequested,
-    StopNoFile,
-    StopAgentCli,
-    StopFailed,
-    WhyBusy,
-    WhyOffline,
-    WhyDenied,
-    WhyOther,
-    SummaryManager,
-    SummaryOnline,
-    SummaryOffline,
-    SummaryCounters,
-    SummaryStops,
-    SummaryNoStops,
-    SummaryPaused,
-    SummaryGoals,
-    SummaryGoal,
-    SummaryTodo,
-    SummaryItem,
+/// The language of what is said before any status is read: the system's, which is also what the
+/// settings start with (§32.2).
+pub(crate) fn locale() -> Locale {
+    static SYSTEM: LazyLock<Locale> =
+        LazyLock::new(|| Locale::of_system(std::env::var("LANG").ok().as_deref()));
+    *SYSTEM
 }
 
-impl Msg {
-    #[cfg(test)]
-    const ALL: [Msg; 27] = [
-        Msg::StatusUnread,
-        Msg::StatusNotInstalled,
-        Msg::StatusNotJson,
-        Msg::StopDone,
-        Msg::StopAccepted,
-        Msg::StopRefused,
-        Msg::StopUnclear,
-        Msg::StopRequested,
-        Msg::StopAlreadyRequested,
-        Msg::StopNoFile,
-        Msg::StopAgentCli,
-        Msg::StopFailed,
-        Msg::WhyBusy,
-        Msg::WhyOffline,
-        Msg::WhyDenied,
-        Msg::WhyOther,
-        Msg::SummaryManager,
-        Msg::SummaryOnline,
-        Msg::SummaryOffline,
-        Msg::SummaryCounters,
-        Msg::SummaryStops,
-        Msg::SummaryNoStops,
-        Msg::SummaryPaused,
-        Msg::SummaryGoals,
-        Msg::SummaryGoal,
-        Msg::SummaryTodo,
-        Msg::SummaryItem,
-    ];
+/// The enum of the messages and the key of each in `messages/*.toml`.
+macro_rules! messages {
+    ($($name:ident = $key:literal,)*) => {
+        /// Every message `orch` prints outside a screen.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Msg { $($name,)* }
 
-    const fn key(self) -> &'static str {
-        match self {
-            Msg::StatusUnread => "status_unread",
-            Msg::StatusNotInstalled => "status_not_installed",
-            Msg::StatusNotJson => "status_not_json",
-            Msg::StopDone => "stop_done",
-            Msg::StopAccepted => "stop_accepted",
-            Msg::StopRefused => "stop_refused",
-            Msg::StopUnclear => "stop_unclear",
-            Msg::StopRequested => "stop_requested",
-            Msg::StopAlreadyRequested => "stop_already_requested",
-            Msg::StopNoFile => "stop_no_file",
-            Msg::StopAgentCli => "stop_agent_cli",
-            Msg::StopFailed => "stop_failed",
-            Msg::WhyBusy => "why_busy",
-            Msg::WhyOffline => "why_offline",
-            Msg::WhyDenied => "why_denied",
-            Msg::WhyOther => "why_other",
-            Msg::SummaryManager => "summary_manager",
-            Msg::SummaryOnline => "summary_online",
-            Msg::SummaryOffline => "summary_offline",
-            Msg::SummaryCounters => "summary_counters",
-            Msg::SummaryStops => "summary_stops",
-            Msg::SummaryNoStops => "summary_no_stops",
-            Msg::SummaryPaused => "summary_paused",
-            Msg::SummaryGoals => "summary_goals",
-            Msg::SummaryGoal => "summary_goal",
-            Msg::SummaryTodo => "summary_todo",
-            Msg::SummaryItem => "summary_item",
+        impl Msg {
+            #[cfg(test)]
+            const ALL: &[Msg] = &[$(Msg::$name,)*];
+
+            const fn key(self) -> &'static str {
+                match self { $(Msg::$name => $key,)* }
+            }
         }
-    }
+    };
+}
+
+messages! {
+    StatusUnread = "status_unread",
+    StatusNotInstalled = "status_not_installed",
+    StatusNotJson = "status_not_json",
+    StopDone = "stop_done",
+    StopAccepted = "stop_accepted",
+    StopRefused = "stop_refused",
+    StopUnclear = "stop_unclear",
+    StopRequested = "stop_requested",
+    StopAlreadyRequested = "stop_already_requested",
+    StopNoFile = "stop_no_file",
+    StopNothing = "stop_nothing",
+    StopAgentCli = "stop_agent_cli",
+    StopFailed = "stop_failed",
+    ActAskStopAll = "act_ask_stop_all",
+    ActAskStop = "act_ask_stop",
+    ActAskPause = "act_ask_pause",
+    ActAskResumeAll = "act_ask_resume_all",
+    ActAskResume = "act_ask_resume",
+    ActAskRelease = "act_ask_release",
+    ActAskGoal = "act_ask_goal",
+    ActStopped = "act_stopped",
+    ActPaused = "act_paused",
+    ActResumedAll = "act_resumed_all",
+    ActResumed = "act_resumed",
+    ActNotStopped = "act_not_stopped",
+    ActNothingStopped = "act_nothing_stopped",
+    ActPausedFor = "act_paused_for",
+    ActReleased = "act_released",
+    ActNoHold = "act_no_hold",
+    ActUnknownVendor = "act_unknown_vendor",
+    ActAccepted = "act_accepted",
+    ActRefused = "act_refused",
+    ActUnclear = "act_unclear",
+    ActAgentCli = "act_agent_cli",
+    ActFailed = "act_failed",
+    WhyBusy = "why_busy",
+    WhyOffline = "why_offline",
+    WhyDenied = "why_denied",
+    WhyVersion = "why_version",
+    WhyOther = "why_other",
+    SummaryManager = "summary_manager",
+    SummaryOnline = "summary_online",
+    SummaryOffline = "summary_offline",
+    SummaryCounters = "summary_counters",
+    SummaryStops = "summary_stops",
+    SummaryNoStops = "summary_no_stops",
+    SummaryPaused = "summary_paused",
+    SummaryGoals = "summary_goals",
+    SummaryGoal = "summary_goal",
+    SummaryTodo = "summary_todo",
+    SummaryItem = "summary_item",
+    OpenAgentCli = "open_agent_cli",
+    OpenUnanswered = "open_unanswered",
+    OpenElsewhere = "open_elsewhere",
+    OpenFolderRefused = "open_folder_refused",
+    OpenNoCommit = "open_no_commit",
+    OpenNoBranch = "open_no_branch",
+    OpenNoCli = "open_no_cli",
+    OpenNoLogin = "open_no_login",
+    OpenNoGit = "open_no_git",
+    OpenNoPython = "open_no_python",
+    OpenUpgrade = "open_upgrade",
+    OpenFound = "open_found",
+    OpenChecking = "open_checking",
+    OpenNew = "open_new",
+    OpenAdd = "open_add",
+    OpenFoundMore = "open_found_more",
+    OpenAdded = "open_added",
+    OpenNotAdded = "open_not_added",
+    LoginAgy = "login_agy",
+    LoginCodex = "login_codex",
+    LoginBusy = "login_busy",
+    LoginBack = "login_back",
+    LoginAgentCli = "login_agent_cli",
+    LoginUnusedHome = "login_unused_home",
+    LoginHome = "login_home",
+    OpenStopped = "open_stopped",
+    OpenCancelled = "open_cancelled",
+    OpenLeftLogin = "open_left_login",
+    OpenNotPinned = "open_not_pinned",
+    PinNotFound = "pin_not_found",
+    PinUnusable = "pin_unusable",
+    PinUntested = "pin_untested",
+    PinIo = "pin_io",
+    OpenRoot = "open_root",
+    OpenControl = "open_control",
+    OpenFailed = "open_failed",
+    OpenStarting = "open_starting",
+    OpenUnfinished = "open_unfinished",
+    OpenNotStarted = "open_not_started",
+    OpenResumed = "open_resumed",
+    OpenStillPaused = "open_still_paused",
+    OpenScreen = "open_screen",
+    LeaveAsk = "leave_ask",
+    LeavePaused = "leave_paused",
+    LeaveBackground = "leave_background",
+    LeaveUnclear = "leave_unclear",
+    LeaveAskPaused = "leave_ask_paused",
+    LeaveStillPaused = "leave_still_paused",
+    LeaveUnknown = "leave_unknown",
+    SayUnknown = "say_unknown",
+    SayNoTerminal = "say_no_terminal",
+    SayNotReady = "say_not_ready",
+    SayNeedsGit = "say_needs_git",
+    SayNoManager = "say_no_manager",
+    SayTaken = "say_taken",
+    SayNotSent = "say_not_sent",
+    SayBadText = "say_bad_text",
+    SayFailed = "say_failed",
+    LoginOk = "login_ok",
+    LoginMissing = "login_missing",
+    LoginNotNeeded = "login_not_needed",
+    LoginUnknown = "login_unknown",
+    LevelHigh = "level_high",
+    LevelWarn = "level_warn",
+    LevelInfo = "level_info",
+    DoctorCli = "doctor_cli",
+    DoctorClear = "doctor_clear",
+    DoctorFinding = "doctor_finding",
+    DoctorFix = "doctor_fix",
+    DoctorSpent = "doctor_spent",
+    DoctorSpentEach = "doctor_spent_each",
+    DoctorUnread = "doctor_unread",
+    CredAgentCli = "cred_agent_cli",
+    CredUnknown = "cred_unknown",
+    CredKeptOnly = "cred_kept_only",
+    CredFreeTier = "cred_free_tier",
+    CredValue = "cred_value",
+    CredStored = "cred_stored",
+    CredNotStored = "cred_not_stored",
+    CredTooLong = "cred_too_long",
+    CredLoggedIn = "cred_logged_in",
+    CredNoLogin = "cred_no_login",
+    CredUnchecked = "cred_unchecked",
 }
 
 type Catalog = BTreeMap<String, String>;
@@ -132,7 +198,7 @@ fn catalog(source: &str) -> Catalog {
 
 /// `msg` in `locale`, its placeholders filled from `args`. A key missing from
 /// the locale falls back to English, then to the key itself.
-fn say(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
+pub(crate) fn say(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
     let selected = match locale {
         Locale::Ko => &*KO,
         _ => &*EN,
@@ -149,7 +215,7 @@ fn say(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
 }
 
 /// One line of `msg`, for a reply.
-fn line(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
+pub(crate) fn line(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
     say(locale, msg, args) + "\n"
 }
 
@@ -162,7 +228,7 @@ pub(crate) struct Reply {
 }
 
 impl Reply {
-    fn out(code: u8, out: String) -> Self {
+    pub(crate) fn out(code: u8, out: String) -> Self {
         Self {
             code,
             out,
@@ -170,12 +236,18 @@ impl Reply {
         }
     }
 
-    fn err(code: u8, err: String) -> Self {
+    pub(crate) fn err(code: u8, err: String) -> Self {
         Self {
             code,
             out: String::new(),
             err,
         }
+    }
+
+    /// This reply, with what an earlier one said before it.
+    pub(crate) fn after(mut self, said: String) -> Self {
+        self.out.insert_str(0, &said);
+        self
     }
 
     pub(crate) fn emit(self) -> ExitCode {
@@ -200,7 +272,7 @@ pub(crate) fn stop() -> Reply {
 /// DESIGN §22.4: 0 when the manager answered, 3 when the store was read
 /// without it, 4 when there is no installation, 1 when nothing was read.
 fn status_reply(report: Result<StatusReport, ClientError>, json: bool) -> Reply {
-    let l = DEFAULT_LOCALE;
+    let l = locale();
     let report = match report {
         Ok(report) => report,
         Err(error) => {
@@ -222,10 +294,14 @@ fn status_reply(report: Result<StatusReport, ClientError>, json: bool) -> Reply 
 }
 
 fn stop_reply(outcome: Result<StopOutcome, ClientError>) -> Reply {
-    let l = DEFAULT_LOCALE;
+    let l = locale();
     match outcome {
-        Ok(StopOutcome::Answered(reply)) => answered(&reply),
+        Ok(StopOutcome::Answered(reply)) => {
+            let said = [Msg::StopAccepted, Msg::StopRefused, Msg::StopUnclear];
+            answered(&reply, line(l, Msg::StopDone, &[]), said)
+        }
         Ok(StopOutcome::Requested) => Reply::err(3, line(l, Msg::StopRequested, &[])),
+        Ok(StopOutcome::Nothing) => Reply::out(0, line(l, Msg::StopNothing, &[])),
         Ok(StopOutcome::AlreadyRequested) => Reply::err(3, line(l, Msg::StopAlreadyRequested, &[])),
         Err(ClientError::Offline(_)) => Reply::err(3, line(l, Msg::StopNoFile, &[])),
         // The caller check refuses a stop from under an agent CLI (§2.1) with
@@ -238,36 +314,181 @@ fn stop_reply(outcome: Result<StopOutcome, ClientError>) -> Reply {
     }
 }
 
-/// §27.5: a stop that was done or accepted carries no error, no challenge
-/// (needs_confirm only) and no result (a stop has none). An answer that does is
+/// The question before an action the person named runs, and what is said once it ran.
+fn words(params: &ActionParams) -> (Msg, Msg) {
+    use ActionParams as P;
+    match params {
+        P::Stop { target: None, .. } => (Msg::ActAskStopAll, Msg::StopDone),
+        P::Stop { .. } => (Msg::ActAskStop, Msg::ActStopped),
+        P::Pause { .. } => (Msg::ActAskPause, Msg::ActPaused),
+        P::Resume { target: None, .. } => (Msg::ActAskResumeAll, Msg::ActResumedAll),
+        P::Resume { .. } => (Msg::ActAskResume, Msg::ActResumed),
+        // No sentence and no option names any other action than a release.
+        _ => (Msg::ActAskRelease, Msg::ActReleased),
+    }
+}
+
+/// What the words of an action name, as ids only.
+fn names(params: &ActionParams) -> [(&'static str, &str); 2] {
+    use ActionParams as P;
+    let (target, route) = match params {
+        P::Stop { target, .. } | P::Resume { target, .. } => (target.as_deref(), None),
+        P::HoldRetryRoute {
+            card_id,
+            offering_id,
+        } => (Some(card_id.as_str()), Some(offering_id.as_str())),
+        _ => (None, None),
+    };
+    [
+        ("target", target.map_or("", plain)),
+        ("route", route.map_or("", plain)),
+    ]
+}
+
+/// The question that shows `params` to the person before they are sent (§18.1).
+pub(crate) fn question(params: &ActionParams) -> String {
+    say(locale(), words(params).0, &names(params))
+}
+
+/// As [`question`] for a resume that lifts what `row` tells of: what changed in a repository is
+/// shown with it (§7.1).
+pub(crate) fn resume_question(params: &ActionParams, row: &TodoItem) -> String {
+    let asked = question(params);
+    let Some(detail) = row.detail.as_ref().filter(|_| row.repo_changes.is_some()) else {
+        return asked;
+    };
+    let detail: String = detail.text.chars().filter(|c| !c.is_control()).collect();
+    let changed = say(locale(), Msg::ActPausedFor, &[("detail", &detail)]);
+    format!("{changed}\n{asked}")
+}
+
+/// As [`question`] for a full stop: it says how many attempts end (§18.1).
+pub(crate) fn stop_question(root: &Path) -> String {
+    let status = orch_client::status(root).ok().and_then(|r| r.status);
+    let running = status.map_or_else(|| "?".to_owned(), |s| s.counters.running.to_string());
+    let running = [("running", running.as_str())];
+    say(locale(), Msg::ActAskStopAll, &running)
+}
+
+/// Run one action the person named (§11.2, §18.1). Where the engine asks for a person's own word
+/// (§27.5), `agree` gets it for the question it is given, or says what to answer instead.
+///
+/// A resume of everything that names no row also asks about a repository that changed outside orch:
+/// that stop is lifted only by an answer to what changed.
+pub(crate) fn act(
+    params: ActionParams,
+    row: Option<&TodoItem>,
+    agree: impl Fn(&str) -> Result<(), Reply>,
+) -> Reply {
+    let everything = row.is_none() && matches!(params, ActionParams::Resume { target: None, .. });
+    let first = once(params, row, &agree);
+    if !everything || first.as_ref().is_ok_and(|reply| reply.code != 0) {
+        return first.unwrap_or_else(|nothing| nothing);
+    }
+    let standing = orch_client::state_root().and_then(|root| orch_client::standing(&root));
+    let mut rows = standing.unwrap_or_default().into_iter();
+    let Some((params, row)) = rows.find(|(_, row)| row.repo_changes.is_some()) else {
+        return first.unwrap_or_else(|nothing| nothing);
+    };
+    let said = first.map_or_else(|_| String::new(), |reply| reply.out);
+    let second = match agree(&resume_question(&params, &row)) {
+        Ok(()) => once(params, Some(&row), &|_: &str| Ok(())).unwrap_or_else(|gone| gone),
+        Err(reply) => reply,
+    };
+    second.after(said)
+}
+
+/// One action. `Err` is the answer to a resume that found nothing to lift.
+fn once(
+    params: ActionParams,
+    row: Option<&TodoItem>,
+    agree: &impl Fn(&str) -> Result<(), Reply>,
+) -> Result<Reply, Reply> {
+    let l = locale();
+    let asked = question(&params);
+    let done = line(l, words(&params).1, &names(&params));
+    let not_stopped = match &params {
+        ActionParams::Resume { target: None, .. } => Some(line(l, Msg::ActNothingStopped, &[])),
+        ActionParams::Resume { .. } => Some(line(l, Msg::ActNotStopped, &names(&params))),
+        _ => None,
+    };
+    let send = |params, row| {
+        orch_client::state_root().and_then(|root| orch_client::act(&root, params, row))
+    };
+    let mut sent = send(params, row);
+    if let Ok(reply) = &sent
+        && reply.status == ActionStatus::NeedsConfirm
+        && let Some(challenge) = &reply.challenge
+    {
+        if let Err(reply) = agree(&asked) {
+            return Ok(reply);
+        }
+        let challenge_id = challenge.challenge_id.clone();
+        sent = send(ActionParams::Confirm { challenge_id }, None);
+    }
+    if let (Ok(reply), Some(said)) = (&sent, not_stopped)
+        && reply.status == ActionStatus::Rejected
+        && reply.error.as_ref().is_some_and(|e| e.code == "not_found")
+    {
+        return Err(Reply::err(1, said));
+    }
+    Ok(match sent {
+        Ok(reply) => answered(
+            &reply,
+            done,
+            [Msg::ActAccepted, Msg::ActRefused, Msg::ActUnclear],
+        ),
+        // As for a stop: under an agent CLI the caller check refuses with this kind.
+        Err(ClientError::Protocol(_)) => Reply::err(1, line(l, Msg::ActAgentCli, &[])),
+        // It was not sent, so nothing is left to check.
+        Err(ClientError::Incompatible) => Reply::err(1, line(l, Msg::WhyVersion, &[])),
+        Err(error) => {
+            let gone = matches!(error, ClientError::Offline(_)) && !error.is_busy();
+            let why = say(l, why(&error), &[]);
+            Reply::err(
+                if gone { 3 } else { 1 },
+                line(l, Msg::ActFailed, &[("why", &why)]),
+            )
+        }
+    })
+}
+
+pub(crate) fn unknown_vendor(name: &str) -> Reply {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    let args = [("name", name.as_str())];
+    Reply::err(2, line(locale(), Msg::ActUnknownVendor, &args))
+}
+
+/// §27.5: an action that was done or accepted carries no error, no challenge
+/// (needs_confirm only) and no result (none of these has one). An answer that does is
 /// not taken as either: exit 1, nothing on stdout, and nothing sent again.
-fn answered(reply: &ActionResponse) -> Reply {
-    let l = DEFAULT_LOCALE;
+fn answered(reply: &ActionResponse, done: String, said: [Msg; 3]) -> Reply {
+    let l = locale();
+    let [accepted, refused, unclear] = said;
     let clean = reply.error.is_none() && reply.challenge.is_none() && reply.result.is_none();
     match reply.status {
-        ActionStatus::Done if clean => Reply::out(0, line(l, Msg::StopDone, &[])),
-        ActionStatus::Accepted if clean => Reply::out(0, line(l, Msg::StopAccepted, &[])),
-        ActionStatus::Done | ActionStatus::Accepted => {
-            Reply::err(1, line(l, Msg::StopUnclear, &[]))
-        }
+        ActionStatus::Done if clean => Reply::out(0, done),
+        ActionStatus::Accepted if clean => Reply::out(0, line(l, accepted, &[])),
+        ActionStatus::Done | ActionStatus::Accepted => Reply::err(1, line(l, unclear, &[])),
         _ => {
             let code = reply.error.as_ref().map_or("unknown", |e| plain(&e.code));
-            Reply::err(1, line(l, Msg::StopRefused, &[("code", code)]))
+            Reply::err(1, line(l, refused, &[("code", code)]))
         }
     }
 }
 
-fn why(error: &ClientError) -> Msg {
+pub(crate) fn why(error: &ClientError) -> Msg {
     match error {
         e if e.is_busy() => Msg::WhyBusy,
         ClientError::Offline(_) => Msg::WhyOffline,
         ClientError::AccessDenied => Msg::WhyDenied,
+        ClientError::Incompatible => Msg::WhyVersion,
         _ => Msg::WhyOther,
     }
 }
 
 /// An id or wire name as received, or `?` when it is not plainly one.
-fn plain(s: &str) -> &str {
+pub(crate) fn plain(s: &str) -> &str {
     let ok = (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'));
@@ -322,7 +543,8 @@ fn summary(s: &StatusJson, online: bool) -> String {
             }
         })
         .collect();
-    if s.engine.paused_reason.is_some() {
+    // The engine gives no reason for a pause that the contract has no word for.
+    if s.engine.paused_reason.is_some() || s.engine.state == EngineState::Paused {
         stops.push(say(l, Msg::SummaryPaused, &[]));
     }
     let stops = if stops.is_empty() {
@@ -378,6 +600,11 @@ mod tests {
         say(Locale::Ko, msg, &[])
     }
 
+    /// As it is said before a status is read: in the language of whoever runs the tests.
+    fn here(msg: Msg) -> String {
+        say(locale(), msg, &[])
+    }
+
     fn sample() -> StatusJson {
         serde_json::from_value(json!({
             "contract_version": CONTRACT_VERSION, "at": 2.0,
@@ -406,6 +633,30 @@ mod tests {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         Box::new(serde_json::from_value(doc).unwrap())
+    }
+
+    /// Going on with a changed repository accepts it, so what changed is in the question.
+    #[test]
+    fn the_question_of_a_resume_shows_what_changed() {
+        let mut row = json!({"item_id": "resume_scope:R1", "version": 3, "kind": "resume_scope",
+            "urgency": "decide_now", "level": "high", "target": {"kind": "R", "id": "R1"},
+            "title": {"key": "todo.resume_scope.repo_changed.title", "args": {"repo_id": "R1"},
+                "text_args": {}},
+            "detail": {"text": "main: moved\u{1b}[2J", "origin": "worker", "tainted": true,
+                "truncated": false},
+            "repo_changes": [], "created_at": 1.0, "actions": []});
+        let params = ActionParams::Resume {
+            scope: "repo".into(),
+            target: Some("R1".into()),
+        };
+        let asked = |row: &serde_json::Value| {
+            resume_question(&params, &serde_json::from_value(row.clone()).unwrap())
+        };
+        let changed = asked(&row);
+        assert!(changed.contains("main: moved") && !changed.contains('\u{1b}'));
+        assert!(changed.ends_with(&question(&params)));
+        row["detail"] = json!(null);
+        assert_eq!(asked(&row), question(&params));
     }
 
     /// Hangul syllables and jamo, the letters R5 keeps out of source.
@@ -529,6 +780,10 @@ mod tests {
         let text = summary(&paused, false);
         assert!(text.contains(&format!("\n{only}\n")), "{text}");
         assert!(!text.contains("secret") && !text.contains('\u{1b}'));
+        paused.engine.paused_reason = None;
+        assert!(!summary(&paused, false).contains(&format!("\n{only}\n")));
+        paused.engine.state = EngineState::Paused;
+        assert!(summary(&paused, false).contains(&format!("\n{only}\n")));
         let mut both = sample();
         both.engine.stops.truncate(1);
         both.engine.paused_reason = Some("human".into());
@@ -552,7 +807,7 @@ mod tests {
         let busy = status_reply(Err(ClientError::Offline("engine busy".into())), true);
         assert_eq!(busy.code, 1);
         assert!(busy.out.is_empty());
-        assert!(busy.err.contains(&ko(Msg::WhyBusy)));
+        assert!(busy.err.contains(&here(Msg::WhyBusy)));
         for error in [
             ClientError::Protocol("secret /path".into()),
             ClientError::ServerInternal,
@@ -568,11 +823,11 @@ mod tests {
     #[test]
     fn a_clean_stop_answer_is_exit_zero() {
         let done = stop_reply(Ok(StopOutcome::Answered(reply(json!({"status": "done"})))));
-        assert_eq!(done, Reply::out(0, ko(Msg::StopDone) + "\n"));
+        assert_eq!(done, Reply::out(0, here(Msg::StopDone) + "\n"));
         let accepted = stop_reply(Ok(StopOutcome::Answered(reply(
             json!({"status": "accepted"}),
         ))));
-        assert_eq!(accepted, Reply::out(0, ko(Msg::StopAccepted) + "\n"));
+        assert_eq!(accepted, Reply::out(0, here(Msg::StopAccepted) + "\n"));
     }
 
     #[test]
@@ -591,7 +846,7 @@ mod tests {
                 let r = stop_reply(Ok(StopOutcome::Answered(answer)));
                 assert_eq!(
                     r,
-                    Reply::err(1, ko(Msg::StopUnclear) + "\n"),
+                    Reply::err(1, here(Msg::StopUnclear) + "\n"),
                     "{status} {field}"
                 );
             }
@@ -604,20 +859,17 @@ mod tests {
             let answer = reply(json!({"status": status,
                 "error": {"code": "forbidden", "message": {"key": "error.denied"}}}));
             let r = stop_reply(Ok(StopOutcome::Answered(answer)));
-            let refused = line(DEFAULT_LOCALE, Msg::StopRefused, &[("code", "forbidden")]);
+            let refused = line(locale(), Msg::StopRefused, &[("code", "forbidden")]);
             assert_eq!(r, Reply::err(1, refused));
         }
         let odd = reply(json!({"status": "rejected",
             "error": {"code": "\u{1b}]0;title\u{7}", "message": {"key": "error.denied"}}}));
         let r = stop_reply(Ok(StopOutcome::Answered(odd)));
-        assert_eq!(
-            r.err,
-            line(DEFAULT_LOCALE, Msg::StopRefused, &[("code", "?")])
-        );
+        assert_eq!(r.err, line(locale(), Msg::StopRefused, &[("code", "?")]));
         let r = stop_reply(Ok(StopOutcome::Answered(reply(json!({"status": "stale"})))));
         assert_eq!(
             r.err,
-            line(DEFAULT_LOCALE, Msg::StopRefused, &[("code", "unknown")])
+            line(locale(), Msg::StopRefused, &[("code", "unknown")])
         );
     }
 
@@ -644,13 +896,13 @@ mod tests {
             ),
         ];
         for (outcome, code, msg) in cases {
-            assert_eq!(stop_reply(outcome), Reply::err(code, ko(msg) + "\n"));
+            assert_eq!(stop_reply(outcome), Reply::err(code, here(msg) + "\n"));
         }
         let denied = stop_reply(Err(ClientError::AccessDenied));
-        let why = ko(Msg::WhyDenied);
+        let why = here(Msg::WhyDenied);
         assert_eq!(
             denied,
-            Reply::err(1, line(Locale::Ko, Msg::StopFailed, &[("why", &why)]))
+            Reply::err(1, line(locale(), Msg::StopFailed, &[("why", &why)]))
         );
     }
 }

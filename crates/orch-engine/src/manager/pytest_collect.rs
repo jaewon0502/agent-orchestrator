@@ -7,6 +7,7 @@ use std::ffi::OsString;
 
 use serde::Serialize;
 
+use super::python::functions::takes_unknown_names;
 use crate::gitops::{Canonical, CanonicalError, EXEC_MODE, FILE_MODE, TreeEntry, glob_text};
 use crate::junit::PYTEST;
 use crate::model::DoneCriterion;
@@ -24,6 +25,11 @@ const VALUE_OPTIONS: &[&str] = &[
     "--durations", "--import-mode", "--log-level", "--log-file", "--doctest-glob",
 ];
 
+/// The settings that say which functions of a test file are tests.
+const NAMES: &[&str] = &["python_functions", "python_classes"];
+/// How the name of every hook of pytest begins, and that of its list of plugins.
+const HOOK: &[u8] = b"pytest_";
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PytestCollect {
     pub test_globs: Vec<String>,
@@ -34,6 +40,9 @@ pub struct PytestCollect {
     /// Empty when the whole tree may be searched.
     pub test_roots: Vec<String>,
     pub stops_early: bool,
+    /// The settings or a plugin can make a function a test whose name does not say so.
+    #[serde(skip)]
+    pub own_names: bool,
 }
 
 impl PytestCollect {
@@ -77,16 +86,28 @@ pub(super) fn from_entries<'a>(
     for (path, entry) in entries {
         let path = glob_text(path);
         let (here, name) = path.rsplit_once('/').unwrap_or(("", &path));
-        if !matches!(entry.mode.as_str(), FILE_MODE | EXEC_MODE)
-            || !(INI_FILES.contains(&name) || TOML_FILES.contains(&name))
-        {
+        if !matches!(entry.mode.as_str(), FILE_MODE | EXEC_MODE) {
+            continue;
+        }
+        if name == "conftest.py" && !result.own_names {
+            // A hook or a plugin, its own or one it takes in, can do what the settings do.
+            git.blob_bytes(&[&entry.oid], MAX_PYPROJECT_BYTES, |_, data| {
+                result.own_names = data.is_none_or(|data| {
+                    data.windows(HOOK.len()).any(|w| w == HOOK) || takes_unknown_names(data)
+                });
+                Ok(())
+            })?;
+        }
+        if !(INI_FILES.contains(&name) || TOML_FILES.contains(&name)) {
             continue;
         }
         let blob = git.blob_text(&entry.oid, MAX_PYPROJECT_BYTES)?;
         if blob.truncated || blob.binary {
+            result.own_names = true;
             continue;
         }
         let Some(config) = Config::read(name, &blob.text) else {
+            result.own_names |= NAMES.iter().any(|key| blob.text.contains(key));
             continue;
         };
         root_config |= here.is_empty();
@@ -105,6 +126,7 @@ pub(super) fn from_entries<'a>(
         all.python.extend(config.patterns.python);
         all.docs.extend(config.patterns.docs);
         all.imports_product |= config.patterns.imports_product;
+        result.own_names |= config.own_names || !config.plugins.is_empty();
         result.plugins.extend(config.plugins);
         result.stops_early |= config.stops_early;
     }
@@ -118,6 +140,8 @@ pub(super) fn from_entries<'a>(
     for c in criteria.into_iter().filter(|c| c.runner == PYTEST) {
         result.plugins.extend(plugins(&c.argv));
         picks_config |= c.argv.iter().any(|arg| picks_own_config(arg));
+        result.own_names |=
+            picks_config || (c.argv.iter()).any(|arg| NAMES.iter().any(|key| arg.contains(key)));
         for arg in path_args(&c.argv) {
             let path = arg.split("::").next().unwrap_or("");
             let norm = path
@@ -159,7 +183,7 @@ pub(super) fn is_directory(entries: &BTreeMap<OsString, TreeEntry>, name: &str) 
         .is_some_and(|(p, _)| glob_text(p).starts_with(&prefix))
 }
 
-pub(super) fn path_args(argv: &[String]) -> impl Iterator<Item = &str> {
+pub(crate) fn path_args(argv: &[String]) -> impl Iterator<Item = &str> {
     argv.iter().enumerate().filter_map(|(i, arg)| {
         (!arg.starts_with('-') && (i == 0 || !VALUE_OPTIONS.contains(&argv[i - 1].as_str())))
             .then_some(arg.as_str())
@@ -208,6 +232,7 @@ struct Config {
     doctest_modules: bool,
     doctest_off: bool,
     stops_early: bool,
+    own_names: bool,
 }
 
 impl Config {
@@ -244,6 +269,7 @@ impl Config {
         let mut files = words(table.get("python_files"), false)?;
         let mut paths = words(table.get("testpaths"), false)?;
         let opts = words(table.get("addopts"), true)?;
+        self.own_names |= NAMES.iter().any(|key| table.contains_key(*key));
         self.plugins.extend(plugins(&opts));
         self.stops_early = stops_early(&opts, self.stops_early);
         for (i, opt) in opts.iter().enumerate() {
@@ -268,7 +294,7 @@ impl Config {
                 match py_strip(key) {
                     "python_files" => files.extend(values),
                     "testpaths" => paths.extend(values),
-                    _ => {}
+                    key => self.own_names |= NAMES.contains(&key),
                 }
             }
         }
@@ -489,6 +515,58 @@ fn in_class(chars: &str, target: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gitops::{CollectOpts, Git, GitOptions};
+
+    /// Whether a `conftest.py` with this text can make any function a test.
+    #[test]
+    fn a_conftest_that_nobody_can_be_sure_of_may_have_its_own_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo.git");
+        let git = Git::new(&temp.path().join("gitconfig"), GitOptions::default()).unwrap();
+        let init = ["init", "--bare", "-q", repo.to_str().unwrap()];
+        git.run(&init, &Default::default()).unwrap();
+        let git = Canonical::new(git, &repo);
+        let own_names = |text: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("tests")).unwrap();
+            std::fs::write(dir.path().join("tests/conftest.py"), text).unwrap();
+            let tree = git.collect_tree(dir.path(), &CollectOpts::default());
+            let found = pytest_collect(&git, &tree.unwrap(), &[]).unwrap();
+            found.own_names
+        };
+        for text in [
+            "def pytest_configure(config):\n    pass\n",
+            "pytest_plugins = ['hooks']\n",
+            "from hooks import pytest_configure\n",
+            "from hooks import *\n",
+            "from hooks import  *\n",
+            "from hooks import\t*\n",
+            "from hooks import*\n",
+            "from .hooks import \\\n  *\n",
+            "import os; from hooks import  *\n",
+            "if True:\n    pass\nelse:\n    from hooks import  *\n",
+            "try:\n    import a\nexcept ImportError:\n    from hooks import  *\n",
+            "try:\n    pass\nfinally:\n    from hooks import  *\n",
+            "with a:\n    for b in c:\n        from hooks import  *\n",
+            // Python itself, or orch, cannot read these.
+            "def broken(:\n",
+            "# -*- coding: cp1252 -*-\nimport os\n",
+            "x = '\0'\n",
+        ] {
+            assert!(own_names(text.as_bytes()), "{text:?}");
+        }
+        assert!(own_names(b"x = '\xff'\n"));
+        let long = usize::try_from(MAX_PYPROJECT_BYTES).unwrap() + 1;
+        assert!(own_names(&vec![b'#'; long]));
+        for text in [
+            "",
+            "import pytest\n\n@pytest.fixture\ndef calc():\n    return 2 * 3\n",
+            "from hooks import calc\n",
+            "# from hooks import *\nTEXT = 'from hooks import *'\n",
+        ] {
+            assert!(!own_names(text.as_bytes()), "{text:?}");
+        }
+    }
 
     #[test]
     fn toml_config_rejects_bom_toml_1_1_and_out_of_range_datetimes() {

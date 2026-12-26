@@ -6,12 +6,13 @@ use orch_contract::{
     PeekView, RawLogPage, TextOrigin,
     ids::{Kind, parse_id},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const HISTORY: usize = 200;
 
 /// One attempt on one subscription. Log text is display-only, never a file path.
+#[derive(Clone)]
 pub struct LivePeek {
     stream: StreamId,
     view: PeekView,
@@ -22,6 +23,17 @@ impl LivePeek {
     pub fn view(&self) -> &PeekView {
         &self.view
     }
+}
+
+/// This page of the log of this attempt, if the reply is that.
+pub(crate) fn decode_log(reply: Value, attempt: &str, page: i64) -> Option<RawLogPage> {
+    let log: RawLogPage = serde_json::from_value(reply).ok()?;
+    (log.attempt_id == attempt
+        && log.page == page
+        && (0..log.pages).contains(&log.page)
+        // A cleaned log still contains worker output (§27.2).
+        && log.lines.iter().all(|line| line.origin == TextOrigin::Worker))
+    .then_some(log)
 }
 
 impl<C: EngineClient> EngineLink<C> {
@@ -116,21 +128,8 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::InvalidAction);
         }
         let args = json!({"attempt_id": view.attempt_id, "page": page});
-        let reply = self.query("raw_log", &args)?;
-        match serde_json::from_value::<RawLogPage>(reply) {
-            Ok(log)
-                if log.attempt_id == view.attempt_id
-                    && log.page == page
-                    && (0..log.pages).contains(&log.page)
-                    // A cleaned log still contains worker output (§27.2).
-                    && log.lines.iter().all(|line| line.origin == TextOrigin::Worker) =>
-            {
-                Ok(log)
-            }
-            _ => {
-                self.disconnect();
-                Err(LinkError::Protocol)
-            }
-        }
+        self.checked_query("raw_log", &args, |reply| {
+            decode_log(reply, &view.attempt_id, page)
+        })
     }
 }

@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::path::Path;
 use std::process::Command;
 
-use orch_engine::admission::{MacPoint, Mode, Reservation, ShedState};
+use orch_engine::admission::{MacPoint, Mode, Point, Reservation, ShedState};
 use orch_engine::manager::places::Places;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -104,7 +104,7 @@ fn replay(name: &str, initial: Mode, steps: Vec<Step>) {
                 memory_max: None,
             })
             .collect();
-        point.set(step.point.map(measurement));
+        point.set(step.point.map(|v| Point::Mac(measurement(v))));
         let due = places.due(now);
         let state = if step.sample {
             places.sample(now, &claims).map(facts)

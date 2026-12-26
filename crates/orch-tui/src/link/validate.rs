@@ -3,8 +3,8 @@
 use super::{LinkError, decisions, diagnosis, id_number, workflow};
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
-    AnswerChoice, BlueprintRef, ConfirmChallenge, ConfirmNeed, ConfirmState, GoalPhase, ParamSpec,
-    Snapshot, TargetRef, TodoItem, TodoKind, UxEventBody as Event,
+    AnswerChoice, BlueprintRef, ConfirmChallenge, ConfirmNeed, ConfirmState, GoalPhase,
+    LandingTarget, ParamSpec, Snapshot, TargetRef, TodoItem, TodoKind, UxEventBody as Event,
     ids::{Kind, parse_id},
 };
 use std::collections::BTreeMap;
@@ -342,6 +342,14 @@ fn scoped_target(r: &ActionRequest, scope: &str, id: &str) -> bool {
                     .is_none_or(|t| t.kind == Kind::Card && t.id == id)
         }
         "vendor" | "offering" => r.target.is_none() && !id.trim().is_empty(),
+        // What changed is on the row, so the request names it (§27.4).
+        "repo" => {
+            matches!(&r.params, P::Resume { .. })
+                && r.item_id.is_some()
+                && r.target
+                    .as_ref()
+                    .is_some_and(|t| t.kind == Kind::Repo && t.id == id)
+        }
         _ => false,
     }
 }
@@ -542,13 +550,18 @@ pub(super) fn check(
             .map(|t| (t.kind, &t.id))
             .or(subject)
             .or_else(|| session.map(|p| (Kind::Goal, &p.goal_id)));
+        // The engine takes a look at a CLI without a row only (§27.5). A route is also turned on in
+        // the settings, whatever row there is about it or another one.
+        let anywhere = matches!(r.params, P::CliRecheck { .. } | P::OfferingEnable { .. });
         if r.expect.item_version.is_some()
-            || items(s).any(|i| {
-                (i.target == r.target || i.target.as_ref().map(|t| (t.kind, &t.id)) == effective)
-                    && i.actions.iter().any(|a| {
-                        a.action == Some(r.action) && super::providers::covers(a, &r.params)
-                    })
-            })
+            || !anywhere
+                && items(s).any(|i| {
+                    (i.target == r.target
+                        || i.target.as_ref().map(|t| (t.kind, &t.id)) == effective)
+                        && i.actions.iter().any(|a| {
+                            a.action == Some(r.action) && super::providers::covers(a, &r.params)
+                        })
+                })
         {
             return Err(invalid);
         }
@@ -694,11 +707,19 @@ pub(super) fn check(
             decisions::pending_package(s, item, request_id)
                 && matches!(decision.as_str(), "approve" | "reject")
         }
+        P::HoldRetryGroup { card_ids } => {
+            let (item, _) = row.ok_or(invalid)?;
+            item.kind == TodoKind::Unhold && item.covers.as_ref() == Some(card_ids)
+        }
         _ if diagnosis_card.is_some() => {
             let (item, spec) = row.ok_or(invalid)?;
             diagnosis::valid_action(s, item, &r.params, spec, context.is_some())
         }
-        P::LandingApply { goal_id, target } => {
+        P::LandingApply {
+            goal_id,
+            target,
+            branch,
+        } => {
             let goal = s
                 .goals
                 .iter()
@@ -718,6 +739,7 @@ pub(super) fn check(
                 pickers.all(|p| offers(p, target.as_str()))
             };
             available
+                && (branch.is_none() || *target == LandingTarget::Branch)
                 && (offered || (row.is_none() && context.is_some()))
                 && (matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly)
                     || (goal.phase == GoalPhase::Done && offered))
@@ -829,9 +851,10 @@ pub(super) fn check(
     // The snapshot can establish a minimum even when the row omits its flags.
     // The settings query supplies option-specific information later (§23.3).
     let state = ConfirmState {
-        lifts_full_stop: matches!(&r.params, P::Resume { scope, .. } if scope == "all")
-            && (s.engine.stops.iter().any(|stop| stop.scope == "all")
-                || row.is_some_and(|(i, _)| i.kind == TodoKind::ResumeAll)),
+        lifts_full_stop: matches!(&r.params, P::Resume { scope, .. } if scope == "repo")
+            || matches!(&r.params, P::Resume { scope, .. } if scope == "all")
+                && (s.engine.stops.iter().any(|stop| stop.scope == "all")
+                    || row.is_some_and(|(i, _)| i.kind == TodoKind::ResumeAll)),
         releases_one_way_hold: row.is_some_and(|(i, _)| i.kind == TodoKind::Unhold),
         ..ConfirmState::default()
     };

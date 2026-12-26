@@ -425,7 +425,6 @@ def run_intake(
                 "blocked_by_hold": a.blocked_by_hold,
                 "held_lineages": list(a.held_lineages),
                 "also_overlapped": list(a.also_overlapped),
-                "needs_r2": a.needs_r2,
                 "notes": list(a.notes_ko),
             }
             for a in res.cards

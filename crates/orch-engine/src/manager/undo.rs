@@ -3,7 +3,8 @@
 //!
 //! - `undo_last_merge` reverts the single newest landed ordinary merge of a goal (matching
 //!   `expect.merge_id`), places only that card in `held` with `hold_kind = "human_undo"` and
-//!   zero strikes, and rejects a second undo of the same merge as `Stale`.
+//!   zero strikes, and rejects a second undo of the same merge as `Stale`. The landed target
+//!   gets the revert commit only while it is exactly at canonical `main`; else it stays.
 //! - `undo_goal` is only allowed for goals with `state == "done"` and `phase IN ("briefing",
 //!   "landed")` (U58 / §25.0). It reverts all un-reverted landed ordinary merges of the goal in
 //!   reverse merge order on canonical `main`, holds all reverted cards as `human_undo` with zero
@@ -30,22 +31,30 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
-use orch_contract::{Check, CheckScope, CommandSpec, EnvVar, VerificationSpec};
+use orch_contract::{Check, CheckScope, CommandSpec, EnvVar, MockBoundary, VerificationSpec};
 use orch_store::v4::{self, NewLanding, NewRevertMerge};
 use orch_store::work::issue_id;
 use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
-use super::landing;
+use super::envcache::{Cache, Project};
+use super::{landing, local};
 use crate::criteria::{self, DoneCriterion};
-use crate::gitops::TRANSPORT_ENV;
+use crate::gitops::{CommitIdentity, TRANSPORT_ENV};
 use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
+use crate::loopback::Stubs;
 use crate::phase0::folder::{self, FolderGuard};
+use crate::phase0::seed;
+use crate::stacks::{Stack, toolchain_env};
+use crate::state::StatePaths;
+use crate::uxview::briefing::refresh_landing;
 
 const PENDING_GOAL_UNDO_KV_PREFIX: &str = "undo_goal_pending:";
 
@@ -63,6 +72,64 @@ struct PendingGoalUndo {
     landing_old_sha: Option<String>,
     #[serde(default)]
     goal_restored: bool,
+    /// Only the last merge is undone: the rest of the goal stays landed.
+    #[serde(default)]
+    last_merge_only: bool,
+}
+
+impl PendingGoalUndo {
+    /// What is to be done once the reverts of `targets` are on canonical `main` as `final_main`.
+    fn new(
+        targets: &[UndoTarget],
+        final_main: &str,
+        landed: Option<&PreparedSourceLanding>,
+    ) -> Self {
+        Self {
+            goal_id: targets[0].goal_id.clone(),
+            repo_id: targets[0].repo_id.clone(),
+            first_undone_merge_id: targets[0].merge_id.clone(),
+            final_main_sha: final_main.to_owned(),
+            landing_target: landed.map(|p| p.target.clone()),
+            landing_branch: landed.map(|p| p.branch.clone()),
+            landing_full_ref: landed.map(|p| p.full_ref.clone()),
+            landing_source_repo: landed.and_then(|p| p.source_canon.to_str().map(str::to_owned)),
+            landing_old_sha: landed.map(|p| p.old_sha.clone()),
+            goal_restored: false,
+            last_merge_only: false,
+        }
+    }
+
+    /// The state of the landing row that names the undone merge.
+    fn landing_state(&self) -> &'static str {
+        if self.last_merge_only {
+            "landed"
+        } else {
+            "reverted"
+        }
+    }
+
+    /// Record that the landed target is on the reverts now.
+    fn record_landing(&self, tx: &orch_store::Transaction<'_>, now: f64) -> Result<(), StoreError> {
+        let (Some(target), Some(branch)) = (&self.landing_target, &self.landing_branch) else {
+            return Ok(());
+        };
+        v4::insert_landing(
+            tx,
+            &NewLanding {
+                goal_id: &self.goal_id,
+                repo_id: &self.repo_id,
+                target,
+                branch,
+                remote: None,
+                sha: Some(&self.final_main_sha),
+                state: self.landing_state(),
+                undo_of_merge_id: Some(&self.first_undone_merge_id),
+                now,
+            },
+        )?;
+        refresh_landing(tx, &self.goal_id)?;
+        Ok(())
+    }
 }
 
 fn pending_goal_undo_key(goal_id: &str) -> String {
@@ -90,6 +157,7 @@ pub enum RevertCheckScope {
 
 #[derive(Clone, Debug)]
 struct UndoCheckItem {
+    check_id: String,
     is_full_only: bool,
     kind: UndoCheckKind,
 }
@@ -112,10 +180,7 @@ enum UndoCheckKind {
     },
     /// Required check kind or malformed specification that cannot be verified locally; always fails
     /// closed rather than silently passing.
-    Unsupported {
-        #[allow(dead_code)]
-        check_id: String,
-    },
+    Unsupported,
 }
 
 /// Configured deterministic verification commands loaded from `repo_profiles.verification`
@@ -123,6 +188,10 @@ enum UndoCheckKind {
 #[derive(Clone, Debug)]
 pub struct ConfiguredUndoChecks {
     checks: Vec<UndoCheckItem>,
+    /// Where the packages of the repository are; none for a database in memory.
+    cache: Option<Cache>,
+    /// The services the checks do not call.
+    mocks: Vec<MockBoundary>,
 }
 
 impl ConfiguredUndoChecks {
@@ -136,6 +205,19 @@ impl ConfiguredUndoChecks {
     /// Returns [`UndoError`] only on I/O or invalid configuration; command failures, unmet check
     /// assertions, unsupported required check kinds, or timeouts return `Ok(false)`.
     pub fn run(&self, worktree: &Path, scope: RevertCheckScope) -> Result<bool, UndoError> {
+        Ok(self
+            .first_failure(worktree, scope, &AtomicBool::new(false))?
+            .is_none())
+    }
+
+    /// As [`Self::run`], naming the first check that did not pass. Once `cancel` is set, the
+    /// running command and its process group are ended and no further check starts.
+    pub(crate) fn first_failure(
+        &self,
+        worktree: &Path,
+        scope: RevertCheckScope,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, UndoError> {
         let selected: Vec<&UndoCheckItem> = match scope {
             RevertCheckScope::TreeChanged => self.checks.iter().collect(),
             RevertCheckScope::TreeUnchanged => {
@@ -149,16 +231,27 @@ impl ConfiguredUndoChecks {
             }
         };
         if selected.is_empty() {
-            return Ok(false);
+            return Ok(Some(FULL_TEST.to_owned()));
+        }
+        let project = self.cache.as_ref().map(|c| c.project(worktree));
+        let Ok(stubs) = Stubs::start(&self.mocks, worktree) else {
+            return Ok(Some(selected[0].check_id.clone()));
+        };
+        let project = project.unwrap_or_default().with_stubs(&stubs);
+        if project.attach(worktree).is_err() {
+            return Ok(Some(selected[0].check_id.clone()));
         }
         for item in selected {
-            if !run_undo_check_item(worktree, item)? {
-                return Ok(false);
+            if !run_undo_check_item(worktree, &project, item, cancel)? {
+                return Ok(Some(item.check_id.clone()));
             }
         }
-        Ok(true)
+        Ok(None)
     }
 }
+
+/// The id of the check `kv("repo:<id>:full_test")` defines.
+pub(crate) const FULL_TEST: &str = "full_test";
 
 /// Load the repository's configured deterministic checks for undo / human-workspace verification.
 ///
@@ -189,9 +282,7 @@ pub fn load_configured_undo_checks(
                         let is_full_only =
                             j.scope == CheckScope::Full || full_ids.contains(j.check_id.as_str());
                         let kind = if j.argv.is_empty() {
-                            UndoCheckKind::Unsupported {
-                                check_id: j.check_id,
-                            }
+                            UndoCheckKind::Unsupported
                         } else {
                             UndoCheckKind::JUnit {
                                 criterion: DoneCriterion {
@@ -199,18 +290,20 @@ pub fn load_configured_undo_checks(
                                     argv: j.argv,
                                     expect: j.expect,
                                 },
-                                display: j.check_id,
+                                display: j.check_id.clone(),
                             }
                         };
-                        checks.push(UndoCheckItem { is_full_only, kind });
+                        checks.push(UndoCheckItem {
+                            check_id: j.check_id,
+                            is_full_only,
+                            kind,
+                        });
                     }
                     Check::SmokeCliCheck(s) => {
                         seen_ids.insert(s.check_id.clone());
                         let is_full_only = full_ids.contains(s.check_id.as_str());
                         let kind = if s.command.argv.is_empty() {
-                            UndoCheckKind::Unsupported {
-                                check_id: s.check_id,
-                            }
+                            UndoCheckKind::Unsupported
                         } else {
                             UndoCheckKind::SmokeCli {
                                 command: s.command,
@@ -220,56 +313,51 @@ pub fn load_configured_undo_checks(
                                 stdout_json_keys: s.stdout_json_keys,
                             }
                         };
-                        checks.push(UndoCheckItem { is_full_only, kind });
+                        checks.push(UndoCheckItem {
+                            check_id: s.check_id,
+                            is_full_only,
+                            kind,
+                        });
                     }
                     Check::GuardrailCheck(g) => {
                         seen_ids.insert(g.check_id.clone());
                         let is_full_only = full_ids.contains(g.check_id.as_str());
                         let kind = if g.command.argv.is_empty() {
-                            UndoCheckKind::Unsupported {
-                                check_id: g.check_id,
-                            }
+                            UndoCheckKind::Unsupported
                         } else {
                             UndoCheckKind::Guardrail { command: g.command }
                         };
-                        checks.push(UndoCheckItem { is_full_only, kind });
+                        checks.push(UndoCheckItem {
+                            check_id: g.check_id,
+                            is_full_only,
+                            kind,
+                        });
                     }
                     Check::ArtifactCheck(a) => {
                         seen_ids.insert(a.check_id.clone());
                         let is_full_only = full_ids.contains(a.check_id.as_str());
                         checks.push(UndoCheckItem {
+                            check_id: a.check_id,
                             is_full_only,
-                            kind: UndoCheckKind::Unsupported {
-                                check_id: a.check_id,
-                            },
+                            kind: UndoCheckKind::Unsupported,
                         });
                     }
                     Check::SmokeHttpCheck(h) => {
                         seen_ids.insert(h.check_id.clone());
                         let is_full_only = full_ids.contains(h.check_id.as_str());
                         checks.push(UndoCheckItem {
+                            check_id: h.check_id,
                             is_full_only,
-                            kind: UndoCheckKind::Unsupported {
-                                check_id: h.check_id,
-                            },
+                            kind: UndoCheckKind::Unsupported,
                         });
                     }
-                    Check::MetricCheck(m) => {
-                        seen_ids.insert(m.check_id.clone());
-                        let is_full_only = full_ids.contains(m.check_id.as_str());
-                        checks.push(UndoCheckItem {
-                            is_full_only,
-                            kind: UndoCheckKind::Unsupported {
-                                check_id: m.check_id,
-                            },
-                        });
-                    }
+                    // A lower score is what undoing an improvement means, and no fault.
+                    Check::MetricCheck(_) => {}
                     _ => {
                         checks.push(UndoCheckItem {
+                            check_id: "unknown".to_owned(),
                             is_full_only: false,
-                            kind: UndoCheckKind::Unsupported {
-                                check_id: "unknown".to_owned(),
-                            },
+                            kind: UndoCheckKind::Unsupported,
                         });
                     }
                 }
@@ -277,28 +365,25 @@ pub fn load_configured_undo_checks(
             for id in &spec.full_test {
                 if !id.trim().is_empty() && !seen_ids.contains(id.as_str()) {
                     checks.push(UndoCheckItem {
+                        check_id: id.clone(),
                         is_full_only: true,
-                        kind: UndoCheckKind::Unsupported {
-                            check_id: id.clone(),
-                        },
+                        kind: UndoCheckKind::Unsupported,
                     });
                 }
             }
             if !spec.seed_check.trim().is_empty() && !seen_ids.contains(spec.seed_check.as_str()) {
                 checks.push(UndoCheckItem {
+                    check_id: spec.seed_check,
                     is_full_only: false,
-                    kind: UndoCheckKind::Unsupported {
-                        check_id: spec.seed_check,
-                    },
+                    kind: UndoCheckKind::Unsupported,
                 });
             }
             for id in &spec.m1_checks {
                 if !id.trim().is_empty() && !seen_ids.contains(id.as_str()) {
                     checks.push(UndoCheckItem {
+                        check_id: id.clone(),
                         is_full_only: false,
-                        kind: UndoCheckKind::Unsupported {
-                            check_id: id.clone(),
-                        },
+                        kind: UndoCheckKind::Unsupported,
                     });
                 }
             }
@@ -311,17 +396,23 @@ pub fn load_configured_undo_checks(
         && !criterion.argv.is_empty()
     {
         checks.push(UndoCheckItem {
+            check_id: FULL_TEST.to_owned(),
             is_full_only: false,
             kind: UndoCheckKind::JUnit {
                 criterion,
-                display: "full_test".to_owned(),
+                display: FULL_TEST.to_owned(),
             },
         });
     }
     if checks.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(ConfiguredUndoChecks { checks }))
+        let root = conn.path().and_then(|db| Path::new(db).parent());
+        Ok(Some(ConfiguredUndoChecks {
+            checks,
+            cache: root.map(|root| Cache::of(&StatePaths::new(root))),
+            mocks: crate::loopback::mocks(conn, repo_id)?,
+        }))
     }
 }
 
@@ -448,26 +539,33 @@ struct UndoCommandOutput {
     stdout: Vec<u8>,
     stdout_tail: Vec<u8>,
     stdout_truncated: bool,
+    stderr_tail: Vec<u8>,
 }
 
 fn run_undo_check_command(
     worktree: &Path,
+    project: &Project,
     command: &CommandSpec,
     stdin: Option<&str>,
+    cancel: &AtomicBool,
 ) -> Option<UndoCommandOutput> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let (prog, args) = command.argv.split_first()?;
     if prog.trim().is_empty() || command.argv.iter().any(|a| a.contains('\0')) {
         return None;
     }
     let dir = safe_worktree_subdir(worktree, &command.cwd)?;
     let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let mut process = Command::new(prog);
+    let mut process = Command::new(project.program(prog));
     process
         .args(args)
         .current_dir(&dir)
         .env_clear()
-        .env("PATH", path_env)
         .env("LC_ALL", "C")
+        .envs(toolchain_env())
+        .envs(project.vars(&path_env))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if stdin.is_some() {
@@ -515,20 +613,20 @@ fn run_undo_check_command(
     {
         let buf = Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
-            read_bounded_into(stderr_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, false, &buf);
+            read_bounded_into(stderr_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, true, &buf);
             let _ = err_done_tx.send(());
         });
     }
 
     let timeout = Duration::from_secs(command.timeout_s.clamp(1, 300));
     let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
+    let mut cut_short = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
+                if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
+                    cut_short = true;
                     #[cfg(unix)]
                     kill_check_group(child_pid);
                     let _ = child.kill();
@@ -538,7 +636,7 @@ fn run_undo_check_command(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
-                timed_out = true;
+                cut_short = true;
                 #[cfg(unix)]
                 kill_check_group(child_pid);
                 let _ = child.kill();
@@ -548,7 +646,7 @@ fn run_undo_check_command(
         }
     };
 
-    if !timed_out {
+    if !cut_short {
         let grace_deadline = (Instant::now() + Duration::from_millis(200)).min(deadline);
         let out_closed = out_done_rx
             .recv_timeout(grace_deadline.saturating_duration_since(Instant::now()))
@@ -574,11 +672,16 @@ fn run_undo_check_command(
         .lock()
         .map(|g| (g.head.clone(), g.tail_bytes(), g.truncated))
         .unwrap_or_default();
+    let stderr_tail = stderr_buf
+        .lock()
+        .map(|g| g.tail_bytes())
+        .unwrap_or_default();
     Some(UndoCommandOutput {
         exit_code: i64::from(code),
         stdout,
         stdout_tail,
         stdout_truncated,
+        stderr_tail,
     })
 }
 
@@ -605,7 +708,21 @@ fn read_junit_report_file(path: &Path) -> Option<Vec<u8>> {
     Some(data)
 }
 
-fn run_undo_junit_check(worktree: &Path, criterion: &DoneCriterion, display: &str) -> bool {
+fn run_undo_junit_check(
+    worktree: &Path,
+    project: &Project,
+    criterion: &DoneCriterion,
+    display: &str,
+    cancel: &AtomicBool,
+) -> bool {
+    if Stack::of(&criterion.runner).is_some_and(|s| s != Stack::Pytest) {
+        let run = local::run_in_worktree(worktree, project, criterion, &|| {
+            cancel.load(Ordering::Relaxed)
+        });
+        return run.is_ok_and(|run| {
+            criteria::evaluate(criterion, Some(&run.report), &[], Some(run.exit.into())).passed
+        });
+    }
     let Ok(junit_dir) = create_junit_temp_dir() else {
         return false;
     };
@@ -629,7 +746,7 @@ fn run_undo_junit_check(worktree: &Path, criterion: &DoneCriterion, display: &st
         timeout_s: 300,
         display: display.to_owned(),
     };
-    let Some(out) = run_undo_check_command(worktree, &command, None) else {
+    let Some(out) = run_undo_check_command(worktree, project, &command, None, cancel) else {
         return false;
     };
     let Some(bytes) = read_junit_report_file(Path::new(&plan.junit_path)) else {
@@ -656,11 +773,75 @@ fn run_undo_junit_check(worktree: &Path, criterion: &DoneCriterion, display: &st
     criteria::evaluate(criterion, Some(&report), &[], Some(out.exit_code)).passed
 }
 
-fn run_undo_check_item(worktree: &Path, item: &UndoCheckItem) -> Result<bool, UndoError> {
+/// The seed check of a design that is about to be prepared (§25.3 step 4), run the same way as
+/// the checks of a revert, and the lines it printed last. A check of a kind this machine cannot
+/// run fails, and so does one that `cancel` ended.
+pub(super) fn run_seed_check(
+    worktree: &Path,
+    project: &Project,
+    spec: &VerificationSpec,
+    cancel: &AtomicBool,
+) -> (bool, Vec<String>) {
+    let smoke = spec.checks.iter().find_map(|c| match c {
+        Check::SmokeCliCheck(s) if s.check_id == spec.seed_check => Some(s),
+        _ => None,
+    });
+    let ran = smoke.and_then(|s| {
+        let stdin = s.stdin.as_deref();
+        let out = run_undo_check_command(worktree, project, &s.command, stdin, cancel)?;
+        Some((s, out))
+    });
+    let Some((s, out)) = ran else {
+        return (false, Vec::new());
+    };
+    let passed = smoke_passed(&out, s.expect_exit, &s.stdout_contains, &s.stdout_json_keys);
+    let printed = [&out.stdout_tail, &out.stderr_tail]
+        .into_iter()
+        .flat_map(|t| {
+            let text = String::from_utf8_lossy(t);
+            text.lines().map(str::to_owned).collect::<Vec<_>>()
+        })
+        .collect();
+    (passed, printed)
+}
+
+fn smoke_passed(
+    out: &UndoCommandOutput,
+    expect_exit: i64,
+    stdout_contains: &[String],
+    stdout_json_keys: &[String],
+) -> bool {
+    if out.exit_code != expect_exit {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if stdout_contains.iter().any(|n| !text.contains(n.as_str())) {
+        return false;
+    }
+    if stdout_json_keys.is_empty() {
+        return true;
+    }
+    if out.stdout_truncated {
+        return false;
+    }
+    match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+        Ok(serde_json::Value::Object(map)) => stdout_json_keys
+            .iter()
+            .all(|k| map.contains_key(k.as_str())),
+        _ => false,
+    }
+}
+
+fn run_undo_check_item(
+    worktree: &Path,
+    project: &Project,
+    item: &UndoCheckItem,
+    cancel: &AtomicBool,
+) -> Result<bool, UndoError> {
     match &item.kind {
-        UndoCheckKind::JUnit { criterion, display } => {
-            Ok(run_undo_junit_check(worktree, criterion, display))
-        }
+        UndoCheckKind::JUnit { criterion, display } => Ok(run_undo_junit_check(
+            worktree, project, criterion, display, cancel,
+        )),
         UndoCheckKind::SmokeCli {
             command,
             stdin,
@@ -668,46 +849,19 @@ fn run_undo_check_item(worktree: &Path, item: &UndoCheckItem) -> Result<bool, Un
             stdout_contains,
             stdout_json_keys,
         } => {
-            let Some(out) = run_undo_check_command(worktree, command, stdin.as_deref()) else {
-                return Ok(false);
-            };
-            if out.exit_code != *expect_exit {
-                return Ok(false);
-            }
-            if !stdout_contains.is_empty() {
-                let stdout_text = String::from_utf8_lossy(&out.stdout);
-                if stdout_contains
-                    .iter()
-                    .any(|needle| !stdout_text.contains(needle.as_str()))
-                {
-                    return Ok(false);
-                }
-            }
-            if !stdout_json_keys.is_empty() {
-                if out.stdout_truncated {
-                    return Ok(false);
-                }
-                let Ok(serde_json::Value::Object(map)) =
-                    serde_json::from_slice::<serde_json::Value>(&out.stdout)
-                else {
-                    return Ok(false);
-                };
-                if stdout_json_keys
-                    .iter()
-                    .any(|key| !map.contains_key(key.as_str()))
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            let stdin = stdin.as_deref();
+            let out = run_undo_check_command(worktree, project, command, stdin, cancel);
+            Ok(out.is_some_and(|out| {
+                smoke_passed(&out, *expect_exit, stdout_contains, stdout_json_keys)
+            }))
         }
         UndoCheckKind::Guardrail { command } => {
-            let Some(out) = run_undo_check_command(worktree, command, None) else {
+            let Some(out) = run_undo_check_command(worktree, project, command, None, cancel) else {
                 return Ok(false);
             };
             Ok(out.exit_code == 0)
         }
-        UndoCheckKind::Unsupported { .. } => Ok(false),
+        UndoCheckKind::Unsupported => Ok(false),
     }
 }
 
@@ -723,10 +877,24 @@ pub enum LandingBlockReason {
     BranchDiverged,
     NotFastForward,
     GitFailed,
+    /// An earlier undo of the goal has yet to reach the landed target.
+    EarlierUndoWaits,
+    /// Canonical `main` holds work of another goal that the landed target does not have.
+    OtherWorkNotLanded,
+}
+
+impl LandingBlockReason {
+    /// The person deleted the landed branch, or took it somewhere else.
+    fn moved_on(self) -> bool {
+        matches!(
+            self,
+            Self::SymbolicRef | Self::BranchMissing | Self::BranchDiverged
+        )
+    }
 }
 
 /// Summary of pending `committing` revert rows reconciled on restart.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecoveredReverts {
     /// Revert merge IDs already present on canonical `main`, finalized to `merged`.
     pub finalized_merge_ids: Vec<String>,
@@ -766,10 +934,26 @@ pub enum UndoLastOutcome {
         new_main_sha: String,
     },
     Stale,
+    /// Canonical `main` is on a commit the manager did not put there. A revert on top of it
+    /// would take it along, so nothing is undone.
+    MainMoved,
     ChecksFailed,
     Conflict {
         merge_id: String,
         card_id: String,
+    },
+    /// As [`UndoGoalOutcome::LandingBlocked`].
+    LandingBlocked {
+        branch: String,
+        reason: LandingBlockReason,
+    },
+    /// The merge is undone on canonical `main`, but the landed target did not move; recovery
+    /// brings it there.
+    LandingSyncFailed {
+        revert_merge_id: String,
+        card_id: String,
+        branch: String,
+        reason: LandingBlockReason,
     },
 }
 
@@ -785,6 +969,8 @@ pub enum UndoGoalOutcome {
         reverted_branch: Option<String>,
     },
     Stale,
+    /// As [`UndoLastOutcome::MainMoved`].
+    MainMoved,
     ChecksFailed,
     /// Pre-check blocked updating the previously landed target before mutating canonical `main` or
     /// the database; the goal remains untouched and retryable once cleared.
@@ -864,6 +1050,7 @@ enum PrepareResult {
     Ready(PreparedRevert),
     Conflict { merge_id: String, card_id: String },
     CasMismatch,
+    MainMoved,
 }
 
 /// Reconcile any `status = 'committing'` revert rows left by an interrupted process or DB write
@@ -983,6 +1170,12 @@ pub fn recover_pending_reverts(
         let on_main = is_hex_sha(&intent.final_main_sha)
             && landing::is_ancestor(canonical_repo, &intent.final_main_sha, &main_sha);
         if on_main {
+            // The goal was landed anew on top of the reverts: that is its last landing.
+            let landed_since = active_landing_for_goal(conn, &intent.goal_id)?
+                .and_then(|landed| landed.sha)
+                .is_some_and(|sha| {
+                    landing::is_ancestor(canonical_repo, &intent.final_main_sha, &sha)
+                });
             let landing_state = match (
                 intent.landing_target.as_deref(),
                 intent.landing_branch.as_deref(),
@@ -1016,6 +1209,9 @@ pub fn recover_pending_reverts(
                                 )
                             }) {
                             Ok(()) => LandingRecovery::Synced,
+                            Err(reason) if intent.last_merge_only && reason.moved_on() => {
+                                LandingRecovery::NoLanding
+                            }
                             Err(reason) => LandingRecovery::Blocked(reason),
                         }
                     }
@@ -1023,7 +1219,7 @@ pub fn recover_pending_reverts(
                 (None, None, None, None) => LandingRecovery::NoLanding,
                 _ => LandingRecovery::Blocked(LandingBlockReason::SourceRepoMissing),
             };
-            goal_undos_to_finalize.push((key, intent, landing_state));
+            goal_undos_to_finalize.push((key, intent, landing_state, landed_since));
         } else {
             goal_undo_keys_to_clear.push(key);
         }
@@ -1037,13 +1233,7 @@ pub fn recover_pending_reverts(
                  WHERE id = ?2 AND status = 'committing'",
                 (now, merge_id),
             )?;
-            tx.execute(
-                "UPDATE cards \
-                 SET state = 'held', hold_kind = 'human_undo', hold_reason = 'human_undo', \
-                     hold_fingerprint = NULL, hold_facts = NULL, updated_at = ?1 \
-                 WHERE id = ?2",
-                (now, card_id),
-            )?;
+            hold_undone(tx, card_id, now)?;
             recovered.finalized_merge_ids.push(merge_id.clone());
         }
         for merge_id in &to_abandon {
@@ -1054,55 +1244,29 @@ pub fn recover_pending_reverts(
             )?;
             recovered.abandoned_merge_ids.push(merge_id.clone());
         }
-        for (key, intent, landing_state) in &goal_undos_to_finalize {
+        for (key, intent, landing_state, landed_since) in &goal_undos_to_finalize {
             if !intent.goal_restored {
-                tx.execute(
-                    "UPDATE goals SET state = 'active', updated_at = ?1 \
-                     WHERE id = ?2 AND state = 'done'",
-                    (now, &intent.goal_id),
-                )?;
-                tx.execute(
-                    "UPDATE goals SET phase = 'running', updated_at = ?1 \
-                     WHERE id = ?2 AND phase IN ('briefing', 'landed')",
-                    (now, &intent.goal_id),
-                )?;
+                v4::reopen_goal(tx, &intent.goal_id, now)?;
             }
             match landing_state {
                 LandingRecovery::Synced => {
-                    if let (Some(target), Some(branch)) = (
-                        intent.landing_target.as_deref(),
-                        intent.landing_branch.as_deref(),
-                    ) {
-                        let already_recorded = tx
-                            .prepare(
-                                "SELECT 1 FROM landings \
-                                 WHERE goal_id = ?1 AND state = 'reverted' \
-                                   AND undo_of_merge_id = ?2 AND sha = ?3 \
-                                 LIMIT 1",
-                            )?
-                            .query((
-                                &intent.goal_id,
-                                &intent.first_undone_merge_id,
-                                &intent.final_main_sha,
-                            ))?
-                            .next()?
-                            .is_some();
-                        if !already_recorded {
-                            v4::insert_landing(
-                                tx,
-                                &NewLanding {
-                                    goal_id: &intent.goal_id,
-                                    repo_id: &intent.repo_id,
-                                    target,
-                                    branch,
-                                    remote: None,
-                                    sha: Some(&intent.final_main_sha),
-                                    state: "reverted",
-                                    undo_of_merge_id: Some(&intent.first_undone_merge_id),
-                                    now,
-                                },
-                            )?;
-                        }
+                    let already_recorded = tx
+                        .prepare(
+                            "SELECT 1 FROM landings \
+                             WHERE goal_id = ?1 AND state = ?2 \
+                               AND undo_of_merge_id = ?3 AND sha = ?4 \
+                             LIMIT 1",
+                        )?
+                        .query((
+                            &intent.goal_id,
+                            intent.landing_state(),
+                            &intent.first_undone_merge_id,
+                            &intent.final_main_sha,
+                        ))?
+                        .next()?
+                        .is_some();
+                    if !already_recorded && !landed_since {
+                        intent.record_landing(tx, now)?;
                     }
                     recovered.synced_landing_goals.push(intent.goal_id.clone());
                     tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
@@ -1218,6 +1382,8 @@ fn execute_undo_last_merge(
     execute_undo_last_merge_with_check(
         conn,
         canonical_repo,
+        None,
+        &FolderGuard::default(),
         goal_id,
         expected_merge_id,
         now,
@@ -1225,15 +1391,86 @@ fn execute_undo_last_merge(
     )
 }
 
+/// Who the revert commits are by: they reach the person's folder with the merges.
+fn reverted_by(source_repo: Option<&Path>, guard: &FolderGuard) -> CommitIdentity {
+    source_repo.map_or_else(CommitIdentity::manager, |source| {
+        folder::person_identity(source, guard.home.as_deref())
+    })
+}
+
+/// A reverted tree of `undo_last_merge` in a scratch checkout, before its checks. Neither the
+/// database nor canonical `main` has changed, so dropping it leaves nothing behind.
+pub(crate) struct ReadyLastUndo {
+    target: UndoTarget,
+    prepared: PreparedRevert,
+}
+
+impl ReadyLastUndo {
+    /// The tree the checks run on, and which of them.
+    pub(crate) fn tree(&self) -> (&Path, RevertCheckScope) {
+        (&self.prepared.scratch, self.prepared.check_scope)
+    }
+
+    pub(crate) fn target(&self) -> &UndoTarget {
+        &self.target
+    }
+}
+
+/// Make the reverted tree of `undo_last_merge`, or say why there is none.
+///
+/// # Errors
+/// As [`execute_undo_last_merge_with_check`].
+pub(crate) fn prepare_undo_last_merge(
+    conn: &Connection,
+    canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    guard: &FolderGuard,
+    goal_id: &str,
+    expected_merge_id: &str,
+) -> Result<Result<ReadyLastUndo, UndoLastOutcome>, UndoError> {
+    let target = match plan_undo_last_merge(conn, goal_id, expected_merge_id)? {
+        UndoLastPlan::Ready(t) => t,
+        UndoLastPlan::Stale => return Ok(Err(UndoLastOutcome::Stale)),
+    };
+    if let Some((branch, reason)) = earlier_undo_waits(conn, goal_id)? {
+        return Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason }));
+    }
+    if let Err((branch, reason)) =
+        precheck_landing_at_main(conn, canonical_repo, source_repo, guard, goal_id)?
+    {
+        return Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason }));
+    }
+    let who = reverted_by(source_repo, guard);
+    Ok(
+        match prepare_revert_commits(conn, canonical_repo, slice::from_ref(&target), &who)? {
+            PrepareResult::Ready(prepared) => Ok(ReadyLastUndo { target, prepared }),
+            PrepareResult::MainMoved => Err(UndoLastOutcome::MainMoved),
+            PrepareResult::Conflict { merge_id, card_id } => {
+                Err(UndoLastOutcome::Conflict { merge_id, card_id })
+            }
+            PrepareResult::CasMismatch => Err(UndoLastOutcome::Stale),
+        },
+    )
+}
+
 /// Execute `undo_last_merge` with a deterministic check callback invoked on the prepared scratch
 /// worktree before any database write or canonical `refs/heads/main` mutation (DESIGN.md §25.6).
+///
+/// A goal that has landed stays landed. Its target in `source_repo` gets the revert commit when
+/// it is exactly at canonical `main` now, so that nothing else reaches the person with it, and a
+/// checkout or a dirty work tree then refuses the undo as in [`execute_undo_goal_with_check`].
+/// Any other target is left alone: canonical `main` is ahead of it with work the person has not
+/// landed, or they moved it or deleted it.
 ///
 /// # Errors
 /// Returns [`UndoError`] on invalid inputs, schema < 4, git failure, check error, or SQLite
 /// failure.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_undo_last_merge_with_check<F>(
     conn: &mut Connection,
     canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    guard: &FolderGuard,
     goal_id: &str,
     expected_merge_id: &str,
     now: f64,
@@ -1245,25 +1482,88 @@ where
     if !now.is_finite() {
         return Err(UndoError::Invalid("now must be finite"));
     }
-    let target = match plan_undo_last_merge(conn, goal_id, expected_merge_id)? {
-        UndoLastPlan::Ready(t) => t,
-        UndoLastPlan::Stale => return Ok(UndoLastOutcome::Stale),
+    let ready = match prepare_undo_last_merge(
+        conn,
+        canonical_repo,
+        source_repo,
+        guard,
+        goal_id,
+        expected_merge_id,
+    )? {
+        Ok(ready) => ready,
+        Err(outcome) => return Ok(outcome),
     };
-
-    let prepared = match prepare_revert_commits(canonical_repo, std::slice::from_ref(&target))? {
-        PrepareResult::Ready(p) => p,
-        PrepareResult::Conflict { merge_id, card_id } => {
-            return Ok(UndoLastOutcome::Conflict { merge_id, card_id });
-        }
-        PrepareResult::CasMismatch => return Ok(UndoLastOutcome::Stale),
-    };
-
-    if !deterministic_check(&prepared.scratch, prepared.check_scope)? {
+    let (tree, scope) = ready.tree();
+    if !deterministic_check(tree, scope)? {
         return Ok(UndoLastOutcome::ChecksFailed);
+    }
+    apply_undo_last_merge(conn, canonical_repo, source_repo, guard, ready, now)
+}
+
+/// Apply a reverted tree whose checks passed. The merge must still be the newest one, the landed
+/// target of its goal must still take the revert and `main` must be where the checks saw it;
+/// otherwise nothing changes.
+///
+/// # Errors
+/// As [`execute_undo_last_merge_with_check`].
+pub(crate) fn apply_undo_last_merge(
+    conn: &mut Connection,
+    canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    guard: &FolderGuard,
+    ready: ReadyLastUndo,
+    now: f64,
+) -> Result<UndoLastOutcome, UndoError> {
+    if !now.is_finite() {
+        return Err(UndoError::Invalid("now must be finite"));
+    }
+    let ReadyLastUndo { target, prepared } = ready;
+    if plan_undo_last_merge(conn, &target.goal_id, &target.merge_id)?
+        != UndoLastPlan::Ready(target.clone())
+    {
+        return Ok(UndoLastOutcome::Stale);
+    }
+    // Before canonical `main` and the store change, as for a whole goal.
+    if let Some((branch, reason)) = earlier_undo_waits(conn, &target.goal_id)? {
+        return Ok(UndoLastOutcome::LandingBlocked { branch, reason });
+    }
+    let landed = match precheck_landing_at_main(
+        conn,
+        canonical_repo,
+        source_repo,
+        guard,
+        &target.goal_id,
+    )? {
+        Ok(landed) => landed,
+        Err((branch, reason)) => {
+            return Ok(UndoLastOutcome::LandingBlocked { branch, reason });
+        }
+    };
+    if landed
+        .as_ref()
+        .is_some_and(|landed| landed.old_sha != prepared.initial_main)
+    {
+        return Ok(UndoLastOutcome::Stale);
     }
 
     // Write-ahead durable `committing` record BEFORE mutating canonical refs/heads/main.
     let step = &prepared.steps[0];
+    let pending_key = pending_goal_undo_key(&target.goal_id);
+    // The goal itself does not go back to `running`, so there is nothing to restore.
+    let pending = landed.as_ref().map(|landed| PendingGoalUndo {
+        goal_restored: true,
+        last_merge_only: true,
+        ..PendingGoalUndo::new(
+            std::slice::from_ref(&target),
+            &prepared.final_main,
+            Some(landed),
+        )
+    });
+    let pending_value = pending
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| UndoError::Invalid("failed to encode pending undo"))?;
     let revert_merge_id = orch_store::write(conn, |tx| {
         let rev_id = next_revert_merge_id(tx)?;
         v4::insert_revert_merge(
@@ -1283,6 +1583,9 @@ where
              WHERE id = ?4",
             (&step.old_sha, &step.new_sha, now, &rev_id),
         )?;
+        if let Some(value) = &pending_value {
+            kv_set(tx, &pending_key, value, now)?;
+        }
         Ok(rev_id)
     })?;
 
@@ -1291,13 +1594,26 @@ where
         Ok(true) => {}
         Ok(false) => {
             mark_reverts_failed(conn, std::slice::from_ref(&revert_merge_id), now)?;
+            if pending.is_some() {
+                let _ = clear_pending_goal_undo(conn, &pending_key);
+            }
             return Ok(UndoLastOutcome::Stale);
         }
         Err(err) => {
             let _ = mark_reverts_failed(conn, std::slice::from_ref(&revert_merge_id), now);
+            if pending.is_some() {
+                let _ = clear_pending_goal_undo(conn, &pending_key);
+            }
             return Err(err);
         }
     }
+
+    let landing_sync =
+        match sync_landing(landed.as_ref(), canonical_repo, guard, &prepared.final_main) {
+            // The person took the branch elsewhere during the checks: it is left alone.
+            Err((_, reason)) if reason.moved_on() => Ok(None),
+            synced => synced,
+        };
 
     // Finalize durable `merged` state and `human_undo` hold.
     orch_store::write(conn, |tx| {
@@ -1306,15 +1622,24 @@ where
              WHERE id = ?2",
             (now, &revert_merge_id),
         )?;
-        tx.execute(
-            "UPDATE cards \
-             SET state = 'held', hold_kind = 'human_undo', hold_reason = 'human_undo', \
-                 hold_fingerprint = NULL, hold_facts = NULL, updated_at = ?1 \
-             WHERE id = ?2",
-            (now, &target.card_id),
-        )?;
+        hold_undone(tx, &target.card_id, now)?;
+        if let (Some(pending), Ok(synced)) = (&pending, &landing_sync) {
+            if synced.is_some() {
+                pending.record_landing(tx, now)?;
+            }
+            tx.execute("DELETE FROM kv WHERE key = ?1", [&pending_key])?;
+        }
         Ok(())
     })?;
+
+    if let Err((branch, reason)) = landing_sync {
+        return Ok(UndoLastOutcome::LandingSyncFailed {
+            revert_merge_id,
+            card_id: target.card_id,
+            branch,
+            reason,
+        });
+    }
 
     Ok(UndoLastOutcome::Undone {
         revert_merge_id,
@@ -1345,6 +1670,72 @@ fn execute_undo_goal(
     )
 }
 
+/// A reverted tree of `undo_goal` in a scratch checkout, before its checks, as
+/// [`ReadyLastUndo`].
+pub(crate) struct ReadyGoalUndo {
+    goal_id: String,
+    targets: Vec<UndoTarget>,
+    prepared: PreparedRevert,
+}
+
+impl ReadyGoalUndo {
+    /// The tree the checks run on, and which of them.
+    pub(crate) fn tree(&self) -> (&Path, RevertCheckScope) {
+        (&self.prepared.scratch, self.prepared.check_scope)
+    }
+
+    /// The merges it undoes, newest first. Never empty.
+    pub(crate) fn targets(&self) -> &[UndoTarget] {
+        &self.targets
+    }
+}
+
+/// Make the reverted tree of `undo_goal`, or say why there is none.
+///
+/// # Errors
+/// As [`execute_undo_goal_with_check`].
+pub(crate) fn prepare_undo_goal(
+    conn: &Connection,
+    canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    guard: &FolderGuard,
+    goal_id: &str,
+) -> Result<Result<ReadyGoalUndo, UndoGoalOutcome>, UndoError> {
+    let targets = match plan_undo_goal(conn, goal_id)? {
+        UndoGoalPlan::Ready(t) => t,
+        UndoGoalPlan::Stale => return Ok(Err(UndoGoalOutcome::Stale)),
+        UndoGoalPlan::Conflict => {
+            return Ok(Err(UndoGoalOutcome::Conflict {
+                merge_id: None,
+                card_id: None,
+            }));
+        }
+    };
+    if let Some((branch, reason)) = earlier_undo_waits(conn, goal_id)? {
+        return Ok(Err(UndoGoalOutcome::LandingBlocked { branch, reason }));
+    }
+    if let Err((branch, reason)) =
+        precheck_landing(conn, canonical_repo, source_repo, guard, goal_id)?
+    {
+        return Ok(Err(UndoGoalOutcome::LandingBlocked { branch, reason }));
+    }
+    let who = reverted_by(source_repo, guard);
+    let reverted = prepare_revert_commits(conn, canonical_repo, &targets, &who)?;
+    Ok(match reverted {
+        PrepareResult::Ready(prepared) => Ok(ReadyGoalUndo {
+            goal_id: goal_id.to_owned(),
+            targets,
+            prepared,
+        }),
+        PrepareResult::MainMoved => Err(UndoGoalOutcome::MainMoved),
+        PrepareResult::Conflict { merge_id, card_id } => Err(UndoGoalOutcome::Conflict {
+            merge_id: Some(merge_id),
+            card_id: Some(card_id),
+        }),
+        PrepareResult::CasMismatch => Err(UndoGoalOutcome::Stale),
+    })
+}
+
 /// Execute `undo_goal` with a deterministic check callback invoked on the prepared scratch worktree
 /// before any database write or canonical `refs/heads/main` mutation (DESIGN.md §25.6).
 ///
@@ -1369,66 +1760,65 @@ where
     if !now.is_finite() {
         return Err(UndoError::Invalid("now must be finite"));
     }
-    let targets = match plan_undo_goal(conn, goal_id)? {
-        UndoGoalPlan::Ready(t) => t,
-        UndoGoalPlan::Stale => return Ok(UndoGoalOutcome::Stale),
-        UndoGoalPlan::Conflict => {
-            return Ok(UndoGoalOutcome::Conflict {
-                merge_id: None,
-                card_id: None,
-            });
-        }
+    let ready = match prepare_undo_goal(conn, canonical_repo, source_repo, guard, goal_id)? {
+        Ok(ready) => ready,
+        Err(outcome) => return Ok(outcome),
     };
-
-    // Pre-check any active landed target BEFORE touching canonical main or SQLite so blocked
-    // checkouts (e.g. `git switch orch/G3`), symbolic refs, or diverged branches never leave
-    // canonical and source out of sync or turn retries into Stale.
-    let active_landing = active_landing_for_goal(conn, goal_id)?;
-    let prepared_landing = match active_landing {
-        Some(landed) => match precheck_landed_target(canonical_repo, source_repo, guard, &landed) {
-            Ok(prep) => Some(prep),
-            Err(reason) => {
-                return Ok(UndoGoalOutcome::LandingBlocked {
-                    branch: landed.branch,
-                    reason,
-                });
-            }
-        },
-        None => None,
-    };
-
-    let prepared = match prepare_revert_commits(canonical_repo, &targets)? {
-        PrepareResult::Ready(p) => p,
-        PrepareResult::Conflict { merge_id, card_id } => {
-            return Ok(UndoGoalOutcome::Conflict {
-                merge_id: Some(merge_id),
-                card_id: Some(card_id),
-            });
-        }
-        PrepareResult::CasMismatch => return Ok(UndoGoalOutcome::Stale),
-    };
-
-    if !deterministic_check(&prepared.scratch, prepared.check_scope)? {
+    let (tree, scope) = ready.tree();
+    if !deterministic_check(tree, scope)? {
         return Ok(UndoGoalOutcome::ChecksFailed);
+    }
+    apply_undo_goal(conn, canonical_repo, source_repo, guard, ready, now)
+}
+
+/// Apply a reverted tree whose checks passed. The goal must still have the same merges to undo,
+/// its landed target must still take them and `main` must be where the checks saw it; otherwise
+/// nothing changes.
+///
+/// # Errors
+/// As [`execute_undo_goal_with_check`].
+pub(crate) fn apply_undo_goal(
+    conn: &mut Connection,
+    canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    guard: &FolderGuard,
+    ready: ReadyGoalUndo,
+    now: f64,
+) -> Result<UndoGoalOutcome, UndoError> {
+    if !now.is_finite() {
+        return Err(UndoError::Invalid("now must be finite"));
+    }
+    let ReadyGoalUndo {
+        goal_id,
+        targets,
+        prepared,
+    } = ready;
+    let goal_id = goal_id.as_str();
+    if plan_undo_goal(conn, goal_id)? != UndoGoalPlan::Ready(targets.clone()) {
+        return Ok(UndoGoalOutcome::Stale);
+    }
+    if let Some((branch, reason)) = earlier_undo_waits(conn, goal_id)? {
+        return Ok(UndoGoalOutcome::LandingBlocked { branch, reason });
+    }
+    let prepared_landing =
+        match precheck_landing(conn, canonical_repo, source_repo, guard, goal_id)? {
+            Ok(landing) => landing,
+            Err((branch, reason)) => return Ok(UndoGoalOutcome::LandingBlocked { branch, reason }),
+        };
+    if let Some(prep) = &prepared_landing
+        && other_work_not_landed(conn, canonical_repo, goal_id, &prep.old_sha)?
+    {
+        return Ok(UndoGoalOutcome::LandingBlocked {
+            branch: prep.branch.clone(),
+            reason: LandingBlockReason::OtherWorkNotLanded,
+        });
     }
 
     // Write-ahead durable `committing` revert rows + goal-undo intent BEFORE mutating canonical
     // refs/heads/main so restart recovery can complete goal restoration and landing history.
     let pending_intent_key = pending_goal_undo_key(goal_id);
-    let pending_intent = PendingGoalUndo {
-        goal_id: goal_id.to_owned(),
-        repo_id: targets[0].repo_id.clone(),
-        first_undone_merge_id: targets[0].merge_id.clone(),
-        final_main_sha: prepared.final_main.clone(),
-        landing_target: prepared_landing.as_ref().map(|p| p.target.clone()),
-        landing_branch: prepared_landing.as_ref().map(|p| p.branch.clone()),
-        landing_full_ref: prepared_landing.as_ref().map(|p| p.full_ref.clone()),
-        landing_source_repo: prepared_landing
-            .as_ref()
-            .and_then(|p| p.source_canon.to_str().map(str::to_owned)),
-        landing_old_sha: prepared_landing.as_ref().map(|p| p.old_sha.clone()),
-        goal_restored: false,
-    };
+    let pending_intent =
+        PendingGoalUndo::new(&targets, &prepared.final_main, prepared_landing.as_ref());
     let pending_intent_val = serde_json::to_value(&pending_intent)
         .map_err(|_| UndoError::Invalid("failed to encode pending goal undo"))?;
     let revert_merge_ids = orch_store::write(conn, |tx| {
@@ -1474,19 +1864,12 @@ where
     }
 
     // Fast-forward the same previously landed target in `source_repo`, if any.
-    let landing_sync = match &prepared_landing {
-        Some(prep) => {
-            match apply_landed_target_revert(prep, canonical_repo, guard, &prepared.final_main) {
-                Ok(()) => Ok(Some((prep.target.clone(), prep.branch.clone()))),
-                Err(reason) => Err((prep.branch.clone(), reason)),
-            }
-        }
-        None => Ok(None),
-    };
-
-    let first_undone_merge = targets[0].merge_id.clone();
-    let repo_id = targets[0].repo_id.clone();
-    let recorded_landing = landing_sync.as_ref().ok().and_then(|opt| opt.as_ref());
+    let landing_sync = sync_landing(
+        prepared_landing.as_ref(),
+        canonical_repo,
+        guard,
+        &prepared.final_main,
+    );
 
     let held_card_ids = orch_store::write(conn, |tx| {
         let mut held_seen = HashSet::new();
@@ -1498,38 +1881,13 @@ where
                 (now, rev_id),
             )?;
             if held_seen.insert(target.card_id.clone()) {
-                tx.execute(
-                    "UPDATE cards \
-                     SET state = 'held', hold_kind = 'human_undo', hold_reason = 'human_undo', \
-                         hold_fingerprint = NULL, hold_facts = NULL, updated_at = ?1 \
-                     WHERE id = ?2",
-                    (now, &target.card_id),
-                )?;
+                hold_undone(tx, &target.card_id, now)?;
                 held_cards.push(target.card_id.clone());
             }
         }
-        tx.execute(
-            "UPDATE goals SET state = 'active', updated_at = ?1 WHERE id = ?2 AND state = 'done'",
-            (now, goal_id),
-        )?;
-        v4::set_goal_phase(tx, goal_id, "running", now)?;
-        if let Some((target, branch)) = recorded_landing {
-            v4::insert_landing(
-                tx,
-                &NewLanding {
-                    goal_id,
-                    repo_id: &repo_id,
-                    target,
-                    branch,
-                    remote: None,
-                    sha: Some(&prepared.final_main),
-                    state: "reverted",
-                    undo_of_merge_id: Some(&first_undone_merge),
-                    now,
-                },
-            )?;
-        }
+        v4::reopen_goal(tx, goal_id, now)?;
         if landing_sync.is_ok() {
+            pending_intent.record_landing(tx, now)?;
             tx.execute("DELETE FROM kv WHERE key = ?1", [&pending_intent_key])?;
         } else {
             let mut restored = pending_intent.clone();
@@ -1549,7 +1907,7 @@ where
             held_card_ids,
             old_main_sha: prepared.initial_main,
             new_main_sha: prepared.final_main,
-            reverted_branch: reverted.map(|(_, branch)| branch),
+            reverted_branch: reverted,
         }),
         Err((branch, reason)) => Ok(UndoGoalOutcome::LandingSyncFailed {
             revert_merge_ids,
@@ -1561,6 +1919,22 @@ where
             reason,
         }),
     }
+}
+
+/// Hold the card of an undone merge for the person (`human_undo`, no strike). The tests an
+/// end-to-end card had pinned went with its merge, so the pin goes too: a card still pinned
+/// merges the same tests again without a worker, and refuses any new ones. Its ref stays until
+/// the next pin replaces it.
+fn hold_undone(tx: &orch_store::Transaction<'_>, card: &str, now: f64) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE cards \
+         SET state = 'held', hold_kind = 'human_undo', hold_reason = 'human_undo', \
+             hold_fingerprint = NULL, hold_facts = NULL, \
+             acceptance_ref = NULL, acceptance_hashes = '[]', updated_at = ?1 \
+         WHERE id = ?2",
+        (now, card),
+    )?;
+    Ok(())
 }
 
 fn clear_pending_goal_undo(conn: &mut Connection, key: &str) -> Result<(), UndoError> {
@@ -1627,7 +2001,8 @@ fn has_any_revert(conn: &Connection, merge_id: &str) -> Result<bool, StoreError>
     Ok(rows.next()?.is_some())
 }
 
-fn has_merged_revert(conn: &Connection, merge_id: &str) -> Result<bool, StoreError> {
+/// Whether an undo of `merge_id` is on main.
+pub(crate) fn has_merged_revert(conn: &Connection, merge_id: &str) -> Result<bool, StoreError> {
     let mut stmt =
         conn.prepare("SELECT 1 FROM merges WHERE revert_of = ?1 AND status = 'merged' LIMIT 1")?;
     let mut rows = stmt.query([merge_id])?;
@@ -1710,12 +2085,139 @@ fn source_still_allowed(source: &Path, guard: &FolderGuard) -> Result<(), Landin
     }
 }
 
-/// Whether a merge may update the work tree of the source at `source`: `false` when its config
+/// `Err(BranchCheckedOut)` while a rebase of `full_ref` is not finished: the person is as much
+/// on that branch as with it checked out.
+fn branch_not_in_a_rebase(source: &Path, full_ref: &str) -> Result<(), LandingBlockReason> {
+    match landing::held_by_rebase(source, full_ref) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(LandingBlockReason::BranchCheckedOut),
+        Err(_) => Err(LandingBlockReason::GitFailed),
+    }
+}
+
+/// Whether a merge may update the work tree of the source at `source`. Not when its config
 /// defines any filter driver, or the drivers cannot be listed, as checking files out runs their
-/// smudge and process filters. Undo has no branch to fall back to, so it blocks as landing's
-/// fallback says: with a dirty work tree.
-fn checkout_runs_no_filter(source: &Path) -> bool {
-    folder::defines_filter_driver(source) == Some(false)
+/// smudge and process filters: undo has no branch to fall back to, as landing has, and nothing
+/// the person saves or puts away helps. Not over changes that are not committed either.
+fn checkout_allowed(source: &Path, guard: &FolderGuard) -> Result<(), LandingBlockReason> {
+    if folder::defines_filter_driver(source) != Some(false) {
+        return Err(LandingBlockReason::InvalidRepository);
+    }
+    if landing::worktree_is_dirty(source, guard).map_err(|_| LandingBlockReason::GitFailed)? {
+        return Err(LandingBlockReason::DirtyWorktree);
+    }
+    Ok(())
+}
+
+/// The landed target of `goal_id` when it can take a revert, `None` when the goal has none, or
+/// the branch and why it cannot. Asked BEFORE canonical main or SQLite change, so that a checkout
+/// of it (e.g. `git switch orch/G3`), a symbolic ref or a diverged branch never leaves canonical
+/// and source out of sync or turns retries into Stale.
+fn precheck_landing(
+    conn: &Connection,
+    canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    guard: &FolderGuard,
+    goal_id: &str,
+) -> Result<Result<Option<PreparedSourceLanding>, (String, LandingBlockReason)>, StoreError> {
+    let Some(mut landed) = active_landing_for_goal(conn, goal_id)? else {
+        return Ok(Ok(None));
+    };
+    let mut found = precheck_landed_target(canonical_repo, source_repo, guard, &landed);
+    // Another goal may have landed on the same branch since. At canonical `main` the branch
+    // takes the reverts as well.
+    if matches!(found, Err(LandingBlockReason::BranchDiverged)) {
+        landed.sha = rev_parse_commit(canonical_repo, "refs/heads/main");
+        if landed.sha.is_some() {
+            found = precheck_landed_target(canonical_repo, source_repo, guard, &landed);
+        }
+    }
+    Ok(match found {
+        Ok(prep) => Ok(Some(prep)),
+        Err(reason) => Err((landed.branch, reason)),
+    })
+}
+
+/// As [`precheck_landing`], for a revert that must bring nothing else along: `None` as well when
+/// the landed target is not exactly at canonical `main`, or its repository is gone.
+fn precheck_landing_at_main(
+    conn: &Connection,
+    canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    guard: &FolderGuard,
+    goal_id: &str,
+) -> Result<Result<Option<PreparedSourceLanding>, (String, LandingBlockReason)>, UndoError> {
+    let Some(mut landed) = active_landing_for_goal(conn, goal_id)? else {
+        return Ok(Ok(None));
+    };
+    let main = rev_parse_commit(canonical_repo, "refs/heads/main")
+        .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
+    // Another goal may have landed on the same branch since, so the row's commit does not count.
+    landed.sha = Some(main);
+    Ok(
+        match precheck_landed_target(canonical_repo, source_repo, guard, &landed) {
+            Ok(prep) => Ok(Some(prep)),
+            Err(LandingBlockReason::SourceRepoMissing | LandingBlockReason::InvalidRepository) => {
+                Ok(None)
+            }
+            Err(reason) if reason.moved_on() => Ok(None),
+            Err(reason) => Err((landed.branch, reason)),
+        },
+    )
+}
+
+/// Whether canonical `main` holds a merge of another goal that `landed_sha` does not. The reverts
+/// of an undo go on top of canonical `main`, so they would bring that work to the person too.
+fn other_work_not_landed(
+    conn: &Connection,
+    canonical_repo: &Path,
+    goal_id: &str,
+    landed_sha: &str,
+) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT m.candidate_sha FROM merges m JOIN cards c ON c.id = m.card_id \
+         WHERE m.status = 'merged' AND m.candidate_sha IS NOT NULL AND c.goal_id <> ?1 \
+         AND m.repo_id = (SELECT repo_id FROM goals WHERE id = ?1) \
+         ORDER BY m.merged_at DESC",
+    )?;
+    let commits = stmt
+        .query_map([goal_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(commits
+        .iter()
+        .any(|sha| !landing::is_ancestor(canonical_repo, sha, landed_sha)))
+}
+
+/// The landed branch that an earlier undo of the goal has yet to reach. Its recorded intent
+/// must stay until recovery has finished it, so no other undo of the goal may start.
+fn earlier_undo_waits(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<(String, LandingBlockReason)>, StoreError> {
+    let intent = read::kv_get(conn, &pending_goal_undo_key(goal_id))?
+        .and_then(|value| serde_json::from_value::<PendingGoalUndo>(value).ok());
+    Ok(intent.map(|intent| {
+        (
+            intent.landing_branch.unwrap_or_default(),
+            LandingBlockReason::EarlierUndoWaits,
+        )
+    }))
+}
+
+/// Move the landed target to `new_sha`: its branch, or the branch and why it stayed.
+fn sync_landing(
+    prepared: Option<&PreparedSourceLanding>,
+    canonical_repo: &Path,
+    guard: &FolderGuard,
+    new_sha: &str,
+) -> Result<Option<String>, (String, LandingBlockReason)> {
+    let Some(prep) = prepared else {
+        return Ok(None);
+    };
+    match apply_landed_target_revert(prep, canonical_repo, guard, new_sha) {
+        Ok(()) => Ok(Some(prep.branch.clone())),
+        Err(reason) => Err((prep.branch.clone(), reason)),
+    }
 }
 
 fn precheck_landed_target(
@@ -1755,6 +2257,7 @@ fn precheck_landed_target(
         return Err(LandingBlockReason::BranchDiverged);
     }
 
+    branch_not_in_a_rebase(&source_canon, &full_ref)?;
     let checked_out_in = landing::checked_out_worktrees_for(&source_canon, &full_ref)
         .map_err(|_| LandingBlockReason::GitFailed)?;
     let checked_out_main = if landed.target == "main" {
@@ -1762,12 +2265,8 @@ fn precheck_landed_target(
             return Err(LandingBlockReason::BranchCheckedOut);
         }
         let is_head = landing::symbolic_head(&source_canon).as_deref() == Some(full_ref.as_str());
-        if is_head
-            && (landing::worktree_is_dirty(&source_canon)
-                .map_err(|_| LandingBlockReason::GitFailed)?
-                || !checkout_runs_no_filter(&source_canon))
-        {
-            return Err(LandingBlockReason::DirtyWorktree);
+        if is_head {
+            checkout_allowed(&source_canon, guard)?;
         }
         is_head
     } else {
@@ -1799,6 +2298,7 @@ fn apply_landed_target_revert(
     if landing::is_symbolic_ref(&prep.source_canon, &prep.full_ref) {
         return Err(LandingBlockReason::SymbolicRef);
     }
+    branch_not_in_a_rebase(&prep.source_canon, &prep.full_ref)?;
     let checked_out_in = landing::checked_out_worktrees_for(&prep.source_canon, &prep.full_ref)
         .map_err(|_| LandingBlockReason::GitFailed)?;
     if prep.target == "branch" && !checked_out_in.is_empty() {
@@ -1831,12 +2331,7 @@ fn apply_landed_target_revert(
     }
 
     if prep.checked_out_main {
-        if landing::worktree_is_dirty(&prep.source_canon)
-            .map_err(|_| LandingBlockReason::GitFailed)?
-            || !checkout_runs_no_filter(&prep.source_canon)
-        {
-            return Err(LandingBlockReason::DirtyWorktree);
-        }
+        checkout_allowed(&prep.source_canon, guard)?;
         let clear_merge_opts = format!("branch.{}.mergeOptions=", prep.branch);
         if landing::run_git(
             &prep.source_canon,
@@ -1875,7 +2370,13 @@ fn apply_landed_target_revert(
     )
     .is_none()
     {
-        return Err(LandingBlockReason::BranchDiverged);
+        // A lock left on the ref stops the update too, and that can clear.
+        let current = landing::resolve_ref_commit(&prep.source_canon, &prep.full_ref);
+        return Err(if current.as_deref() == Some(prep.old_sha.as_str()) {
+            LandingBlockReason::GitFailed
+        } else {
+            LandingBlockReason::BranchDiverged
+        });
     }
 
     if landing::resolve_ref_commit(&prep.source_canon, &prep.full_ref).as_deref()
@@ -1886,12 +2387,22 @@ fn apply_landed_target_revert(
     Ok(())
 }
 
+/// Revert `targets`, all of one repository, on top of canonical `main` in a scratch checkout.
+/// `main` moves to the result only from the very commit asked about here, so it needs no second
+/// look later.
 fn prepare_revert_commits(
+    conn: &Connection,
     canonical_repo: &Path,
     targets: &[UndoTarget],
+    who: &CommitIdentity,
 ) -> Result<PrepareResult, UndoError> {
     let initial_main = rev_parse_commit(canonical_repo, "refs/heads/main")
         .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
+    if let Some(target) = targets.first()
+        && !seed::is_known_main(conn, &target.repo_id, Some(&initial_main))?
+    {
+        return Ok(PrepareResult::MainMoved);
+    }
 
     let tmp = tempfile::tempdir()?;
     let scratch = tmp.path().join("revert");
@@ -1939,10 +2450,7 @@ fn prepare_revert_commits(
             false,
             &["revert", "--no-edit", &target.commit_sha],
         )
-        .env("GIT_AUTHOR_NAME", "orch")
-        .env("GIT_AUTHOR_EMAIL", "orch@local")
-        .env("GIT_COMMITTER_NAME", "orch")
-        .env("GIT_COMMITTER_EMAIL", "orch@local")
+        .envs(who.env(None))
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
@@ -2057,7 +2565,7 @@ fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::path::PathBuf;
 
@@ -2231,13 +2739,19 @@ mod tests {
         }
 
         fn land_to_branch(&mut self) -> String {
+            self.land_to_branch_after(None, NOW - 5.0)
+        }
+
+        /// Land on `orch/G3`, which a landing left on `last`.
+        fn land_to_branch_after(&mut self, last: Option<&str>, now: f64) -> String {
             let landed = land(&LandingRequest {
                 goal_id: "G3",
                 canonical_repo: &self.canonical,
                 source_repo: &self.source,
                 default_branch: "main",
                 target: LandingTarget::Branch,
-                last_landed_branch_sha: None,
+                branch: None,
+                last_landed_branch_sha: last,
                 guard: &FolderGuard::default(),
             })
             .unwrap();
@@ -2257,10 +2771,10 @@ mod tests {
                         sha: Some(&sha),
                         state: "landed",
                         undo_of_merge_id: None,
-                        now: NOW - 5.0,
+                        now,
                     },
                 )?;
-                v4::set_goal_phase(tx, "G3", "landed", NOW - 5.0)
+                v4::set_goal_phase(tx, "G3", "landed", now)
             })
             .unwrap();
             sha
@@ -2282,6 +2796,8 @@ mod tests {
         let out = execute_undo_last_merge_with_check(
             &mut f.conn,
             &f.canonical,
+            None,
+            &FolderGuard::default(),
             "G3",
             "M2",
             NOW + 1.0,
@@ -2365,6 +2881,604 @@ mod tests {
         );
     }
 
+    fn undo_last(f: &mut RepoFixture, now: f64) -> Result<UndoLastOutcome, UndoError> {
+        execute_undo_last_merge_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            &FolderGuard::default(),
+            "G3",
+            "M2",
+            now,
+            |_, _| Ok(true),
+        )
+    }
+
+    /// The commit the person's `orch/G3` is on.
+    fn landed_branch(f: &RepoFixture) -> String {
+        rev_parse_commit(&f.source, "refs/heads/orch/G3").unwrap()
+    }
+
+    #[test]
+    fn undo_last_merge_adds_the_revert_to_the_landed_branch_and_keeps_the_goal_landed() {
+        let mut f = RepoFixture::new();
+        f.land_to_branch();
+
+        let out = undo_last(&mut f, NOW + 5.0).unwrap();
+        let UndoLastOutcome::Undone { new_main_sha, .. } = out else {
+            panic!("expected Undone, got {out:?}");
+        };
+        assert_eq!(landed_branch(&f), new_main_sha);
+        let show = |path: &str| {
+            run_git(
+                &f.source,
+                true,
+                &["cat-file", "-e", &format!("refs/heads/orch/G3:{path}")],
+            )
+        };
+        assert!(show("feature_a.txt").is_some());
+        assert!(show("feature_b.txt").is_none());
+
+        // The other card is still landed there, and the goal still done.
+        let goal = orch_store::read::get_goal(&f.conn, "G3").unwrap().unwrap();
+        assert_eq!(goal.state, "done");
+        let meta = v4::get_goal_v4_meta(&f.conn, "G3").unwrap().unwrap();
+        assert_eq!(meta.phase, "landed");
+        let landings = v4::list_landings(&f.conn, "G3").unwrap();
+        assert_eq!(landings.len(), 2);
+        assert_eq!(landings[1].state, "landed");
+        assert_eq!(landings[1].branch, "orch/G3");
+        assert_eq!(landings[1].sha.as_deref(), Some(new_main_sha.as_str()));
+        assert_eq!(landings[1].undo_of_merge_id.as_deref(), Some("M2"));
+
+        // Undoing the rest of the goal then goes on from there.
+        let rest =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        let UndoGoalOutcome::Undone { new_main_sha, .. } = rest else {
+            panic!("expected Undone, got {rest:?}");
+        };
+        assert_eq!(landed_branch(&f), new_main_sha);
+    }
+
+    #[test]
+    fn undo_last_merge_changes_nothing_while_the_landed_branch_is_checked_out() {
+        let mut f = RepoFixture::new();
+        let landed = f.land_to_branch();
+        git_ok(&f.source, &["switch", "-q", "orch/G3"]);
+
+        assert_eq!(
+            undo_last(&mut f, NOW + 5.0).unwrap(),
+            UndoLastOutcome::LandingBlocked {
+                branch: "orch/G3".to_owned(),
+                reason: LandingBlockReason::BranchCheckedOut,
+            }
+        );
+        assert_eq!(landed_branch(&f), landed);
+        assert_eq!(
+            rev_parse_commit(&f.canonical, "refs/heads/main"),
+            Some(landed)
+        );
+        let card = orch_store::read::get_card(&f.conn, "C00002")
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.state, "merged");
+
+        // Back on their own branch the same undo works.
+        git_ok(&f.source, &["switch", "-q", "main"]);
+        assert!(matches!(
+            undo_last(&mut f, NOW + 6.0).unwrap(),
+            UndoLastOutcome::Undone { .. }
+        ));
+    }
+
+    #[test]
+    fn an_undo_changes_nothing_while_the_landed_branch_is_being_rebased() {
+        let mut f = RepoFixture::new();
+        let landed = land_to_main(&mut f);
+        git_ok(
+            &f.source,
+            &["-c", "sequence.editor=echo break >", "rebase", "-i", "HEAD"],
+        );
+
+        let out =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0).unwrap();
+        assert_eq!(
+            out,
+            UndoGoalOutcome::LandingBlocked {
+                branch: "main".to_owned(),
+                reason: LandingBlockReason::BranchCheckedOut,
+            }
+        );
+        assert_eq!(canonical_main(&f), landed);
+
+        git_ok(&f.source, &["rebase", "--abort"]);
+        let out =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        assert!(matches!(out, UndoGoalOutcome::Undone { .. }), "{out:?}");
+    }
+
+    #[test]
+    fn recovery_brings_an_interrupted_undo_of_the_last_merge_to_the_landed_branch() {
+        let mut f = RepoFixture::new();
+        let landed = f.land_to_branch();
+        f.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_hold BEFORE UPDATE ON cards WHEN NEW.state = 'held' \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END",
+            )
+            .unwrap();
+        let lock = f.source.join(".git/refs/heads/orch/G3.lock");
+        let lock_in_check = lock.clone();
+        let out = execute_undo_last_merge_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            &FolderGuard::default(),
+            "G3",
+            "M2",
+            NOW + 5.0,
+            move |_, _| {
+                fs::write(&lock_in_check, b"locked").unwrap();
+                Ok(true)
+            },
+        );
+        assert!(matches!(out, Err(UndoError::Store(_))));
+        assert_eq!(landed_branch(&f), landed);
+        f.conn.execute_batch("DROP TRIGGER fail_hold").unwrap();
+
+        let recover = |f: &mut RepoFixture, now| {
+            recover_pending_reverts(
+                &mut f.conn,
+                "R1",
+                &f.canonical,
+                &FolderGuard::default(),
+                now,
+            )
+            .unwrap()
+        };
+        // Still locked: the card is held, the branch waits.
+        let first = recover(&mut f, NOW + 10.0);
+        assert_eq!(first.finalized_merge_ids.len(), 1);
+        assert_eq!(first.blocked_landing_sync_goals.len(), 1);
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(recover(&mut f, NOW + 20.0).synced_landing_goals, ["G3"]);
+
+        let main = rev_parse_commit(&f.canonical, "refs/heads/main").unwrap();
+        assert_ne!(main, landed);
+        assert_eq!(landed_branch(&f), main);
+        let goal = orch_store::read::get_goal(&f.conn, "G3").unwrap().unwrap();
+        assert_eq!(goal.state, "done");
+        let landings = v4::list_landings(&f.conn, "G3").unwrap();
+        assert_eq!(landings.len(), 2);
+        assert_eq!(landings[1].state, "landed");
+        assert_eq!(landings[1].sha.as_deref(), Some(main.as_str()));
+        assert_eq!(recover(&mut f, NOW + 30.0), RecoveredReverts::default());
+    }
+
+    /// Land the goal on the person's default branch, which is checked out.
+    fn land_to_main(f: &mut RepoFixture) -> String {
+        let landed = land(&LandingRequest {
+            goal_id: "G3",
+            canonical_repo: &f.canonical,
+            source_repo: &f.source,
+            default_branch: "main",
+            target: LandingTarget::Main,
+            branch: None,
+            last_landed_branch_sha: None,
+            guard: &FolderGuard::default(),
+        })
+        .unwrap();
+        let LandingOutcome::Landed { sha, .. } = landed else {
+            panic!("expected main landing, got {landed:?}");
+        };
+        orch_store::write(&mut f.conn, |tx| {
+            v4::insert_landing(
+                tx,
+                &NewLanding {
+                    goal_id: "G3",
+                    repo_id: "R1",
+                    target: "main",
+                    branch: "main",
+                    remote: None,
+                    sha: Some(&sha),
+                    state: "landed",
+                    undo_of_merge_id: None,
+                    now: NOW - 5.0,
+                },
+            )?;
+            v4::set_goal_phase(tx, "G3", "landed", NOW - 5.0)
+        })
+        .unwrap();
+        sha
+    }
+
+    /// Another commit on canonical main that adds `file`, as a merge of some card leaves it.
+    fn merge_on_canonical(f: &RepoFixture, file: &str) -> String {
+        let work = f.source.parent().unwrap().join(format!("work-{file}"));
+        git_ok(
+            f.source.parent().unwrap(),
+            &[
+                "clone",
+                "-q",
+                f.canonical.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        fs::write(work.join(file), "other\n").unwrap();
+        git_ok(&work, &["add", "."]);
+        git_ok(&work, &["commit", "-q", "-m", file]);
+        git_ok(&work, &["push", "-q", "origin", "main"]);
+        git_ok(&work, &["rev-parse", "HEAD"])
+    }
+
+    fn canonical_main(f: &RepoFixture) -> String {
+        rev_parse_commit(&f.canonical, "refs/heads/main").unwrap()
+    }
+
+    /// The undo is on canonical main, and no landing row says that the person's branch moved.
+    fn undone_on_canonical_only(f: &RepoFixture, out: &UndoLastOutcome) {
+        let UndoLastOutcome::Undone { new_main_sha, .. } = out else {
+            panic!("expected Undone, got {out:?}");
+        };
+        assert_eq!(&canonical_main(f), new_main_sha);
+        let card = orch_store::read::get_card(&f.conn, "C00002")
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.state, "held");
+        assert_eq!(v4::list_landings(&f.conn, "G3").unwrap().len(), 1);
+        assert!(pending_undo(f).is_none());
+    }
+
+    fn pending_undo(f: &RepoFixture) -> Option<serde_json::Value> {
+        orch_store::read::kv_get(&f.conn, &pending_goal_undo_key("G3")).unwrap()
+    }
+
+    #[test]
+    fn undo_last_merge_never_brings_unlanded_work_of_another_goal_to_the_person() {
+        let mut f = RepoFixture::new();
+        let landed = land_to_main(&mut f);
+        merge_on_canonical(&f, "unfinished.txt");
+        // Their branch is not moved, so what they have in the folder is no reason to refuse.
+        fs::write(f.source.join("dirty.txt"), "mine\n").unwrap();
+
+        let out = undo_last(&mut f, NOW + 5.0).unwrap();
+        undone_on_canonical_only(&f, &out);
+        assert_eq!(rev_parse_commit(&f.source, "refs/heads/main"), Some(landed));
+        assert!(!f.source.join("unfinished.txt").exists());
+        assert!(f.source.join("feature_b.txt").exists());
+    }
+
+    #[test]
+    fn undo_goal_never_brings_unlanded_work_of_another_goal_to_the_person() {
+        let mut f = RepoFixture::new();
+        let landed = land_to_main(&mut f);
+        let theirs = merge_on_canonical(&f, "unfinished.txt");
+        f.conn
+            .execute_batch(&format!(
+                "CREATE TEMP TABLE g AS SELECT * FROM goals WHERE id = 'G3';
+                 UPDATE g SET id = 'G4', state = 'active', phase = 'running';
+                 INSERT INTO goals SELECT * FROM g;
+                 CREATE TEMP TABLE c AS SELECT * FROM cards WHERE id = 'C00002';
+                 UPDATE c SET id = 'C00009', goal_id = 'G4', state = 'merged';
+                 INSERT INTO cards SELECT * FROM c;
+                 INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, enqueued_at, \
+                 updated_at, merged_at) VALUES ('M9', 'R1', 'C00009', 'merged', '{theirs}', 1, 1, 1);"
+            ))
+            .unwrap();
+
+        let out =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0).unwrap();
+        assert!(
+            matches!(&out, UndoGoalOutcome::LandingBlocked { branch, .. } if branch == "main"),
+            "{out:?}"
+        );
+        assert_eq!(canonical_main(&f), theirs, "nothing is undone");
+        assert_eq!(rev_parse_commit(&f.source, "refs/heads/main"), Some(landed));
+        assert!(!f.source.join("unfinished.txt").exists());
+    }
+
+    #[test]
+    fn undo_last_merge_follows_a_later_landing_of_another_goal_on_the_same_branch() {
+        let mut f = RepoFixture::new();
+        land_to_main(&mut f);
+        let later = merge_on_canonical(&f, "other_goal.txt");
+        // The other goal landed on the default branch too.
+        git_ok(
+            &f.source,
+            &[
+                "pull",
+                "-q",
+                "--ff-only",
+                f.canonical.to_str().unwrap(),
+                "main",
+            ],
+        );
+        assert_eq!(rev_parse_commit(&f.source, "HEAD"), Some(later));
+
+        let out = undo_last(&mut f, NOW + 5.0).unwrap();
+        let UndoLastOutcome::Undone { new_main_sha, .. } = out else {
+            panic!("expected Undone, got {out:?}");
+        };
+        assert_eq!(
+            rev_parse_commit(&f.source, "refs/heads/main").as_deref(),
+            Some(new_main_sha.as_str())
+        );
+        assert!(f.source.join("other_goal.txt").exists());
+        assert!(!f.source.join("feature_b.txt").exists());
+        let landings = v4::list_landings(&f.conn, "G3").unwrap();
+        assert_eq!(landings.len(), 2);
+        assert_eq!(landings[1].sha.as_deref(), Some(new_main_sha.as_str()));
+    }
+
+    #[test]
+    fn undo_goal_follows_a_later_landing_of_another_goal_on_the_same_branch() {
+        let mut f = RepoFixture::new();
+        land_to_main(&mut f);
+        merge_on_canonical(&f, "other_goal.txt");
+        let canonical = f.canonical.to_str().unwrap().to_owned();
+        git_ok(&f.source, &["pull", "-q", "--ff-only", &canonical, "main"]);
+
+        let undo = |f: &mut RepoFixture, now| {
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", now).unwrap()
+        };
+        // Something the person has not got yet would come along.
+        merge_on_canonical(&f, "unfinished.txt");
+        let out = undo(&mut f, NOW + 5.0);
+        assert!(
+            matches!(out, UndoGoalOutcome::LandingBlocked { .. }),
+            "{out:?}"
+        );
+        git_ok(&f.source, &["pull", "-q", "--ff-only", &canonical, "main"]);
+
+        let out = undo(&mut f, NOW + 6.0);
+        assert!(matches!(out, UndoGoalOutcome::Undone { .. }), "{out:?}");
+        assert_eq!(
+            rev_parse_commit(&f.source, "refs/heads/main"),
+            Some(canonical_main(&f))
+        );
+        assert!(f.source.join("other_goal.txt").exists());
+        assert!(!f.source.join("feature_a.txt").exists());
+    }
+
+    /// A worker can reach the canonical repository. Nobody checked a commit it puts on main
+    /// there, and a revert on top would both pass it off as known and bring it to the person.
+    #[test]
+    fn nothing_is_undone_on_a_main_that_somebody_else_moved() {
+        let mut f = RepoFixture::new();
+        let landed = land_to_main(&mut f);
+        orch_store::write(&mut f.conn, |tx| {
+            seed::remember_main(tx, "R1", &[Some(landed.clone())], NOW)
+        })
+        .unwrap();
+        let theirs = merge_on_canonical(&f, "theirs.txt");
+
+        let last = undo_last(&mut f, NOW + 5.0).unwrap();
+        assert_eq!(last, UndoLastOutcome::MainMoved);
+        let goal =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        assert_eq!(goal, UndoGoalOutcome::MainMoved);
+        assert_eq!(canonical_main(&f), theirs);
+        let source_main = rev_parse_commit(&f.source, "refs/heads/main");
+        assert_eq!(source_main.as_ref(), Some(&landed));
+        let reverts: i64 = f
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM merges WHERE revert_of IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reverts, 0);
+
+        // Put back, the undo goes on.
+        git_ok(&f.canonical, &["update-ref", "refs/heads/main", &landed]);
+        let last = undo_last(&mut f, NOW + 7.0).unwrap();
+        assert!(matches!(last, UndoLastOutcome::Undone { .. }), "{last:?}");
+    }
+
+    #[test]
+    fn undo_last_merge_leaves_a_deleted_or_moved_landed_branch_alone() {
+        let mut deleted = RepoFixture::new();
+        deleted.land_to_branch();
+        git_ok(&deleted.source, &["branch", "-q", "-D", "orch/G3"]);
+        let out = undo_last(&mut deleted, NOW + 5.0).unwrap();
+        undone_on_canonical_only(&deleted, &out);
+        assert_eq!(
+            rev_parse_commit(&deleted.source, "refs/heads/orch/G3"),
+            None
+        );
+
+        // Moved on, and checked out while they work there.
+        let mut moved = RepoFixture::new();
+        moved.land_to_branch();
+        git_ok(&moved.source, &["switch", "-q", "orch/G3"]);
+        fs::write(moved.source.join("human.txt"), "extra\n").unwrap();
+        git_ok(&moved.source, &["add", "."]);
+        git_ok(&moved.source, &["commit", "-q", "-m", "human commit"]);
+        let theirs = landed_branch(&moved);
+        let out = undo_last(&mut moved, NOW + 5.0).unwrap();
+        undone_on_canonical_only(&moved, &out);
+        assert_eq!(landed_branch(&moved), theirs);
+    }
+
+    #[test]
+    fn a_late_undo_of_a_landed_branch_is_not_taken_for_newer_than_a_landing_after_it() {
+        for whole_goal in [true, false] {
+            let mut f = RepoFixture::new();
+            let old = f.land_to_branch();
+            let lock = f.source.join(".git/refs/heads/orch/G3.lock");
+            if whole_goal {
+                execute_undo_goal_with_check(
+                    &mut f.conn,
+                    &f.canonical,
+                    Some(&f.source),
+                    &FolderGuard::default(),
+                    "G3",
+                    NOW + 5.0,
+                    |_, _| {
+                        fs::write(&lock, "").unwrap();
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            } else {
+                undo_last_with_the_branch_locked(&mut f);
+            }
+            assert!(pending_undo(&f).is_some());
+            fs::remove_file(&lock).unwrap();
+
+            // The goal is built again and landed before recovery comes round.
+            let new = merge_on_canonical(&f, "again.txt");
+            assert_eq!(f.land_to_branch_after(Some(&old), NOW + 6.0), new);
+
+            recover_now(&mut f, NOW + 7.0);
+            assert!(pending_undo(&f).is_none());
+            assert_eq!(landed_branch(&f), new);
+            let last = v4::list_landings(&f.conn, "G3").unwrap().pop().unwrap();
+            assert_eq!(
+                (last.state.as_str(), last.sha.as_deref()),
+                ("landed", Some(new.as_str()))
+            );
+        }
+    }
+
+    /// Undo M2, with `meanwhile` done in the person's folder while the checks run.
+    fn undo_last_while(f: &mut RepoFixture, meanwhile: impl Fn(&Path)) -> UndoLastOutcome {
+        let source = f.source.clone();
+        execute_undo_last_merge_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            &FolderGuard::default(),
+            "G3",
+            "M2",
+            NOW + 5.0,
+            move |_, _| {
+                meanwhile(&source);
+                Ok(true)
+            },
+        )
+        .unwrap()
+    }
+
+    /// Undo M2 while another git command holds the landed branch, which only moving it shows.
+    fn undo_last_with_the_branch_locked(f: &mut RepoFixture) -> PathBuf {
+        let lock = f.source.join(".git/refs/heads/orch/G3.lock");
+        let held = lock.clone();
+        let out = undo_last_while(f, move |_| fs::write(&held, "").unwrap());
+        assert!(
+            matches!(out, UndoLastOutcome::LandingSyncFailed { .. }),
+            "{out:?}"
+        );
+        lock
+    }
+
+    #[test]
+    fn an_undo_changes_nothing_when_the_landed_branch_was_checked_out_during_the_checks() {
+        let mut f = RepoFixture::new();
+        f.land_to_branch();
+        let (main, landed) = (canonical_main(&f), landed_branch(&f));
+        let out = undo_last_while(&mut f, |source| {
+            git_ok(source, &["switch", "-q", "orch/G3"]);
+        });
+        assert_eq!(
+            out,
+            UndoLastOutcome::LandingBlocked {
+                branch: "orch/G3".to_owned(),
+                reason: LandingBlockReason::BranchCheckedOut,
+            }
+        );
+        assert_eq!((canonical_main(&f), landed_branch(&f)), (main, landed));
+        assert!(pending_undo(&f).is_none());
+    }
+
+    fn recover_now(f: &mut RepoFixture, now: f64) -> RecoveredReverts {
+        recover_pending_reverts(
+            &mut f.conn,
+            "R1",
+            &f.canonical,
+            &FolderGuard::default(),
+            now,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_second_undo_waits_until_the_landed_branch_has_the_first_one() {
+        let mut f = RepoFixture::new();
+        f.land_to_branch();
+        let lock = undo_last_with_the_branch_locked(&mut f);
+        let first = canonical_main(&f);
+        let intent = pending_undo(&f);
+        assert!(intent.is_some());
+        fs::remove_file(lock).unwrap();
+
+        // The branch is free again, but recovery has not run yet.
+        let rest =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        assert!(
+            matches!(&rest, UndoGoalOutcome::LandingBlocked { branch, .. } if branch == "orch/G3"),
+            "{rest:?}"
+        );
+        let again = merge_on_canonical(&f, "again.txt");
+        f.conn
+            .execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, \
+                 expected_old_sha, enqueued_at, updated_at, merged_at) \
+                 VALUES ('M50', 'R1', 'C00002', 'merged', ?1, ?2, ?3, ?3, ?3)",
+                (&again, &first, NOW + 6.0),
+            )
+            .unwrap();
+        let last = execute_undo_last_merge_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            &FolderGuard::default(),
+            "G3",
+            "M50",
+            NOW + 7.0,
+            |_, _| Ok(true),
+        )
+        .unwrap();
+        assert!(
+            matches!(&last, UndoLastOutcome::LandingBlocked { branch, .. } if branch == "orch/G3"),
+            "{last:?}"
+        );
+        assert_eq!(pending_undo(&f), intent);
+        assert_eq!(canonical_main(&f), again);
+
+        assert_eq!(recover_now(&mut f, NOW + 15.0).synced_landing_goals, ["G3"]);
+        assert_eq!(landed_branch(&f), first);
+        assert!(pending_undo(&f).is_none());
+        let rest = execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 16.0)
+            .unwrap();
+        assert!(matches!(rest, UndoGoalOutcome::Undone { .. }), "{rest:?}");
+    }
+
+    #[test]
+    fn recovery_stops_waiting_for_a_landed_branch_the_person_moved_on() {
+        let mut f = RepoFixture::new();
+        f.land_to_branch();
+        let lock = undo_last_with_the_branch_locked(&mut f);
+        assert_eq!(
+            recover_now(&mut f, NOW + 15.0)
+                .blocked_landing_sync_goals
+                .len(),
+            1
+        );
+        fs::remove_file(lock).unwrap();
+        git_ok(&f.source, &["switch", "-q", "orch/G3"]);
+        fs::write(f.source.join("human.txt"), "extra\n").unwrap();
+        git_ok(&f.source, &["add", "."]);
+        git_ok(&f.source, &["commit", "-q", "-m", "human commit"]);
+        let theirs = landed_branch(&f);
+
+        assert_eq!(recover_now(&mut f, NOW + 25.0), RecoveredReverts::default());
+        assert_eq!(landed_branch(&f), theirs);
+        assert_eq!(v4::list_landings(&f.conn, "G3").unwrap().len(), 1);
+        assert!(pending_undo(&f).is_none());
+    }
+
     #[test]
     fn undo_goal_reverts_all_merges_fast_forwards_landed_branch_and_resets_goal_phase() {
         let mut f = RepoFixture::new();
@@ -2446,6 +3560,7 @@ mod tests {
             source_repo: &f.source,
             default_branch: "main",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &FolderGuard::default(),
         })
@@ -2592,10 +3707,12 @@ mod tests {
             UndoLastPlan::Ready(t) => t,
             other => panic!("expected Ready, got {other:?}"),
         };
-        let prepared = match prepare_revert_commits(&f2.canonical, &[target]).unwrap() {
-            PrepareResult::Ready(p) => p,
-            _ => panic!("expected prepared revert"),
-        };
+        let who = CommitIdentity::manager();
+        let prepared =
+            match prepare_revert_commits(&f2.conn, &f2.canonical, &[target], &who).unwrap() {
+                PrepareResult::Ready(p) => p,
+                _ => panic!("expected prepared revert"),
+            };
         orch_store::write(&mut f2.conn, |tx| {
             v4::insert_revert_merge(
                 tx,
@@ -2786,6 +3903,44 @@ mod tests {
     }
 
     #[test]
+    fn a_revert_is_by_the_person_whose_folder_it_reaches() {
+        let mut f = RepoFixture::new();
+        git_ok(&f.source, &["config", "user.name", "Kim"]);
+        git_ok(&f.source, &["config", "user.email", "kim@example.com"]);
+        let who = |f: &RepoFixture| {
+            git_ok(
+                &f.canonical,
+                &["log", "-1", "--format=%an <%ae>|%cn", "main"],
+            )
+        };
+        let out = execute_undo_last_merge_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            &FolderGuard::default(),
+            "G3",
+            "M2",
+            NOW + 1.0,
+            |_, _| Ok(true),
+        );
+        assert!(matches!(out, Ok(UndoLastOutcome::Undone { .. })));
+        assert_eq!(who(&f), "Kim <kim@example.com>|Kim");
+
+        git_ok(&f.source, &["config", "user.name", "Lee"]);
+        let out = execute_undo_goal_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            &FolderGuard::default(),
+            "G3",
+            NOW + 2.0,
+            |_, _| Ok(true),
+        );
+        assert!(matches!(out, Ok(UndoGoalOutcome::Undone { .. })));
+        assert_eq!(who(&f), "Lee <kim@example.com>|Lee");
+    }
+
+    #[test]
     fn deterministic_check_failure_blocks_undo_without_mutating_canonical_or_db() {
         let mut f = RepoFixture::new();
         let main_before = rev_parse_commit(&f.canonical, "refs/heads/main").unwrap();
@@ -2793,6 +3948,8 @@ mod tests {
         let out = execute_undo_last_merge_with_check(
             &mut f.conn,
             &f.canonical,
+            None,
+            &FolderGuard::default(),
             "G3",
             "M2",
             NOW + 1.0,
@@ -3014,6 +4171,7 @@ mod tests {
             source_repo: &f.source,
             default_branch: "main",
             target: orch_contract::LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &FolderGuard::default(),
         })
@@ -3142,6 +4300,7 @@ mod tests {
             source_repo: &f.source,
             default_branch: "main",
             target: orch_contract::LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &FolderGuard::default(),
         })
@@ -3259,6 +4418,20 @@ mod tests {
         assert!(rec2.finalized_merge_ids.is_empty());
         assert_eq!(rec2.synced_landing_goals, vec!["G3"]);
         assert!(rec2.blocked_landing_sync_goals.is_empty());
+        // Whoever undid the goal saw nothing move then, and is told now.
+        let told = crate::manager::finish::taken_back(&f.conn, "G3");
+        let [
+            orch_contract::UxEventBody::Landing { state, .. },
+            orch_contract::UxEventBody::Banner { banner },
+        ] = &told[..]
+        else {
+            panic!("{told:?}");
+        };
+        assert_eq!(*state, orch_contract::LandingStateKind::Reverted);
+        assert_eq!(
+            banner.message.key,
+            orch_contract::MessageKey::BriefLandingRevertedBranch
+        );
         assert_eq!(
             rev_parse_commit(&f.source, "refs/heads/orch/G3").as_deref(),
             Some(new_main.as_str())
@@ -3389,10 +4562,12 @@ mod tests {
             | Lure::HookPostCheckout
             | Lure::HookPostIndexChange
             | Lure::HookInclude => Ok(()),
-            Lure::Clean | Lure::Process | Lure::Smudge | Lure::Include => {
-                Err(LandingBlockReason::DirtyWorktree)
-            }
-            Lure::LfsSymlink
+            // Nothing is unsaved there: what the person cleans up would not help.
+            Lure::Clean
+            | Lure::Process
+            | Lure::Smudge
+            | Lure::Include
+            | Lure::LfsSymlink
             | Lure::PartialClone
             | Lure::FetchHeadSymlink
             | Lure::HookBadName
@@ -3459,9 +4634,13 @@ mod tests {
             let UndoGoalPlan::Ready(targets) = plan_undo_goal(&conn, "G1").unwrap() else {
                 panic!("{lure:?}: no undo plan");
             };
-            let PrepareResult::Ready(prepared) =
-                prepare_revert_commits(&folder.canonical, &targets).unwrap()
-            else {
+            let PrepareResult::Ready(prepared) = prepare_revert_commits(
+                &conn,
+                &folder.canonical,
+                &targets,
+                &CommitIdentity::manager(),
+            )
+            .unwrap() else {
                 panic!("{lure:?}: no revert");
             };
             assert!(apply_prepared_to_canonical(&folder.canonical, &prepared).unwrap());
@@ -3476,6 +4655,7 @@ mod tests {
                 landing_source_repo: Some(folder.source.to_str().unwrap().to_owned()),
                 landing_old_sha: landed.clone(),
                 goal_restored: false,
+                last_merge_only: false,
             };
             let value = serde_json::to_value(&intent).unwrap();
             orch_store::write(&mut conn, |tx| {
@@ -3514,6 +4694,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");
         let item = UndoCheckItem {
+            check_id: "smoke".to_owned(),
             is_full_only: false,
             kind: UndoCheckKind::SmokeCli {
                 command: CommandSpec {
@@ -3534,7 +4715,13 @@ mod tests {
             },
         };
         let started = Instant::now();
-        let passed = run_undo_check_item(dir.path(), &item).unwrap();
+        let passed = run_undo_check_item(
+            dir.path(),
+            &Project::default(),
+            &item,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(!passed);
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -3568,6 +4755,7 @@ mod tests {
             std::env::set_var("ORCH_UNDO_CHECK_SECRET_MARKER", "must-not-leak");
         }
         let item = UndoCheckItem {
+            check_id: "smoke".to_owned(),
             is_full_only: false,
             kind: UndoCheckKind::SmokeCli {
                 command: CommandSpec {
@@ -3598,10 +4786,55 @@ mod tests {
                 stdout_json_keys: Vec::new(),
             },
         };
-        assert!(run_undo_check_item(dir.path(), &item).unwrap());
+        assert!(
+            run_undo_check_item(
+                dir.path(),
+                &Project::default(),
+                &item,
+                &AtomicBool::new(false)
+            )
+            .unwrap()
+        );
     }
 
     #[cfg(unix)]
+    /// A repository R1 whose one check, `smoke`, runs `shell_cmd` and wants a JSON object with
+    /// the key `ok` from it.
+    pub(in crate::manager) fn smoke_profile(conn: &mut Connection, shell_cmd: &str) {
+        write_repo_profile_verification(
+            conn,
+            serde_json::json!({
+                "spec_version": 1,
+                "checks": [{
+                    "kind": "smoke_cli",
+                    "check_id": "smoke",
+                    "command": {
+                        "argv": ["/bin/sh", "-c", shell_cmd],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 5,
+                        "display": "smoke"
+                    },
+                    "stdin": null,
+                    "expect_exit": 0,
+                    "stdout_contains": [],
+                    "stdout_json_keys": ["ok"]
+                }],
+                "seed_check": "smoke",
+                "full_test": [],
+                "m1_checks": ["smoke"],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {},
+                "feature_map_checks": { "areas": [] },
+                "ratchet": null,
+                "hash": "sha256:test"
+            }),
+        );
+    }
+
     fn write_repo_profile_verification(conn: &mut Connection, verification: serde_json::Value) {
         orch_store::write(conn, |tx| {
             v4::upsert_repo_profile(
@@ -3634,43 +4867,8 @@ mod tests {
     fn configured_undo_check_smoke_cli_enforces_stdout_json_keys() {
         let mut f = RepoFixture::new();
         let wt = tempfile::tempdir().unwrap();
-        let set_smoke = |conn: &mut Connection, shell_cmd: &str| {
-            write_repo_profile_verification(
-                conn,
-                serde_json::json!({
-                    "spec_version": 1,
-                    "checks": [{
-                        "kind": "smoke_cli",
-                        "check_id": "smoke",
-                        "command": {
-                            "argv": ["/bin/sh", "-c", shell_cmd],
-                            "cwd": ".",
-                            "env": [],
-                            "timeout_s": 5,
-                            "display": "smoke"
-                        },
-                        "stdin": null,
-                        "expect_exit": 0,
-                        "stdout_contains": [],
-                        "stdout_json_keys": ["ok"]
-                    }],
-                    "seed_check": "smoke",
-                    "full_test": [],
-                    "m1_checks": ["smoke"],
-                    "network": "none",
-                    "gpu": "none",
-                    "metric_scoring": "local",
-                    "proofs": [],
-                    "red_on_base": {},
-                    "feature_map_checks": { "areas": [] },
-                    "ratchet": null,
-                    "hash": "sha256:test"
-                }),
-            );
-        };
-
         // Missing required key in JSON object -> fail.
-        set_smoke(&mut f.conn, "printf '{}'");
+        smoke_profile(&mut f.conn, "printf '{}'");
         let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
         assert!(
             !checks
@@ -3679,7 +4877,7 @@ mod tests {
         );
 
         // Non-JSON stdout -> fail.
-        set_smoke(&mut f.conn, "printf 'oops'");
+        smoke_profile(&mut f.conn, "printf 'oops'");
         let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
         assert!(
             !checks
@@ -3688,7 +4886,7 @@ mod tests {
         );
 
         // JSON non-object -> fail.
-        set_smoke(&mut f.conn, "printf '[1,2]'");
+        smoke_profile(&mut f.conn, "printf '[1,2]'");
         let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
         assert!(
             !checks
@@ -3697,7 +4895,7 @@ mod tests {
         );
 
         // Passing control: JSON object containing `"ok"` -> pass.
-        set_smoke(&mut f.conn, "printf '{\"ok\":true}\\n'");
+        smoke_profile(&mut f.conn, "printf '{\"ok\":true}\\n'");
         let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
         assert!(
             checks

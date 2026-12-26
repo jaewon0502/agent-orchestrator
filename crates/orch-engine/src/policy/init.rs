@@ -5,10 +5,11 @@
 //! The templates ship as files under the crate's `templates/control/`, the reference's own
 //! texts but for the Codex guidance of `routes.toml` and `aliases.toml`: Codex is on, on the
 //! ChatGPT subscription route (GA-6, DECISIONS_2026-12-09.md §4 item 2), where the
-//! reference keeps it off with an example on an API route; and for the reserve of
+//! reference keeps it off with an example on an API route; for the reserve of
 //! `policy.toml`, the 20% a new control folder starts with (§32.2, GA-7), where the
-//! reference's holds 0. A file already there is never written over, a link included, so a
-//! reserve the person set, 0 included, stays.
+//! reference's holds 0; and for the named items of the rubric (§27.8 rule 13, GA-10). A file
+//! already there is never written over, a link included, so a reserve the person set, 0
+//! included, stays.
 //!
 //! The folders `orch init` makes (0700) and the ones it narrows back to 0700, the manager's
 //! git config and the database are not here: they come with the paths of the config and

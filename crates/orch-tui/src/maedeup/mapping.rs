@@ -1,28 +1,49 @@
 //! Read-only projection of the current contract snapshot. No display string is an action.
-use super::{Board, Decision, Goal, Job, Resource, metrics};
-use crate::i18n::{self, Part};
+use super::{
+    Banner, Board, Decision, Goal, Job, Resource,
+    facts::{self, Badge, Facts},
+    metrics,
+    theme::GOLD,
+};
+use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
-    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, Locale, MessageKey,
-    MessageRef, PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
+    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
+    GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
+    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Snapshot,
+    TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
 // §27.2: sanitize again at the screen boundary, including identifiers and model fields.
 pub(super) fn plain(value: &str) -> String {
-    value
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
+    value.chars().filter(|&c| !unseen(c)).collect()
+}
+
+/// A character that a terminal would act on, or that a person could not see.
+fn unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
             | '\u{e0000}'..='\u{e007f}')
-        })
-        .collect()
+}
+
+/// As [`plain`], with a mark where it leaves a character out: a person confirms a command and its
+/// input as they are (§25.2).
+pub(super) fn marked(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        match c {
+            '\t' => out.push('⇥'),
+            c if unseen(c) => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // Expand only catalog placeholders. Untrusted text remains a labelled, single-line
 // value even when it contains another placeholder or terminal controls.
-fn notice(locale: Locale, message: &MessageRef) -> String {
+pub(super) fn notice(locale: Locale, message: &MessageRef) -> String {
     let Some(parts) = i18n::message(locale, message) else {
         return message.key.as_str().to_owned();
     };
@@ -45,6 +66,61 @@ fn notice(locale: Locale, message: &MessageRef) -> String {
     out
 }
 
+/// The text of a key without arguments.
+pub(super) fn word(l: Locale, key: MessageKey) -> String {
+    let message = MessageRef {
+        key,
+        args: Default::default(),
+        text_args: Default::default(),
+    };
+    notice(l, &message)
+}
+
+pub(super) fn playbook(l: Locale, kind: PlaybookKind) -> &'static str {
+    match kind {
+        PlaybookKind::Feature => T::Feature.text(l),
+        PlaybookKind::Prototype => T::Prototype.text(l),
+        PlaybookKind::Bugfix => T::Bugfix.text(l),
+        PlaybookKind::Hillclimb => T::Hillclimb.text(l),
+        PlaybookKind::Gardening => T::Gardening.text(l),
+        _ => kind.as_str(),
+    }
+}
+
+/// The name of a check of a design or a finished goal. Besides the ids that a design gives, the
+/// engine names the steps of its own check.
+pub(super) fn check(l: Locale, id: &str) -> String {
+    let name = match id {
+        "nonexec" => T::ChangedFiles,
+        "red_check" => T::FailsFirst,
+        "acceptance" => T::PinnedTests,
+        "full_test" => T::WholeTest,
+        _ => return id.to_owned(),
+    };
+    name.text(l).to_owned()
+}
+
+pub(super) fn proof_kind(l: Locale, kind: ProofKind) -> String {
+    let key = match kind {
+        ProofKind::Screenshot => MessageKey::ProofScreenshot,
+        ProofKind::StateChart => MessageKey::ProofStateChart,
+        ProofKind::HttpCheck => MessageKey::ProofHttpCheck,
+        ProofKind::DomCheck => MessageKey::ProofDomCheck,
+        ProofKind::CliTranscript => MessageKey::ProofCliTranscript,
+        ProofKind::Metric => MessageKey::ProofMetric,
+        ProofKind::LimitCheck => MessageKey::ProofLimitCheck,
+        _ => return kind.as_str().to_owned(),
+    };
+    word(l, key)
+}
+
+/// The name of a model: the one that answered, else the one the CLI names, else the one asked for.
+pub(super) fn model_name(m: &ModelInfo) -> Option<String> {
+    let name = m.served.last().or(m.reported.as_ref());
+    let name = name.or(m.requested.as_ref()).or(m.alias.as_ref());
+    name.map(|name| plain(name))
+}
+
 // A package request targets a D id, not the card waiting for the package.
 // Never extract an id from a title, tool output, or the text of a message.
 fn affected_card(item: &TodoItem) -> Option<&str> {
@@ -64,46 +140,99 @@ fn affected_card(item: &TodoItem) -> Option<&str> {
         })
 }
 
-fn ecosystem_label(ecosystem: Ecosystem) -> &'static str {
+/// The CLI whose login is gone and the command that brings it back. The row of a manager that
+/// has no route at all asks about no single CLI.
+fn lost_login(item: &TodoItem) -> Option<(&'static str, &'static str)> {
+    if !matches!(item.kind, TodoKind::CredentialMissing | TodoKind::AgyLogin) {
+        return None;
+    }
+    let mut params = item.actions.iter().flat_map(|a| &a.params);
+    let harness = params.find(|p| p.name == "harness")?.choices.first()?;
+    Some(match harness.value.as_str() {
+        "claude" => ("Claude", "claude auth login"),
+        "agy" => ("agy", "orch login agy"),
+        "codex" => ("Codex", "orch login codex"),
+        _ => return None,
+    })
+}
+
+/// The accounts passed over for the design of a goal that waits for one (§27.7 `PlanningWait`).
+fn passed_over<'a>(item: &TodoItem, snapshot: &'a Snapshot) -> &'a [RouteSkip] {
+    let goal = item
+        .target
+        .as_ref()
+        .filter(|_| item.title.key == MessageKey::TodoPhase0WaitingNoRouteTitle);
+    goal.and_then(|goal| snapshot.phase0.iter().find(|s| s.goal_id == goal.id))
+        .and_then(|session| session.waiting.as_ref())
+        .map_or(&[], |wait| &wait.skipped)
+}
+
+/// What a stop covers that has no card of its own on the row. The id of the row has only its
+/// target; the stops of the engine have the scope too.
+fn stopped_part(item: &TodoItem, snapshot: &Snapshot) -> String {
+    let id = &item.item_id;
+    let target = id.split_once(':').map_or(id.as_str(), |(_, target)| target);
+    let mut stops = snapshot.engine.stops.iter();
+    let stop = stops.find(|s| s.targets.iter().any(|t| t == target));
+    let text = match stop.map(|s| s.scope.as_str()) {
+        Some("vendor") => T::StopVendor,
+        Some("offering") => T::StopRoute,
+        _ => return plain(target),
+    };
+    text.fill(snapshot.modes.locale, &[("name", &plain(target))])
+}
+
+pub(super) fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
     match ecosystem {
         Ecosystem::Pypi => "PyPI",
         Ecosystem::Npm => "npm",
         Ecosystem::Crates => "crates.io",
         Ecosystem::Go => "Go",
-        Ecosystem::System => "시스템",
-        _ => "생태계 미상",
+        Ecosystem::System => T::EcoSystem.text(l),
+        _ => T::EcoUnknown.text(l),
     }
+}
+
+/// The engine names only the first files of a change, which would look like all of them.
+pub(super) fn files_left_out(flag: &orch_contract::OneWayFlag) -> String {
+    let more = flag.paths_left_out.filter(|n| *n > 0);
+    more.map_or_else(String::new, |n| format!(" · … +{n}"))
 }
 
 fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     use TodoKind::*;
+    let l = snapshot.modes.locale;
     let fallback;
     let kind = match item.kind {
-        ResumeAll => "전체 정지 해제",
-        ResumePause => "일시정지 해제",
-        ResumeScope => "범위 정지 해제",
-        Unhold => "보류 검토",
+        ResumeAll => T::KindResumeAll.text(l),
+        ResumePause => T::KindResumePause.text(l),
+        ResumeScope => T::KindResumeScope.text(l),
+        Unhold => T::KindUnhold.text(l),
         PackageRequest => match item.package.as_ref().map(|request| request.change) {
-            Some(PackageChange::Add) => "패키지 추가 요청",
-            Some(PackageChange::Upgrade) => "패키지 버전 올림 요청",
-            Some(PackageChange::Remove) => "패키지 제거 요청",
-            _ => "패키지 요청",
+            Some(PackageChange::Add) => T::KindPackageAdd.text(l),
+            Some(PackageChange::Upgrade) => T::KindPackageUp.text(l),
+            Some(PackageChange::Remove) => T::KindPackageOut.text(l),
+            _ => T::KindPackage.text(l),
         },
-        OneWayReview => "되돌리기 어려운 변경 검토",
-        ProofFailed => "구동 증거 실패",
-        HillclimbDecision => "실험 예산 결정",
-        Phase0Waiting => "초기 설계 확인",
-        PrepFailed => "준비 실패",
-        PlanFailed => "계획 실패",
-        Se4Approval | Se4Unknown => "외부 실행 확인",
-        CredentialMissing | TokenAge | AgyLogin | OfferingToken => "계정 연결 확인",
-        NoCrossVerifier => "교차 판정자 없음",
-        BaselineBlocked => "기준 검사 막힘",
-        CliStopped => "CLI 중단",
-        ControlApply => "설정 변경 확인",
-        DecisionConfirm => "결정 확인",
-        ArenaResult => "두 안 비교",
-        LandingPending => "반영 대기",
+        OneWayReview => T::KindOneWay.text(l),
+        ProofFailed => T::KindProof.text(l),
+        HillclimbDecision => T::KindHillclimb.text(l),
+        // The other title says that no account can design the goal now.
+        Phase0Waiting if item.title.key == MessageKey::TodoPhase0WaitingTitle => {
+            T::KindPhase0.text(l)
+        }
+        PrepFailed => T::KindPrep.text(l),
+        PlanFailed => T::KindPlan.text(l),
+        Se4Approval | Se4Unknown => T::KindOutside.text(l),
+        CredentialMissing if lost_login(item).is_none() => T::KindNoRoute.text(l),
+        CredentialMissing | TokenAge | AgyLogin | OfferingToken => T::KindAccount.text(l),
+        NoCrossVerifier => T::KindNoCross.text(l),
+        BaselineBlocked => T::KindBaseline.text(l),
+        CliStopped => T::KindCli.text(l),
+        ControlApply => T::KindControl.text(l),
+        DecisionConfirm => T::KindConfirm.text(l),
+        ArenaResult => T::KindArena.text(l),
+        LandingPending => T::KindLanding.text(l),
         _ => {
             fallback = notice(snapshot.modes.locale, &item.title);
             fallback.as_str()
@@ -120,89 +249,115 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
             .map_or(&request.name, |text| &text.text);
         title.push_str(&format!(
             " · {} · {}",
-            ecosystem_label(request.ecosystem),
+            ecosystem_label(l, request.ecosystem),
             plain(name)
         ));
     } else if let Some(text) = item.title.text_args.get("lineage") {
         title.push_str(&format!(" · {}", plain(&text.text)));
     }
-    let id = item
-        .target
-        .as_ref()
-        .map_or(&item.item_id, |target| &target.id);
-    let mut detail = plain(id);
+    let name = match (&item.target, item.kind) {
+        (Some(target), _) => plain(&target.id),
+        // The title says it all.
+        (None, ResumeAll | ResumePause) => String::new(),
+        (None, ResumeScope) => stopped_part(item, snapshot),
+        (None, _) => plain(&item.item_id),
+    };
+    let subject = affected_card(item).map_or_else(|| name.clone(), plain);
+    let mut detail = name;
+    // A row about a login names no target, so it says what the person can do (§6.3, §23.1).
+    if let Some((cli, command)) = lost_login(item) {
+        let values = [("cli", cli), ("command", command)];
+        detail = T::LostLogin.fill(snapshot.modes.locale, &values);
+    } else if item.kind == CredentialMissing && item.target.is_none() {
+        detail = T::NoRouteLogin.text(snapshot.modes.locale).into();
+    }
     if let Some(text) = &item.detail {
-        detail.push_str(&format!(" · {}", plain(&text.text)));
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(&plain(&text.text));
+    }
+    for skip in passed_over(item, snapshot) {
+        let why = notice(snapshot.modes.locale, &skip.reason);
+        detail.push_str(&format!(" · {}: {why}", plain(&skip.offering_id)));
     }
     let mut fields = vec![];
     for flag in &item.one_way {
         fields.push((
-            "변경 경로",
+            T::FieldPaths.text(l),
             flag.paths
                 .iter()
                 .map(|v| plain(v))
                 .collect::<Vec<_>>()
-                .join(" · "),
+                .join(" · ")
+                + &files_left_out(flag),
         ));
-        fields.push(("위험", notice(snapshot.modes.locale, &flag.why)));
-        fields.push(("복구 확인", notice(snapshot.modes.locale, &flag.undo)));
+        fields.push((T::FieldRisk.text(l), notice(l, &flag.why)));
+        fields.push((T::FieldUndo.text(l), notice(l, &flag.undo)));
         if let Some(note) = &flag.judge_note {
-            fields.push(("판정 의견", plain(&note.text)));
+            fields.push((T::FieldJudge.text(l), plain(&note.text)));
         }
     }
     if let Some(package) = &item.package {
         fields.push((
-            "요청",
+            T::FieldRequest.text(l),
             format!(
                 "{} · {} · {} {}",
                 plain(&package.card_id),
-                ecosystem_label(package.ecosystem),
+                ecosystem_label(l, package.ecosystem),
                 plain(&package.name),
                 plain(package.version_spec.as_deref().unwrap_or(""))
             ),
         ));
-        fields.push(("요청 이유", plain(&package.reason.text)));
+        fields.push((T::FieldReason.text(l), plain(&package.reason.text)));
     }
     if let Some(card) =
         affected_card(item).and_then(|id| snapshot.cards.iter().find(|card| card.card_id == id))
     {
         fields.push((
-            "관련 카드",
+            T::FieldCard.text(l),
             format!("{} · {}", plain(&card.goal_id), plain(&card.title.text)),
         ));
         if let Some(hold) = &card.hold {
             use orch_contract::HoldKind::*;
             let why = match hold.hold_kind {
-                Strikes => format!("실패 {}회", hold.strikes),
-                Blocked => "작업자가 진행할 수 없는 상태를 보고했습니다.".into(),
-                Overlap => "이전 보류 작업과 범위가 겹칩니다.".into(),
-                OneWay => "되돌리기 어려운 변경입니다.".into(),
-                HumanUndo => "병합이 취소되었습니다.".into(),
-                Infra => "실행 환경에 문제가 있습니다.".into(),
-                _ => "카드 상태를 확인하세요.".into(),
+                Blocked if let Some(why) = skipped(snapshot, card) => {
+                    why.text(snapshot.modes.locale)
+                }
+                Strikes => T::WhyStrikes.fill(l, &[("n", &hold.strikes.to_string())]),
+                Blocked => T::WhyBlocked.text(l).into(),
+                Overlap => T::WhyOverlap.text(l).into(),
+                OneWay => T::WhyOneWay.text(l).into(),
+                HumanUndo => T::WhyUndone.text(l).into(),
+                Infra => T::WhyInfra.text(l).into(),
+                _ => T::WhyOther.text(l).into(),
             };
-            fields.push(("보류 원인", why));
+            fields.push((T::FieldHold.text(l), why));
         }
     }
     let seconds = (snapshot.at - item.created_at).max(0.) as u64;
     let age = if seconds < 60 {
-        format!("{seconds}초")
+        T::TimeSeconds.fill(l, &[("s", &seconds.to_string())])
     } else {
-        format!("{}분", seconds / 60)
+        T::TimeMinutes.fill(l, &[("m", &(seconds / 60).to_string())])
     };
     Decision {
         identity: Some((item.item_id.clone(), item.version)),
-        subject: plain(affected_card(item).unwrap_or(id)),
+        subject: if subject.is_empty() {
+            title.clone()
+        } else {
+            subject
+        },
         title,
         detail,
         age,
         risk: if !item.one_way.is_empty() {
-            "되돌리기 어려움"
+            T::RiskOneWay.text(l)
         } else {
             match item.level {
-                Level::High => "우선 검토",
-                Level::Warn => "주의",
-                _ => "확인 필요",
+                Level::High => T::RiskHigh.text(l),
+                Level::Warn => T::RiskWarn.text(l),
+                _ => T::RiskOther.text(l),
             }
         }
         .into(),
@@ -211,17 +366,248 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     }
 }
 
-fn job(card: &CardRow) -> Option<Job> {
+/// Why a card that is not running does not move.
+pub(super) struct Stall<'a> {
+    why: T,
+    /// The card it waits for, if the snapshot has it.
+    on: Option<&'a CardRow>,
+    seconds: Option<u64>,
+}
+
+/// The skipped card that put this one on hold. The hold is `blocked` like the one of a worker
+/// that reported a block, but here no worker reported anything.
+pub(super) fn skipped<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
+    stall(s, card).filter(|stall| stall.why == T::StallSkipped)
+}
+
+impl Stall<'_> {
+    pub(super) fn text(&self, l: Locale) -> String {
+        let mut text = self.why.text(l).to_owned();
+        if let Some(card) = self.on {
+            let title = &card.title;
+            let more = if title.truncated { "…" } else { "" };
+            text.push_str(&format!(
+                ": {} [{}] {}{more}",
+                plain(&card.card_id),
+                i18n::source_label(l, title.origin),
+                plain(&title.text)
+            ));
+        }
+        if let Some(seconds) = self.seconds {
+            text.push_str(&format!(" {seconds}"));
+        }
+        text
+    }
+
+    /// Whether the card stays where it is until something outside the work changes, and no row
+    /// about the engine, a place or a decision says so already.
+    fn blocks(&self, s: &Snapshot, engine_blocked: bool) -> bool {
+        let asked = |kind| s.todo.decide_now.iter().any(|item| item.kind == kind);
+        match self.why {
+            T::StallNoRoute => {
+                // A limit that is used up has no row of its own.
+                let mut skipped = s.orchestration.roles.iter().flat_map(|role| &role.skipped);
+                let mut stops = s.engine.stops.iter();
+                skipped.any(|route| route.reason.key == MessageKey::RouteSkipLimitExhausted)
+                    || !(asked(TodoKind::CredentialMissing)
+                        || asked(TodoKind::AgyLogin)
+                        || asked(TodoKind::CliStopped)
+                        || asked(TodoKind::ResumeScope)
+                            && stops.any(|s| matches!(s.scope.as_str(), "vendor" | "offering")))
+            }
+            T::StallLease => !engine_blocked,
+            T::StallAdmission => s.places.iter().all(|p| p.blocked_reason.is_none()),
+            T::StallRepoChanged => s.todo.decide_now.iter().all(|i| i.repo_changes.is_none()),
+            T::StallOneModel => !asked(TodoKind::NoCrossVerifier),
+            T::StallBaseline => !asked(TodoKind::BaselineBlocked),
+            T::StallEnvironment
+            | T::StallCard
+            | T::StallQueueStopped
+            | T::StallCheck
+            | T::StallWorker
+            | T::StallNoBuild
+            | T::StallUnreadable
+            | T::CardEnv => true,
+            _ => false,
+        }
+    }
+}
+
+/// Why a card does not move. A card with the field `stall` is told by it alone (DESIGN.md
+/// §27.4), any other by the text form of an engine that does not send the field. A reason that
+/// this version does not know is told by its class; an unknown class gives none, and so does a
+/// reason that the state already says. The words of the engine never reach the screen.
+pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
+    if card.state == CardState::Running {
+        return None;
+    }
+    match &card.stall {
+        Some(stall) => {
+            let class = stall.reason.class();
+            let class = class.as_ref().unwrap_or(&stall.class).as_str();
+            let on = stall.blocked_by.as_deref();
+            let on = on.filter(|_| stall.reason.names_a_card());
+            told(s, card, class, stall.reason.as_str(), on, card.retry_at)
+        }
+        None => coded(s, card),
+    }
+}
+
+/// The text form: `<class>:<reason> [card id or time]` in the object of the activity. Anything
+/// that does not fit it gives no reason.
+fn coded<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
+    let object = card.activity.as_ref()?.object.as_ref()?;
+    if object.origin != TextOrigin::Engine || object.truncated {
+        return None;
+    }
+    let (code, arg) = match object.text.split_once(' ') {
+        Some((code, arg)) => (code, Some(arg)),
+        None => (object.text.as_str(), None),
+    };
+    let (class, reason) = code.split_once(':')?;
+    let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    let well_formed = !reason.is_empty()
+        && reason.len() <= 64
+        && reason.bytes().all(word)
+        && arg
+            .is_none_or(|a| (1..=64).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_graphic()));
+    if !well_formed {
+        return None;
+    }
+    let mut at = None;
+    match (class, reason) {
+        ("environment", "retry_at") => {
+            let time = arg.filter(|a| a.len() <= 12 && a.bytes().all(|b| b.is_ascii_digit()))?;
+            at = Some(time.parse().ok()?);
+        }
+        ("order", "dependency" | "awaits_build" | "behind") | ("card", "dependency_skipped") => {
+            arg?;
+        }
+        _ => {}
+    }
+    told(s, card, class, reason, arg, at)
+}
+
+/// The words for a reason, the card `on` that it is about and the time `at` of the next try.
+fn told<'a>(
+    s: &'a Snapshot,
+    card: &CardRow,
+    class: &str,
+    reason: &str,
+    on: Option<&str>,
+    at: Option<f64>,
+) -> Option<Stall<'a>> {
+    let general = match class {
+        "environment" => T::StallEnvironment,
+        "implementation" => T::StallImplementation,
+        "card" => T::StallCard,
+        "order" => T::StallOrder,
+        "person" => T::StallPerson,
+        _ => return None,
+    };
+    let plainly = |why| Stall {
+        why,
+        on: None,
+        seconds: None,
+    };
+    let named = on.and_then(|id| s.cards.iter().find(|c| c.card_id == id));
+    let known = match (class, reason) {
+        ("environment", "retry_at") => {
+            // Without the time only the class is known: not that it has passed.
+            let (why, seconds) = at.map_or((general, None), |at| retry(s.at, at));
+            return Some(Stall {
+                why,
+                on: None,
+                seconds,
+            });
+        }
+        ("order", "dependency" | "awaits_build" | "behind") => {
+            return Some(Stall {
+                why: match reason {
+                    "dependency" => T::StallDependency,
+                    "awaits_build" => T::StallAwaitsBuild,
+                    _ => T::StallBehind,
+                },
+                on: named,
+                seconds: None,
+            });
+        }
+        ("card", "dependency_skipped") => {
+            let blocked =
+                card.hold.as_ref().map(|h| h.hold_kind) == Some(orch_contract::HoldKind::Blocked);
+            return (card.state == CardState::Held && blocked).then_some(Stall {
+                why: T::StallSkipped,
+                on: named,
+                seconds: None,
+            });
+        }
+        // Nothing is in its way, which explains nothing.
+        ("order", "next_step") => return None,
+        ("environment", "waiting_env") if card.state == CardState::WaitingEnv => return None,
+        // Where the card has a stage, that says it.
+        ("person", "one_way_review") => {
+            if card.activity.as_ref().is_some_and(|a| a.stage.is_some()) {
+                return None;
+            }
+            T::StallOneWay
+        }
+        ("implementation", "held_strikes") => T::HeldStrikes,
+        ("environment", "held_infra") => T::HeldInfra,
+        ("order", "held_overlap") => T::HeldOverlap,
+        ("person", "held_human_undo") => T::HeldUndo,
+        ("person", "held_one_way") => T::HeldOneWay,
+        ("card", "held_card_problem") => T::HeldCard,
+        ("card", "held_blocked") => T::HeldBlocked,
+        ("person", "stopped") => T::WhyHuman,
+        ("person", "paused") => T::StallPaused,
+        ("order", "goal_not_active") => T::StallGoal,
+        ("order", "lineage_held") => T::StallLineage,
+        ("order", "merge_queue_full") => T::StallQueueFull,
+        ("person" | "order", "worker_limit") => T::StallWorkerLimit,
+        ("person", "mac_off") => T::StallMacOff,
+        ("order", "undo_checks") => T::StallUndoChecks,
+        ("card", "no_build") => T::StallNoBuild,
+        ("card", "unreadable") => T::StallUnreadable,
+        ("environment", "no_route") => T::StallNoRoute,
+        // Not a person's pause. How it ends depends on more than this card (a goal that was
+        // under way needs `recovery_resume`), so the recovery row says that, not the reason.
+        ("environment", "lease_lost") => T::StallLease,
+        ("environment", "merge_queue_stopped") => T::StallQueueStopped,
+        ("environment", "repo_changed") => T::StallRepoChanged,
+        ("environment", "no_cross_verifier") => T::StallOneModel,
+        ("environment", "waiting_env") => T::CardEnv,
+        ("environment", "environment_check_failed") => T::StallCheck,
+        ("environment", "baseline_unusable") => T::StallBaseline,
+        ("environment", "worker_unavailable") => T::StallWorker,
+        ("environment", "admission") => T::StallAdmission,
+        _ => return Some(plainly(general)),
+    };
+    // None of these takes an argument.
+    on.is_none().then(|| plainly(known))
+}
+
+/// The seconds until a retry, by the clock of the snapshot. A time that has passed says only
+/// that: whether the engine tried again is for the engine to report.
+fn retry(now: f64, at: f64) -> (T, Option<u64>) {
+    let left = (at - now).ceil();
+    if left > 0.0 {
+        (T::StallRetry, Some(left as u64))
+    } else {
+        (T::StallRetryPast, None)
+    }
+}
+
+fn job(l: Locale, card: &CardRow) -> Option<Job> {
     use CardState::*;
     let verb = card.activity.as_ref().map(|a| a.verb);
     // Sentinel 7 suppresses the timeline when the current phase is unknown.
     let (stage, action) = match card.state {
         Merged | Pinned | Cancelled => return None,
-        Waiting => (7, "대기"),
-        Ready => (7, "준비됨"),
-        WaitingEnv => (7, "환경 대기"),
-        Stopped => (7, "정지"),
-        Held => (7, "보류"),
+        Waiting => (7, T::CardWaiting.text(l)),
+        Ready => (7, T::CardReady.text(l)),
+        WaitingEnv => (7, T::WaitsEnv.text(l)),
+        Stopped => (7, T::CardStopped.text(l)),
+        Held => (7, T::CardHeld.text(l)),
         Running => {
             let phase = match card.kind {
                 CardKind::Plan => 0,
@@ -230,27 +616,34 @@ fn job(card: &CardRow) -> Option<Job> {
                 _ => 7,
             };
             let activity = match verb {
-                Some(ActivityVerb::Editing) => "고치기",
-                Some(ActivityVerb::Reading) => "읽기",
-                Some(ActivityVerb::Running) => "명령",
-                Some(ActivityVerb::Compacting) => "문맥 정리",
-                Some(ActivityVerb::Idle) => "응답 기다림",
-                Some(ActivityVerb::Testing) => "테스트",
-                Some(ActivityVerb::WaitingLimit) => "한도 대기",
-                Some(ActivityVerb::Retrying) => "재시도",
-                Some(ActivityVerb::PremiseReview) => "전제 재점검",
-                Some(ActivityVerb::Thinking) => "생각 정리",
-                _ => "실행 중",
+                Some(ActivityVerb::Editing) => T::DoEditing.text(l),
+                Some(ActivityVerb::Reading) => T::DoReading.text(l),
+                Some(ActivityVerb::Running) => T::DoCommand.text(l),
+                Some(ActivityVerb::Compacting) => T::DoCompact.text(l),
+                Some(ActivityVerb::Idle) => T::DoIdle.text(l),
+                Some(ActivityVerb::Testing) => T::DoTesting.text(l),
+                Some(ActivityVerb::WaitingLimit) => T::DoLimit.text(l),
+                Some(ActivityVerb::Retrying) => T::DoRetry.text(l),
+                Some(ActivityVerb::PremiseReview) => T::PremiseReview.text(l),
+                Some(ActivityVerb::Thinking) => T::DoThinking.text(l),
+                _ => T::CardRunning.text(l),
             };
             (phase, activity)
         }
-        Checking if verb == Some(ActivityVerb::Proving) => (4, "구동 증거"),
-        RedCheck | Checking => (3, "검사 중"),
-        Judging => (5, "판정 중"),
-        Queued => (6, "병합 대기"),
-        Merging => (6, "병합 중"),
-        _ => (7, "단계 미상"),
+        Checking if verb == Some(ActivityVerb::Proving) => (4, T::DoProof.text(l)),
+        RedCheck | Checking => (3, T::CardChecking.text(l)),
+        Judging => (5, T::CardJudging.text(l)),
+        Queued => (6, T::CardQueued.text(l)),
+        Merging => (6, T::CardMerging.text(l)),
+        _ => (7, T::StageUnknown.text(l)),
     };
+    // The engine names the step of a check, a judgement or a merge itself (§26.2).
+    let step = card.activity.as_ref().and_then(|a| a.stage.as_ref());
+    let step = step.map(|stage| notice(l, stage));
+    let action = step.as_deref().unwrap_or(action);
+    // On a card that does not run it is the engine's reason (see `stall`), not what it works on.
+    let line = card.activity.as_ref().filter(|_| card.state == Running);
+    let object = line.and_then(|a| a.object.as_ref());
     let agent = card
         .model
         .as_ref()
@@ -271,6 +664,12 @@ fn job(card: &CardRow) -> Option<Job> {
         (Running, Some(line)) if line.verb == ActivityVerb::Idle => Some(line.idle_s),
         _ => card.elapsed_s,
     };
+    let time = seconds.map(|s| T::TimeSeconds.fill(l, &[("s", &s.to_string())]));
+    let left = card.eta.as_ref().and_then(|eta| left(l, eta));
+    let detail: Vec<String> = [Some(action.into()), time, left]
+        .into_iter()
+        .flatten()
+        .collect();
     Some(Job {
         id: plain(&card.card_id),
         memory_key,
@@ -279,7 +678,9 @@ fn job(card: &CardRow) -> Option<Job> {
         stage,
         issue: matches!(card.state, Held | WaitingEnv | Stopped)
             || (card.state == Running && verb == Some(ActivityVerb::WaitingLimit)),
-        detail: seconds.map_or_else(|| action.into(), |s| format!("{action} · {s}초")),
+        detail: detail.join(" · "),
+        object: object.map(|o| plain(&o.text)),
+        model: card.model.as_ref().and_then(model_name),
     })
 }
 
@@ -293,20 +694,27 @@ pub(super) fn worker_card(agent: &str, id: &str) -> String {
 
 // Count affected cards once and preserve every pending decision in its
 // priority order. Keep host failures and independent requests separate.
-fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow], engine_blocked: bool) {
+fn group_blockers(
+    board: &mut Board,
+    todos: &[&TodoItem],
+    snapshot: &Snapshot,
+    engine_blocked: bool,
+) {
+    let l = snapshot.modes.locale;
     let mut by_card = HashMap::new();
     let mut explained = HashSet::new();
     let blockers = &mut board.blockers;
     if engine_blocked {
-        blockers.push(format!("엔진 {}", board.status));
+        blockers.push(T::HomeEngine.fill(l, &[("state", &board.status)]));
     }
     for (i, (item, decision)) in todos.iter().zip(&board.decisions).enumerate() {
         let action = match item.kind {
-            TodoKind::Unhold => "보류 해제 검토",
-            TodoKind::ResumeScope => "정지 해제 검토",
+            TodoKind::Unhold => T::ActUnhold.text(l),
+            TodoKind::ResumeScope => T::ActResume.text(l),
             _ => &decision.title,
         };
-        let reason = format!("{action} · {} · 결정 {}번", decision.age, i + 1);
+        let number = T::DecisionNo.fill(l, &[("n", &(i + 1).to_string())]);
+        let reason = format!("{action} · {} · {number}", decision.age);
         if engine_blocked && matches!(item.kind, TodoKind::ResumeAll | TodoKind::ResumePause) {
             blockers[0].push_str(&format!(" · {reason}"));
         } else if let Some(id) = affected_card(item) {
@@ -326,12 +734,22 @@ fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow], eng
             blockers[row].push_str(&format!(" · {reason}"));
         } else if let Some(target) = &item.target {
             blockers.push(format!("{} · {reason}", plain(&target.id)));
+        } else if item.kind == TodoKind::ResumeScope {
+            blockers.push(format!("{} · {reason}", decision.subject));
         } else {
             blockers.push(reason);
         }
     }
-    for card in cards {
-        let Some(row) = job(card) else { continue };
+    let mut stuck: Vec<(T, Vec<String>)> = Vec::new();
+    for card in &snapshot.cards {
+        let Some(mut row) = job(l, card) else {
+            continue;
+        };
+        // Last, so that a narrow row loses the reason before the state.
+        let why = stall(snapshot, card);
+        if let Some(why) = &why {
+            row.detail.push_str(&format!(" · {}", why.text(l)));
+        }
         if let Some(&index) = by_card.get(card.card_id.as_str()) {
             if row.agent != "—" {
                 blockers[index] = worker_card(&row.agent, &blockers[index]);
@@ -346,31 +764,22 @@ fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow], eng
                 worker_card(&row.agent, &row.id),
                 row.detail
             ));
+        } else if let Some(why) = why.filter(|why| why.blocks(snapshot, engine_blocked)) {
+            match stuck.iter_mut().find(|(cause, _)| *cause == why.why) {
+                Some((_, cards)) => cards.push(row.id.clone()),
+                None => stuck.push((why.why, vec![row.id.clone()])),
+            }
         }
         board.jobs.push(row);
     }
+    // One cause can keep every card, so it is one row.
+    let stuck = stuck.into_iter();
+    blockers.extend(stuck.map(|(why, cards)| format!("{} · {}", why.text(l), cards.join(", "))));
     board.jobs.sort_by_key(|j| !j.issue);
 }
 
-pub(super) fn project(snapshot: &Snapshot) -> Board {
-    let all_stopped = snapshot.engine.stops.iter().any(|stop| stop.scope == "all");
-    // A queue pause blocks new attempts but leaves running cards alone (§26.7).
-    let stopped = all_stopped
-        || matches!(
-            snapshot.engine.state,
-            EngineState::Stopped | EngineState::Offline
-        );
-    let engine_blocked = stopped || snapshot.engine.state == EngineState::Paused;
-    let status = match snapshot.engine.state {
-        EngineState::Running | EngineState::Paused if all_stopped => "전체 정지",
-        EngineState::Running => "실행 중",
-        EngineState::Paused => "일시정지",
-        EngineState::Starting => "시작 중",
-        EngineState::Stopped => "정지",
-        EngineState::Degraded => "성능 저하",
-        EngineState::Offline => "연결 끊김",
-        _ => "상태 미상",
-    };
+/// The decisions, the most urgent first and the oldest first among equals.
+pub(super) fn decide_order(snapshot: &Snapshot) -> Vec<&TodoItem> {
     let mut todos: Vec<_> = snapshot.todo.decide_now.iter().collect();
     todos.sort_by(|a, b| {
         let rank = |level| match level {
@@ -382,14 +791,84 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
             .cmp(&rank(b.level))
             .then_with(|| a.created_at.total_cmp(&b.created_at))
     });
+    todos
+}
+
+/// What happened to goals while no engine or no screen was there (§26.6).
+fn recovery(snapshot: &Snapshot) -> Option<Banner> {
+    const TITLE: usize = 20;
+    let (l, recovery) = (snapshot.modes.locale, snapshot.recovery.as_ref()?);
+    let text = match recovery.cause.as_str() {
+        "restart" => T::BannerResumed,
+        "lease_lost" => T::BannerInterrupted,
+        _ => return None,
+    };
+    let first = recovery.goal_ids.first()?;
+    let mut goals = plain(first);
+    let mut rows = snapshot.goals.iter();
+    if let Some(row) = rows.find(|g| g.goal_id == *first) {
+        let title = plain(&row.title.text);
+        let cut = title.chars().count() > TITLE;
+        let title: String = title.chars().take(TITLE).collect();
+        goals.push_str(&format!(" '{title}{}'", if cut { "…" } else { "" }));
+    }
+    if let more @ 1.. = recovery.goal_ids.len() - 1 {
+        goals = T::BannerMore.fill(l, &[("goal", &goals), ("n", &more.to_string())]);
+    }
+    let cards = recovery.cards_left.to_string();
+    Some(Banner {
+        text: text.fill(l, &[("goals", &goals), ("cards", &cards)]),
+        key: T::BannerClose.text(l),
+        closes: Some(format!(
+            "{} {} {}",
+            snapshot.run_id,
+            recovery.cause,
+            recovery.goal_ids.join(" ")
+        )),
+        asks: false,
+    })
+}
+
+fn banners(snapshot: &Snapshot) -> Vec<Banner> {
+    let rows = snapshot.banners.iter();
+    let rows = rows.filter(|b| b.expires_at.is_none_or(|at| at > snapshot.at));
+    let summary = |id: &str| id.starts_with("away:") || id.starts_with("morning:");
+    let rows = rows.map(|b| Banner {
+        text: notice(snapshot.modes.locale, &b.message),
+        key: if summary(&b.banner_id) { "b" } else { "" },
+        closes: None,
+        asks: false,
+    });
+    recovery(snapshot).into_iter().chain(rows).collect()
+}
+
+pub(super) fn project(snapshot: &Snapshot) -> Board {
+    let l = snapshot.modes.locale;
+    let all_stopped = snapshot.engine.stops.iter().any(|stop| stop.scope == "all");
+    // A queue pause blocks new attempts but leaves running cards alone (§26.7).
+    let stopped = all_stopped
+        || matches!(
+            snapshot.engine.state,
+            EngineState::Stopped | EngineState::Offline
+        );
+    let engine_blocked = stopped || snapshot.engine.state == EngineState::Paused;
+    let status = match snapshot.engine.state {
+        EngineState::Running | EngineState::Paused if all_stopped => T::EngineAllStopped.text(l),
+        EngineState::Running => T::CardRunning.text(l),
+        EngineState::Paused => T::EngineIsPaused.text(l),
+        EngineState::Starting => T::EngineIsStarting.text(l),
+        EngineState::Stopped => T::CardStopped.text(l),
+        EngineState::Degraded => T::EngineIsDegraded.text(l),
+        EngineState::Offline => T::EngineOffline.text(l),
+        _ => T::EngineUnknown.text(l),
+    };
+    let todos = decide_order(snapshot);
+    let mut notes: Vec<_> = snapshot.todo.fyi.iter().collect();
+    notes.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
+    let goals = goal_order(snapshot);
     let mut board = Board {
         run_id: Some(snapshot.run_id.clone()),
-        project: plain(
-            snapshot
-                .goals
-                .first()
-                .map_or(&snapshot.run_id, |g| &g.repo_id),
-        ),
+        project: plain(goals.first().map_or(&snapshot.run_id, |g| &g.repo_id)),
         status: status.into(),
         stopped,
         merged: snapshot.counters.merged_today,
@@ -400,27 +879,215 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
             .heartbeat_age_s
             .filter(|v| v.is_finite() && *v >= 0.)
             .map(|secs| secs as u64),
-        goals: snapshot
-            .goals
+        goals: goals
             .iter()
             .map(|g| Goal {
                 title: format!("{}  {}", plain(&g.goal_id), plain(&g.title.text)),
+                states: goal_states(g, snapshot),
                 merged: g.cards_merged,
                 total: g.cards_total,
+                playbook: playbook(snapshot.modes.locale, g.playbook),
+                flags: goal_flags(g, snapshot),
+                step: (g.stage.as_ref().map(|stage| notice(l, stage))).or_else(|| milestone(g)),
+                left: g.eta.as_ref().and_then(|eta| left(l, eta)),
+                pipe: pipeline(g, snapshot),
             })
             .collect(),
-        decisions: todos.iter().map(|item| decision(item, snapshot)).collect(),
+        decisions: todos
+            .iter()
+            .map(|item| decision(item, snapshot))
+            .chain(notes.into_iter().map(|item| Decision {
+                fyi: true,
+                ..decision(item, snapshot)
+            }))
+            .collect(),
+        limits: snapshot
+            .limits
+            .iter()
+            .map(|l| limit(snapshot.modes.locale, l, snapshot.at))
+            .collect(),
+        banners: banners(snapshot),
+        facts: Some(Facts::new(snapshot)),
+        pressure: snapshot.places.iter().any(presses),
         ..Board::default()
     };
-    group_blockers(&mut board, &todos, &snapshot.cards, engine_blocked);
+    group_blockers(&mut board, &todos, snapshot, engine_blocked);
     place_constraints(&mut board, snapshot, engine_blocked);
     board
+}
+
+/// The goals that still run, the newest first, then the ended ones. The home has room for three,
+/// and an order by id does not move a row while the person reads it.
+fn goal_order(snapshot: &Snapshot) -> Vec<&GoalRow> {
+    use GoalPhase::*;
+    let mut goals: Vec<_> = snapshot.goals.iter().rev().collect();
+    goals.sort_by_key(|g| matches!(g.phase, Landed | Done | SeedOnly | Cancelled));
+    goals
+}
+
+/// What holds for this goal and not for every one (§26.1).
+fn goal_flags(goal: &GoalRow, snapshot: &Snapshot) -> Vec<Badge> {
+    let l = snapshot.modes.locale;
+    let mut flags = Vec::new();
+    if goal.approval_mode != snapshot.modes.approval_default {
+        flags.push(facts::approval(l, goal.approval_mode));
+    }
+    if goal.metric_scoring == Some(MetricScoring::Local) {
+        flags.push((T::BadgeMetricOpen.text(l).into(), GOLD));
+    }
+    flags
+}
+
+/// Where the cards of a goal are: at work, before the judge, waiting for the person, and merged.
+/// The second text leaves the merged ones out, which the count of the row has too.
+fn pipeline(goal: &GoalRow, s: &Snapshot) -> Vec<String> {
+    let l = s.modes.locale;
+    let rows = &s.todo.decide_now;
+    let asks = |c: &CardRow| {
+        rows.iter().any(|row| {
+            affected_card(row) == Some(c.card_id.as_str())
+                || row.covers.iter().flatten().any(|id| *id == c.card_id)
+        })
+    };
+    let [mut build, mut judge, mut you] = [0; 3];
+    for card in s.cards.iter().filter(|c| c.goal_id == goal.goal_id) {
+        match card.state {
+            _ if asks(card) => you += 1,
+            CardState::Running | CardState::Checking | CardState::RedCheck => build += 1,
+            CardState::Judging => judge += 1,
+            _ => {}
+        }
+    }
+    let part = |text: T, n: i64| text.fill(l, &[("n", &n.to_string())]);
+    let parts = [
+        (T::PipeBuild, build),
+        (T::PipeJudge, judge),
+        (T::PipeYou, you),
+    ];
+    let parts: Vec<_> = parts.into_iter().filter(|(_, n)| *n > 0).collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let parts: Vec<_> = parts.into_iter().map(|(text, n)| part(text, n)).collect();
+    let short = parts.join(" · ");
+    let merged = part(T::PipeMerged, goal.cards_merged);
+    vec![format!("{short} ⇢ {merged}"), short]
+}
+
+/// The milestone the goal works on: the first that is not merged yet, else the last one.
+fn milestone(goal: &GoalRow) -> Option<String> {
+    let mut rows = goal.milestones.iter().filter(|m| m.total > 0);
+    let row = rows.find(|m| m.merged < m.total);
+    let row = row.or_else(|| goal.milestones.iter().rfind(|m| m.total > 0))?;
+    let name = row.milestone.as_str();
+    Some(format!("{name} {}/{}", row.merged, row.total))
+}
+
+/// Only what the row and its landing entry say, never a guess at the cause.
+fn goal_states(goal: &GoalRow, snapshot: &Snapshot) -> Vec<&'static str> {
+    use GoalPhase::*;
+    let l = snapshot.modes.locale;
+    let mut states = vec![match goal.phase {
+        Intake => T::GoalIntake.text(l),
+        Questioning => T::GoalAsking.text(l),
+        Blueprint => T::GoalBlueprint.text(l),
+        Preparing => T::GoalPreparing.text(l),
+        PrepFailed => T::GoalPrepFailed.text(l),
+        Planning => T::GoalPlanning.text(l),
+        Launching => T::GoalLaunching.text(l),
+        Running => T::CardRunning.text(l),
+        Briefing => T::GoalBriefing.text(l),
+        Landed => T::GoalLanded.text(l),
+        Done => T::GoalDone.text(l),
+        SeedOnly => T::GoalSeed.text(l),
+        Cancelled => T::GoalCancelled.text(l),
+        _ => T::StageUnknown.text(l),
+    }];
+    if goal.interrupted {
+        states.push(T::GoalInterrupted.text(l));
+    }
+    let todo = &snapshot.todo;
+    let lands = |item: &&TodoItem| {
+        item.kind == TodoKind::LandingPending
+            && item
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kind == Kind::Goal && t.id == goal.goal_id)
+    };
+    if todo.decide_now.iter().chain(&todo.fyi).any(|i| lands(&i)) {
+        states.push(T::GoalLands.text(l));
+    }
+    states
+}
+
+pub(super) fn duration(l: Locale, seconds: f64) -> String {
+    let minutes = (seconds.max(0.) / 60.) as u64;
+    let (d, h, m) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    let text = match (d, h, m) {
+        (0, 0, 0) => T::TimeShort,
+        (0, 0, _) => T::TimeMinutes,
+        (0, ..) => T::TimeHours,
+        _ => T::TimeDays,
+    };
+    let [d, h, m] = [d, h, m].map(|n| n.to_string());
+    text.fill(l, &[("d", &d), ("h", &h), ("m", &m)])
+}
+
+/// A range of minutes. `None` before there is a record on this computer.
+pub(super) fn minutes(eta: &EtaEstimate) -> Option<String> {
+    let minutes = |s: u64| s.div_ceil(60).max(1);
+    Some(match (eta.min_s, eta.max_s) {
+        (Some(min), Some(max)) if minutes(min) < minutes(max) => {
+            format!("{}~{}", minutes(min), minutes(max))
+        }
+        (Some(s), _) | (_, Some(s)) => format!("~{}", minutes(s)),
+        (None, None) => return None,
+    })
+}
+
+/// How long the rest of some work takes, and why it takes longer than that. `None` where the
+/// engine says neither: then nothing is claimed.
+pub(super) fn left(l: Locale, eta: &EtaEstimate) -> Option<String> {
+    let time = minutes(eta).map(|m| T::TimeLeft.fill(l, &[("m", &m)]));
+    let late = eta.overrun_reason.as_ref().map(|why| notice(l, why));
+    let parts: Vec<String> = time.into_iter().chain(late).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// A missing value is named as missing. An old observation keeps its age beside it.
+fn limit(l: Locale, row: &LimitRow, now: f64) -> (String, String) {
+    let percent = |used: f64| format!("{used:.0}");
+    let used = match (row.knowledge, row.used_pct) {
+        (QuotaKnowledge::Exact, Some(used)) => T::UsedExact.fill(l, &[("n", &percent(used))]),
+        (QuotaKnowledge::LowerBound, Some(used)) => {
+            T::UsedAtLeast.fill(l, &[("n", &percent(used))])
+        }
+        _ => T::UsedUnknown.text(l).into(),
+    };
+    let window = row
+        .window
+        .as_deref()
+        .map_or_else(|| T::WindowUnknown.text(l).into(), plain);
+    let resets = match row.resets_at {
+        Some(at) if at > now => T::ResetsIn.fill(l, &[("time", &duration(l, at - now))]),
+        Some(_) => T::ResetPast.text(l).into(),
+        None => T::ResetUnknown.text(l).into(),
+    };
+    let seen = match row.observed_at {
+        Some(at) => T::SeenAgo.fill(l, &[("time", &duration(l, now - at))]),
+        None => T::NeverSeen.text(l).into(),
+    };
+    (
+        format!("{} · {}", plain(&row.vendor), plain(&row.account)),
+        format!("{window} · {used} · {resets} · {seen}"),
+    )
 }
 
 fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: bool) {
     // Surface admission failures even when there are also pending decisions.
     // A pause or full stop retains the first row. Host capacity and worker
     // usage are independent; a large process alone is not a blocker.
+    let l = snapshot.modes.locale;
     let mut seen = HashSet::new();
     let mut places = Vec::new();
     let mut resources: HashMap<&str, usize> = HashMap::new();
@@ -437,15 +1104,19 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
                 notice(snapshot.modes.locale, reason)
             ));
         }
-        let note = if blocked.is_some_and(|r| r.key == MessageKey::PlaceBlockedStaleSample) {
-            "측정 만료 · 여유 미상".into()
+        let stale = blocked.is_some_and(|r| r.key == MessageKey::PlaceBlockedStaleSample);
+        let read = p.free_gib.is_some_and(|g| g.is_finite() && g >= 0.);
+        let normal = !stale && read && p.pressure.as_deref() == Some("normal");
+        let note = if stale {
+            T::MemStale.text(l).into()
         } else {
-            host_memory(p.free_gib, p.pressure.as_deref())
+            host_memory(l, p.free_gib, p.pressure.as_deref())
         };
         if let Some(&index) = resources.get(p.place.as_str()) {
             let previous = &mut board.resources[index];
+            previous.normal &= normal;
             if previous.note != note {
-                previous.note = "여유 미상 · 측정값 불일치".into();
+                previous.note = T::MemDiffers.text(l).into();
             }
         } else {
             resources.insert(&p.place, board.resources.len());
@@ -453,6 +1124,7 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
                 name,
                 used_gib: None,
                 note,
+                normal,
             });
         }
     }
@@ -460,17 +1132,29 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
     board.blockers.splice(first..first, places);
 }
 
-fn host_memory(free_gib: Option<f64>, pressure: Option<&str>) -> String {
+/// Whether the last reading of this place says that its memory runs short.
+fn presses(place: &PlaceRow) -> bool {
+    let blocked = place.blocked_reason.as_ref().map(|why| why.key);
+    blocked == Some(MessageKey::PlaceBlockedMemory)
+        || blocked != Some(MessageKey::PlaceBlockedStaleSample)
+            && matches!(
+                place.pressure.as_deref(),
+                Some("warning" | "warn" | "critical")
+            )
+}
+
+fn host_memory(l: Locale, free_gib: Option<f64>, pressure: Option<&str>) -> String {
+    let free = |size: String| T::MemFree.fill(l, &[("size", &size)]);
     let mut note = match free_gib.filter(|g| g.is_finite() && *g >= 0.) {
-        Some(g) if g > 0. && g < 0.1 => format!("여유 {:.1} MiB", g * 1024.),
-        Some(g) => format!("여유 {g:.1} GiB"),
-        None => "여유 미상".into(),
+        Some(g) if g > 0. && g < 0.1 => free(format!("{:.1} MiB", g * 1024.)),
+        Some(g) => free(format!("{g:.1} GiB")),
+        None => T::MemFreeUnknown.text(l).into(),
     };
     if let Some(level) = pressure {
         let level = match level {
-            "normal" => "정상",
-            "warning" | "warn" => "주의",
-            "critical" => "위험",
+            "normal" => T::PressureNormal.text(l),
+            "warning" | "warn" => T::PressureWarn.text(l),
+            "critical" => T::PressureCritical.text(l),
             value => value,
         };
         note.push_str(&format!(" · {}", plain(level)));
@@ -504,13 +1188,232 @@ mod tests {
             line.verb = verb;
             line.idle_s = 65;
             card.elapsed_s = elapsed;
-            let row = job(&card).unwrap();
+            let row = job(Locale::Ko, &card).unwrap();
             assert_eq!(row.detail, expected);
             assert!(!row.issue);
         }
         card.activity.as_mut().unwrap().verb = ActivityVerb::Idle;
         card.state = CardState::Checking;
-        assert_eq!(job(&card).unwrap().detail, "검사 중 · 340초");
+        assert_eq!(job(Locale::Ko, &card).unwrap().detail, "검사 중 · 340초");
+    }
+
+    #[test]
+    fn a_goal_that_waits_for_an_account_says_so_in_its_title() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let snapshot = mock.state();
+        let mut item = snapshot.todo.decide_now[0].clone();
+        item.kind = TodoKind::Phase0Waiting;
+        item.package = None;
+        item.title = MessageRef {
+            key: MessageKey::TodoPhase0WaitingTitle,
+            args: Default::default(),
+            text_args: Default::default(),
+        };
+        assert_eq!(decision(&item, snapshot).title, "초기 설계 확인");
+
+        let mut mock = MockEngine::load("s0_no_route_waits").unwrap();
+        mock.advance(10.0).unwrap();
+        for (locale, title, detail) in [
+            (
+                Locale::Ko,
+                "쓸 수 있는 AI가 없어 기다리는 중",
+                "G1 · claude-plan: 사용 한도 소진 · agy-plan: 로그인 필요",
+            ),
+            (
+                Locale::En,
+                "Waiting for an available AI",
+                "G1 · claude-plan: Usage limit reached · agy-plan: Sign-in required",
+            ),
+        ] {
+            let mut snapshot = mock.state().clone();
+            snapshot.modes.locale = locale;
+            let item = &snapshot.todo.decide_now[0];
+            let row = decision(item, &snapshot);
+            assert_eq!((row.title.as_str(), row.detail.as_str()), (title, detail));
+        }
+    }
+
+    #[test]
+    fn the_newest_running_goal_comes_first_on_the_home() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snapshot = mock.state().clone();
+        let goal = snapshot.goals[0].clone();
+        let row = |id: &str, phase| GoalRow {
+            goal_id: id.into(),
+            repo_id: format!("R-{id}"),
+            phase,
+            ..goal.clone()
+        };
+        snapshot.goals = vec![
+            row("G1", GoalPhase::Done),
+            row("G2", GoalPhase::Running),
+            row("G3", GoalPhase::Cancelled),
+            row("G4", GoalPhase::Blueprint),
+        ];
+        let board = project(&snapshot);
+        let ids = board.goals.iter().map(|g| &g.title[..2]);
+        assert_eq!(ids.collect::<Vec<_>>(), ["G4", "G2", "G3", "G1"]);
+        assert_eq!(board.project, "R-G4");
+    }
+
+    /// The row has no action of its own (§23.1), so its page says how to get a route.
+    #[test]
+    fn a_missing_route_says_how_to_log_in() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut row = mock.state().todo.decide_now[0].clone();
+        row.kind = TodoKind::CredentialMissing;
+        row.target = None;
+        let says =
+            |row: &TodoItem| decision(row, mock.state()).detail == T::NoRouteLogin.text(Locale::Ko);
+        assert!(says(&row));
+        // One about a single CLI names it and the command for it.
+        for (harness, title, detail) in [
+            ("claude", "계정 연결 확인", "claude auth login"),
+            ("codex", "계정 연결 확인", "orch login codex"),
+        ] {
+            let mut recheck = row.clone();
+            let mut act = recheck.actions[0].clone();
+            act.params = vec![orch_contract::ParamSpec {
+                name: "harness".into(),
+                r#type: "choice".into(),
+                required: true,
+                max_len: None,
+                choices: vec![orch_contract::ChoiceOption {
+                    value: harness.into(),
+                    label: act.label.clone(),
+                }],
+            }];
+            recheck.actions = vec![act];
+            let shown = decision(&recheck, mock.state());
+            assert!(shown.title.starts_with(title), "{}", shown.title);
+            assert!(shown.detail.ends_with(detail), "{}", shown.detail);
+        }
+        // One that names an account keeps its name.
+        row.target = mock.state().todo.decide_now[0].target.clone();
+        assert!(!says(&row));
+    }
+
+    /// The rows and the blockers of `home_running` with this reason on a card in this state.
+    fn with_reason(state: CardState, object: Option<&str>, origin: TextOrigin) -> (Board, usize) {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snapshot = mock.state().clone();
+        let mut line = snapshot
+            .cards
+            .iter()
+            .find_map(|c| c.activity.clone())
+            .unwrap();
+        line.verb = ActivityVerb::Idle;
+        line.stage = None;
+        line.object = object.map(|text| orch_contract::DisplayText::new(text, origin));
+        let card = snapshot
+            .cards
+            .iter_mut()
+            .find(|c| c.card_id == "C00017")
+            .unwrap();
+        card.state = state;
+        card.hold = None;
+        card.elapsed_s = None;
+        card.activity = Some(line);
+        let decisions = snapshot.todo.decide_now.len();
+        (project(&snapshot), decisions)
+    }
+
+    fn detail(board: &Board) -> &str {
+        let row = board.jobs.iter().find(|j| j.id == "C00017").unwrap();
+        &row.detail
+    }
+
+    #[test]
+    fn a_card_that_does_not_move_says_its_state_and_then_the_reason() {
+        use CardState::*;
+        let engine = TextOrigin::Engine;
+        let ko = |text: T| text.text(Locale::Ko);
+        for (state, code, action, why) in [
+            (Ready, "environment:no_route", "준비됨", T::StallNoRoute),
+            (Waiting, "order:goal_not_active", "대기", T::StallGoal),
+            (Waiting, "order:something_new", "대기", T::StallOrder),
+            (Held, "implementation:held_strikes", "보류", T::HeldStrikes),
+            (Stopped, "person:stopped", "정지", T::WhyHuman),
+            (Judging, "environment:no_route", "판정 중", T::StallNoRoute),
+            (
+                Judging,
+                "environment:admission",
+                "판정 중",
+                T::StallAdmission,
+            ),
+            (Ready, "environment:lease_lost", "준비됨", T::StallLease),
+            (Queued, "environment:lease_lost", "병합 대기", T::StallLease),
+            (Queued, "person:paused", "병합 대기", T::StallPaused),
+        ] {
+            let (board, decisions) = with_reason(state, Some(code), engine);
+            assert_eq!(detail(&board), format!("{action} · {}", ko(why)));
+            // It is no decision, and a card that only waits is no blocker.
+            assert_eq!(board.asks(), decisions);
+            let (before, _) = with_reason(state, None, engine);
+            assert_eq!(board.blockers.len(), before.blockers.len(), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_decision_names_the_skipped_card_and_not_a_workers_report() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snapshot = mock.state().clone();
+        let mut line = snapshot
+            .cards
+            .iter()
+            .find_map(|c| c.activity.clone())
+            .unwrap();
+        let mut item = snapshot.todo.decide_now[0].clone();
+        item.target = Some(orch_contract::TargetRef {
+            kind: Kind::Card,
+            id: "C00014".into(),
+        });
+        let mut why = |code: &str| {
+            line.object = Some(orch_contract::DisplayText::new(code, TextOrigin::Engine));
+            let card = snapshot
+                .cards
+                .iter_mut()
+                .find(|c| c.card_id == "C00014")
+                .unwrap();
+            card.hold.as_mut().unwrap().hold_kind = orch_contract::HoldKind::Blocked;
+            card.activity = Some(line.clone());
+            let shown = decision(&item, &snapshot);
+            let field = shown.fields.iter().find(|(name, _)| *name == "보류 원인");
+            field.unwrap().1.clone()
+        };
+        let skipped = why("card:dependency_skipped C00017");
+        let text = T::StallSkipped.text(Locale::Ko);
+        assert!(skipped.starts_with(&format!("{text}: C00017")), "{skipped}");
+        for code in ["card:held_blocked", "card:dependency_skipped"] {
+            assert_eq!(why(code), "작업자가 진행할 수 없는 상태를 보고했습니다.");
+        }
+    }
+
+    #[test]
+    fn a_row_without_a_reason_of_the_engine_is_as_before() {
+        use CardState::*;
+        let (engine, worker) = (TextOrigin::Engine, TextOrigin::Worker);
+        for (state, object, origin, expected) in [
+            (Waiting, None, engine, "대기"),
+            (Waiting, Some("order:goal_not_active"), worker, "대기"),
+            (Waiting, Some("order:next_step"), engine, "대기"),
+            (Waiting, Some("no code"), engine, "대기"),
+            (
+                WaitingEnv,
+                Some("environment:waiting_env"),
+                engine,
+                "환경 대기",
+            ),
+            (
+                Running,
+                Some("environment:no_route"),
+                engine,
+                "응답 기다림 · 0초",
+            ),
+        ] {
+            let (board, _) = with_reason(state, object, origin);
+            assert_eq!(detail(&board), expected, "{object:?}");
+        }
     }
 
     #[test]
@@ -528,16 +1431,16 @@ mod tests {
             .unwrap()
             .clone();
         card.elapsed_s = Some(300);
-        assert_eq!(job(&card).unwrap().detail, "명령 · 300초");
+        assert_eq!(job(Locale::Ko, &card).unwrap().detail, "명령 · 300초");
         card.activity = None;
-        assert_eq!(job(&card).unwrap().detail, "실행 중 · 300초");
+        assert_eq!(job(Locale::Ko, &card).unwrap().detail, "실행 중 · 300초");
     }
 
     #[test]
     fn snapshot_preserves_decisions_and_proof_without_guessing_rss() {
         let mock = MockEngine::load("home_running").unwrap();
         let board = project(mock.state());
-        assert_eq!(board.decisions.len(), mock.state().todo.decide_now.len());
+        assert_eq!(board.asks(), mock.state().todo.decide_now.len());
         assert!(board.jobs.iter().any(|j| j.stage == 4));
         assert_eq!(board.resources[0].used_gib, None);
         assert!(board.resources[0].note.contains("182.0 GiB"));
@@ -579,7 +1482,8 @@ mod tests {
             assert!(row.contains(&format!("결정 {}번", i + 1)));
         }
         assert!(board.blockers[2].contains("패키지 추가 요청 · npm · leaflet"));
-        assert!(board.blockers[2].contains("환경 대기"));
+        // The words of the engine, which names what the card waits for.
+        assert!(board.blockers[2].contains("실행 환경 준비 대기 중"));
         assert!(
             board.decisions[2]
                 .fields
@@ -653,7 +1557,8 @@ mod tests {
         mock.advance(12.).unwrap();
         let board = project(mock.state());
         assert_eq!(mock.state().todo.fyi.len(), 1);
-        assert_eq!(board.decisions.len(), 1);
+        assert_eq!((board.asks(), board.decisions.len()), (1, 2));
+        assert!(board.decisions[1].fyi);
         assert_eq!(
             board.decisions[0].title,
             "패키지 추가 요청 · 시스템 · libomp"
@@ -690,6 +1595,8 @@ mod tests {
                 text_args: Default::default(),
             },
             judge_note: None,
+            approval: None,
+            paths_left_out: Some(3),
         }];
         snap.places[0].blocked_reason = Some(MessageRef {
             key: MessageKey::PlaceBlockedLimit,
@@ -702,6 +1609,7 @@ mod tests {
         ] {
             snap.modes.locale = locale;
             let d = decision(&snap.todo.decide_now[0], &snap);
+            assert_eq!(d.fields[0].1, "file · … +3");
             let risk = &d.fields[1].1;
             assert!(
                 risk.contains(why) && risk.contains("{field_to}") && risk.contains("next"),
@@ -754,6 +1662,128 @@ mod tests {
         assert_eq!(board.blockers.len(), 1);
         assert!(board.blockers[0].contains("결정 1번"));
         assert!(board.blockers[0].contains("결정 2번"));
+    }
+
+    #[test]
+    fn one_cause_that_keeps_several_cards_is_one_blocker() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snap = mock.state().clone();
+        snap.todo.decide_now.clear();
+        snap.cards.truncate(3);
+        let mut line = mock
+            .state()
+            .cards
+            .iter()
+            .find_map(|c| c.activity.clone())
+            .unwrap();
+        line.stage = None;
+        let mut blockers = |codes: [&str; 3], snap: &mut Snapshot| {
+            for (card, code) in snap.cards.iter_mut().zip(codes) {
+                (card.state, card.hold) = (CardState::Ready, None);
+                line.object = Some(orch_contract::DisplayText::new(code, TextOrigin::Engine));
+                card.activity = Some(line.clone());
+            }
+            project(snap).blockers
+        };
+        let ids: Vec<_> = snap.cards.iter().map(|c| c.card_id.clone()).collect();
+        let (route, admission) = ("environment:no_route", "environment:admission");
+        let no_route = T::StallNoRoute.text(Locale::Ko);
+        assert_eq!(
+            blockers([route, "order:worker_limit", route], &mut snap),
+            [format!("{no_route} · {}, {}", ids[0], ids[2])]
+        );
+        // These go on by themselves, or when the person lets them.
+        let turns = ["order:next_step", "order:worker_limit", "person:paused"];
+        assert!(blockers(turns, &mut snap).is_empty());
+        // The row of the place says it already.
+        assert_eq!(blockers([admission; 3], &mut snap).len(), 1);
+        snap.places[0].blocked_reason = Some(MessageRef {
+            key: MessageKey::PlaceBlockedMemory,
+            args: Default::default(),
+            text_args: Default::default(),
+        });
+        assert_eq!(blockers([admission; 3], &mut snap), ["local · 메모리 부족"]);
+    }
+
+    #[test]
+    fn a_stop_without_a_card_is_named_in_words() {
+        let mock = MockEngine::load("home_stopped").unwrap();
+        let mut snap = mock.state().clone();
+        for (scope, target, name) in [
+            ("vendor", "google", "회사 google"),
+            ("offering", "claude-plan", "실행 경로 claude-plan"),
+            ("card", "C00077", "C00077"),
+        ] {
+            let item = &mut snap.todo.decide_now[0];
+            item.item_id = format!("resume_scope:{target}");
+            item.target = None;
+            snap.engine.stops[0].scope = scope.into();
+            snap.engine.stops[0].targets = vec![target.into()];
+            let board = project(&snap);
+            let row = &board.decisions[0];
+            assert_eq!((&*row.detail, &*row.subject), (name, name));
+            assert!(board.blockers[0].starts_with(&format!("{name} · 정지 해제 검토")));
+        }
+        for (kind, title) in [
+            (TodoKind::ResumeAll, "전체 정지 해제"),
+            (TodoKind::ResumePause, "일시정지 해제"),
+        ] {
+            let item = &mut snap.todo.decide_now[0];
+            (item.kind, item.item_id) = (kind, format!("{}:all", kind.as_str()));
+            let row = decision(item, mock.state());
+            assert_eq!((&*row.detail, &*row.subject), ("", title));
+        }
+    }
+
+    #[test]
+    fn a_row_about_the_routes_already_says_why_no_card_has_one() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snap = mock.state().clone();
+        let mut line = (snap.cards.iter().find_map(|c| c.activity.clone())).unwrap();
+        line.stage = None;
+        line.object = Some(orch_contract::DisplayText::new(
+            "environment:no_route",
+            TextOrigin::Engine,
+        ));
+        snap.cards.truncate(1);
+        let card = &mut snap.cards[0];
+        (card.state, card.hold, card.activity) = (CardState::Ready, None, Some(line));
+        let mut row = snap.todo.decide_now[0].clone();
+        row.target = None;
+        let blockers = |snap: &Snapshot| project(snap).blockers.len();
+        for (kind, scope, count) in [
+            (TodoKind::CredentialMissing, None, 1),
+            (TodoKind::AgyLogin, None, 1),
+            (TodoKind::CliStopped, None, 1),
+            (TodoKind::ResumeScope, Some("vendor"), 1),
+            (TodoKind::ResumeScope, Some("offering"), 1),
+            // Another cause.
+            (TodoKind::ResumeScope, Some("card"), 2),
+            (TodoKind::PackageRequest, None, 2),
+        ] {
+            row.kind = kind;
+            snap.todo.decide_now = vec![row.clone()];
+            snap.engine.stops = Vec::from_iter(scope.map(|scope| orch_contract::StopState {
+                scope: scope.into(),
+                targets: vec!["one".into()],
+                since: snap.at,
+            }));
+            assert_eq!(blockers(&snap), count, "{kind:?} {scope:?}");
+        }
+        // A used-up limit is a cause of its own beside the login.
+        row.kind = TodoKind::AgyLogin;
+        (snap.todo.decide_now, snap.engine.stops) = (vec![row], Vec::new());
+        snap.orchestration.roles[0]
+            .skipped
+            .push(orch_contract::RouteSkip {
+                offering_id: "claude-build".into(),
+                reason: MessageRef {
+                    key: MessageKey::RouteSkipLimitExhausted,
+                    args: Default::default(),
+                    text_args: Default::default(),
+                },
+            });
+        assert_eq!(blockers(&snap), 2);
     }
 
     #[test]

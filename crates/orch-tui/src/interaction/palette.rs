@@ -42,7 +42,17 @@ const COMMANDS: &[(Command, char, &str)] = &[
     (RawLog, 'r', "원본 로그 raw log"),
 ];
 
-pub(super) fn shortcut(key: char) -> Option<Command> {
+/// The command without a page of its own, and the log, which only an open attempt has.
+pub(crate) const MISSING_PAGES: [Command; 2] = [Messages, RawLog];
+
+impl Command {
+    /// The key that does the same on the home.
+    pub(crate) fn key(self) -> char {
+        COMMANDS.iter().find(|v| v.0 == self).map_or('\0', |v| v.1)
+    }
+}
+
+pub(crate) fn shortcut(key: char) -> Option<Command> {
     COMMANDS.iter().find(|v| v.1 == key).map(|v| v.0)
 }
 
@@ -50,9 +60,28 @@ pub(super) fn shortcut(key: char) -> Option<Command> {
 pub struct Palette {
     pub(super) query: Editor,
     pub(super) index: usize,
+    hidden: &'static [Command],
 }
 
 impl Palette {
+    /// A list that leaves out what cannot be run now.
+    pub(crate) fn without(hidden: &'static [Command]) -> Self {
+        Self {
+            hidden,
+            ..Self::default()
+        }
+    }
+
+    /// Add words to the search. They are never run.
+    pub(crate) fn paste(&mut self, text: &str) {
+        let _ = self.query.insert_paste(text, false);
+        self.index = 0;
+    }
+
+    pub(crate) fn selected(&self) -> Option<Command> {
+        self.results().nth(self.index)
+    }
+
     pub fn query(&self) -> &Editor {
         &self.query
     }
@@ -71,10 +100,11 @@ impl Palette {
             .to_ascii_lowercase();
         COMMANDS
             .iter()
+            .filter(|(command, ..)| !self.hidden.contains(command))
             .filter_map(move |&(command, _, terms)| terms.contains(&query).then_some(command))
     }
 
-    pub(super) fn navigate(&mut self, key: KeyCode) {
+    pub(crate) fn navigate(&mut self, key: KeyCode) {
         let last = self.results().count().saturating_sub(1);
         self.index = match key {
             KeyCode::Up | KeyCode::BackTab => self.index.checked_sub(1).unwrap_or(last),

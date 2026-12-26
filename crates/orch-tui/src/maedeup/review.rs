@@ -1,16 +1,20 @@
 //! The reader and the approval gate use the very same wrapped paragraph.
 use super::{Maedeup, Source, metrics, theme::*};
+use crate::i18n::ScreenText as T;
+use orch_contract::Locale;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
     text::Line,
     widgets::{Paragraph, Widget, Wrap},
 };
+use std::cell::Cell;
 
-fn field<'a>(label: &'a str, value: &'a str) -> Line<'a> {
+fn field<'a>(l: Locale, label: &'a str, value: &'a str) -> Line<'a> {
     let tint = match label {
-        "위험" => RED,
-        "승인 후" | "복구 방법" | "복구 확인" => GOLD,
+        label if label == T::FieldRisk.text(l) => RED,
+        label if label == T::FieldUndo.text(l) => GOLD,
+        "승인 후" | "복구 방법" => GOLD,
         _ => MUTED,
     };
     let pad = 14usize.saturating_sub(Line::from(label).width()).max(2);
@@ -21,13 +25,20 @@ fn field<'a>(label: &'a str, value: &'a str) -> Line<'a> {
     ])
 }
 
-fn body(ui: &Maedeup, r: Rect, b: &mut Buffer, lines: Vec<Line<'_>>, review: bool) -> bool {
+pub(super) fn body(
+    ui: &Maedeup,
+    place: &Cell<u16>,
+    r: Rect,
+    b: &mut Buffer,
+    lines: Vec<Line<'_>>,
+    review: bool,
+) -> bool {
     let p = Paragraph::new(lines).wrap(Wrap { trim: true });
     let len = p.line_count(r.width);
     let limit = len.saturating_sub(usize::from(r.height));
     let max_scroll = u16::try_from(limit).unwrap_or(u16::MAX);
-    let offset = ui.scroll.get().min(max_scroll);
-    ui.scroll.set(offset);
+    let offset = place.get().min(max_scroll);
+    place.set(offset);
     let finished = usize::from(offset) == limit;
     ui.view.set(super::View {
         max_scroll,
@@ -40,8 +51,17 @@ fn body(ui: &Maedeup, r: Rect, b: &mut Buffer, lines: Vec<Line<'_>>, review: boo
 }
 
 pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
+    let l = ui.locale;
     let d = &ui.board.decisions[ui.selected];
-    let title = if d.deferred { "보류 중" } else { "결정" };
+    let (title, tone) = if d.deferred {
+        (T::ReviewHeld.text(l), GOLD)
+    } else if d.fyi {
+        (T::Fyi.text(l), MUTED)
+    } else if ui.can_choose(d) {
+        (T::ReviewDecision.text(l), GOLD)
+    } else {
+        (T::HomeReadOnly.text(l), MUTED)
+    };
     // Keep the reviewed target and its risk pinned even on the last page of a diff.
     let prefix = format!(
         "◆ {title} {}/{} · ",
@@ -58,10 +78,11 @@ pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
             .width()
             .min(u16::MAX as usize) as u16,
     );
-    line(b, r, 0, prefix, GOLD);
+    line(b, r, 0, prefix, tone);
     clipped(b, area(r, x, 0, width, 1), 0, &d.subject, WHITE);
     line(b, area(r, x + width, 0, r.width, 1), 0, suffix, GOLD);
-    let mut timing = format!("{} 대기", d.age);
+    let timing = if d.fyi { T::TimeAgo } else { T::ReviewWaits };
+    let mut timing = timing.fill(l, &[("time", &d.age)]);
     if let Some((_, context)) = d.risk.split_once(" · ") {
         timing.push_str(&format!(" · {context}"));
     }
@@ -75,7 +96,7 @@ pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
         if r.height >= 18 {
             lines.push(Line::default());
         }
-        lines.push(field(label, value));
+        lines.push(field(l, label, value));
     }
     if ui.show_diff
         && let Some(diff) = d.diff
@@ -86,17 +107,24 @@ pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
             lines.push(Line::from(span(s, CODEX)));
         }
     }
-    let done = body(ui, area(r, 0, 1, r.width, r.height - 3), b, lines, true);
+    let done = body(
+        ui,
+        &ui.scroll,
+        area(r, 0, 1, r.width, r.height - 3),
+        b,
+        lines,
+        true,
+    );
     let hint = if !done {
         if ui.show_diff {
             "↓ 더 보기 · 변경 내역 펼침 · d 접기"
         } else if d.diff.is_some() {
             "↓ 더 보기 · PgDn 다음 쪽 · d 변경 내역"
         } else {
-            "↓ 더 보기 · PgDn 다음 쪽"
+            T::ReviewMore.text(l)
         }
     } else if ui.source != Source::Demo {
-        "읽기 전용 · 실제 명령은 실행되지 않아요."
+        T::ReviewReadOnly.text(l)
     } else if d.deferred {
         "보류 중 · x로 해제한 뒤 승인할 수 있어요."
     } else if d.diff.is_some() {
@@ -110,7 +138,7 @@ pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     };
     line(b, r, r.height - 1, hint, if done { MUTED } else { GOLD });
     if ui.source != Source::Demo {
-        "↑↓ 스크롤   ← → 결정 선택   Esc 홈"
+        T::ReviewKeys.text(l)
     } else if d.deferred {
         "↑↓ 스크롤    x 보류 해제    Esc 홈"
     } else if !done {
@@ -133,16 +161,26 @@ fn header(label: &str) -> Line<'_> {
 }
 
 pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
+    let l = ui.locale;
     let board = &ui.board;
     let total = board.blockers.len();
     let title = match ui.source {
         Source::Snapshot if board.partial => format!("병목 {total}건 · P0 실행·대기 현황"),
-        Source::Snapshot => format!("병목 {total}건 · 같은 카드는 한 건으로 표시"),
-        Source::Offline => "병목 미확인 · 자원 현황".into(),
+        Source::Snapshot => T::BlockersCount.fill(l, &[("n", &total.to_string())]),
+        Source::Offline => T::BlockersOffline.text(l).into(),
         Source::Demo => format!("대기 원인 {total}건  ·  자원 현황"),
     };
     line(b, r, 0, title, WHITE);
     let demo = ui.source == Source::Demo;
+    let goals: Vec<_> = board
+        .goals
+        .iter()
+        .map(|g| {
+            let [done, all] = [g.merged, g.total].map(|n| n.to_string());
+            let cards = T::BlockersGoalCards.fill(l, &[("done", &done), ("all", &all)]);
+            format!("{} · {cards}", g.states.join(" · "))
+        })
+        .collect();
     let mut lines = Vec::new();
     if board.stopped && demo {
         lines.push(Line::from(span(
@@ -152,9 +190,9 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
     }
     if board.blockers.is_empty() {
         lines.push(header(if ui.source == Source::Offline {
-            "연결 대기 중 · 상태를 확인할 수 없습니다."
+            T::BlockersWaiting.text(l)
         } else {
-            "확인된 병목 없음"
+            T::NoBlocker.text(l)
         }));
     }
     for (i, reason) in board.blockers.iter().enumerate() {
@@ -182,10 +220,9 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
     if let Some((judging, queued)) = board.queue
         && (judging > 0 || queued > 0)
     {
-        lines.push(Line::from(span(
-            format!("판정 중 {judging}장 · 병합 대기열 {queued}장"),
-            MUTED,
-        )));
+        let [judging, queued] = [judging, queued].map(|n| n.to_string());
+        let text = T::BlockersQueue.fill(l, &[("judging", &judging), ("queued", &queued)]);
+        lines.push(Line::from(span(text, MUTED)));
     }
     if board.unconfirmed > 0 {
         lines.push(Line::from(span(
@@ -198,14 +235,14 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
     }
     if let Some(seconds) = board.heartbeat_age {
         lines.push(Line::from(span(
-            format!("엔진 응답 신호 · {seconds}초 전 (상태 수신 시점)"),
+            T::BlockersSignal.fill(l, &[("n", &seconds.to_string())]),
             MUTED,
         )));
         lines.push(Line::default());
     }
     if !ui.local.is_empty() {
         lines.push(Line::from(span(
-            format!("로컬 메모리 · {} · 하위 프로세스 포함", metrics::METRIC),
+            T::BlockersMemory.fill(l, &[("metric", metrics::metric(l))]),
             WHITE,
         )));
         if board.single_turn || board.jobs.iter().any(|job| job.memory_key.is_some()) {
@@ -221,7 +258,7 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
                 if item.bytes.is_some() {
                     span(format!("   {}", measurement(item.bytes)), TEXT)
                 } else {
-                    span("   측정 불가", MUTED)
+                    span(format!("   {}", T::MemUnread.text(l)), MUTED)
                 },
             ]));
         }
@@ -244,21 +281,46 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
             "예시 · 전체 16 GiB   사용 10.4   여유 5.6   예약 3.2",
         ));
     } else if !demo && !board.resources.is_empty() {
-        lines.push(header("호스트별 여유 메모리"));
+        lines.push(header(T::BlockersHosts.text(l)));
         for res in &board.resources {
-            lines.push(field(&res.name, &res.note));
+            lines.push(field(l, &res.name, &res.note));
         }
     }
-    let done = body(ui, area(r, 0, 2, r.width, r.height - 3), b, lines, false);
+    if ui.source == Source::Snapshot && !board.partial && !board.single_turn {
+        lines.push(Line::default());
+        lines.push(header(T::Goal.text(l)));
+        for (goal, note) in board.goals.iter().zip(&goals) {
+            lines.push(field(l, &goal.title, note));
+        }
+        if board.goals.is_empty() {
+            lines.push(Line::from(span(T::BlockersNoGoal.text(l), MUTED)));
+        }
+        lines.push(Line::default());
+        lines.push(header(T::BlockersLimits.text(l)));
+        for (name, note) in &board.limits {
+            lines.push(field(l, name, note));
+        }
+        if board.limits.is_empty() {
+            lines.push(Line::from(span(T::BlockersNoLimits.text(l), MUTED)));
+        }
+    }
+    let done = body(
+        ui,
+        &ui.scroll,
+        area(r, 0, 2, r.width, r.height - 3),
+        b,
+        lines,
+        false,
+    );
     if !done {
-        line(b, r, r.height - 1, "↓ 더 보기", GOLD);
+        line(b, r, r.height - 1, T::BlockersMore.text(l), GOLD);
     }
     if ui.can_review_blocker() {
-        "↑↓ 스크롤   Enter 결정 검토   Esc 홈"
+        T::BlockersKeysReview.text(l)
     } else if ui.source == Source::Snapshot && !board.decisions.is_empty() {
-        "↑↓ 스크롤   Esc 홈 → 결정 선택 → Enter"
+        T::BlockersKeysHome.text(l)
     } else {
-        "↑↓ 스크롤    t / Esc 홈"
+        T::BlockersKeys.text(l)
     }
 }
 

@@ -141,7 +141,7 @@ fn a_stop_can_be_accepted_after_the_manager_waits_two_seconds() {
             peer.closed();
         },
         |c| {
-            let reply = crate::socket::stop(&c.path, &stop()).unwrap();
+            let reply = crate::socket::act(&c.path, &stop()).unwrap();
             assert_eq!(reply.status, ActionStatus::Accepted);
         },
     );

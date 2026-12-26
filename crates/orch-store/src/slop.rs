@@ -17,7 +17,7 @@ pub enum Bucket {
     Failed,
     /// Ended without a result and without a strike (quota, transient, superseded, ...).
     Uncounted,
-    /// A clean attempt of a card that was cancelled.
+    /// A clean attempt of a card that was cancelled or whose merge was reverted.
     Abandoned,
     /// A clean attempt of a card that is still open.
     Pending,
@@ -78,8 +78,8 @@ pub struct SlopReport {
     pub merged_cards: i64,
     /// Every attempt of the merged cards, failed ones included.
     pub merged_card_spend: Spend,
-    /// Verifier runs recorded at or after `since` (`attempts` counts runs). A verdict's
-    /// ledger row names no attempt, so this is a total, not split by bucket.
+    /// Verifier runs recorded at or after `since` (`attempts` counts runs). This is
+    /// a total, not split by bucket.
     pub judge: Spend,
 }
 
@@ -125,7 +125,7 @@ impl Row {
         } else {
             match self.card_state.as_str() {
                 "merged" => Bucket::Delivered,
-                "cancelled" => Bucket::Abandoned,
+                "cancelled" | "reverted" => Bucket::Abandoned,
                 _ => Bucket::Pending,
             }
         }
@@ -142,8 +142,17 @@ pub fn report(conn: &Connection, since: Option<f64>) -> Result<SlopReport, Store
     if since.is_some_and(f64::is_nan) {
         return Err(StoreError::Invalid("since is not a number"));
     }
-    let mut stmt = conn.prepare(
-        "SELECT a.outcome, c.state, \
+    // What a person undid was not delivered, whatever the state of its card says.
+    let undone = if crate::user_version(conn)? >= 4 {
+        "SELECT EXISTS (SELECT 1 FROM merges r WHERE r.revert_of = m.id AND r.status = 'merged') \
+         FROM merges m WHERE m.card_id = c.id AND m.status = 'merged' AND m.revert_of IS NULL \
+         ORDER BY m.rowid DESC LIMIT 1"
+    } else {
+        "0"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT a.outcome, \
+                CASE WHEN c.state = 'merged' AND ({undone}) THEN 'reverted' ELSE c.state END, \
                 a.counts_as_failure = 1 OR EXISTS \
                     (SELECT 1 FROM lineage_strikes s WHERE s.attempt_id = a.id), \
                 a.tokens_in IS NOT NULL OR a.tokens_out IS NOT NULL, \
@@ -153,7 +162,7 @@ pub fn report(conn: &Connection, since: Option<f64>) -> Result<SlopReport, Store
          FROM attempts a JOIN cards c ON c.id = a.card_id \
          WHERE a.ended_at IS NOT NULL AND a.started_at >= ? \
          ORDER BY a.started_at, a.id",
-    )?;
+    ))?;
     let rows = stmt.query_map(params![since.unwrap_or(f64::NEG_INFINITY)], |r| {
         Ok((
             Row {
@@ -185,20 +194,40 @@ pub fn report(conn: &Connection, since: Option<f64>) -> Result<SlopReport, Store
     out.by_bucket = buckets.into_iter().collect();
     out.by_outcome = outcomes.into_iter().collect();
     out.merged_cards = i64::try_from(merged.len()).unwrap_or(i64::MAX);
-    out.judge = conn.query_row(
+    // A row without a role is from before there were any: a judge's then named no attempt.
+    let judged = if crate::user_version(conn)? >= 4 {
+        "role_tag = 'verify' OR (role_tag IS NULL AND attempt_id IS NULL)"
+    } else {
+        "attempt_id IS NULL"
+    };
+    let sql = format!(
         "SELECT COUNT(*), COALESCE(SUM(tokens_in + tokens_out + cache_write_tokens), 0), \
                 COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(usd_est), 0) \
-         FROM ledger WHERE attempt_id IS NULL AND ts >= ?",
-        params![since.unwrap_or(f64::NEG_INFINITY)],
-        |r| {
-            Ok(Spend {
-                attempts: r.get(0)?,
-                tokens: r.get(1)?,
-                cache_read: r.get(2)?,
-                usd_est: r.get(3)?,
-                unmeasured: 0,
-            })
-        },
-    )?;
+         FROM ledger WHERE ({judged}) AND ts >= ?"
+    );
+    out.judge = conn.query_row(&sql, params![since.unwrap_or(f64::NEG_INFINITY)], |r| {
+        Ok(Spend {
+            attempts: r.get(0)?,
+            tokens: r.get(1)?,
+            cache_read: r.get(2)?,
+            usd_est: r.get(3)?,
+            unmeasured: 0,
+        })
+    })?;
     Ok(out)
+}
+
+/// How much of what every recorded call at or after `since` read came from a prompt cache
+/// (§12). `None` when no call was measured.
+///
+/// # Errors
+/// A database failure.
+pub fn cache_read_share(conn: &Connection, since: f64) -> Result<Option<f64>, StoreError> {
+    Ok(conn.query_row(
+        "SELECT SUM(cache_read_tokens) * 1.0 / NULLIF(SUM(COALESCE(tokens_in, 0) \
+             + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0) \
+         FROM ledger WHERE ts >= ?1",
+        [since],
+        |r| r.get(0),
+    )?)
 }

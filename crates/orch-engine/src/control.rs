@@ -33,6 +33,13 @@ pub const PAUSE_KV_KEY: &str = "paused";
 /// The pause reason recorded when a foreground screen loses its lease (§22.3, §26.6).
 pub const LEASE_LOST_PAUSE_REASON: &str = "lease_lost";
 
+/// The `kv` key of the stop for a canonical repository that is no longer what was last accepted
+/// (§7.1, §24.2, §27.3 scope `repo`). Only a person's [`resume`] of that repository lifts it.
+pub const REPOSITORY_STOP_KV_KEY: &str = "repository_stop";
+
+/// What an event of such a stop and the cards it holds give as the reason (§27.3 `repo_changed`).
+pub const REPOSITORY_CHANGED_REASON: &str = "repo_changed";
+
 /// The reason a full stop from the human socket records.
 pub const HUMAN_STOP_REASON: &str = "human";
 
@@ -45,7 +52,7 @@ pub const STOP_ANSWER_S: f64 = 2.0;
 pub enum ControlError {
     /// An unknown scope, a full stop with a target or a partial stop without one.
     BadRequest(&'static str),
-    /// The card or offering to stop is not there.
+    /// The card or offering to stop is not there, or what to resume is not stopped.
     NotFound,
     Emit(EmitError),
     Store(StoreError),
@@ -55,7 +62,7 @@ impl std::fmt::Display for ControlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadRequest(why) => f.write_str(why),
-            Self::NotFound => f.write_str("no such stop target"),
+            Self::NotFound => f.write_str("no such stop"),
             Self::Emit(e) => write!(f, "{e}"),
             Self::Store(e) => write!(f, "{e}"),
         }
@@ -91,15 +98,15 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
-/// The manager is paused: the `paused` key holds a true value.
+/// The queue stands: the `paused` key holds a true value, or the canonical repository changed.
 ///
 /// # Errors
 /// A database failure or a `kv` value that is not JSON.
 pub fn paused(conn: &Connection) -> Result<bool, StoreError> {
-    Ok(read::kv_get(conn, PAUSE_KV_KEY)?.is_some_and(|v| truthy(&v)))
+    Ok(read::kv_get(conn, PAUSE_KV_KEY)?.is_some_and(|v| truthy(&v)) || repository_changed(conn)?)
 }
 
-/// The active pause reason, if paused (`"lease_lost"` when paused due to foreground lease loss,
+/// The reason of the pause in the `paused` key, if there is one (`"lease_lost"` when paused due to foreground lease loss,
 /// or `"human"` for a plain pause without an explicit reason field).
 ///
 /// # Errors
@@ -126,6 +133,28 @@ pub fn pause_reason(conn: &Connection) -> Result<Option<String>, StoreError> {
 /// A database failure.
 pub fn has_full_stop(conn: &Connection) -> Result<bool, StoreError> {
     Ok(read::active_stops(conn)?.iter().any(|s| s.scope == "all"))
+}
+
+/// The number of the newest event, for [`full_stop_since`].
+///
+/// # Errors
+/// A database failure.
+pub fn newest_event(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(n), 0) FROM events", [], |r| r.get(0))?)
+}
+
+/// Whether a full stop was recorded after event `n`, lifted again or not. It ended every CLI
+/// that ran then, so such a call's failure says nothing about its route.
+///
+/// # Errors
+/// A database failure.
+pub fn full_stop_since(conn: &Connection, n: i64) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE n > ?1 AND kind = 'stopped' \
+         AND json_extract(subject_ids, '$.scope') = 'all')",
+        [n],
+        |r| r.get(0),
+    )?)
 }
 
 /// Pause: when not paused yet, set the key and record a `paused` event. Returns whether
@@ -186,6 +215,105 @@ pub fn pause_for_lease_loss(tx: &Transaction<'_>, now: f64) -> Result<bool, Cont
     pause_with_reason(tx, Some(LEASE_LOST_PAUSE_REASON), now)
 }
 
+/// The `kv` key of the fingerprint the canonical repository `repo` was last accepted with.
+#[must_use]
+pub fn integrity_key(repo: &str) -> String {
+    format!("repo:{repo}:integrity")
+}
+
+/// The stop [`stop_for_repository`] recorded, if it stands: the repository (`repo`), how it
+/// differs (`changes`) and the fingerprint a resume accepts (`seen`).
+///
+/// # Errors
+/// As [`pause_reason`].
+pub fn repository_stop(conn: &Connection) -> Result<Option<Value>, StoreError> {
+    Ok(read::kv_get(conn, REPOSITORY_STOP_KV_KEY)?.filter(Value::is_object))
+}
+
+/// Whether the queue is stopped because the canonical repository changed.
+///
+/// # Errors
+/// As [`pause_reason`].
+pub fn repository_changed(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(repository_stop(conn)?.is_some())
+}
+
+/// Stop the merge queue and new attempts because the canonical repository `repo` is no
+/// longer what was last accepted. `changes` says how, and `seen` is the fingerprint those
+/// were read from (None when it could not be read), which a person's [`resume`] accepts. No
+/// other resume lifts it. A later look that finds something else replaces both. Returns whether anything was written.
+///
+/// # Errors
+/// A database failure or non-finite timestamp.
+pub fn stop_for_repository(
+    tx: &Transaction<'_>,
+    repo: &str,
+    changes: &[String],
+    seen: Option<&Value>,
+    now: f64,
+) -> Result<bool, ControlError> {
+    if !now.is_finite() {
+        return Err(ControlError::BadRequest("now must be finite"));
+    }
+    let standing = repository_stop(tx)?.filter(|v| v["repo"] == repo);
+    let since = standing
+        .as_ref()
+        .map_or_else(|| json!(now), |v| v["since"].clone());
+    let val = json!({
+        "since": since,
+        "repo": repo,
+        "changes": changes,
+        "seen": seen,
+    });
+    if standing.as_ref() == Some(&val) {
+        return Ok(false);
+    }
+    store::kv_set(tx, REPOSITORY_STOP_KV_KEY, &val, now)?;
+    if standing.is_none() {
+        let payload = Map::from_iter([("reason".to_owned(), json!(REPOSITORY_CHANGED_REASON))]);
+        events::emit(tx, "paused", Level::Info, &BTreeMap::new(), &payload, now)?;
+    }
+    if standing.is_none_or(|v| v["changes"] != val["changes"]) {
+        let (level, note) = if changes.is_empty() {
+            (Level::Info, "canonical repository is as it was")
+        } else {
+            (Level::High, "canonical repository changed")
+        };
+        let payload = Map::from_iter([
+            ("ok".to_owned(), json!(changes.is_empty())),
+            ("note".to_owned(), json!(note)),
+            ("changes".to_owned(), json!(changes)),
+        ]);
+        let subjects = BTreeMap::from([("repo".to_owned(), repo.to_owned())]);
+        events::emit(tx, "integrity", level, &subjects, &payload, now)?;
+    }
+    Ok(true)
+}
+
+/// Accept the repository a [`stop_for_repository`] stopped for as it was last seen: the
+/// next check compares with that, so a change made since stops the queue again. A repository
+/// that could not be read has nothing to accept, and the next check looks at it again.
+fn accept_repository(tx: &Transaction<'_>, now: f64) -> Result<(), ControlError> {
+    let Some(pause) = repository_stop(tx)? else {
+        return Ok(());
+    };
+    let (Some(repo), true) = (pause["repo"].as_str(), pause["seen"].is_object()) else {
+        return Ok(());
+    };
+    store::kv_set(tx, &integrity_key(repo), &pause["seen"], now)?;
+    if let Some(main) = pause["seen"]["main"].as_str() {
+        crate::phase0::seed::remember_main(tx, repo, &[Some(main.to_owned())], now)?;
+    }
+    let payload = Map::from_iter([
+        ("ok".to_owned(), json!(true)),
+        ("note".to_owned(), json!("accepted by a person")),
+        ("changes".to_owned(), pause["changes"].clone()),
+    ]);
+    let subjects = BTreeMap::from([("repo".to_owned(), repo.to_owned())]);
+    events::emit(tx, "integrity", Level::Info, &subjects, &payload, now)?;
+    Ok(())
+}
+
 /// What a [`resume`] call cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resumed {
@@ -200,17 +328,54 @@ impl Resumed {
     }
 }
 
+/// Let the cards whose attempt a stop ended go on from their snapshot and handoff (§11.2):
+/// all of them, or only `card`. One that a full stop or a stop of its own still covers stays.
+/// Returns whether any does.
+fn wake_stopped(tx: &Transaction<'_>, card: Option<&str>, now: f64) -> Result<bool, ControlError> {
+    let mut woke = false;
+    let stops = read::active_stops(tx)?;
+    if stops.iter().any(|s| s.scope == "all") {
+        return Ok(woke);
+    }
+    let mut query = tx
+        .prepare("SELECT id, goal_id, repo_id, lineage_id FROM cards WHERE state = 'stopped'")
+        .map_err(StoreError::from)?;
+    let names = ["card", "goal", "repo", "lineage"];
+    let cards = query
+        .query_map([], |row| {
+            let of = |(i, name): (usize, &str)| Ok((name.to_owned(), row.get(i)?));
+            names.into_iter().enumerate().map(of).collect()
+        })
+        .and_then(Iterator::collect::<Result<Vec<BTreeMap<String, String>>, _>>)
+        .map_err(StoreError::from)?;
+    for subjects in cards {
+        let id = subjects["card"].as_str();
+        let own = |s: &read::StopRow| s.scope == "card" && s.target.as_deref() == Some(id);
+        if card.is_some_and(|c| c != id) || stops.iter().any(own) {
+            continue;
+        }
+        orch_store::work::set_card_state(tx, id, "waiting", Some(&["stopped"]), now)?;
+        let payload = Map::from_iter([("state".to_owned(), json!("waiting"))]);
+        events::emit(tx, "card_state", Level::Info, &subjects, &payload, now)?;
+        woke = true;
+    }
+    Ok(woke)
+}
+
 /// Lift an active stop or queue pause (`ActionParams::Resume`, DESIGN.md §26.4, §27.5).
 ///
 /// - `scope = "all"`, `target = None`: clears any active full stop (`scope = "all"`) and any
 ///   active pause (`kv["paused"]`), while leaving narrower scoped stops (`card`, `vendor`,
-///   `offering`) in place.
+///   `offering`, `repo`) in place.
+/// - `scope = "repo"`, `target = Some(id)`: takes the repository as it was last seen for the new
+///   baseline, and lifts the stop for its change.
 /// - `scope = "card" | "vendor" | "offering"`, `target = Some(t)`: clears matching active stops
 ///   only.
 ///
 /// # Errors
-/// [`ControlError::BadRequest`] on invalid scope/target combinations or non-finite `now`, or a
-/// database failure.
+/// [`ControlError::BadRequest`] on invalid scope/target combinations or non-finite `now`,
+/// [`ControlError::NotFound`] when nothing that the resume could lift is stopped, or a database
+/// failure.
 pub fn resume(
     tx: &Transaction<'_>,
     scope: &str,
@@ -220,17 +385,22 @@ pub fn resume(
     if !now.is_finite() {
         return Err(ControlError::BadRequest("now must be finite"));
     }
+    if scope == "repo" {
+        return resume_repository(tx, target, now);
+    }
     let parsed_scope =
         StopScope::parse(scope).ok_or(ControlError::BadRequest("unknown resume scope"))?;
     match (parsed_scope, target) {
         (StopScope::All, None) => {
             let cleared_stops = store::clear_stop(tx, StopScope::All, None, now)?;
-            let cleared_pause = if paused(tx)? {
+            let cleared_pause = pause_reason(tx)?.is_some();
+            if cleared_pause {
                 store::kv_set(tx, PAUSE_KV_KEY, &Value::Bool(false), now)?;
-                true
-            } else {
-                false
-            };
+            }
+            let woke = wake_stopped(tx, None, now)?;
+            if cleared_stops == 0 && !cleared_pause && !woke {
+                return Err(ControlError::NotFound);
+            }
             if cleared_stops > 0 || cleared_pause {
                 let mut payload = Map::new();
                 payload.insert("cleared_stops".to_owned(), json!(cleared_stops));
@@ -259,6 +429,10 @@ pub fn resume(
                 return Err(ControlError::BadRequest("resume target must not be empty"));
             }
             let cleared_stops = store::clear_stop(tx, other, Some(t), now)?;
+            let woke = other == StopScope::Card && wake_stopped(tx, Some(t), now)?;
+            if cleared_stops == 0 && !woke {
+                return Err(ControlError::NotFound);
+            }
             if cleared_stops > 0 {
                 let mut payload = Map::new();
                 payload.insert("target".to_owned(), Value::String(t.to_owned()));
@@ -277,6 +451,44 @@ pub fn resume(
             })
         }
     }
+}
+
+fn resume_repository(
+    tx: &Transaction<'_>,
+    target: Option<&str>,
+    now: f64,
+) -> Result<Resumed, ControlError> {
+    let repo = target.ok_or(ControlError::BadRequest("a scoped resume needs a target"))?;
+    if repository_stop(tx)?.is_none_or(|v| v["repo"] != repo) {
+        return Err(ControlError::NotFound);
+    }
+    accept_repository(tx, now)?;
+    store::kv_set(tx, REPOSITORY_STOP_KV_KEY, &Value::Null, now)?;
+    let payload = Map::from_iter([("target".to_owned(), json!(repo))]);
+    events::emit(
+        tx,
+        "resumed",
+        Level::Info,
+        &subjects_of("repo"),
+        &payload,
+        now,
+    )?;
+    Ok(Resumed {
+        cleared_stops: 1,
+        cleared_pause: false,
+    })
+}
+
+/// Lift a lease-loss pause that interrupted no goal, once a screen is back: there is nothing
+/// a recovery banner could name. `false` when another pause or a full stop is in force.
+///
+/// # Errors
+/// As [`resume`].
+pub(crate) fn lift_lease_loss_pause(tx: &Transaction<'_>, now: f64) -> Result<bool, ControlError> {
+    if has_full_stop(tx)? || pause_reason(tx)?.as_deref() != Some(LEASE_LOST_PAUSE_REASON) {
+        return Ok(false);
+    }
+    resume(tx, "all", None, now).map(|r| r.cleared_pause)
 }
 
 /// Outcome of [`recovery_resume`] (`ActionParams::RecoveryResume`, DESIGN.md §26.6, §27.5).
@@ -487,7 +699,7 @@ pub fn write_stop_file(path: &Path, now: f64) -> io::Result<bool> {
     Ok(true)
 }
 
-fn message(key: MessageKey) -> MessageRef {
+pub(crate) fn message(key: MessageKey) -> MessageRef {
     MessageRef {
         key,
         args: BTreeMap::new(),
@@ -554,7 +766,14 @@ fn request_target_agrees(req: &ActionRequest) -> bool {
                 scope,
                 target: Some(id),
             },
-        ) => scope == "card" && t.kind == Kind::Card && t.id == *id,
+        ) => {
+            t.id == *id
+                && match scope.as_str() {
+                    "card" => t.kind == Kind::Card,
+                    "repo" => t.kind == Kind::Repo,
+                    _ => false,
+                }
+        }
         (Some(_), _) => false,
     }
 }
@@ -569,6 +788,10 @@ pub(crate) fn resume_request_valid(req: &ActionRequest) -> bool {
         || req.expect.merge_id.is_some()
     {
         return false;
+    }
+    if scope == "repo" {
+        // It names the row that showed what changed (§27.4).
+        return target.is_some() && req.item_id.is_some() && req.expect.item_version.is_some();
     }
     let Some(parsed) = StopScope::parse(scope) else {
         return false;
@@ -980,6 +1203,58 @@ mod tests {
         assert_eq!(last, 4);
     }
 
+    /// A resume that had nothing to lift does not read as one that did (§11.2).
+    #[test]
+    fn a_scoped_resume_without_its_stop_is_not_found() {
+        let (_d, mut conn) = db();
+        seed_goal_and_card(&mut conn);
+        add_offering(&conn, "claude-opus");
+        let answer = |conn: &mut Connection, params: ActionParams| {
+            let out = act(conn, &request(params), 0, 7.0);
+            let out = out.expect("handled").expect("answered");
+            (out.status, out.error.map(|e| e.code))
+        };
+        let resume = |scope: &str, target: Option<&str>| ActionParams::Resume {
+            scope: scope.into(),
+            target: target.map(str::to_owned),
+        };
+        let done = (ActionStatus::Done, None);
+        let not_found = (ActionStatus::Rejected, Some("not_found".to_owned()));
+        for (scope, target) in [
+            ("card", "C00001"),
+            ("card", "C99999"),
+            ("offering", "claude-opus"),
+            ("offering", "nothing"),
+            ("vendor", "openai"),
+        ] {
+            let out = answer(&mut conn, resume(scope, Some(target)));
+            assert_eq!(out, not_found, "{scope} {target}");
+        }
+        let stop = stop_req("vendor", Some("openai")).params;
+        assert_eq!(answer(&mut conn, stop), done);
+        assert_eq!(answer(&mut conn, resume("vendor", Some("openai"))), done);
+        assert_eq!(
+            answer(&mut conn, resume("vendor", Some("openai"))),
+            not_found
+        );
+        // A card that another stop ended waits again though no stop names it.
+        conn.execute("UPDATE cards SET state = 'stopped'", [])
+            .unwrap();
+        assert_eq!(answer(&mut conn, resume("card", Some("C00001"))), done);
+        let state: String = conn
+            .query_row("SELECT state FROM cards", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "waiting");
+        // The whole queue goes on once, whatever held it.
+        let pause = ActionParams::Pause {
+            scope: "all".into(),
+            target: None,
+        };
+        assert_eq!(answer(&mut conn, pause), done);
+        assert_eq!(answer(&mut conn, resume("all", None)), done);
+        assert_eq!(answer(&mut conn, resume("all", None)), not_found);
+    }
+
     #[test]
     fn other_actions_are_not_handled() {
         let (_d, mut conn) = db();
@@ -1053,6 +1328,46 @@ mod tests {
             )
         })
         .unwrap();
+    }
+
+    #[test]
+    fn resume_wakes_the_cards_a_stop_ended_unless_another_stop_covers_them() {
+        let (_d, mut conn) = db();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, created_at, updated_at)
+               VALUES ('C00001', 'G1', 'R1', 'L1', 'a', 'build', '{}', 'stopped', 1, 1),
+                      ('C00002', 'G1', 'R1', 'L2', 'b', 'build', '{}', 'stopped', 1, 1),
+                      ('C00003', 'G1', 'R1', 'L3', 'c', 'build', '{}', 'held', 1, 1);",
+        )
+        .unwrap();
+        let stop = |conn: &mut Connection, scope: &str, target: Option<&str>| {
+            orch_store::write(conn, |tx| {
+                store::add_stop(tx, StopScope::parse(scope).unwrap(), target, 2.0).map(|_| ())
+            })
+            .unwrap();
+        };
+        let lift = |conn: &mut Connection, scope: &str, target: Option<&str>| {
+            orch_store::write(conn, |tx| Ok(resume(tx, scope, target, 3.0).unwrap())).unwrap();
+            let mut states = conn.prepare("SELECT state FROM cards ORDER BY id").unwrap();
+            let states = states.query_map([], |r| r.get(0)).unwrap();
+            states.collect::<Result<Vec<String>, _>>().unwrap()
+        };
+        stop(&mut conn, "all", None);
+        stop(&mut conn, "card", Some("C00002"));
+        // The full stop still covers it.
+        assert_eq!(
+            lift(&mut conn, "card", Some("C00002")),
+            ["stopped", "stopped", "held"]
+        );
+        stop(&mut conn, "card", Some("C00002"));
+        assert_eq!(lift(&mut conn, "all", None), ["waiting", "stopped", "held"]);
+        assert_eq!(
+            lift(&mut conn, "card", Some("C00002")),
+            ["waiting", "waiting", "held"]
+        );
+        let woken = events(&conn).into_iter().filter(|e| e.0 == "card_state");
+        assert_eq!(woken.count(), 2);
     }
 
     #[test]
@@ -1240,5 +1555,57 @@ mod tests {
         })
         .unwrap();
         assert_eq!(stale3, RecoveryResumeOutcome::Stale);
+    }
+
+    #[test]
+    fn a_stop_for_a_changed_repository_outlives_every_resume_but_its_own() {
+        let (_dir, mut conn) = db();
+        let seen = json!({ "config": "sha256:new" });
+        let changes = ["config: changed".to_owned()];
+        let stop_for_it = |conn: &mut Connection, now| {
+            orch_store::write(conn, |tx| {
+                Ok(stop_for_repository(tx, "R1", &changes, Some(&seen), now).expect("stop"))
+            })
+            .expect("write")
+        };
+        let act_on = |conn: &mut Connection, run: &dyn Fn(&Transaction<'_>)| {
+            orch_store::write(conn, |tx| {
+                run(tx);
+                Ok(())
+            })
+            .expect("write");
+        };
+        act_on(&mut conn, &|tx| {
+            pause_for_lease_loss(tx, 1.0).expect("pause");
+        });
+        assert!(stop_for_it(&mut conn, 2.0));
+        assert!(!stop_for_it(&mut conn, 3.0), "the same look writes nothing");
+        // Each other stop and pause comes and goes beside it.
+        act_on(&mut conn, &|tx| {
+            assert!(lift_lease_loss_pause(tx, 4.0).expect("lift"));
+            assert_eq!(pause_reason(tx).expect("read"), None);
+            assert!(pause(tx, 5.0).expect("pause"));
+            stop(tx, "all", None, 0, 5.0).expect("stop");
+            let lifted = resume(tx, "all", None, 6.0).expect("resume");
+            assert_eq!((lifted.cleared_stops, lifted.cleared_pause), (1, true));
+            assert!(matches!(
+                resume(tx, "all", None, 6.0),
+                Err(ControlError::NotFound)
+            ));
+        });
+        assert!(repository_changed(&conn).expect("read") && paused(&conn).expect("read"));
+        let accepted = |conn: &Connection| read::kv_get(conn, &integrity_key("R1")).expect("read");
+        assert_eq!(accepted(&conn), None);
+        act_on(&mut conn, &|tx| {
+            assert!(matches!(
+                resume(tx, "repo", Some("R2"), 7.0),
+                Err(ControlError::NotFound)
+            ));
+            // Nobody stops for it but the manager.
+            assert!(stop(tx, "repo", Some("R1"), 0, 7.0).is_err());
+            assert!(resume(tx, "repo", Some("R1"), 7.0).expect("resume").any());
+        });
+        assert!(!paused(&conn).expect("read"));
+        assert_eq!(accepted(&conn), Some(seen));
     }
 }

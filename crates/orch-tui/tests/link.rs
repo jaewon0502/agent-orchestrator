@@ -313,11 +313,23 @@ impl EngineClient for Faults {
                 })
                 .into());
         }
+        if self.fault == "cut" {
+            return Err(ClientError::Offline("connection dropped".into()));
+        }
         self.mock.events(seq)
     }
 
     fn act(&mut self, req: &ActionRequest) -> Result<ActionResponse, ClientError> {
         let mut response = self.mock.act(req)?;
+        // The engine handled the request, but its reply never reached the screen.
+        let lost = match self.fault {
+            "lost resume" => req.action == ActionKind::Resume,
+            "lost confirm" => req.action == ActionKind::Confirm,
+            _ => false,
+        };
+        if lost {
+            return Err(ClientError::Offline("reply lost".into()));
+        }
         match self.fault {
             "stale" => {
                 response.status = ActionStatus::Stale;
@@ -336,6 +348,9 @@ impl EngineClient for Faults {
     }
 
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+        if self.fault == "late lookup" {
+            return Err(ClientError::Offline("timed out".into()));
+        }
         if name == "peek" {
             return Ok(json!({"card": args["card"]}));
         }
@@ -351,6 +366,17 @@ fn with_fault(fault: &'static str) -> EngineLink<Faults> {
     });
     link.connect().unwrap();
     link
+}
+
+#[test]
+fn a_late_lookup_keeps_the_subscription_and_an_open_confirmation() {
+    let mut link = with_fault("late lookup");
+    let request = resume(link.snapshot().unwrap());
+    link.act(&request).unwrap();
+    assert_eq!(link.query("settings", &json!({})), Err(LinkError::Late));
+    assert!(link.snapshot().is_some() && link.challenge().is_some());
+    assert!(link.poll().is_ok());
+    assert_eq!(link.client_mut().snapshots, 1);
 }
 
 #[test]
@@ -461,6 +487,59 @@ fn stale_actions_are_resynced_not_retried_and_mismatched_replies_fail_closed() {
 }
 
 #[test]
+fn a_lost_reply_is_not_resent_and_restores_no_dialog() {
+    // The reply is only late, or the subscription is gone as well.
+    for cut in [false, true] {
+        for (fault, sent) in [("lost resume", 1), ("lost confirm", 2)] {
+            let mut link = with_fault(fault);
+            let now = link.client_mut().mock.now();
+            let request = resume(link.snapshot().unwrap());
+            // The engine's challenge ID, whether or not the screen ever displayed it.
+            let challenge = if fault == "lost resume" {
+                assert_eq!(link.act(&request), Err(LinkError::NoAnswer));
+                "ch-1".to_owned()
+            } else {
+                let reply = link.act(&request).unwrap();
+                let id = reply.challenge.unwrap().challenge_id;
+                assert_eq!(
+                    link.confirm(&id, "enter".into(), now),
+                    Err(LinkError::NoAnswer)
+                );
+                id
+            };
+            // The outcome is unknown: the dialog is gone at once and nothing is retried.
+            assert!(link.challenge().is_none());
+            assert_eq!(
+                link.confirm(&challenge, "at once".into(), now),
+                Err(LinkError::NoConfirmation)
+            );
+            assert_eq!(link.client_mut().mock.requests().len(), sent, "{fault}");
+            // The next poll tells whether the session is gone too.
+            if cut {
+                link.client_mut().fault = "cut";
+                assert_eq!(link.poll(), Err(LinkError::Offline));
+                assert!(link.snapshot().is_none() && !link.writable());
+                assert!(link.challenge().is_none());
+                assert_eq!(link.connect(), Ok(Sync::Snapshot));
+            } else {
+                assert!(matches!(link.poll(), Ok(Sync::Events(_))));
+            }
+            // Either way the screen sees what the engine did instead of repeating the request.
+            let engine = link.client_mut().mock.state().clone();
+            assert_eq!(link.snapshot(), Some(&engine));
+            let resumed = fault == "lost confirm";
+            assert_eq!(engine.todo.decide_now.is_empty(), resumed);
+            assert!(link.writable() && link.challenge().is_none());
+            assert_eq!(
+                link.confirm(&challenge, "again".into(), now),
+                Err(LinkError::NoConfirmation)
+            );
+            assert_eq!(link.client_mut().mock.requests().len(), sent, "{fault}");
+        }
+    }
+}
+
+#[test]
 fn mandatory_expectations_cannot_be_bypassed_by_omitting_the_todo_row() {
     let mut link = connected();
     for params in [
@@ -522,8 +601,7 @@ fn confirmation_follows_the_item_version_not_the_heartbeat_counter() {
     }
 }
 
-#[test]
-fn dismiss_requires_the_exact_informational_row_even_for_raw_requests() {
+fn dismissable_fyi() -> (Snapshot, TodoItem) {
     let mut snapshot = connected().snapshot().unwrap().clone();
     let mut row = snapshot.todo.decide_now.pop().unwrap();
     row.kind = TodoKind::BriefingUnread;
@@ -533,6 +611,12 @@ fn dismiss_requires_the_exact_informational_row_even_for_raw_requests() {
     row.actions[0].human_only = false;
     row.actions[0].needs_confirm = false;
     snapshot.todo.fyi = vec![row.clone()];
+    (snapshot, row)
+}
+
+#[test]
+fn dismiss_requires_the_exact_informational_row_even_for_raw_requests() {
+    let (snapshot, row) = dismissable_fyi();
     let make = |s: &Snapshot| {
         let data = json!({"about":"Dismiss an FYI", "snapshot":s,
             "responses":[{"match":{"action":"todo_dismiss","item_id":row.item_id},
@@ -587,6 +671,30 @@ fn dismiss_requires_the_exact_informational_row_even_for_raw_requests() {
         assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
         assert!(link.client_mut().requests().is_empty());
     }
+}
+
+#[test]
+fn a_refused_dismissal_keeps_the_notification_without_resending() {
+    let (snapshot, row) = dismissable_fyi();
+    // No scripted answer matches, so the Mock refuses like the engine's `refused(req)`.
+    let data = json!({"about":"Refuse dismissal", "snapshot":snapshot, "responses":[]});
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    let reply = link.dismiss_fyi("refused".into(), &row).unwrap();
+    assert_eq!(reply.status, ActionStatus::Rejected);
+    assert_eq!(link.poll(), Ok(Sync::Events(0)));
+    assert_eq!(
+        link.snapshot().unwrap().todo.fyi,
+        std::slice::from_ref(&row)
+    );
+    assert!(link.writable() && link.challenge().is_none());
+    assert_eq!(link.client_mut().requests().len(), 1);
+    // The row is not consumed locally: only an explicit second dismissal is sent.
+    assert_eq!(
+        link.dismiss_fyi("again".into(), &row).unwrap().status,
+        ActionStatus::Rejected
+    );
+    assert_eq!(link.client_mut().requests().len(), 2);
 }
 
 #[test]

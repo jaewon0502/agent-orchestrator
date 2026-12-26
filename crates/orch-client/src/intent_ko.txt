@@ -1,0 +1,20 @@
+# The Korean words that `intent.rs` reads (DESIGN.md §18.1). A person types them, orch never says
+# them. A row starts with the English word of the table that the others stand for.
+stop 멈춰 멈추 멈춤 정지 중지 중단 그만
+pause 일시정지 일시중지
+resume 재개 계속
+release 풀어 해제
+hold 보류
+card 카드 모델 회사
+all 전체 전부 모두 다
+anthropic 클로드
+openai 코덱스
+google 제미나이 구글
+please 쪽 지금 바로 당장 좀
+# What a verb may end in. One that denies is in neither row. The first ones may stand apart.
+ending 해 해줘 해줘요 해주세요 해라 하자 하기 줘 줘요 주세요
+attached 라 자 기
+# What a noun may end in.
+particle 을 를 은 는 이 가 만 의
+# Words that are also written as two, in pairs.
+split 일시 정지 일시 중지

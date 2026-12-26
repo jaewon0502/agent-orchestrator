@@ -4,7 +4,9 @@ use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::manager::ports::WorkerFailure::{self, Drift, SensitiveOutput, Timeout, Transient};
+use crate::manager::ports::WorkerFailure::{
+    self, Drift, OutputCap, SensitiveOutput, Timeout, Transient,
+};
 
 const POLL: Duration = Duration::from_millis(200);
 const MAX_INPUT: usize = 8 << 20;
@@ -103,6 +105,9 @@ mod sys {
     }
 }
 
+/// Takes the stdout of a CLI that is being stopped.
+type Late<'a> = dyn FnMut(&[u8]) + 'a;
+
 struct Group<G> {
     child: Child,
     observation: Option<G>,
@@ -110,45 +115,33 @@ struct Group<G> {
 }
 
 impl<G> Group<G> {
-    fn drain_stderr(&mut self, stderr: &mut Stderr) {
-        let mut buf = [0; 8192];
-        let mut drained = 0;
-        while drained < STDERR_TAIL {
-            match read(&mut self.child.stderr, &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    stderr.push(&buf[..n]);
-                    drained += n;
-                }
-            }
-        }
-    }
-
-    fn wait_for_exit(&mut self, grace: Duration, stderr: &mut Stderr) {
+    fn wait_for_exit(&mut self, grace: Duration, stderr: &mut Stderr, late: &mut Late<'_>) {
         let start = Instant::now();
         while start.elapsed() < grace && sys::exited(self.child.id()) == Ok(false) {
             // Leave space for the CLI's final response to the interrupt and keep
             // stderr diagnostics (such as AGY_ERROR) for post-timeout classification.
-            let mut discard = [0; 8192];
-            let _ = read(&mut self.child.stdout, &mut discard);
-            if let Ok(n) = read(&mut self.child.stderr, &mut discard)
+            let mut buf = [0; 8192];
+            if let Ok(n) = read(&mut self.child.stdout, &mut buf) {
+                late(&buf[..n]);
+            }
+            if let Ok(n) = read(&mut self.child.stderr, &mut buf)
                 && n > 0
             {
-                stderr.push(&discard[..n]);
+                stderr.push(&buf[..n]);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    fn stop(&mut self, interrupt: bool, stderr: &mut Stderr) {
+    fn stop(&mut self, interrupt: bool, stderr: &mut Stderr, late: &mut Late<'_>) {
         if interrupt {
             sys::signal(self.child.id(), libc::SIGINT);
             self.child.stdin.take();
-            self.wait_for_exit(Duration::from_secs(30), stderr);
+            self.wait_for_exit(Duration::from_secs(30), stderr, late);
         }
         if sys::exited(self.child.id()) == Ok(false) {
             sys::signal(self.child.id(), libc::SIGTERM);
-            self.wait_for_exit(Duration::from_secs(10), stderr);
+            self.wait_for_exit(Duration::from_secs(10), stderr, late);
         }
     }
 
@@ -159,12 +152,22 @@ impl<G> Group<G> {
     // timeout's task strike or a login, limit or billing refusal into a
     // retry that counts nothing. Keeping such a seat out of use is a
     // follow-up for supervise().
-    fn fail(&mut self, failure: WorkerFailure, stderr: &mut Stderr) -> WorkerFailure {
-        if !matches!(failure, Drift | SensitiveOutput) {
-            self.stop(failure == Timeout, stderr);
+    fn fail(
+        &mut self,
+        failure: WorkerFailure,
+        stderr: &mut Stderr,
+        late: &mut Late<'_>,
+    ) -> WorkerFailure {
+        let grace = !failure.is_drift() && failure != SensitiveOutput;
+        if grace {
+            self.stop(failure == Timeout, stderr, late);
         }
         let _ = self.reap();
-        self.drain_stderr(stderr);
+        // The last line can still be in the pipe of a CLI that has exited.
+        if grace {
+            drain(&mut self.child.stdout, late);
+        }
+        drain(&mut self.child.stderr, |bytes| stderr.push(bytes));
         failure
     }
 
@@ -214,6 +217,20 @@ fn read(pipe: &mut Option<impl Read>, buf: &mut [u8]) -> Result<usize> {
     Ok(0)
 }
 
+/// Takes what an ended CLI left in `pipe`. That is bounded, as a descendant that left the
+/// group can hold the pipe and go on writing.
+fn drain(pipe: &mut Option<impl Read>, mut take: impl FnMut(&[u8])) {
+    let mut buf = [0; 8192];
+    let mut drained = 0;
+    while drained < STDERR_TAIL
+        && let Ok(n) = read(pipe, &mut buf)
+        && n > 0
+    {
+        take(&buf[..n]);
+        drained += n;
+    }
+}
+
 fn pipes(child: &Child) -> Result<()> {
     if let Some(stdin) = child.stdin.as_ref() {
         sys::nonblocking(stdin)?;
@@ -231,16 +248,16 @@ impl Lines {
             let line = part.strip_suffix(b"\n");
             let next = line.unwrap_or(part);
             if self.0.len() + next.len() > MAX_LINE {
-                return Err(Drift);
+                return Err(OutputCap);
             }
             self.0.extend_from_slice(next);
             if line.is_some() {
-                emit(
-                    std::str::from_utf8(&self.0)
-                        .map_err(|_| Drift)?
-                        .trim_end_matches('\r'),
-                )?;
+                let taken = std::str::from_utf8(&self.0)
+                    .map_err(|_| Drift)
+                    .and_then(|line| emit(line.trim_end_matches('\r')));
+                // A refused line is not the start of the next one.
                 self.0.clear();
+                taken?;
             }
         }
         Ok(())
@@ -283,17 +300,36 @@ impl Stderr {
     }
 }
 
+/// The exit and the stderr of a CLI, or what ended it before and the stderr until then.
+pub(super) type Ended = std::result::Result<(ExitStatus, String), (WorkerFailure, String)>;
+
+/// [`run_turn`] without what a CLI prints while it is being stopped.
+pub(super) fn run<G>(
+    cmd: &mut Command,
+    input: &[u8],
+    timeout: Duration,
+    observe: impl FnOnce(u32) -> G,
+    mut on_line: impl FnMut(&str) -> Result<()>,
+    on_stderr: impl FnMut(&str) -> Result<()>,
+    on_tick: impl FnMut() -> Result<()>,
+) -> Ended {
+    let on_line = |line: &str, late| if late { Ok(()) } else { on_line(line) };
+    run_turn(cmd, input, timeout, observe, on_line, on_stderr, on_tick)
+}
+
 // A command supplies only its trusted executable, arguments, directory and
 // allowlisted environment. No command or stream content enters diagnostics.
-pub(super) fn run<G>(
+// `on_line` also gets the lines of a CLI that is being stopped, marked as late: what it
+// says to them changes nothing about how the turn ended.
+pub(super) fn run_turn<G>(
     cmd: &mut Command,
     mut input: &[u8],
     timeout: Duration,
     observe: impl FnOnce(u32) -> G,
-    mut on_line: impl FnMut(&str) -> Result<()>,
+    mut on_line: impl FnMut(&str, bool) -> Result<()>,
     mut on_stderr: impl FnMut(&str) -> Result<()>,
     mut on_tick: impl FnMut() -> Result<()>,
-) -> std::result::Result<(ExitStatus, String), (WorkerFailure, String)> {
+) -> Ended {
     let start = Instant::now();
     if input.len() > MAX_INPUT {
         return Err((Drift, String::new()));
@@ -325,7 +361,7 @@ pub(super) fn run<G>(
     group.observation = Some(observe(child.id()));
     let mut stderr = Stderr::default();
     if let Err(failure) = pipes(child) {
-        return Err((group.fail(failure, &mut stderr), stderr.text()));
+        return Err((group.fail(failure, &mut stderr, &mut |_| ()), stderr.text()));
     }
 
     let mut lines = Lines::default();
@@ -357,13 +393,13 @@ pub(super) fn run<G>(
             child.stdin.take();
         }
         let n = read(&mut child.stderr, &mut buf)?;
-        remaining = remaining.checked_sub(n).ok_or(Drift)?;
+        remaining = remaining.checked_sub(n).ok_or(OutputCap)?;
         stderr.feed(&buf[..n], &mut on_stderr)?;
         let n = read(&mut child.stdout, &mut buf)?;
-        remaining = remaining.checked_sub(n).ok_or(Drift)?;
-        lines.feed(&buf[..n], &mut on_line)?;
+        remaining = remaining.checked_sub(n).ok_or(OutputCap)?;
+        lines.feed(&buf[..n], |line| on_line(line, false))?;
         if child.stdout.is_none() && !lines.0.is_empty() {
-            lines.feed(b"\n", &mut on_line)?;
+            lines.feed(b"\n", |line| on_line(line, false))?;
         }
         if draining.is_none() && sys::exited(child.id())? {
             // Descendants may keep the pipes open after a successful turn.
@@ -384,7 +420,17 @@ pub(super) fn run<G>(
         sys::wait_io(child, wait)?;
     })();
     if let Err(failure) = result {
-        let failure = group.fail(failure, &mut stderr);
+        let failure = group.fail(failure, &mut stderr, &mut |bytes| {
+            // The caps hold here too: past one, nothing more is read as a line.
+            remaining = remaining.saturating_sub(bytes.len());
+            if remaining > 0
+                && lines
+                    .feed(bytes, |line| on_line(line, true).or(Ok(())))
+                    .is_err()
+            {
+                remaining = 0;
+            }
+        });
         return Err((failure, stderr.text()));
     }
     let status = group.reap().map_err(|e| (e, stderr.text()))?;
@@ -568,6 +614,45 @@ mod tests {
     }
 
     #[test]
+    fn what_a_cli_says_to_the_interrupt_is_heard_as_late() {
+        let mut heard = Vec::new();
+        let outcome = run_turn(
+            &mut fake(
+                "trap 'printf \"ult\\nlast\\n\"; exit 1' INT; printf 'init\\nres'; while true; do /bin/sleep 0.05; done",
+            ),
+            &[],
+            Duration::from_millis(500),
+            |_| (),
+            |line, late| {
+                heard.push((line.to_owned(), late));
+                // A refusal of a late line does not hide the next one.
+                if late { Err(Drift) } else { Ok(()) }
+            },
+            |_| Ok(()),
+            || Ok(()),
+        );
+        assert_eq!(outcome.unwrap_err().0, Timeout);
+        let lines = [("init", false), ("result", true), ("last", true)];
+        assert_eq!(heard, lines.map(|(line, late)| (line.to_owned(), late)));
+    }
+
+    #[test]
+    fn what_never_stops_writing_to_the_pipe_does_not_keep_the_turn() {
+        struct Endless;
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+        }
+        let mut taken = 0;
+        drain(&mut Some(Endless), |bytes| {
+            taken += bytes.len();
+            assert!(taken <= STDERR_TAIL, "the end of the turn has to wait");
+        });
+        assert_eq!(taken, STDERR_TAIL);
+    }
+
+    #[test]
     fn a_descendant_holding_the_pipes_cannot_outlive_the_turn() {
         let mut pid = 0;
         let outcome = run(
@@ -683,7 +768,10 @@ time.sleep(60)";
         lines
             .feed(&vec![b'a'; MAX_LINE], |_| panic!("partial line"))
             .unwrap();
-        assert_eq!(lines.feed(b"!\n", |_| panic!("oversized line")), Err(Drift));
+        assert_eq!(
+            lines.feed(b"!\n", |_| panic!("oversized line")),
+            Err(OutputCap)
+        );
         let oversized = run(
             &mut fake("exit 0"),
             &vec![0; MAX_INPUT + 1],
@@ -694,5 +782,45 @@ time.sleep(60)";
             || Ok(()),
         );
         assert!(matches!(oversized, Err((Drift, _))));
+    }
+
+    #[test]
+    fn large_well_formed_output_is_not_cli_drift() {
+        // One well-formed line over MAX_LINE (a large tool result echoed by stream-json),
+        // and many short lines over MAX_OUTPUT in total (a long turn). Both are runaway
+        // turns, not protocol violations, so neither may be classified as harness drift.
+        let mut drift = Vec::new();
+        for (what, script) in [
+            (
+                "one 5 MiB line",
+                r"/usr/bin/head -c 5242880 /dev/zero | /usr/bin/tr '\0' 'a'; printf '\n'",
+            ),
+            (
+                "70 MiB of short lines",
+                r#"/usr/bin/yes '{"type":"assistant"}' | /usr/bin/head -c 73400320"#,
+            ),
+        ] {
+            let mut lines = 0_usize;
+            let outcome = run(
+                &mut fake(script),
+                &[],
+                Duration::from_secs(120),
+                |_| (),
+                |_| {
+                    lines += 1;
+                    Ok(())
+                },
+                |_| Ok(()),
+                || Ok(()),
+            );
+            let failure = outcome.map(|(status, _)| status.code()).map_err(|(e, _)| e);
+            if failure == Err(Drift) {
+                drift.push(format!("{what} (lines seen: {lines})"));
+            }
+        }
+        assert!(
+            drift.is_empty(),
+            "large well-formed output was classified as CLI drift: {drift:?}"
+        );
     }
 }

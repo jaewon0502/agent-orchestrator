@@ -2,17 +2,21 @@
 //! own no long-running subprocesses. Only this repository's rows and refs
 //! belong to this engine.
 
+use std::path::Path;
 use std::time::Duration;
 
 use orch_store::read::{self, AttemptRow};
-use orch_store::work::{self, Finish};
+use orch_store::work::{self, Finish, Usage};
 use orch_store::{write, write::kv_set};
 use serde_json::json;
 
 use super::codec::card_from_row;
-use super::end_mark::{EndMark, Source};
+use super::end_mark::{EndMark, Source, charge};
 use super::engine::{Engine, Result, event, key, state};
+use super::ports::Facts;
+use super::scope;
 use super::snapshot::restart_seed;
+use super::turn::deadline;
 use crate::acceptance;
 use crate::events::Level;
 use crate::model::{Card, CardKind, CardState};
@@ -41,7 +45,11 @@ impl Engine<'_> {
             else {
                 continue;
             };
-            self.recover_attempt(&card_from_row(&row)?, &a, now)?;
+            let worktree = self.worktrees.map(|trees| trees.join(&a.id));
+            self.recover_attempt(&card_from_row(&row)?, &a, worktree.as_deref(), now)?;
+            if let Some(worktree) = &worktree {
+                deadline::forget(worktree);
+            }
             attempts.push(a.id);
         }
         let (mut changed, merges) = self.recover_merges()?;
@@ -85,7 +93,17 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn recover_attempt(&mut self, c: &Card, a: &AttemptRow, now: f64) -> Result<()> {
+    /// `worktree` is where the attempt's worker ran, if a crash left it.
+    fn recover_attempt(
+        &mut self,
+        c: &Card,
+        a: &AttemptRow,
+        worktree: Option<&Path>,
+        now: f64,
+    ) -> Result<()> {
+        let reason = worktree
+            .and_then(deadline::ended_by)
+            .map_or_else(|| RESTART.to_owned(), |how| format!("{RESTART}; {how}"));
         let running = c.state == CardState::Running;
         let stopped = self.stopped("card", &c.id);
         if running
@@ -95,9 +113,21 @@ impl Engine<'_> {
             let cards = self.cards()?;
             let handoff = self.end_handoff(c, &a.id, &mark, true)?;
             write(self.conn, |tx| {
-                mark.apply(tx, c, &cards, &a.id, Source::Restart, handoff, now)
+                let source = Source::Restart(a.pgid.is_some());
+                mark.apply(tx, c, &cards, &a.id, source, handoff, now)
             })?;
             return Ok(());
+        }
+        // Its snapshots' broken rules are stored already. What no snapshot took is still there.
+        if running
+            && let Some(left) =
+                worktree.filter(|dir| dir.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        {
+            let facts = Facts {
+                uncollected: scope::uncollected(self.git, c, &a.start_tree, left),
+                ..Facts::default()
+            };
+            self.record_facts(c, &a.id, &a.offering_id, &facts)?;
         }
         // The WIP ref may have been written before classification. Check the
         // snapshot outside SQLite and save it only for the same start tree.
@@ -116,7 +146,7 @@ impl Engine<'_> {
                 &a.id,
                 &Finish {
                     outcome: "superseded",
-                    reason: Some(RESTART),
+                    reason: Some(&reason),
                     result_tree: None,
                     counts_as_failure: false,
                     usage: None,
@@ -124,6 +154,10 @@ impl Engine<'_> {
                 },
             )? {
                 return Ok(());
+            }
+            // Its CLI ran, and what it used died with the manager.
+            if a.pgid.is_some() {
+                charge(tx, a, Usage::default(), None, now)?;
             }
             event(
                 tx,
@@ -134,12 +168,12 @@ impl Engine<'_> {
                     ("card", &c.id),
                     ("lineage", &a.lineage_id),
                 ],
-                json!({"outcome":"superseded", "counts":false, "reason":RESTART}),
+                json!({"outcome":"superseded", "counts":false, "reason":reason}),
                 now,
             )?;
             if running {
                 if let Some(h) = handoff {
-                    h.save(tx, RESTART, now)?;
+                    h.save(tx, &reason, now)?;
                 }
                 if let Some(tree) = seed {
                     kv_set(
@@ -176,9 +210,9 @@ impl Engine<'_> {
         Ok(self.drop_orphan_pins(&cards) || progress)
     }
 
-    /// A crash between creating a test ref and recording it can prevent all
-    /// later pins of this card. Never delete a recorded or replaced pin.
-    fn drop_orphan_pins(&self, cards: &[Card]) -> bool {
+    /// A crash between creating a test ref and recording it, or an undone merge, can prevent
+    /// all later pins of this card. Never delete a recorded or replaced pin.
+    pub(super) fn drop_orphan_pins(&self, cards: &[Card]) -> bool {
         let mut refs = cards
             .iter()
             .filter(|c| {
