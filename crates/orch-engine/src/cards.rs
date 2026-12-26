@@ -396,6 +396,8 @@ pub enum Why {
     ControlFile(String),
     /// An owns path inside a protected file group (`crate::protected` reason).
     ProtectedFile(String, &'static str),
+    /// Decision records of the project forbid every owns path: their numbers.
+    ForbiddenByDecision(String),
     /// An owns path that names only import hijack files.
     HijackFile(String),
     /// An owns path that is a runner or standard library module at the root or under `src/`.
@@ -442,6 +444,7 @@ impl Why {
             | Self::AcceptanceOutsideOwns(one)
             | Self::ControlFile(one)
             | Self::ProtectedFile(one, _)
+            | Self::ForbiddenByDecision(one)
             | Self::HijackFile(one)
             | Self::RunnerModule(one)
             | Self::ContextMissing(one)

@@ -580,6 +580,7 @@ mod tests {
             tree: &after,
             recheck: false,
             acceptance_paths: &[],
+            decisions: &[],
             test_ids: &[],
             required_test_ids: &[],
             proofs: None,
