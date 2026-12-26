@@ -191,7 +191,7 @@ fn tests_that_main_has_already_are_not_stopped_by_a_new_rule() {
 #[test]
 fn work_on_tests_that_were_made_again_starts_over_without_a_strike() {
     use orch_engine::acceptance::{PinInput, pin, pin_ref};
-    for state in ["checking", "queued"] {
+    for state in ["checking", "judging", "queued"] {
         for pinned in [false, true] {
             let (mut f, first) = a_build_and_its_tests();
             f.run_to("judging");
@@ -229,15 +229,30 @@ fn work_on_tests_that_were_made_again_starts_over_without_a_strike() {
                 Ok(())
             })
             .unwrap();
+            let judged = f.judge.told.len();
             f.engine().tick().unwrap();
             assert_eq!(f.state(CARD), "waiting", "{state} {pinned}");
             assert_eq!(f.strikes(), 0);
+            assert_eq!(f.judge.told.len(), judged, "{state} {pinned}");
             if state == "queued" {
                 let row = work::get_merge(&f.conn, "M1").unwrap().unwrap();
                 assert_eq!(row.status, "failed");
             }
         }
     }
+}
+
+/// Tests that nobody took back but that cannot be read are trouble of the manager.
+#[test]
+fn a_build_whose_pinned_tests_are_gone_is_not_judged_and_not_started_over() {
+    let (mut f, _) = a_build_and_its_tests();
+    f.run_to("judging");
+    let pin = orch_engine::acceptance::pin_ref(SIBLING).unwrap();
+    f.git.delete_ref(&pin, None).unwrap();
+    let judged = f.judge.told.len();
+    f.engine().tick().unwrap();
+    assert_eq!(f.state(CARD), "held");
+    assert_eq!(f.judge.told.len(), judged);
 }
 
 /// The queue passes over a build until its test card is pinned, so that card starts although the

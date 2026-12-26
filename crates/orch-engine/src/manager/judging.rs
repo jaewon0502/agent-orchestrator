@@ -100,7 +100,18 @@ impl Engine<'_> {
         att: &AttemptRow,
     ) -> Result<bool> {
         let globs = if card.spec.kind == CardKind::Build {
-            match self.pins(card, cards) {
+            let pins = self.pins(card, cards);
+            if let Ok(pins) = &pins
+                && self.tests_remade(card, cards, att, pins.as_ref().map(|(_, own)| own))?
+            {
+                let now = self.now();
+                write(self.conn, |tx| {
+                    kv_set(tx, &key(card, "judge_target"), &Value::Null, now)?;
+                    state(tx, card, "waiting", now)
+                })?;
+                return Ok(true);
+            }
+            match pins {
                 Ok(Some((full, _))) => full.paths,
                 _ => {
                     self.hold(
