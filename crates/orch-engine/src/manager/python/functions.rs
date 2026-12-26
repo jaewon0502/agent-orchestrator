@@ -15,7 +15,7 @@ fn module(data: &[u8]) -> Option<ModModule> {
 
 /// The functions of a module and of its classes, each with the name pytest gives a test
 /// there (`name`, `Class::name`).
-fn collect<'a>(prefix: &str, body: &'a [Stmt], out: &mut Vec<(String, &'a Stmt)>) {
+pub(super) fn collect<'a>(prefix: &str, body: &'a [Stmt], out: &mut Vec<(String, &'a Stmt)>) {
     for stmt in body {
         match stmt {
             Stmt::FunctionDef(f) => out.push((format!("{prefix}{}", f.name), stmt)),

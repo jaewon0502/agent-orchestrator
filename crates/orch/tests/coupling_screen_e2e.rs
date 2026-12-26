@@ -102,6 +102,15 @@ printf '{"type":"result","subtype":"success","is_error":false,"structured_output
 /// Python with pytest: a test passes once the file its `needs` line names is there.
 const PYTHON: &str = r##"#!/bin/sh
 if [ "$1" = "-I" ]; then printf 'os sys\n'; exit 0; fi
+# An environment is a copy of this program, and an installation gives it tools that find nothing.
+if [ "$1 $2" = "-m venv" ]; then mkdir -p "$3/bin"; cp "$0" "$3/bin/python"; exit 0; fi
+if [ "$1 $2" = "-m pip" ]; then
+  for tool in ruff mypy; do
+    printf '#!/bin/sh\n[ %s = mypy ] || echo "[]"\n' "$tool" > "$(dirname "$0")/$tool"
+    chmod 755 "$(dirname "$0")/$tool"
+  done
+  exit 0
+fi
 if [ "$1" = "-m" ] && [ "$2" = "notes" ]; then
   if [ "$3" = "--bad" ]; then echo 'unknown option --bad'; exit 2; fi
   [ -f src/notes/add.py ] || exit 1
@@ -1456,7 +1465,13 @@ fn a_persons_own_fix_that_fails_says_why_and_is_taken_once_it_passes() {
 #[test]
 fn a_goal_starts_in_an_empty_folder() {
     let home = Home::empty();
-    let mut orch = home.running_a("a notes demo");
+    let mut orch = home.blueprint("a notes demo");
+    // The person turns the first rule of the list off before they confirm.
+    orch.goes("r", "ui.operate.rules.title");
+    orch.press(" ");
+    orch.until("the rule is off", |page| page.contains("○"));
+    orch.goes("\u{1b}", "ui.operate.keys.blueprint");
+    orch.goes("\r", "ui.operate.run.cards_now");
     orch.briefed();
     assert_eq!(home.calls(), CALLS);
     let status = home.status();
@@ -1466,6 +1481,22 @@ fn a_goal_starts_in_an_empty_folder() {
     assert_eq!(home.git(&["rev-list", "--count", "main"]), "1\n");
     assert_eq!(home.git(&["status", "--porcelain"]), "");
     assert!(!home.0.join("work/src").exists());
+    // The rules of a new project are in that commit, and held each change before its tests.
+    let rules = home.git(&["show", "main:ruff.toml"]);
+    assert!(rules.contains("select = [\"F401\""), "{rules}");
+    let db = orch_store::open_read_only(home.0.join("state/orch.db")).unwrap();
+    let ran: String = db
+        .query_row(
+            "SELECT r.report ->> '$.ran' FROM check_results r JOIN cards c ON c.id = r.card_id \
+             WHERE c.kind = 'build' AND r.outcome = 'pass' ORDER BY r.id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        ran.starts_with(r#"["nonexec","lint","unused","typecheck","acceptance""#),
+        "{ran}"
+    );
 }
 
 /// The third choice on the way out stops the worker that runs.

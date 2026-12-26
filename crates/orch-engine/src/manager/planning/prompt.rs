@@ -52,6 +52,9 @@ case letters, digits and hyphens. \"paths\" are repository paths or globs such a
 zones never share a path, and tests are in no zone of product code.
 - \"skeleton\": directories and stub files to create first, only for a new project. Never test \
 settings, dependency files or anything under .orch.
+- \"layers\": for a new project of a few layers, their names from the outside in, such as [\"ui\", \
+\"app\", \"domain\"]: code of an inner layer never imports an outer one, and a check holds to it. \
+\"layer\" of a skeleton directory is then the layer of the code in it. Otherwise [] and null.
 - \"milestones\": M1, M2 and M3, each once. M1 is the smallest thing that works from end to end, \
 M2 widens it, and M3 brings it together and shows the whole goal.
 - \"proofs\" of a milestone: commands that show its result at work once its cards are merged. \

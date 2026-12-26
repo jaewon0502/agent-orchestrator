@@ -31,7 +31,11 @@ const EVENTS: usize = 10;
 const TOLD: usize = 50;
 const PATH_CHARS: usize = 300;
 /// Rules that read a file's content are left to the check after the run.
-const CONTENT_RULES: [&str; 2] = ["pyproject_test_config", "package_json_test_config"];
+const CONTENT_RULES: [&str; 3] = [
+    "pyproject_test_config",
+    "package_json_test_config",
+    "guardrail_config",
+];
 
 type Pair = (&'static str, String);
 

@@ -18,6 +18,7 @@ mod estimate;
 pub mod events;
 pub mod feedback;
 pub mod gitops;
+pub mod guardrails;
 mod hex;
 pub mod hold_actions;
 pub mod human;

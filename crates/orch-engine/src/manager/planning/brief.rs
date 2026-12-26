@@ -12,6 +12,7 @@ use orch_store::{Connection, read, v4};
 use serde_json::Value;
 
 use super::super::engine::Result;
+use super::super::guards::of_design;
 use crate::feedback;
 use crate::model::{Card, CardKind};
 use crate::phase0::blueprint::{load_blueprint, same_design};
@@ -136,12 +137,23 @@ fn design(bp: &Blueprint, max: usize) -> Vec<String> {
                 .map(|text| item(&format!("{name} shows"), &text, max)),
         );
     }
+    let mut commands: Vec<&str> = of_design(&bp.contracts.verification.checks)
+        .map(|c| c.command.display.as_str())
+        .collect();
+    commands.dedup();
+    if !commands.is_empty() {
+        let text = format!(
+            "{}. A comment or a setting that turns a rule off fails too.",
+            commands.join("; ")
+        );
+        lines.push(item("Checked before the tests with", &text, max));
+    }
     lines
 }
 
 /// The design the person (or Auto) confirmed last; a newer one they have not confirmed does
 /// not count yet.
-fn confirmed(conn: &Connection, goal_id: &str) -> Result<Option<Blueprint>> {
+pub(crate) fn confirmed(conn: &Connection, goal_id: &str) -> Result<Option<Blueprint>> {
     let Some(latest) = v4::latest_blueprint(conn, goal_id)? else {
         return Ok(None);
     };

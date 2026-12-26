@@ -7,6 +7,8 @@ pub(crate) mod cli;
 mod merge_infra;
 #[path = "manager/oneway.rs"]
 mod oneway;
+#[path = "../src/test_program.rs"]
+mod test_program;
 #[path = "manager/worker_once.rs"]
 mod worker_once;
 

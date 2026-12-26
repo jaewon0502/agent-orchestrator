@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
+#[path = "guards.rs"]
+mod guards;
 #[path = "local_flow.rs"]
 mod local_flow;
 #[path = "../support/pytest.rs"]

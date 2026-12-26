@@ -95,6 +95,12 @@ pub(super) fn check(l: Locale, id: &str) -> String {
         "red_check" => T::FailsFirst,
         "acceptance" => T::PinnedTests,
         "full_test" => T::WholeTest,
+        "gate_weakening" => T::CheckWeakened,
+        "ratchet_regressed" => T::CheckRatchet,
+        "lint" => T::CheckLint,
+        "unused" => T::CheckUnused,
+        "typecheck" => T::CheckTypes,
+        "import_boundary" => T::CheckLayers,
         _ => return id.to_owned(),
     };
     name.text(l).to_owned()

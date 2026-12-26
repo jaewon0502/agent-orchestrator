@@ -321,6 +321,10 @@ pub fn load_configured_undo_checks(
                     }
                     Check::GuardrailCheck(g) => {
                         seen_ids.insert(g.check_id.clone());
+                        // An undo may bring back what a rule only counts or warns of.
+                        if spec.ratchet.is_some() || g.warn_until.is_some() {
+                            continue;
+                        }
                         let is_full_only = full_ids.contains(g.check_id.as_str());
                         let kind = if g.command.argv.is_empty() {
                             UndoCheckKind::Unsupported
@@ -859,7 +863,9 @@ fn run_undo_check_item(
             let Some(out) = run_undo_check_command(worktree, project, command, None, cancel) else {
                 return Ok(false);
             };
-            Ok(out.exit_code == 0)
+            // A project whose first file is gone again has nothing wrong.
+            let printed = String::from_utf8_lossy(&out.stderr_tail);
+            Ok(out.exit_code == 0 || printed.contains(local::NO_SOURCE))
         }
         UndoCheckKind::Unsupported => Ok(false),
     }
@@ -4966,6 +4972,86 @@ pub(super) mod tests {
                 .run(wt.path(), RevertCheckScope::TreeChanged)
                 .unwrap()
         );
+    }
+
+    /// Undoing a cleanup brings back what it cleaned, which is what the person asks for.
+    #[test]
+    fn an_undo_is_not_held_by_rules_that_only_count_or_warn() {
+        let mut f = RepoFixture::new();
+        let wt = tempfile::tempdir().unwrap();
+        for (ratchet, warn_until, holds) in [
+            (serde_json::json!(null), serde_json::json!(null), true),
+            (
+                serde_json::json!({"counts": [], "updated_at": 1.0}),
+                serde_json::json!(null),
+                false,
+            ),
+            (serde_json::json!(null), serde_json::json!("M2"), false),
+        ] {
+            let command = |script: &str| {
+                serde_json::json!({
+                    "argv": ["/bin/sh", "-c", script], "cwd": ".", "env": [], "timeout_s": 5,
+                    "display": "sh"
+                })
+            };
+            write_repo_profile_verification(
+                &mut f.conn,
+                serde_json::json!({
+                    "spec_version": 1,
+                    "checks": [
+                        {
+                            "kind": "smoke_cli", "check_id": "smoke", "command": command("true"),
+                            "stdin": null, "expect_exit": 0, "stdout_contains": [],
+                            "stdout_json_keys": []
+                        },
+                        {
+                            "kind": "guardrail", "check_id": "lint-ruff", "guardrail_kind": "lint",
+                            "tool": "ruff", "command": command("exit 1"),
+                            "rules": ["py.ruff.lint"], "warn_until": warn_until
+                        }
+                    ],
+                    "seed_check": "smoke", "full_test": [], "m1_checks": [], "network": "none",
+                    "gpu": "none", "metric_scoring": "local", "proofs": [], "red_on_base": {},
+                    "feature_map_checks": { "areas": [] }, "ratchet": ratchet,
+                    "hash": "sha256:test"
+                }),
+            );
+            let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+            let passed = checks.run(wt.path(), RevertCheckScope::TreeChanged);
+            assert_eq!(passed.unwrap(), !holds);
+        }
+    }
+
+    /// The seed of a new project can hold no file that mypy reads, and an undo can go back to it.
+    #[test]
+    fn an_undo_back_to_a_project_without_source_passes_its_type_check() {
+        let wt = tempfile::tempdir().unwrap();
+        for (says, passes) in [
+            ("There are no .py[i] files in directory '.'", true),
+            ("mypy: error: unrecognized arguments", false),
+        ] {
+            let checks = ConfiguredUndoChecks {
+                checks: vec![UndoCheckItem {
+                    check_id: "typecheck-mypy".into(),
+                    is_full_only: false,
+                    kind: UndoCheckKind::Guardrail {
+                        command: CommandSpec {
+                            argv: ["/bin/sh", "-c", &format!("echo \"{says}\" >&2; exit 2")]
+                                .map(str::to_owned)
+                                .to_vec(),
+                            cwd: ".".into(),
+                            env: vec![],
+                            timeout_s: 5,
+                            display: "mypy".into(),
+                        },
+                    },
+                }],
+                cache: None,
+                mocks: vec![],
+            };
+            let passed = checks.run(wt.path(), RevertCheckScope::TreeChanged);
+            assert_eq!(passed.unwrap(), passes, "{says}");
+        }
     }
 
     #[cfg(unix)]

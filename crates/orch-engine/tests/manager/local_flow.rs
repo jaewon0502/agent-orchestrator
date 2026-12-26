@@ -1,6 +1,5 @@
 //! Synthetic worker and judge around real Git, local pytest and JUnit.
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use orch_engine::criteria::{DoneCriterion, Expect};
@@ -13,10 +12,11 @@ use orch_harness::event::Problem;
 use serde_json::Value;
 
 use super::*;
+use crate::test_program::install;
 
 const CRITIC: &str = "claude.claude_plan.critic.none";
 
-fn attempt(f: &Registered, card: &str) -> String {
+pub(super) fn attempt(f: &Registered, card: &str) -> String {
     read::list_attempts_for_card(&f.conn, card)
         .unwrap()
         .pop()
@@ -24,7 +24,7 @@ fn attempt(f: &Registered, card: &str) -> String {
         .id
 }
 
-fn finish(
+pub(super) fn finish(
     f: &Registered,
     python: &Path,
     id: &str,
@@ -44,7 +44,12 @@ fn finish(
     )
 }
 
-fn local_worker(f: &Registered, python: &Path, id: &str, action: Action) -> Result<Turn, Error> {
+pub(super) fn local_worker(
+    f: &Registered,
+    python: &Path,
+    id: &str,
+    action: Action,
+) -> Result<Turn, Error> {
     worker_with_environment(
         &f.paths,
         "R1",
@@ -558,16 +563,14 @@ fn main_full_test_baseline_is_measured_once_and_then_read_from_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("pytest_runs");
     let wrapper = dir.path().join("python3");
-    fs::write(
+    install(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\ncase \" $* \" in *' -m pytest -q '*) echo run >> '{}';; esac\nexec '{}' \"$@\"\n",
             log.display(),
             python.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let runs = || fs::read_to_string(&log).map_or(0, |s| s.lines().count());
     // Only the suite's own runs count. The preflight runs pytest with `-qs`, and a parallel
     // test run repeats it whenever other tests have filled the probe cache meanwhile.
@@ -1347,7 +1350,7 @@ fn pinned(python: &Path, more: &[(&str, &str)], full: bool) -> Registered {
     f
 }
 
-fn add_to_main(f: &Registered, files: &[(&str, &str)]) {
+pub(super) fn add_to_main(f: &Registered, files: &[(&str, &str)]) {
     for (name, body) in files {
         let main = f.git.rev_parse(MAIN).unwrap();
         let over = one_file(&f.git, name, body.as_bytes());

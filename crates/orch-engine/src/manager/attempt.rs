@@ -876,6 +876,7 @@ impl Engine<'_> {
             }
             None => None,
         };
+        let guards = local.map_or(Ok(None), |checks| checks.guards(self.conn, c))?;
         let job = Check {
             git: self.git,
             card: c,
@@ -891,6 +892,7 @@ impl Engine<'_> {
             test_ids: &ids,
             required_test_ids: &required,
             proofs: proofs.as_ref(),
+            guards: guards.as_ref(),
         };
         let (result, evidence) = if let Some(checks) = local {
             let Some(place) = checks.place.as_ref() else {
@@ -1027,6 +1029,7 @@ impl Engine<'_> {
             .ok_or(Error::Invalid("missing result tree"))?;
         let from = (tree, a.base_sha.as_str());
         let proofs = CardProofs::of(self.conn, self.git, checks.paths, c, from, self.now())?;
+        let guards = checks.guards(self.conn, c)?;
         let job = Check {
             git: self.git,
             card: c,
@@ -1042,6 +1045,7 @@ impl Engine<'_> {
             test_ids: &ids,
             required_test_ids: test_ids(c),
             proofs: proofs.as_ref(),
+            guards: guards.as_ref(),
         };
         let key = place.check_key(
             &job,

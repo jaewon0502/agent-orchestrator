@@ -13,8 +13,8 @@ use std::fs;
 use std::path::Path;
 
 use orch_contract::{
-    ArtifactForm, Blueprint, FolderKind, MessageKey, MessageRef, PrepareProgress, PrepareStep,
-    SkeletonKind, StepStatus,
+    ArtifactForm, Blueprint, FolderKind, GuardrailKind, MessageKey, MessageRef, PrepareProgress,
+    PrepareStep, SkeletonKind, StepStatus,
 };
 use orch_store::read::kv_get;
 use orch_store::v4::RepoProfileRow;
@@ -26,6 +26,7 @@ use super::folder::{self, FolderGuard};
 use super::git::{self, Limits, Opts, PLUMBING, WHOLE_REPO};
 use crate::casefold::casefold;
 use crate::diff::valid_relative_path;
+use crate::guardrails;
 use crate::hex;
 use crate::stacks::Stack;
 
@@ -74,6 +75,12 @@ pub enum SeedError {
         log: Vec<String>,
     },
     BaselineFailed,
+    /// A guardrail finds something in the first tree. `log` names it.
+    GuardrailFailed {
+        kind: GuardrailKind,
+        rule: String,
+        log: Vec<String>,
+    },
     GitFailed(&'static str),
     /// The person's repository has commits, but none on this branch: canonical `main` could
     /// only be prepared without what is new there.
@@ -735,6 +742,15 @@ fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), Se
         }
     }
 
+    // 5. The settings of the guardrails that are on (§25.3).
+    for (path, text) in guardrails::files(req.blueprint) {
+        let target = scratch.join(path);
+        if !target.exists() {
+            fs::create_dir_all(target.parent().unwrap_or(scratch))?;
+            fs::write(&target, text)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -797,13 +813,8 @@ fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfile
         .map_err(|_| SeedError::Invalid("failed to serialize verification"))?;
     let env = serde_json::to_value(&req.blueprint.contracts.environment)
         .map_err(|_| SeedError::Invalid("failed to serialize env"))?;
-    let guardrail_tools: Vec<serde_json::Value> = req
-        .blueprint
-        .guardrails
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<_, _>>()
-        .map_err(|_| SeedError::Invalid("failed to serialize guardrails"))?;
+    let guardrail_tools = guardrails::tools(&req.blueprint.guardrails);
+    let guardrail_gaps = guardrails::gaps(&req.blueprint.guardrails);
     let mut protected_extra: Vec<String> = vec![".orch/profile.toml".to_owned()];
     for g in &req.blueprint.guardrails {
         for path in &g.config_paths {
@@ -841,7 +852,7 @@ fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfile
         verification,
         env,
         guardrail_tools,
-        guardrail_gaps: Vec::new(),
+        guardrail_gaps,
         protected_extra,
         landing_default: req
             .blueprint

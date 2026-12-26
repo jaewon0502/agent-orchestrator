@@ -554,6 +554,9 @@ impl Engine<'_> {
             }
             None => None,
         };
+        let guards = self
+            .local
+            .map_or(Ok(None), |local| local.guards(self.conn, c))?;
         let job = Check {
             git: self.git,
             card: c,
@@ -572,6 +575,7 @@ impl Engine<'_> {
             test_ids: &ids,
             required_test_ids: test_ids(c),
             proofs: proofs.as_ref(),
+            guards: guards.as_ref(),
         };
         // Stage, failure count and tests, when the local executable stages ran.
         let mut ran = None;

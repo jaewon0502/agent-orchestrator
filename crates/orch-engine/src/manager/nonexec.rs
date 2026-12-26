@@ -7,7 +7,7 @@ use crate::gitops::{
     tree_path_parts,
 };
 use crate::model::{CardKind, CardSpec};
-use crate::{dependencies, protected, testfiles};
+use crate::{dependencies, guardrails, protected, testfiles};
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
@@ -68,13 +68,14 @@ fn manifest_changed(
     Ok(compare(old.as_deref(), new.as_deref()))
 }
 
-/// The code for a change of the test settings in a manifest, which is protected only there.
+/// The code for a change of the test settings in a manifest, or of the guardrails that were set
+/// up in it. It is protected only there.
 fn test_config_changed(
     git: &Canonical,
     change: &Change,
     path: &str,
 ) -> Result<Option<&'static str>, CanonicalError> {
-    Ok(if protected::is_pyproject(path) {
+    let code = if protected::is_pyproject(path) {
         manifest_changed(git, change, protected::pyproject_protected_change)?
             .then_some("pyproject_test_config")
     } else if protected::is_package_json(path) {
@@ -82,7 +83,12 @@ fn test_config_changed(
             .then_some("package_json_test_config")
     } else {
         None
-    })
+    };
+    if code.is_some() || !guardrails::shared(path) {
+        return Ok(code);
+    }
+    let changed = manifest_changed(git, change, |old, new| guardrails::changed(path, old, new))?;
+    Ok(changed.then_some("guardrail_config"))
 }
 
 /// How many of `changes` [`check`] refuses in a card of `kind` because §9.3 protects the file.
@@ -436,6 +442,32 @@ mod tests {
             ]
         );
         assert!(run(CardKind::Plan).is_empty());
+    }
+
+    #[test]
+    fn the_guardrails_in_a_shared_manifest_are_a_plan_cards_to_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = repo(tmp.path());
+        let run = |old: &str, new: &str, kind| {
+            let tree = |text: &str| tree(&git, &[("pyproject.toml", text.as_bytes())]);
+            let delta = git.changes::<&str>(&tree(old), &tree(new), &[]).unwrap();
+            let collect = PytestCollect::default();
+            check(&git, &delta, &spec(kind), &[], &collect, None).unwrap()
+        };
+        let ruff = "[tool.ruff]\nline-length = 100\n";
+        let stricter = "[tool.ruff]\nline-length = 80\n";
+        assert_eq!(
+            run(ruff, stricter, CardKind::Chore),
+            [("guardrail_config", "pyproject.toml".into())]
+        );
+        assert_eq!(run(ruff, stricter, CardKind::Plan), []);
+        // Another table is none of theirs, and a first tool takes nothing away.
+        let black = format!("{ruff}[tool.black]\nline-length = 100\n");
+        assert_eq!(run(ruff, &black, CardKind::Build), []);
+        assert_eq!(
+            run("[tool.black]\nline-length = 100\n", &black, CardKind::Chore),
+            []
+        );
     }
 
     #[test]
