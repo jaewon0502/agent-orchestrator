@@ -19,8 +19,8 @@ pub(super) const LOOK_AGAIN_S: f64 = 30.0;
 /// The repository as one look found it.
 pub(super) struct Look {
     /// How it differs from what was last accepted: short codes such as
-    /// `hooks: added pre-commit` ([`Canonical::check_integrity`]), and `main: moved` for a
-    /// `main` on a commit the manager did not put there.
+    /// `hooks: added pre-commit` ([`Canonical::check_integrity`]), `main: moved` for a `main` on
+    /// a commit the manager did not put there, and `main: removed` for one that is gone.
     pub changes: Vec<String>,
     /// The fingerprint those were read from, which a person's resume accepts, with the commit
     /// of a `main` that was moved. None when the repository could not be read: there is
@@ -44,7 +44,8 @@ pub(super) fn look(conn: &Connection, git: &Canonical, repo: &str) -> Result<Loo
     match compare().or_else(|_: crate::gitops::CanonicalError| compare()) {
         Ok((mut changes, mut seen, main)) => {
             if !seed::is_known_main(conn, repo, main.as_deref())? {
-                changes.push("main: moved".to_owned());
+                let how = main.as_ref().map_or("removed", |_| "moved");
+                changes.push(format!("main: {how}"));
                 seen["main"] = json!(main);
             }
             Ok(Look {

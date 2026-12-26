@@ -621,6 +621,67 @@ fn preparing_on_a_main_that_somebody_else_moved_waits_for_the_person() -> Test {
     Ok(())
 }
 
+/// What an earlier goal merged and the person did not land yet is on that `main` alone. A resume
+/// accepts the repository as it is, but no preparation may make another `main` then (§7.1).
+#[test]
+fn preparing_where_main_is_gone_makes_no_new_one_and_waits_for_the_person() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let main = canonical.rev_parse("refs/heads/main")?;
+
+    room.goal = room.start(ApprovalMode::ReviewImportant)?;
+    script.say(NO_QUESTIONS);
+    script.say(&design("More notes"));
+    script.say(&cards());
+    let mut other = orch_store::open(room.paths.db())?;
+    let clock = StepClock(std::cell::Cell::new(20.0));
+    let (paths, python) = (room.paths.clone(), room.python.clone());
+    let mut measure = || None;
+    let mut resident = Resident::open(
+        &paths,
+        "R1",
+        &python,
+        Nothing::default(),
+        &mut measure,
+        &clock,
+    )?
+    .with_planner(Box::new(script.clone()));
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+    canonical.delete_ref("refs/heads/main", Some(&main))?;
+    room.confirm();
+    settle(&mut resident);
+    let mut waits = |room: &Room| -> Test {
+        assert_eq!(canonical.ref_value("refs/heads/main")?, None);
+        let stop = crate::control::repository_stop(&room.db)?.ok_or("no stop")?;
+        assert_eq!(stop["changes"], json!(["main: removed"]));
+        assert_eq!(room.phase(), GoalPhase::Preparing);
+        orch_store::write(&mut other, |tx| {
+            crate::control::resume(tx, "repo", Some("R1"), 21.0)
+                .map_err(|_| orch_store::StoreError::Invalid("resume"))
+        })?;
+        Ok(())
+    };
+    waits(&room)?;
+    // It is still gone: the queue stops again.
+    settle(&mut resident);
+    waits(&room)?;
+
+    canonical.set_ref("refs/heads/main", &main)?;
+    settle(&mut resident);
+    assert!(!crate::control::repository_changed(&room.db)?);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    let now = canonical.rev_parse("refs/heads/main")?;
+    let holds = ["merge-base", "--is-ancestor", &main, &now];
+    canonical.run(&holds, crate::gitops::Run::default())?;
+    Ok(())
+}
+
 /// An existing repository whose first commit is already the canonical `main`, and one with
 /// `later.py` that the person made after that. The files the next planning call is given.
 fn second_goal(change: impl FnOnce(&Room, &Path) -> Test) -> Test<Vec<String>> {
@@ -2090,7 +2151,11 @@ fn a_cancelled_preparation_leaves_nothing_in_a_canonical_repository_only_it_used
     room.db
         .execute("UPDATE goals SET phase = 'cancelled' WHERE id = 'G1'", [])?;
     let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
-    assert!(main_tree(&git).is_some(), "the preparation fetched it");
+    let main = git.rev_parse("refs/heads/main")?;
+    // An earlier goal that was cancelled too was prepared to the end.
+    orch_store::write(&mut room.db, |tx| {
+        seed::remember_main(tx, "R1", &[Some(main)], 10.0)
+    })?;
 
     let cancel = ActionParams::PrepareCancel {};
     let done = room.answer("c-1", TodoKind::PrepFailed, cancel);
@@ -2103,11 +2168,70 @@ fn a_cancelled_preparation_leaves_nothing_in_a_canonical_repository_only_it_used
         objects.contains("count: 0\n") && objects.contains("in-pack: 0\n"),
         "{objects}"
     );
+    // The next goal is the first one again, and nobody has to accept that `main` is gone.
+    assert!(seed::is_known_main(&room.db, "R1", None)?);
     // The repository is still the registered one, and the person's folder is as it was.
     crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
     let source = room.source()?;
     assert_eq!(fs::read_to_string(source.join("notes.txt"))?, "mine\n");
     assert!(crate::phase0::folder::has_branch(&source, "main"));
+    Ok(())
+}
+
+/// The person gives up the only goal that was prepared. Whether the manager emptied the canonical
+/// repository then or its `main` was gone before that, the next goal is the first one again. The
+/// record still has the old `main`, as managers have left it that long.
+#[test]
+fn the_goal_after_the_only_prepared_one_was_cancelled_starts_a_new_project() -> Test {
+    for lost in [false, true] {
+        let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+        room.db
+            .execute("UPDATE goals SET phase = 'cancelled' WHERE id = 'G1'", [])?;
+        let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+        run_until_settled(&room, &script);
+        room.confirm();
+        run_until_settled(&room, &script);
+        assert_eq!(room.phase(), GoalPhase::Launching);
+        let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+        let main = git.rev_parse("refs/heads/main")?;
+        let key = "repo:R1:known_main";
+        let record = read::kv_get(&room.db, key)?.ok_or("no record")?;
+        assert_eq!(record["commits"], json!([main]));
+
+        room.clock.0.set(30.0);
+        room.back_to_the_design()?;
+        if lost {
+            git.delete_ref("refs/heads/main", Some(&main))?;
+            run_until_settled(&room, &script);
+            let stop = crate::control::repository_stop(&room.db)?.ok_or("no stop")?;
+            assert_eq!(stop["changes"], json!(["main: removed"]));
+        }
+        let cancel = ActionParams::BlueprintCancel {};
+        let board = Board::new();
+        let asked = room.send_to(&board, "c-1", None, cancel);
+        let challenge_id = asked.challenge.ok_or("no confirmation")?.challenge_id;
+        let done = room.send_to(&board, "c-2", None, ActionParams::Confirm { challenge_id });
+        assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+        assert!(git.list_refs("refs")?.is_empty());
+        orch_store::write(&mut room.db, |tx| {
+            if lost {
+                crate::control::resume(tx, "repo", Some("R1"), 30.0).expect("resume");
+            }
+            kv_set(tx, key, &record, 10.0)
+        })?;
+
+        room.goal = room.start(ApprovalMode::ReviewImportant)?;
+        script.say(NO_QUESTIONS);
+        script.say(&design("Other notes"));
+        script.say(&cards());
+        run_until_settled(&room, &script);
+        assert!(!crate::control::repository_changed(&room.db)?, "{lost}");
+        room.confirm();
+        run_until_settled(&room, &script);
+        assert_eq!(room.phase(), GoalPhase::Launching, "{lost}");
+        // This one has a `main` to lose again.
+        assert!(!seed::is_known_main(&room.db, "R1", None)?);
+    }
     Ok(())
 }
 

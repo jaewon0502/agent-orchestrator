@@ -13,6 +13,7 @@ use super::{
     CliExecution, MAX_CLI_CAPTURE_BYTES, MAX_CLI_TIMEOUT_S, PROBES_MAX, Round, command, end,
 };
 use crate::loopback::{Answer, ask, free_port, valid_route};
+use crate::manager::local::child_exited;
 
 /// How long one request may take; the first ones wait for the server to listen.
 const REQUEST: Duration = Duration::from_secs(10);
@@ -100,7 +101,8 @@ pub(super) fn run(
         if ask(port, "GET", ready, deadline.min(Instant::now() + REQUEST)).is_ok() {
             break true;
         }
-        if !matches!(server.try_wait(), Ok(None)) {
+        // Not reaped here: `end` signals its group, which it may have left behind.
+        if !matches!(child_exited(server.id()), Ok(false)) {
             break false;
         }
         thread::sleep(PAUSE);

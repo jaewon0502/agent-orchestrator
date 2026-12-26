@@ -475,6 +475,22 @@ fn a_new_folder_never_takes_the_place_of_an_earlier_projects_folder() {
     assert!(!gone.exists(), "no empty folder stays behind");
 }
 
+/// The canonical `main` came from the folder, also when it is gone (§7.1).
+#[test]
+fn a_project_whose_main_is_gone_does_not_move_into_a_new_folder() {
+    let mut db = Db::new("done");
+    let source = db.dir.path().join("source");
+    fs::write(source.join("notes.txt"), "keep\n").unwrap();
+    let took = serde_json::json!({"commits": ["a".repeat(40)], "at": 1.0});
+    orch_store::write(&mut db.conn, |tx| {
+        orch_store::write::kv_set(tx, "repo:R1:known_main", &took, 1.0)
+    })
+    .unwrap();
+    let r = db.act("g-1", start_in("add search", "subdir"), None);
+    assert_ne!(r.status, ActionStatus::Done, "{r:?}");
+    assert!(!source.join("orch-project").exists());
+}
+
 /// The folder was registered before it had a repository. The goal starts from the branch that
 /// the screen shows, not from a `main` that never was there.
 #[test]

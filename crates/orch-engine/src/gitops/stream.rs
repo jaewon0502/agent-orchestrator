@@ -11,9 +11,10 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use super::killed;
 use super::runner::{
     Git, GitError, GitNote, STDERR_TAIL_CHARS, absolute, kill_group, new_session, returncode,
-    wait_exited,
+    signalled, wait_exited,
 };
 
 /// How much of stderr a successful stream hands to `stderr_sink` (warnings).
@@ -199,6 +200,7 @@ impl Git {
             cv.notify_all();
         }
         let _ = timer.join();
+        let by = killed::by(pid);
         let status = child.wait();
         drop(pipe);
         let fired = *watch.0.lock().unwrap_or_else(PoisonError::into_inner) == Watch::Fired;
@@ -211,13 +213,14 @@ impl Git {
             )));
         }
         let value = outcome?;
+        let note = status.as_ref().ok().and_then(|s| signalled(*s, by));
         let rc = status.map_or(-1, returncode);
         if !opts.partial && rc != 0 {
             return Err(E::from(GitError::new(
                 argv,
                 rc,
                 &read_tail(&mut err_file),
-                None,
+                note,
             )));
         }
         if let Some(sink) = stderr_sink {
