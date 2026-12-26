@@ -45,12 +45,13 @@ use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
 use super::envcache::{Cache, Project};
-use super::{landing, local};
+use super::landing::{self, LandingError};
+use super::local;
 use crate::criteria::{self, DoneCriterion};
 use crate::gitops::{CommitIdentity, TRANSPORT_ENV};
 use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
 use crate::loopback::Stubs;
-use crate::phase0::folder::{self, FolderGuard};
+use crate::phase0::folder::{self, FolderGuard, Unfit};
 use crate::phase0::seed;
 use crate::stacks::{Stack, toolchain_env};
 use crate::state::StatePaths;
@@ -853,7 +854,14 @@ fn run_undo_check_item(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LandingBlockReason {
     SourceRepoMissing,
-    InvalidRepository,
+    /// orch may not write there, and what exactly is wrong.
+    InvalidRepository(&'static str),
+    /// `step` got no answer from git or the disk (`why`), so nobody knows whether the target can
+    /// take the undo. A later try may.
+    NoAnswer {
+        step: &'static str,
+        why: &'static str,
+    },
     SymbolicRef,
     BranchCheckedOut,
     DirtyWorktree,
@@ -874,6 +882,31 @@ impl LandingBlockReason {
             self,
             Self::SymbolicRef | Self::BranchMissing | Self::BranchDiverged
         )
+    }
+}
+
+impl From<Unfit> for LandingBlockReason {
+    fn from(unfit: Unfit) -> Self {
+        match unfit {
+            Unfit::Gone(_) => Self::SourceRepoMissing,
+            Unfit::NotAllowed(why) => Self::InvalidRepository(why),
+            Unfit::NoAnswer { step, why } => Self::NoAnswer { step, why },
+        }
+    }
+}
+
+impl From<LandingError> for LandingBlockReason {
+    fn from(error: LandingError) -> Self {
+        match error {
+            LandingError::InvalidRepository(why) => Self::InvalidRepository(why),
+            LandingError::NoAnswer { step, why } => Self::NoAnswer { step, why },
+            LandingError::GitFailed(_) => Self::GitFailed,
+            LandingError::InvalidDefaultBranch
+            | LandingError::InvalidGoalId
+            | LandingError::UnsupportedTarget => {
+                Self::InvalidRepository("git does not take the name of the landed branch")
+            }
+        }
     }
 }
 
@@ -2057,26 +2090,21 @@ fn active_landing_for_goal(
     }))
 }
 
-/// `Err(InvalidRepository)` when the source at `source` no longer passes the Screen 0
-/// repository checks: the person may have changed it since, so that its git directory reaches
-/// an orch root, where the fetch, update-ref and merge would write, or so that it is a partial
-/// clone, which fetches the objects it lacks through a program its config names.
+/// Why the source at `source` no longer passes the Screen 0 repository checks: the person may
+/// have changed it since, so that its git directory reaches an orch root, where the fetch,
+/// update-ref and merge would write, or so that it is a partial clone, which fetches the objects
+/// it lacks through a program its config names.
 fn source_still_allowed(source: &Path, guard: &FolderGuard) -> Result<(), LandingBlockReason> {
-    if folder::repository_still_allowed(source, guard) {
-        Ok(())
-    } else {
-        Err(LandingBlockReason::InvalidRepository)
-    }
+    Ok(folder::check_repository(source, guard)?)
 }
 
 /// `Err(BranchCheckedOut)` while a rebase of `full_ref` is not finished: the person is as much
 /// on that branch as with it checked out.
 fn branch_not_in_a_rebase(source: &Path, full_ref: &str) -> Result<(), LandingBlockReason> {
-    match landing::held_by_rebase(source, full_ref) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(LandingBlockReason::BranchCheckedOut),
-        Err(_) => Err(LandingBlockReason::GitFailed),
+    if landing::held_by_rebase(source, full_ref)? {
+        return Err(LandingBlockReason::BranchCheckedOut);
     }
+    Ok(())
 }
 
 /// Whether a merge may update the work tree of the source at `source`. Not when its config
@@ -2084,10 +2112,12 @@ fn branch_not_in_a_rebase(source: &Path, full_ref: &str) -> Result<(), LandingBl
 /// smudge and process filters: undo has no branch to fall back to, as landing has, and nothing
 /// the person saves or puts away helps. Not over changes that are not committed either.
 fn checkout_allowed(source: &Path, guard: &FolderGuard) -> Result<(), LandingBlockReason> {
-    if folder::defines_filter_driver(source) != Some(false) {
-        return Err(LandingBlockReason::InvalidRepository);
+    if folder::defines_filter_driver(source)? {
+        return Err(LandingBlockReason::InvalidRepository(
+            "its config names filter drivers",
+        ));
     }
-    if landing::worktree_is_dirty(source, guard).map_err(|_| LandingBlockReason::GitFailed)? {
+    if landing::worktree_is_dirty(source, guard)? {
         return Err(LandingBlockReason::DirtyWorktree);
     }
     Ok(())
@@ -2141,9 +2171,11 @@ fn precheck_landing_at_main(
     Ok(
         match precheck_landed_target(canonical_repo, source_repo, guard, &landed) {
             Ok(prep) => Ok(Some(prep)),
-            Err(LandingBlockReason::SourceRepoMissing | LandingBlockReason::InvalidRepository) => {
-                Ok(None)
-            }
+            Err(
+                LandingBlockReason::SourceRepoMissing
+                | LandingBlockReason::InvalidRepository(_)
+                | LandingBlockReason::NoAnswer { .. },
+            ) => Ok(None),
             Err(reason) if reason.moved_on() => Ok(None),
             Err(reason) => Err((landed.branch, reason)),
         },
@@ -2213,22 +2245,22 @@ fn precheck_landed_target(
     let Some(source_path) = source_repo else {
         return Err(LandingBlockReason::SourceRepoMissing);
     };
-    let source_canon = landing::validate_owned_dir(source_path)
-        .map_err(|_| LandingBlockReason::InvalidRepository)?;
-    let canonical_canon = landing::validate_owned_dir(canonical_repo)
-        .map_err(|_| LandingBlockReason::InvalidRepository)?;
-    if source_canon == canonical_canon {
-        return Err(LandingBlockReason::InvalidRepository);
+    source_still_allowed(source_path, guard)?;
+    let source_canon = landing::validate_owned_dir(source_path)?;
+    if source_canon == landing::validate_owned_dir(canonical_repo)? {
+        return Err(LandingBlockReason::InvalidRepository(
+            "source and canonical repositories match",
+        ));
     }
-    source_still_allowed(&source_canon, guard)?;
-    if !landing::is_work_tree(&source_canon) {
-        return Err(LandingBlockReason::InvalidRepository);
+    if !landing::is_work_tree(&source_canon)? {
+        return Err(LandingBlockReason::InvalidRepository(
+            "source is not a git work tree",
+        ));
     }
-    landing::validate_branch_name(&source_canon, &landed.branch)
-        .map_err(|_| LandingBlockReason::InvalidRepository)?;
+    landing::validate_branch_name(&source_canon, &landed.branch)?;
 
     let full_ref = format!("refs/heads/{}", landed.branch);
-    if landing::is_symbolic_ref(&source_canon, &full_ref) {
+    if landing::is_symbolic_ref(&source_canon, &full_ref)? {
         return Err(LandingBlockReason::SymbolicRef);
     }
 
@@ -2242,13 +2274,12 @@ fn precheck_landed_target(
     }
 
     branch_not_in_a_rebase(&source_canon, &full_ref)?;
-    let checked_out_in = landing::checked_out_worktrees_for(&source_canon, &full_ref)
-        .map_err(|_| LandingBlockReason::GitFailed)?;
+    let checked_out_in = landing::checked_out_worktrees_for(&source_canon, &full_ref)?;
     let checked_out_main = if landed.target == "main" {
         if checked_out_in.iter().any(|p| p != &source_canon) {
             return Err(LandingBlockReason::BranchCheckedOut);
         }
-        let is_head = landing::symbolic_head(&source_canon).as_deref() == Some(full_ref.as_str());
+        let is_head = landing::symbolic_head(&source_canon)?.as_deref() == Some(full_ref.as_str());
         if is_head {
             checkout_allowed(&source_canon, guard)?;
         }
@@ -2279,12 +2310,11 @@ fn apply_landed_target_revert(
     // Re-check the repository, symbolic ref and checkout guards right before updating in case a
     // race occurred.
     source_still_allowed(&prep.source_canon, guard)?;
-    if landing::is_symbolic_ref(&prep.source_canon, &prep.full_ref) {
+    if landing::is_symbolic_ref(&prep.source_canon, &prep.full_ref)? {
         return Err(LandingBlockReason::SymbolicRef);
     }
     branch_not_in_a_rebase(&prep.source_canon, &prep.full_ref)?;
-    let checked_out_in = landing::checked_out_worktrees_for(&prep.source_canon, &prep.full_ref)
-        .map_err(|_| LandingBlockReason::GitFailed)?;
+    let checked_out_in = landing::checked_out_worktrees_for(&prep.source_canon, &prep.full_ref)?;
     if prep.target == "branch" && !checked_out_in.is_empty() {
         return Err(LandingBlockReason::BranchCheckedOut);
     }
@@ -2299,7 +2329,9 @@ fn apply_landed_target_revert(
     }
 
     let Some(canonical_str) = canonical_repo.to_str() else {
-        return Err(LandingBlockReason::InvalidRepository);
+        return Err(LandingBlockReason::InvalidRepository(
+            "canonical path is not UTF-8",
+        ));
     };
     if landing::run_git(
         &prep.source_canon,
@@ -4547,17 +4579,18 @@ pub(super) mod tests {
             | Lure::HookPostIndexChange
             | Lure::HookInclude => Ok(()),
             // Nothing is unsaved there: what the person cleans up would not help.
-            Lure::Clean
-            | Lure::Process
-            | Lure::Smudge
-            | Lure::Include
-            | Lure::LfsSymlink
+            Lure::Clean | Lure::Process | Lure::Smudge | Lure::Include => Err(
+                LandingBlockReason::InvalidRepository("its config names filter drivers"),
+            ),
+            Lure::LfsSymlink
             | Lure::PartialClone
             | Lure::FetchHeadSymlink
             | Lure::HookBadName
             | Lure::HookFlood
             | Lure::FetchHeadHardlink
-            | Lure::ReflogHardlink => Err(LandingBlockReason::InvalidRepository),
+            | Lure::ReflogHardlink => Err(LandingBlockReason::InvalidRepository(
+                lure.refused_for().unwrap(),
+            )),
             Lure::ExtTransport => Err(LandingBlockReason::GitFailed),
         }
     }

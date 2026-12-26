@@ -22,7 +22,7 @@ use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, Transaction};
 use unicode_normalization::UnicodeNormalization as _;
 
-use super::folder::{self, FolderGuard};
+use super::folder::{self, FolderGuard, Unfit};
 use super::git::{self, Limits, Opts, PLUMBING, WHOLE_REPO};
 use crate::casefold::casefold;
 use crate::diff::valid_relative_path;
@@ -75,6 +75,11 @@ pub enum SeedError {
     },
     BaselineFailed,
     GitFailed(&'static str),
+    /// The person's repository could not be checked just now: `step` got no answer (`why`).
+    NoAnswer {
+        step: &'static str,
+        why: &'static str,
+    },
     /// The person's repository has commits, but none on this branch: canonical `main` could
     /// only be prepared without what is new there.
     BranchMissing(String),
@@ -83,6 +88,15 @@ pub enum SeedError {
     /// The caller ended it.
     Stopped,
     Io(std::io::Error),
+}
+
+impl From<Unfit> for SeedError {
+    fn from(unfit: Unfit) -> Self {
+        match unfit {
+            Unfit::Gone(what) | Unfit::NotAllowed(what) => Self::Invalid(what),
+            Unfit::NoAnswer { step, why } => Self::NoAnswer { step, why },
+        }
+    }
 }
 
 impl From<std::io::Error> for SeedError {
@@ -205,12 +219,8 @@ pub fn prepare_seed(
     {
         return Err(SeedError::GitFailed("git init bare canonical failed"));
     }
-    if req.source_kind == FolderKind::Git
-        && !folder::repository_still_allowed(req.source_repo, req.guard)
-    {
-        return Err(SeedError::Invalid(
-            "source_repo no longer passes the Screen 0 repository checks",
-        ));
+    if req.source_kind == FolderKind::Git {
+        folder::check_repository(req.source_repo, req.guard)?;
     }
     let main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
     let known = match &main {
@@ -951,11 +961,7 @@ fn fetch_source(
     let source_str = source
         .to_str()
         .ok_or(SeedError::Invalid("source_repo path is not valid UTF-8"))?;
-    if !folder::repository_still_allowed(source, guard) {
-        return Err(SeedError::Invalid(
-            "source_repo no longer passes the Screen 0 repository checks",
-        ));
-    }
+    folder::check_repository(source, guard)?;
     let src_ref = format!("refs/heads/{branch}");
     let mut args = vec!["fetch", "--no-tags", "-q"];
     args.extend_from_slice(options);

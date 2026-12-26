@@ -504,6 +504,7 @@ fn cause(
             return Some((detail, Vec::new()));
         }
         SeedError::Invalid(what) | SeedError::GitFailed(what) => (*what).to_owned(),
+        SeedError::NoAnswer { step, why } => format!("{step}: {why}"),
         SeedError::BranchMissing(branch) => {
             format!("nothing to fetch: the repository has no branch {branch}")
         }
