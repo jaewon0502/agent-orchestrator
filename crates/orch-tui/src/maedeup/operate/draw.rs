@@ -299,16 +299,31 @@ fn prepared(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
     }
 }
 
+/// Returns the first line and the end of what it says of the folders that a start runs checks in.
 fn progress(
     l: Locale,
     s: &Phase0Session,
     limits: &[LimitRow],
     details: bool,
     out: &mut Vec<Line<'static>>,
-) {
+) -> Option<(usize, usize)> {
     // Before it can start the plan is only a list of what is wrong with it.
     let starts = s.phase == Phase::Launching;
+    let suites = (s.prepare.as_ref()).and_then(|p| p.suites_left_out.as_deref());
+    let design = s.blueprint.as_ref().filter(|_| starts);
+    let mut folders = design.and_then(|bp| {
+        // A list that is not known takes nothing away.
+        design::runs_in_folders(l, bp, suites.unwrap_or_default())
+    });
+    let mut folders_at = None;
+    let mut say = |out: &mut Vec<_>| {
+        if let Some(line) = folders.take() {
+            out.push(line);
+            folders_at = Some((out.len() - 1, out.len()));
+        }
+    };
     if !starts || s.plan.is_none() {
+        say(out);
         prepared(l, s, out);
     }
     if let Some(plan) = &s.plan {
@@ -328,6 +343,7 @@ fn progress(
                 None => list(first.map(|c| labelled(l, &c.title)), T::None.text(l)),
             };
             design::brief(l, what.join(" · "), scope, (limits.clone(), *color), out);
+            say(out);
             out.push(Line::default());
         }
         violations(l, &plan.violations, out);
@@ -363,10 +379,6 @@ fn progress(
                 .as_ref()
                 .is_some_and(|p| p.failed_detail.is_some());
             if !details && !failed {
-                let suites = s
-                    .prepare
-                    .as_ref()
-                    .and_then(|p| p.suites_left_out.as_deref());
                 for line in left_out_names(l, suites) {
                     fold.push(true, line);
                 }
@@ -392,6 +404,7 @@ fn progress(
             if supported { WHITE } else { MUTED },
         )));
     }
+    folders_at
 }
 
 /// What a hard-to-undo change is about. `None` for a kind that this version does not know.
@@ -757,7 +770,8 @@ impl Operate {
                     lines.push(Line::from(span(T::CardsKept.text(l), GOLD)));
                 }
                 let limits = self.snapshot().map_or(&[][..], |s| &s.limits);
-                progress(l, s, limits, self.details, &mut lines);
+                let at = progress(l, s, limits, self.details, &mut lines);
+                self.folders_at.set(at);
             }
         }
         Sheet {
@@ -1243,7 +1257,7 @@ impl Operate {
     }
 
     /// The selected row and its version, if its Enter lets a change in, or the design in folders
-    /// that Enter confirms.
+    /// that a key confirms or starts.
     fn lets_in(&self) -> Option<(String, i64)> {
         if self.at_home() || !self.over.is_empty() {
             return None;
