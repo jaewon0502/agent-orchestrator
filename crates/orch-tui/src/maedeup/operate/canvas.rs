@@ -53,6 +53,13 @@ pub(super) struct Typing {
     start: Option<usize>,
 }
 
+impl Typing {
+    /// Whether the only letter on the line is still a key as well.
+    pub(super) fn may_be_key(&self) -> bool {
+        self.alone.is_some()
+    }
+}
+
 fn fill(l: Locale, n: usize) -> String {
     format!("{} ", STARTS[n].1.text(l))
 }

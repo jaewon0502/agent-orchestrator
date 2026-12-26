@@ -25,8 +25,10 @@ pub(super) struct Suggest {
 impl Operate {
     /// The text that can be completed: one line without a paste, with the cursor at its end.
     fn unfinished(&self) -> Option<String> {
-        let choosing = self.compose.as_ref()?.choosing;
-        if choosing || self.sent.is_some() || self.dialog.is_some() {
+        let compose = self.compose.as_ref()?;
+        // A letter that can still be a key of the home becomes it when it is left alone.
+        let waits = compose.choosing || compose.line.may_be_key();
+        if waits || self.sent.is_some() || self.dialog.is_some() {
             return None;
         }
         let draft = self.draft.borrow();
@@ -103,7 +105,8 @@ impl Operate {
         true
     }
 
-    /// The list, with the keys that act on it.
+    /// The list, with the keys that act on it. It begins at the chosen one, which a narrow
+    /// window would cut off otherwise.
     pub(super) fn suggestion_line(&self, l: Locale) -> Option<Line<'static>> {
         let (all, chosen, _) = self.suggestions()?;
         let keys = if all.len() > 1 {
@@ -112,12 +115,9 @@ impl Operate {
             T::SuggestFill
         };
         let mut line = Line::from(span(keys.text(l), GOLD));
-        for (n, one) in all.iter().enumerate() {
-            let (mark, color) = if n == chosen {
-                ("▸", WHITE)
-            } else {
-                (" ", TEXT)
-            };
+        let from_chosen = all[chosen..].iter().chain(&all[..chosen]);
+        for (n, one) in from_chosen.enumerate() {
+            let (mark, color) = if n == 0 { ("▸", WHITE) } else { (" ", TEXT) };
             line.push_span(span(format!("  {mark} {}", one.text), color));
             line.push_span(span(format!(" ({})", notice(l, &one.label)), MUTED));
         }
