@@ -382,7 +382,9 @@ pub(crate) fn resume_question(params: &ActionParams, row: &TodoItem) -> String {
     let Some(detail) = row.detail.as_ref().filter(|_| row.repo_changes.is_some()) else {
         return asked;
     };
+    let more = if detail.truncated { "\u{2026}" } else { "" };
     let detail: String = detail.text.chars().filter(|c| !c.is_control()).collect();
+    let detail = detail + more;
     let changed = say(locale(), Msg::ActPausedFor, &[("detail", &detail)]);
     format!("{changed}\n{asked}")
 }
@@ -691,6 +693,10 @@ mod tests {
         let changed = asked(&row);
         assert!(changed.contains("main: moved") && !changed.contains('\u{1b}'));
         assert!(changed.ends_with(&question(&params)));
+        assert!(!changed.contains('\u{2026}'));
+        // The person is told that there is more than they see.
+        row["detail"]["truncated"] = json!(true);
+        assert!(asked(&row).contains("main: moved\u{2026}"));
         row["detail"] = json!(null);
         assert_eq!(asked(&row), question(&params));
     }
