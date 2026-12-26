@@ -158,7 +158,9 @@ fn answering(
                         "error": {"code": code, "message": {"key": format!("error.{code}")}}}),
                     result => json!({"v": 1, "id": request["id"], "ok": true, "result": result}),
                 };
-                writeln!(peer.get_mut(), "{reply}").unwrap();
+                // A test may end the command as soon as it has asked. That must not stop the
+                // answers to the next one.
+                let _ = writeln!(peer.get_mut(), "{reply}");
             });
         }
     });
