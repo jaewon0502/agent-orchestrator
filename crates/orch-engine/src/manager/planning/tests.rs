@@ -3832,15 +3832,22 @@ impl Room {
         let writes = format!("#!/bin/sh\necho >> '{}'\necho added\n", ran.display());
         fs::write(&room.python, writes)?;
         let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
-        let main = git.rev_parse(crate::mergeq::MAIN_REF)?;
         room.merge(Some("M1"), 20.0)?;
+        let main = room.lose_main()?.1;
         room.db
             .execute("UPDATE merges SET candidate_sha = ?1", [&main])?;
+        Ok((room, git, main, ran))
+    }
+
+    /// Take `main` away and leave its commits. The repository, and the commit it was on.
+    fn lose_main(&self) -> Test<(crate::gitops::Canonical, String)> {
+        let git = crate::manager::runtime::registered(&self.paths, &self.db, "R1")?;
+        let main = git.rev_parse(crate::mergeq::MAIN_REF)?;
         git.run(
             &["update-ref", "-d", crate::mergeq::MAIN_REF],
             crate::gitops::Run::default(),
         )?;
-        Ok((room, git, main, ran))
+        Ok((git, main))
     }
 }
 
@@ -3956,6 +3963,65 @@ fn a_repair_is_not_planned_while_main_cannot_be_read() -> Test {
     at(&mut room, 388.0);
     assert_eq!(script.asked().len(), asked + 1);
     assert!(room.rows().is_empty(), "the repair is under way");
+    Ok(())
+}
+
+/// The cards run on `main`. Without it the planner would get an empty folder.
+#[test]
+fn no_cards_are_planned_while_main_cannot_be_read() -> Test {
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    run_until_settled(&room, &script);
+    room.confirm();
+    // Prepared, and the first call for its cards gets no answer.
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Planning);
+    let (git, main) = room.lose_main()?;
+    let asked = script.asked().len();
+    let mut planning = Planning::default();
+    planning.connect(Box::new(script.clone()));
+    let mut at = |room: &mut Room, now| {
+        room.clock.0.set(now);
+        go_on(room, &mut Proofs::default(), &mut planning);
+    };
+    for now in [2000.0, 2061.0, 2122.0] {
+        assert!(!crate::control::repository_changed(&room.db)?);
+        at(&mut room, now);
+        assert_eq!(script.asked().len(), asked, "at {now}");
+    }
+    // Nothing else may look at the repository now, and the goal would wait unseen.
+    assert!(crate::control::repository_changed(&room.db)?);
+
+    git.set_ref(crate::mergeq::MAIN_REF, &main)?;
+    script.say(&cards());
+    at(&mut room, 2183.0);
+    assert_eq!(script.asked().len(), asked + 1);
+    let tree = script.trees.lock().unwrap().last().cloned().flatten();
+    assert_eq!(tree, Some(git.tree_of(&main)?));
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    Ok(())
+}
+
+/// Without a `main` a repository is a new project only while orch never gave it one.
+#[test]
+fn a_later_goal_is_not_asked_about_as_a_new_project_while_main_is_gone() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    let (git, main) = room.lose_main()?;
+    room.goal = room.start(ApprovalMode::ReviewImportant)?;
+    let asked = script.asked().len();
+    let mut planning = Planning::default();
+    planning.connect(Box::new(script.clone()));
+    script.say(QUESTIONS);
+    room.clock.0.set(21.0);
+    go_on(&mut room, &mut Proofs::default(), &mut planning);
+    assert_eq!(script.asked().len(), asked);
+    assert_eq!(room.phase(), GoalPhase::Intake);
+
+    git.set_ref(crate::mergeq::MAIN_REF, &main)?;
+    room.clock.0.set(82.0);
+    go_on(&mut room, &mut Proofs::default(), &mut planning);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
     Ok(())
 }
 

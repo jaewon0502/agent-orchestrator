@@ -39,6 +39,7 @@ use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::engine::{Error, Result, offering_available};
 use super::envcache::{Project, Recipe};
 use super::finish;
+use super::integrity;
 use super::logins::waits_for_login;
 use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
@@ -199,8 +200,7 @@ pub(super) struct Planning {
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
-    /// How often in a row the person's repository, or `main` for a repair, could not be read, by
-    /// goal.
+    /// How often in a row the person's repository or `main` could not be read, by goal.
     unread: BTreeMap<String, u32>,
     /// How often in a row an account gave no answer for a passing reason, by `limit_owner`.
     faltered: BTreeMap<String, u32>,
@@ -486,6 +486,30 @@ impl Planning {
         Ok(true)
     }
 
+    /// `main` could not be read, or is gone although the manager put one there: planned without
+    /// its files, the answer would be a guess. Try it again each minute. The third time a person
+    /// gets to see it: the row of the proof that a repair is for comes back, and for the other
+    /// steps the repository is looked at, since nothing else may do that now.
+    fn main_unread(
+        &mut self,
+        conn: &mut Connection,
+        cx: &Context<'_>,
+        goal_id: &str,
+        step: Step,
+        now: f64,
+    ) -> Result<()> {
+        if self.read_again(conn, goal_id, "main cannot be read", now)? {
+            return Ok(());
+        }
+        self.unread.remove(goal_id);
+        if step == Step::Fix {
+            return forget(conn, goal_id);
+        }
+        self.retry_at.insert(goal_id.to_owned(), now + RETRY_S);
+        integrity::intact(conn, cx.git, cx.repo, now)?;
+        Ok(())
+    }
+
     /// The person's repository could not be read and there is no `main` to plan from. Try it
     /// again a few times. After that the goal goes on without a model, by the engine's plain
     /// design, to the preparation: that needs the same commit and shows which step fails.
@@ -706,15 +730,6 @@ impl Planning {
                     forget(conn, &s.goal_id)?;
                     return Ok(true);
                 };
-                // Planned without the files its cards run on, a repair would be a guess. The
-                // person gets the row of the proof back in the end.
-                if main_tree(cx.git).is_none() {
-                    if !self.read_again(conn, &s.goal_id, "main cannot be read", now)? {
-                        self.unread.remove(&s.goal_id);
-                        forget(conn, &s.goal_id)?;
-                    }
-                    return Ok(true);
-                }
                 let slugs: Vec<String> = read::list_cards(
                     conn,
                     read::CardFilter {
@@ -758,15 +773,20 @@ impl Planning {
         let Some(stamp) = current(conn, &s.goal_id, step)? else {
             return Ok(false);
         };
-        let cancel = Arc::new(AtomicBool::new(false));
         // The cards run on `main`, so they are planned from it.
-        let source = match step {
-            Step::Questions | Step::Blueprint => Source::to_read(conn, cx, s)?,
-            Step::Cards | Step::Fix | Step::Feedback => None,
+        let (source, of_cards) = match step {
+            Step::Questions | Step::Blueprint => (Source::to_read(conn, cx, s)?, false),
+            Step::Cards | Step::Fix | Step::Feedback => (None, true),
         };
+        let tree = main_tree(cx.git);
+        if tree.is_none() && (of_cards || !seed::is_known_main(conn, cx.repo, None)?) {
+            self.main_unread(conn, cx, &s.goal_id, step, now)?;
+            return Ok(true);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
         let mut call = PlanCall {
             git: Arc::clone(cx.git),
-            tree: main_tree(cx.git),
+            tree,
             goal_id: s.goal_id.clone(),
             offering: offering.clone(),
             schema,
