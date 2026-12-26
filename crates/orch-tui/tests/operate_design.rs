@@ -168,7 +168,7 @@ fn the_design_names_its_form_its_states_and_the_share_for_checking() {
 fn checks_and_proofs_have_names_and_stand_once() {
     let mut r = designs(|bp, _| {
         let spec = &mut bp["contracts"]["verification"];
-        spec["m1_checks"] = json!(["full_test", "lint"]);
+        spec["m1_checks"] = json!(["full_test", "own_check"]);
         spec["full_test"] = json!(["full_test"]);
         let proof = |id: &str| {
             json!({"proof_id": id, "kind": "cli_transcript", "path": "success", "area": null,
@@ -183,7 +183,7 @@ fn checks_and_proofs_have_names_and_stand_once() {
     let checks = rows(&shown, T::Checks)[0];
     assert_eq!(checks.matches(ko(T::WholeTest)).count(), 1, "{checks}");
     assert!(
-        checks.contains("lint") && !shown.contains("full_test"),
+        checks.contains("own_check") && !shown.contains("full_test"),
         "{shown}"
     );
     let proofs = rows(&shown, T::Proofs)[0];
@@ -733,19 +733,188 @@ fn an_empty_request_about_a_good_design_is_not_sent() {
     assert!(r.none_sent());
 }
 
-/// The keys of a design stand on one row of a window of 120 columns, in both languages.
+/// The keys of a design and of a plan stand on one row of a window of 120 columns, in both
+/// languages.
 #[test]
 fn the_keys_of_a_design_fit_on_one_row() {
     for (locale, stop, home) in [
         ("ko", "! 전체 멈춤", "Esc 홈"),
         ("en", "! stop everything", "Esc home"),
     ] {
-        let mut data = scenario("s1_stale_confirm");
-        data["snapshot"]["modes"]["locale"] = locale.into();
-        let mut r = Rig::start(&data, 7.0, OPERATE);
-        r.size.0 = 120;
-        let shown = r.draw();
-        let row = shown.lines().find(|l| l.contains(stop)).unwrap();
-        assert!(row.contains(home), "{shown}");
+        for (name, seconds) in [("s1_stale_confirm", 7.0), ("s3_models", 10.0)] {
+            let mut data = scenario(name);
+            data["snapshot"]["modes"]["locale"] = locale.into();
+            let mut r = Rig::start(&data, seconds, OPERATE);
+            r.size.0 = 120;
+            let shown = r.draw();
+            let row = shown.lines().find(|l| l.contains(stop)).unwrap();
+            assert!(row.contains(home), "{shown}");
+        }
     }
+}
+
+/// A design with two rules of the seed, or two that the repository had.
+fn ruled(origin: &str) -> Rig {
+    let mut data = scenario("s1_stale_confirm");
+    let script = data["script"].as_array_mut().unwrap();
+    let rule = |id: &str, kind: &str, enabled: bool| {
+        json!({
+            "rule_id": id, "kind": kind, "tool": "ruff", "enabled": enabled, "origin": origin,
+            "config_paths": ["ruff.toml"], "warn_until": null
+        })
+    };
+    for step in script.iter_mut().take(2) {
+        step["event"]["session"]["blueprint"]["guardrails"] = json!([
+            rule("py.ruff.bugbear", "lint", true),
+            rule("py.ruff.unused", "unused", false),
+        ]);
+    }
+    data["responses"] = json!([{
+        "match": {"action": "blueprint_set"},
+        "response": {"request_id": "", "status": "done"}
+    }]);
+    Rig::start(&data, 7.0, OPERATE)
+}
+
+#[test]
+fn r_opens_the_guardrails_and_space_turns_the_selected_one_off_or_on() {
+    for (moves, field, on) in [
+        (0, "guardrails.py.ruff.bugbear.enabled", false),
+        (1, "guardrails.py.ruff.unused.enabled", true),
+    ] {
+        let mut r = ruled("seed");
+        // The same key on the Korean layout.
+        r.key('ㄱ');
+        r.settle();
+        let shown = r.draw();
+        assert!(shown.contains(ko(T::RulesTitle)), "{shown}");
+        let row = |text: T, dot: &str| {
+            let line = shown.lines().find(|l| l.contains(ko(text)));
+            assert!(line.is_some_and(|l| l.contains(dot)), "{shown}");
+        };
+        row(T::RuleTraps, "●");
+        row(T::RuleUnused, "○");
+        for _ in 0..moves {
+            r.press(KeyCode::Down);
+            r.settle();
+        }
+        r.key(' ');
+        r.until("request", |r| !r.sent().is_empty());
+        let sent = r.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].expect.blueprint.as_ref().unwrap().version, 1);
+        let ActionParams::BlueprintSet { field: set, value } = &sent[0].params else {
+            panic!("{sent:?}");
+        };
+        assert_eq!((set.as_str(), value), (field, &Scalar::Bool(on)));
+        // The list stays, and Esc leads back to the design.
+        r.settle();
+        assert!(r.draw().contains(ko(T::RulesTitle)));
+        r.press(KeyCode::Esc);
+        r.settle();
+        assert!(!r.draw().contains(ko(T::RulesTitle)));
+    }
+}
+
+#[test]
+fn the_rules_a_repository_had_are_shown_and_not_changed_here() {
+    let mut r = ruled("detected");
+    r.key('r');
+    r.settle();
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::RuleNotRun)), "{shown}");
+    r.key(' ');
+    r.settle();
+    assert_eq!(r.screen.notice(), Some(T::RulesOfRepository));
+    assert!(r.none_sent());
+
+    let mut none = Rig::load("s1_stale_confirm", 7.0);
+    none.key('r');
+    none.settle();
+    assert_eq!(none.screen.notice(), Some(T::NoRules));
+}
+
+/// The rules the engine gives a new Python project, as its scenario has them.
+#[test]
+fn the_design_says_in_plain_words_what_its_guardrails_hold_to() {
+    let mut r = Rig::load("s1_cli", 7.0);
+    r.size.0 = 100;
+    let shown = unfolded(&mut r);
+    for text in [T::RuleNames, T::RuleUnused, T::RuleDebug] {
+        assert!(shown.contains(ko(text)), "{text:?}\n{shown}");
+    }
+    assert!(!shown.contains("py.ruff"), "{shown}");
+    // Their tools are packages, and easy to take out again.
+    let packages = rows(&shown, T::Packages)[0];
+    assert!(packages.contains("ruff, mypy"), "{packages}");
+    assert!(!packages.contains(ko(T::HardToUndo)), "{packages}");
+}
+
+/// Another terminal can change the design while the list is open. Space must not go to the rule
+/// that took the place of the chosen one.
+#[test]
+fn a_new_version_keeps_the_chosen_rule_or_closes_the_list() {
+    let rules = |ids: &[&str]| -> Value {
+        let rule = |id: &&str| {
+            let kind = if *id == "unused" { "unused" } else { "lint" };
+            json!({
+                "rule_id": format!("py.ruff.{id}"), "kind": kind, "tool": "ruff",
+                "enabled": true, "origin": "seed", "config_paths": ["ruff.toml"],
+                "warn_until": null
+            })
+        };
+        ids.iter().map(rule).collect()
+    };
+    for (after, stays) in [
+        (&["pyflakes", "bugbear", "unused"][..], true),
+        (&["pyflakes", "bugbear"][..], false),
+    ] {
+        let mut r = designs(|v1, v2| {
+            v1["guardrails"] = rules(&["bugbear", "unused"]);
+            v2["guardrails"] = rules(after);
+        });
+        r.key('r');
+        r.settle();
+        r.press(KeyCode::Down);
+        r.settle();
+        r.advance(20.0);
+        r.until_shown("v2");
+        r.settle();
+        let shown = r.draw();
+        assert_eq!(shown.contains(ko(T::RulesTitle)), stays, "{shown}");
+        if stays {
+            let chosen = shown.lines().find(|l| l.contains('›')).unwrap();
+            assert!(chosen.contains(ko(T::RuleUnused)), "{shown}");
+            r.key(' ');
+            r.until("request", |r| !r.sent().is_empty());
+            let sent = r.sent();
+            assert_eq!(sent[0].expect.blueprint.as_ref().unwrap().version, 2);
+            let ActionParams::BlueprintSet { field, .. } = &sent[0].params else {
+                panic!("{sent:?}");
+            };
+            assert_eq!(field, "guardrails.py.ruff.unused.enabled");
+        } else {
+            assert!(r.none_sent());
+        }
+    }
+}
+
+#[test]
+fn a_list_that_a_small_window_cuts_off_changes_no_rule() {
+    let mut r = Rig::load("s1_cli", 7.0);
+    r.size = (48, 15);
+    r.draw();
+    r.settle();
+    r.key('r');
+    r.settle();
+    let shown = r.draw();
+    // The sentence takes two rows here.
+    let start: Vec<_> = ko(T::Widen).split(' ').take(3).collect();
+    assert!(shown.contains(&start.join(" ")), "{shown}");
+    r.key(' ');
+    r.settle();
+    assert!(r.none_sent());
+    r.press(KeyCode::Esc);
+    r.settle();
+    assert!(!r.draw().contains(ko(T::RulesTitle)));
 }

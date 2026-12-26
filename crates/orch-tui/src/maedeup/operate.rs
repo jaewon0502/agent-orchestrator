@@ -22,6 +22,7 @@ mod intake;
 mod known;
 mod leave;
 mod makeup;
+mod models;
 mod mouse;
 mod over;
 mod page;
@@ -59,7 +60,7 @@ use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::Position,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -173,6 +174,10 @@ impl Content {
 
 enum Reply {
     Json(Receiver<Result<Value, LinkError>>),
+    Models {
+        settings: Receiver<Result<Value, LinkError>>,
+        view: Receiver<Result<Value, LinkError>>,
+    },
     Diagnosis(Receiver<Result<Diagnosis, LinkError>>),
 }
 
@@ -180,6 +185,10 @@ impl Reply {
     fn start(watch: &ForegroundWatch, look: &Look) -> Option<Self> {
         match look {
             Look::Query(name, args) => watch.query(name, args.clone()).ok().map(Self::Json),
+            Look::Models(args) => Some(Self::Models {
+                settings: watch.query("settings", json!({})).ok()?,
+                view: watch.query("orchestration", args.clone()).ok()?,
+            }),
             Look::Diagnosis(item) => watch.diagnosis(item).ok().map(Self::Diagnosis),
         }
     }
@@ -195,6 +204,14 @@ impl Reply {
         }
         match self {
             Self::Json(reply) => take(reply).map(|a| a.map(Found::Json)),
+            // The lookups run one after another, so the first has its answer when the second has.
+            Self::Models { settings, view } => {
+                let (view, settings) = (take(view)?, take(settings)?);
+                Some(view.and_then(|view| {
+                    let settings = settings?;
+                    Ok(Found::Json(json!({ "view": view, "settings": settings })))
+                }))
+            }
             Self::Diagnosis(reply) => take(reply).map(|a| a.map(|d| Found::Diagnosis(Arc::new(d)))),
         }
     }
@@ -303,6 +320,8 @@ pub struct Operate {
     body: Cell<(usize, u16, u16)>,
     /// The list of playbooks is open over the blueprint.
     picking: bool,
+    /// The list of guardrails is open over the blueprint, on the one with this id.
+    rules: Option<String>,
     /// The design and the plan show more than their summary.
     details: bool,
     /// The version whose countdown a key has asked the engine to stop, and the last such key.
@@ -562,6 +581,7 @@ impl Operate {
             at_input: false,
             body: Cell::new((0, 0, 0)),
             picking: false,
+            rules: None,
             details: false,
             hold_asked: None,
             history: design::History::default(),
@@ -1242,6 +1262,9 @@ impl Operate {
         if before != after {
             self.dialog = None;
             self.picking = false;
+            // The version that one of its own keys made leaves the list open, on the same rule
+            // wherever it stands now.
+            self.rules = self.rules.take().filter(|id| self.has_rule(id));
             self.at_input = false;
             self.refusals.clear();
             self.scroll.set(0);
@@ -1439,6 +1462,12 @@ impl Operate {
                     _ => T::Done,
                 };
                 self.report(text, about.clone());
+                if let Some(over) = self.over.last_mut().filter(|_| here)
+                    && let over::Page::GoalModels(_, draft) = &mut over.page
+                {
+                    // The page goes on with what the engine has.
+                    *draft = None;
+                }
                 // Another goal or item can be on the page by now, and this says nothing about it.
                 self.result = response.result.filter(|_| here);
                 self.open_result();
@@ -1717,6 +1746,10 @@ impl Operate {
             self.choose_playbook(latin, now);
             return false;
         }
+        if let Some(id) = self.rules.clone() {
+            self.rule_key(latin, &id, now);
+            return false;
+        }
         if self.started.is_some() {
             if key.code == Esc {
                 self.close_compose(now);
@@ -1885,6 +1918,7 @@ impl Operate {
         self.picked = None;
         self.at_input = false;
         self.picking = false;
+        self.rules = None;
         self.details = false;
         self.open.clear();
         self.result = None;
@@ -2084,6 +2118,14 @@ impl Operate {
             P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
                 Some(mapping::plain(offering_id))
             }
+            P::Se4Decide { decision, .. } => self.snapshot().map(|s| {
+                let what = if decision == "approve" {
+                    T::EveryoneReads
+                } else {
+                    T::KeepPrivateWhat
+                };
+                what.text(s.modes.locale).to_owned()
+            }),
             // Only the release of a hold is asked about, and another row may be selected by then.
             P::OneWayApprove { .. } => self.snapshot().and_then(|s| {
                 let mut rows = s.todo.decide_now.iter();
@@ -2381,6 +2423,15 @@ impl Operate {
                     self.repaint(now);
                 }
             }
+            (phase, Char('w')) if models::open(phase) => {
+                let page = over::Page::GoalModels(s.goal_id.clone(), None);
+                self.open_over(page, now);
+            }
+            (Phase::Launching, Char(' ')) => {
+                let page = over::Page::PlanModels(s.goal_id.clone());
+                self.open_over(page, now);
+            }
+            (Phase::Blueprint, Char('r')) => self.open_rules(now),
             (Phase::Blueprint | Phase::Launching, Char('s')) => {
                 self.details = !self.details;
                 self.scroll.set(0);
@@ -2688,7 +2739,7 @@ impl Operate {
         }
         let asks = matches!(
             code,
-            KeyCode::Enter | KeyCode::Char('b' | 'c' | 'e' | 'k' | 'l' | 'm')
+            KeyCode::Enter | KeyCode::Char('b' | 'c' | 'e' | 'k' | 'l' | 'm' | 'r')
         );
         let last = self.hold_asked.take().filter(|(old, _)| *old == shown);
         let goal_id = shown.goal_id.clone();

@@ -9,7 +9,7 @@ use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
     GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
-    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Snapshot,
+    PackageChange, PlaceRow, PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Scalar, Snapshot,
     TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
@@ -95,6 +95,12 @@ pub(super) fn check(l: Locale, id: &str) -> String {
         "red_check" => T::FailsFirst,
         "acceptance" => T::PinnedTests,
         "full_test" => T::WholeTest,
+        "gate_weakening" => T::CheckWeakened,
+        "ratchet_regressed" => T::CheckRatchet,
+        "lint" => T::CheckLint,
+        "unused" => T::CheckUnused,
+        "typecheck" => T::CheckTypes,
+        "import_boundary" => T::CheckLayers,
         _ => return id.to_owned(),
     };
     name.text(l).to_owned()
@@ -138,6 +144,50 @@ fn affected_card(item: &TodoItem) -> Option<&str> {
                 .as_ref()
                 .map(|report| report.card_id.as_str())
         })
+}
+
+/// What a landing row says of the draft PR (§25.6): why there is none to choose, or what went
+/// wrong with the last one, and whether one went wrong.
+pub(super) fn draft_pr(item: &TodoItem) -> Option<(T, bool)> {
+    if item.kind != TodoKind::LandingPending {
+        return None;
+    }
+    let code = item.detail.as_ref()?.text.strip_prefix("draft_pr:")?;
+    // One went wrong, and this is what stands in the way now.
+    if let Some(now) = code.strip_prefix("failed:") {
+        return draft_pr_word(now).map(|(why, _)| (why, true));
+    }
+    draft_pr_word(code)
+}
+
+fn draft_pr_word(word: &str) -> Option<(T, bool)> {
+    Some(match word {
+        "no_remote" => (T::DraftNoRemote, false),
+        "folder_config" => (T::DraftFolderConfig, false),
+        "no_gh" => (T::DraftNoGh, false),
+        "no_login" => (T::DraftNoLogin, false),
+        "no_access" => (T::DraftNoAccess, false),
+        "no_push" => (T::DraftNoPush, false),
+        "one_judge" => (T::DraftOneJudge, false),
+        "not_ready" => (T::DraftNotReady, true),
+        "changed" => (T::DraftChanged, true),
+        "no_base" => (T::DraftNoBase, true),
+        "branch_taken" => (T::DraftBranchTaken, true),
+        "push_failed" => (T::DraftPushFailed, true),
+        "pr_failed" => (T::DraftPrFailed, true),
+        _ => return None,
+    })
+}
+
+/// The line of a banner. After an undo one names what is still on the remote, and only its kind
+/// says that it is that.
+pub(super) fn banner_text(l: Locale, banner: &orch_contract::Banner) -> String {
+    match banner.message.args.get("ref") {
+        Some(Scalar::Str(place)) if banner.kind == "landing_remote" => {
+            T::RemoteStays.fill(l, &[("place", &plain(place))])
+        }
+        _ => notice(l, &banner.message),
+    }
 }
 
 /// The CLI whose login is gone and the command that brings it back. The row of a manager that
@@ -271,11 +321,19 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     } else if item.kind == CredentialMissing && item.target.is_none() {
         detail = T::NoRouteLogin.text(snapshot.modes.locale).into();
     }
-    if let Some(text) = &item.detail {
+    // Why a draft PR cannot be chosen is for the page where one chooses. What went wrong with
+    // one that was chosen is news here too.
+    let said = item.detail.as_ref().and_then(|text| match draft_pr(item) {
+        Some((why, failed)) => failed.then(|| why.text(l).to_owned()),
+        // A reason of a newer engine has no words here, and its code is none (§25.6).
+        None if item.kind == LandingPending && text.text.starts_with("draft_pr:") => None,
+        None => Some(plain(&text.text)),
+    });
+    if let Some(text) = said {
         if !detail.is_empty() {
             detail.push_str(" · ");
         }
-        detail.push_str(&plain(&text.text));
+        detail.push_str(&text);
     }
     for skip in passed_over(item, snapshot) {
         let why = notice(snapshot.modes.locale, &skip.reason);
@@ -426,6 +484,8 @@ impl Stall<'_> {
             | T::StallCheck
             | T::StallWorker
             | T::StallNoBuild
+            | T::StallPicked
+            | T::StallJudge
             | T::StallUnreadable
             | T::CardEnv => true,
             _ => false,
@@ -568,7 +628,12 @@ fn told<'a>(
         ("order", "undo_checks") => T::StallUndoChecks,
         ("card", "no_build") => T::StallNoBuild,
         ("card", "unreadable") => T::StallUnreadable,
-        ("environment", "no_route") => T::StallNoRoute,
+        ("environment", "no_route") => match card.activity.as_ref() {
+            // The model that would judge is what is missing, not the one that works (§25.4).
+            Some(line) if line.verb == ActivityVerb::Judging => T::StallJudge,
+            Some(line) if line.stage.as_ref().is_some_and(names_a_route) => T::StallPicked,
+            _ => T::StallNoRoute,
+        },
         // Not a person's pause. How it ends depends on more than this card (a goal that was
         // under way needs `recovery_resume`), so the recovery row says that, not the reason.
         ("environment", "lease_lost") => T::StallLease,
@@ -584,6 +649,12 @@ fn told<'a>(
     };
     // None of these takes an argument.
     on.is_none().then(|| plainly(known))
+}
+
+/// Whether this says why a route cannot take work: the one that a person picked.
+fn names_a_route(stage: &MessageRef) -> bool {
+    let key = stage.key.as_str();
+    key.starts_with("route.skip.") || key.starts_with("route.off.")
 }
 
 /// The seconds until a retry, by the clock of the snapshot. A time that has passed says only
@@ -834,7 +905,7 @@ fn banners(snapshot: &Snapshot) -> Vec<Banner> {
     let rows = rows.filter(|b| b.expires_at.is_none_or(|at| at > snapshot.at));
     let summary = |id: &str| id.starts_with("away:") || id.starts_with("morning:");
     let rows = rows.map(|b| Banner {
-        text: notice(snapshot.modes.locale, &b.message),
+        text: banner_text(snapshot.modes.locale, b),
         key: if summary(&b.banner_id) { "b" } else { "" },
         closes: None,
         asks: false,

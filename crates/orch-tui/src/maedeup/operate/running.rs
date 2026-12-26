@@ -330,6 +330,16 @@ fn only<'a>(spec: &'a ActionSpec, name: &str) -> Option<&'a ChoiceOption> {
 /// What a row's action does, in words. Yes and no to a package are one action with one name, and
 /// only their choice tells them apart.
 pub(super) fn act_name(l: Locale, spec: &ActionSpec) -> String {
+    // The engine has one name for both answers to an external action.
+    if spec.action == Some(ActionKind::Se4Decide)
+        && let Some(choice) = only(spec, "decision")
+    {
+        match choice.value.as_str() {
+            "approve" => return T::Publish.text(l).to_owned(),
+            "reject" => return T::KeepPrivate.text(l).to_owned(),
+            _ => {}
+        }
+    }
     let choice = (spec.action == Some(ActionKind::PackageDecide))
         .then(|| only(spec, "decision"))
         .flatten();
@@ -396,6 +406,10 @@ fn row_params(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> Option<P> {
         },
         (TodoKind::OfferingOff, ActionKind::OfferingEnable) => P::OfferingEnable {
             offering_id: item.route_off.as_ref()?.offering_id.clone(),
+        },
+        (TodoKind::Se4Approval, ActionKind::Se4Decide) => P::Se4Decide {
+            item_id: item.item_id.clone(),
+            decision: value("decision")?,
         },
         (TodoKind::PackageRequest, ActionKind::PackageDecide) => P::PackageDecide {
             request_id: item.package.as_ref()?.request_id.clone(),
@@ -739,6 +753,7 @@ fn menu_key(v: &View, code: KeyCode) -> Step {
         },
         KeyCode::Char('2') => return log_of_goal(v),
         KeyCode::Char('3') => P::GoalCancel { goal_id },
+        KeyCode::Char('4') => return Step::Over(Page::GoalModels(goal_id, None)),
         // These mean the same wherever they are pressed on the page (§26.11).
         KeyCode::Char('p' | 'f' | 'e') => return list_key(v, code),
         _ => return Step::Nothing,
@@ -755,10 +770,12 @@ fn draw_menu(v: &View, out: &mut Lines) {
     };
     let cancel = word(l, MessageKey::ActionGoalCancelLabel);
     let events = word(l, MessageKey::ViewEvents);
+    let models = word(l, MessageKey::ActionGoalSetModelsLabel);
     for (n, (name, what)) in [
         (mode.text(l), asks),
         (&events, T::MenuEventsWhat),
         (&cancel, T::MenuCancelWhat),
+        (&models, T::MenuModelsWhat),
     ]
     .into_iter()
     .enumerate()
@@ -795,6 +812,9 @@ fn list_key(v: &View, code: KeyCode) -> Step {
         Some(Entry::Preview) if code == KeyCode::Enter => return Step::Open(PREVIEW.into()),
         Some(Entry::Card(card)) if code == KeyCode::Enter => {
             return peek::page_of(card).map_or(Step::Tell(T::PeekNone), Step::Over);
+        }
+        Some(Entry::Card(card)) if code == KeyCode::Char('w') => {
+            return Step::Over(Page::CardModel(card.card_id.clone()));
         }
         Some(Entry::Recovery(goals)) if code == KeyCode::Enter => {
             return Step::Send(on_queue(P::RecoveryResume {
@@ -1312,8 +1332,10 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
             out.push(Line::from(span(format!("    {}", raised(l, raise)), TEXT)));
         }
         if picked {
-            let enter = format!("    Enter  {}", T::CardPeek.text(l));
-            out.push(Line::from(span(enter, TEXT)));
+            let change = word(l, MessageKey::ActionCardSetModelLabel);
+            for (key, does) in [("Enter", T::CardPeek.text(l)), ("w", &change)] {
+                out.push(Line::from(span(format!("    {key}  {does}"), TEXT)));
+            }
             focus = Some((first, out.len()));
         }
     }

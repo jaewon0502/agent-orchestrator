@@ -12,14 +12,19 @@ fn fact(title: &str, text: String) -> Line<'static> {
     Line::from(vec![span(format!("{title}  "), GOLD), span(text, TEXT)])
 }
 
-fn role(l: Locale, r: &RoleRouteView, out: &mut Lines) {
-    let name = match r.role.as_str() {
+pub(super) fn role_name(l: Locale, role: &str) -> String {
+    match role {
         "plan" => T::RolePlan.text(l).to_owned(),
         "test" => T::RoleTest.text(l).into(),
         "build" => T::RoleBuild.text(l).into(),
         "verify" => T::RoleVerify.text(l).into(),
+        "chore" => T::RoleChore.text(l).into(),
         other => plain(other),
-    };
+    }
+}
+
+fn role(l: Locale, r: &RoleRouteView, out: &mut Lines) {
+    let name = role_name(l, &r.role);
     let order: Vec<String> = r.order.iter().map(|id| plain(id)).collect();
     let running = r.running_attempts.to_string();
     let running = T::MakeupRunning.fill(l, &[("n", &running)]);
