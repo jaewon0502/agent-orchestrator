@@ -92,6 +92,8 @@ struct Goal {
 #[derive(Default, Clone, Debug)]
 struct Job {
     id: String,
+    /// The goal of the card. Empty where the board does not know it.
+    goal: String,
     memory_key: Option<String>,
     agent: String,
     title: String,
@@ -188,7 +190,21 @@ struct View {
 #[derive(Clone)]
 enum Hit {
     Row(usize),
-    Card(String),
+    Card(CardKey),
+}
+
+/// A card by its goal and its number. A home from the status file can know no goal (`""`).
+type CardKey = (String, String);
+
+impl Job {
+    fn key(&self) -> CardKey {
+        (self.goal.clone(), self.id.clone())
+    }
+
+    fn is(&self, (goal, id): &CardKey) -> bool {
+        let same = self.goal == *goal || self.goal.is_empty() || goal.is_empty();
+        same && self.id == *id
+    }
 }
 
 /// The owner supplies a monotonic, decisecond clock. Input cannot send
@@ -240,7 +256,10 @@ pub struct Maedeup {
     /// ↑ and ↓ select a card and not a row (§26.11 `Tab`).
     on_cards: bool,
     /// The selected card. It can have left the table since.
-    card: Option<String>,
+    card: Option<CardKey>,
+    /// The person selected that card, and no row since. The first card is marked by itself, and
+    /// where a row comes to a home without one the keys go to it: neither is the person's choice.
+    chose_card: bool,
     /// Whether the person unfolded or folded the memory panel. Without a choice it opens while
     /// memory runs short.
     memory_open: Option<bool>,
@@ -287,6 +306,7 @@ impl Maedeup {
             refused: false,
             closed: None,
             on_cards: false,
+            chose_card: false,
             card: None,
             memory_open: None,
             logins: None,
@@ -428,9 +448,10 @@ impl Maedeup {
         let hit = hits.iter().find(|(r, _)| r.contains(at)).map(|(_, h)| h);
         match hit.cloned().filter(|_| self.page == Page::Home) {
             Some(Hit::Row(index)) => self.select(index),
-            Some(Hit::Card(id)) => {
+            Some(Hit::Card(key)) => {
                 self.on_cards = true;
-                self.card = Some(id);
+                self.chose_card = true;
+                self.card = Some(key);
             }
             None => {}
         }
@@ -443,12 +464,20 @@ impl Maedeup {
 
     /// Where the selected card is now.
     fn card_index(&self) -> Option<usize> {
-        let id = self.card.as_ref()?;
-        self.board.jobs.iter().position(|j| j.id == *id)
+        let key = self.card.as_ref()?;
+        self.board.jobs.iter().position(|j| j.is(key))
     }
 
-    fn selected_card(&self) -> Option<&str> {
-        self.card_index().and(self.card.as_deref())
+    /// The goal and the number of the selected card, while the home has it.
+    fn selected_card(&self) -> Option<&CardKey> {
+        self.card_index().and(self.card.as_ref())
+    }
+
+    /// The card that the keys of the person are meant for, also where it is gone or a row came
+    /// that took the keys.
+    fn meant_card(&self) -> Option<&CardKey> {
+        let meant = self.chose_card || self.cards_focused();
+        self.card.as_ref().filter(|_| meant)
     }
 
     /// The first card in view, with the selected one in it while the keys act on cards.
@@ -470,7 +499,7 @@ impl Maedeup {
             Some(at) => at.saturating_add_signed(by).min(last),
             None => first,
         };
-        self.card = self.board.jobs.get(at).map(|j| j.id.clone());
+        self.card = self.board.jobs.get(at).map(Job::key);
         self.job_offset = first.clamp((at + 1).saturating_sub(visible), at);
     }
 
@@ -555,8 +584,16 @@ impl Maedeup {
             self.memory_open = None;
         }
         self.board = board;
-        if !same_run || self.card.is_none() {
-            self.card = self.board.jobs.first().map(|j| j.id.clone());
+        // Whatever was selected stays over a loss of the feed and a restart of the engine, also
+        // where it is gone: no other card may take the next key in its place.
+        if self.card.is_none() && self.source == Source::Snapshot {
+            self.card = self.board.jobs.first().map(Job::key);
+        }
+        if self.card.as_ref().is_some_and(|(goal, _)| goal.is_empty())
+            && let Some(at) = self.card_index()
+        {
+            // Now its goal is known, and the same number in another goal is another card.
+            self.card = Some(self.board.jobs[at].key());
         }
         self.celebration = None;
         self.selected = keep.or(newer).unwrap_or(0);
@@ -692,6 +729,7 @@ impl Maedeup {
 
     fn select(&mut self, index: usize) {
         self.on_cards = false;
+        self.chose_card &= !self.has_rows();
         self.selected = index.min(self.board.decisions.len().saturating_sub(1));
         self.reset_scroll();
     }
@@ -832,14 +870,19 @@ impl Maedeup {
             Up | Down | PageDown | PageUp if matches!(self.page, Review | Bottlenecks) => {
                 self.read_on(&self.scroll, key.code);
             }
+            // Nothing is there to select, and what was selected can come back.
+            Tab | Up | Down | PageUp | PageDown
+                if self.page == Home && self.board.jobs.is_empty() && !self.has_rows() => {}
             Tab if self.page == Home => {
-                self.on_cards = !self.cards_focused();
+                self.on_cards = self.has_cards() && !self.cards_focused();
+                self.chose_card = self.cards_focused();
                 if self.cards_focused() && self.card_index().is_none() {
                     self.move_card(0);
                 }
             }
             Up | Down | PageUp | PageDown if self.page == Home && self.cards_focused() => {
                 let page = isize::try_from(view.page_rows.max(1)).unwrap_or(1);
+                self.chose_card = true;
                 self.move_card(match key.code {
                     Up => -1,
                     Down => 1,
