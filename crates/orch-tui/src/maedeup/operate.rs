@@ -869,7 +869,7 @@ impl Operate {
                     .and_then(|t| find(s, &t.id))
                     .is_some_and(|session| waits(session).is_some());
             let on_page = views.iter().any(|(m, view)| (m.answers)(view, item));
-            phase0 || on_page || control::decidable(item) || running::lifts_repo_stop(s, item)
+            phase0 || on_page || control::decidable(item) || self.resumes(s, item)
         };
         let rows = s.todo.decide_now.iter().filter(|item| answered(item));
         rows.map(|item| item.item_id.clone()).collect()

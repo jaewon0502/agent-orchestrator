@@ -426,13 +426,6 @@ pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> 
     }))
 }
 
-/// Whether Enter on this row of the home lifts the stop of a repository that changed outside orch.
-/// It holds up every goal, so no goal has to run for it (§26.4).
-pub(super) fn lifts_repo_stop(s: &Snapshot, row: &TodoItem) -> bool {
-    matches!(row_step(s, row, "enter"), Some(Step::Send(request))
-        if matches!(&request.params, P::Resume { scope, .. } if scope == "repo"))
-}
-
 /// A diagnosis exists for a held card.
 fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
     item.kind == TodoKind::Unhold && card(s, item).is_some_and(|c| c.hold.is_some())
