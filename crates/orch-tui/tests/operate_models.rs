@@ -459,7 +459,8 @@ fn settings_that_could_not_be_read_are_said_so() {
     assert_eq!(kept(&mut r), None);
     *r.wire.slow.lock().unwrap() = None;
     r.key('r');
-    r.until_shown(ko(T::RoleBuild));
+    // The name of a role is also a word of the page without the answer.
+    r.settle();
     assert!(kept(&mut r).is_some(), "{}", r.draw());
 }
 
