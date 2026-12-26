@@ -38,6 +38,12 @@ impl Fixture {
         self.git.set_ref(MAIN, &self.next_commit(tree)).unwrap();
     }
 
+    /// Whether nothing is held.
+    fn goes_on(&self) -> bool {
+        let held = "SELECT count(*) FROM cards WHERE state = 'held'";
+        self.conn.query_row(held, [], |r| r.get(0)) == Ok(0)
+    }
+
     fn strikes(&self) -> usize {
         work::open_strikes(&self.conn, "L1").unwrap().len()
     }
@@ -80,6 +86,152 @@ fn a_rule_that_comes_to_main_meanwhile_sends_the_card_back_without_a_strike() {
         "{handoff}"
     );
     assert_eq!(check["stage"], "nonexec");
+}
+
+const STORE: &str = "tests/test_store.py";
+const MORE: &str = "tests/test_more.py";
+
+/// A build card that may change `notes.txt`, and the test card that writes its two test files.
+/// The worker writes `first`, then the build on it.
+fn a_build_and_its_tests() -> (Fixture, String) {
+    let paths = vec![STORE.to_owned(), MORE.to_owned()];
+    let mut test = CardSpec::new("tests", CardKind::Test, "Tests", "Add tests");
+    test.owns_paths.clone_from(&paths);
+    let mut build = CardSpec::new("build", CardKind::Build, "Notes", "Write the notes");
+    build.owns_paths.push("notes.txt".into());
+    build.acceptance = Some(Acceptance {
+        card: SIBLING.into(),
+        paths,
+        test_ids: vec!["test_more".into()],
+    });
+    let mut f = Fixture::with_cards(&[(CARD, build), (SIBLING, test)]);
+    let first = with_file(&f.git, &f.base, STORE, b"store\n");
+    let first = with_file(&f.git, &first, MORE, b"more\n");
+    f.writes(&first);
+    (f, first)
+}
+
+impl Fixture {
+    /// The next two attempts write the tests of `tests` and the build on them, and both pass.
+    fn writes(&mut self, tests: &str) {
+        let built = with_file(&self.git, tests, "notes.txt", b"draft\n");
+        for tree in [tests.to_owned(), built] {
+            let served_model = None;
+            let done = WorkResult::Succeeded { tree, served_model };
+            self.worker.results.push_back(done);
+            self.checker.results.push_back(CheckResult::Pass);
+            self.judge.results.push_back(pass());
+        }
+    }
+
+    fn run_to(&mut self, state: &str) {
+        for _ in 0..16 {
+            if self.state(CARD) == state {
+                return;
+            }
+            self.engine().tick().unwrap();
+            assert!(self.goes_on());
+            assert_eq!(self.strikes(), 0);
+        }
+        panic!("{} is not {state}", self.state(CARD));
+    }
+}
+
+/// The scope of the build does not reach the rule: only its test card may write the tests.
+#[test]
+fn tests_that_a_new_rule_forbids_are_made_again_and_not_merged() {
+    let (mut f, _) = a_build_and_its_tests();
+    let header = format!("scope = [\"tests/**\"]\nforbid_paths = [\"{STORE}\"]");
+    let decided = with_record(&f.git, &f.base, "0001-store.md", &header);
+    f.judge.concurrent_main = Some(f.next_commit(&decided));
+    let second = with_file(&f.git, &decided, MORE, b"more\n");
+    f.writes(&second);
+    f.checker.results.push_back(CheckResult::Pass);
+    f.run_to("merged");
+
+    let merged = with_file(&f.git, &second, "notes.txt", b"draft\n");
+    assert_eq!(f.git.tree_of(MAIN).unwrap(), merged);
+    assert_eq!(f.checker.rechecks, [merged]);
+    let first = work::get_merge(&f.conn, "M1").unwrap().unwrap();
+    assert_eq!(first.status, "failed");
+    // The next worker of the tests is told of the rule, and why they are written again.
+    let none: Vec<String> = vec![];
+    let rule = vec!["0001".to_owned()];
+    assert_eq!(f.worker.told, [none.clone(), none.clone(), rule, none]);
+    let handoff = f.worker.handoffs[2].as_ref().expect("a handoff");
+    let detail = handoff["checks"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("decision 0001"), "{handoff}");
+}
+
+#[test]
+fn tests_that_main_has_already_are_not_stopped_by_a_new_rule() {
+    let (mut f, first) = a_build_and_its_tests();
+    let header = format!("scope = [\"**\"]\nforbid_paths = [\"{STORE}\"]");
+    let decided = with_record(&f.git, &f.base, "0001-store.md", &header);
+    let decided = with_file(&f.git, &decided, STORE, b"store\n");
+    f.judge.concurrent_main = Some(f.next_commit(&decided));
+    f.checker.results.push_back(CheckResult::Pass);
+    f.run_to("merged");
+    assert_eq!(f.worker.told.len(), 2);
+    let entries = f.git.ls_tree(MAIN).unwrap();
+    let pinned = f.git.ls_tree(&first).unwrap();
+    for path in [STORE, MORE] {
+        let path = std::ffi::OsStr::new(path);
+        assert_eq!(entries.get(path), pinned.get(path));
+    }
+}
+
+/// Builds share a test card, so its tests can be made again while another build is at work.
+#[test]
+fn work_on_tests_that_were_made_again_starts_over_without_a_strike() {
+    use orch_engine::acceptance::{PinInput, pin, pin_ref};
+    for state in ["checking", "queued"] {
+        for pinned in [false, true] {
+            let (mut f, first) = a_build_and_its_tests();
+            f.run_to("judging");
+            let second = with_file(&f.git, &first, MORE, b"other\n");
+            let base = f.git.rev_parse(MAIN).unwrap();
+            f.git.delete_ref(&pin_ref(SIBLING).unwrap(), None).unwrap();
+            let input = PinInput {
+                card_id: SIBLING,
+                base_commit: &base,
+                test_result_tree: &second,
+                acceptance_paths: &[STORE.to_owned(), MORE.to_owned()],
+                lock: None,
+            };
+            let new = pinned.then(|| pin(&f.git, &input).unwrap());
+            orch_store::write(&mut f.conn, |tx| {
+                let now = Fixed.now();
+                work::set_card_state(tx, CARD, state, None, now)?;
+                if state == "queued" {
+                    work::enqueue_merge(tx, "R1", CARD, None, now)?;
+                }
+                if let Some(new) = &new {
+                    return work::set_acceptance(
+                        tx,
+                        SIBLING,
+                        &new.git_ref,
+                        &new.hashes_record(),
+                        now,
+                    );
+                }
+                let drop =
+                    "UPDATE cards SET acceptance_ref = NULL, acceptance_hashes = '[]' WHERE id = ?";
+                tx.execute(drop, [SIBLING])?;
+                // Its worker does not come into this test.
+                work::set_card_state(tx, SIBLING, "waiting_env", None, now)?;
+                Ok(())
+            })
+            .unwrap();
+            f.engine().tick().unwrap();
+            assert_eq!(f.state(CARD), "waiting", "{state} {pinned}");
+            assert_eq!(f.strikes(), 0);
+            if state == "queued" {
+                let row = work::get_merge(&f.conn, "M1").unwrap().unwrap();
+                assert_eq!(row.status, "failed");
+            }
+        }
+    }
 }
 
 #[test]

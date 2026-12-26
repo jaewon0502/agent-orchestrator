@@ -828,8 +828,8 @@ impl Engine<'_> {
         }
         let pins = if c.spec.kind == CardKind::Build {
             match self.pins(c, cards) {
-                Ok(Some(pins)) => Some(pins),
-                Ok(None) => {
+                Ok(Some(pins)) if !self.tests_remade(c, cards, a, Some(&pins.1))? => Some(pins),
+                Ok(_) => {
                     write(self.conn, |tx| state(tx, c, "waiting", now))?;
                     return Ok(());
                 }

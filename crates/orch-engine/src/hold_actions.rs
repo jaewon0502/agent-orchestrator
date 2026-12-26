@@ -1452,11 +1452,16 @@ fn drop_end_to_end_pin(
     if card.acceptance_ref.is_none() || card.spec["end_to_end"] != true {
         return Ok(false);
     }
+    drop_pin(tx, &card.id)?;
+    Ok(true)
+}
+
+pub(crate) fn drop_pin(tx: &Transaction<'_>, card_id: &str) -> Result<(), StoreError> {
     tx.execute(
         "UPDATE cards SET acceptance_ref = NULL, acceptance_hashes = '[]' WHERE id = ?1",
-        [&card.id],
+        [card_id],
     )?;
-    Ok(true)
+    Ok(())
 }
 
 fn release_for_retry(

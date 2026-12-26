@@ -583,6 +583,32 @@ impl<'a> Engine<'a> {
         };
         Ok(Some((full, own)))
     }
+
+    /// The tests of this build are being made again, or were since its attempt `a` started on
+    /// them (§10): the attempt is about tests that no longer count. `own` is its pin now.
+    pub(super) fn tests_remade(
+        &self,
+        card: &Card,
+        cards: &[Card],
+        a: &AttemptRow,
+        own: Option<&Pin>,
+    ) -> Result<bool> {
+        let Some(tests) = (card.spec.acceptance.as_ref())
+            .filter(|_| card.spec.kind == CardKind::Build)
+            .and_then(|a| cards.iter().find(|t| t.id == a.card))
+        else {
+            return Ok(false);
+        };
+        let Some(own) = own else {
+            return Ok(tests.acceptance_ref.is_none());
+        };
+        // A start tree that never had its tests is trouble of the manager, which the checks report.
+        if last_success(self.conn, &tests.id)?.is_none_or(|t| t.started_at < a.started_at) {
+            return Ok(false);
+        }
+        let (hashes, paths) = (&own.file_hashes, Some(own.paths.as_slice()));
+        Ok(!acceptance::verify_hashes(self.git, &a.start_tree, hashes, paths)?.is_empty())
+    }
 }
 
 pub(crate) fn insert_batch(

@@ -89,6 +89,8 @@ enum Failure<'a> {
     MissingWork,
     /// `main` forbids by now what the change does. Its worker could not know that.
     NewDecision,
+    /// The acceptance tests of the change are made again, and then the change.
+    NewTests,
 }
 
 /// `(card, start tree, result tree)` of a queued change.
@@ -248,7 +250,14 @@ impl Engine<'_> {
                 Failure::MissingWork,
             );
         };
-        let pins = match self.pins(c, cards) {
+        let pins = self.pins(c, cards);
+        if let Ok(pins) = &pins
+            && self.tests_remade(c, cards, &a, pins.as_ref().map(|(_, own)| own))?
+        {
+            let why = "the acceptance tests of this work are made again";
+            return self.merge_failed(c, row, cards, why, Failure::NewTests);
+        }
+        let pins = match pins {
             Ok(None) if c.spec.kind != CardKind::Build && !c.spec.end_to_end => None,
             Ok(Some(pins)) => Some(pins),
             _ => {
@@ -361,7 +370,33 @@ impl Engine<'_> {
             return Ok(true);
         };
         let from = self.git.tree_of(&cand.main_old)?;
-        if let Some(number) = self.newly_forbidden(c, &a, &cand.main_old, (&from, tree), strip)? {
+        let changed = |strip: &[String]| -> Result<Vec<String>> {
+            let changes = self.git.changes(&from, tree, strip)?;
+            let paths = changes.iter().map(|c| glob_text(&c.path).into_owned());
+            Ok(paths.collect())
+        };
+        let changes = changed(strip)?;
+        // The pinned tests that main does not have come to it with the build. Their own card
+        // wrote them, so its scope and its attempt say what holds for them.
+        if let Some(test) = (c.spec.acceptance.as_ref())
+            .filter(|_| c.spec.kind == CardKind::Build)
+            .and_then(|a| cards.iter().find(|t| t.id == a.card))
+        {
+            let mut tests = changed(&[])?;
+            tests.retain(|path| !changes.contains(path));
+            let written =
+                last_success(self.conn, &test.id)?.ok_or(Error::Invalid("missing test attempt"))?;
+            if let Some(number) = self.newly_forbidden(test, &written, &cand.main_old, &tests)? {
+                let why = format!(
+                    "decision {number} came to main after the acceptance tests were written and \
+                     forbids a path they change, so they are made again"
+                );
+                self.remake_tests(test, &written, &why)?;
+                let h = self.recheck_handoff(c, &cand, "card_or_test", None, &why)?;
+                return self.merge_failed_with(c, row, cards, &why, Failure::NewTests, h);
+            }
+        }
+        if let Some(number) = self.newly_forbidden(c, &a, &cand.main_old, &changes)? {
             let why = format!(
                 "decision {number} came to main after this work began and forbids a path it changes"
             );
@@ -453,28 +488,39 @@ impl Engine<'_> {
         )
     }
 
-    /// The decision that forbids what `c` changes for a card that starts now, but did not for
-    /// the attempt `a`.
+    /// The decision that forbids one of `paths` to `c` when it starts now, but did not to its
+    /// attempt `a`.
     fn newly_forbidden(
         &self,
         c: &Card,
         a: &read::AttemptRow,
         main: &str,
-        (from, tree): (&str, &str),
-        strip: &[String],
+        paths: &[String],
     ) -> Result<Option<String>> {
         let current = decisions::for_attempt(self.git, main, self.now(), &c.spec)?;
         if current.iter().all(|d| d.forbid_paths.is_empty()) {
             return Ok(None);
         }
         let told = decisions::for_attempt(self.git, &a.base_sha, a.started_at, &c.spec)?;
-        let changes = self.git.changes(from, tree, strip)?;
-        Ok(changes.iter().find_map(|change| {
-            let path = glob_text(&change.path);
-            decisions::forbidding(&current, &path)
-                .filter(|_| decisions::forbidding(&told, &path).is_none())
+        Ok(paths.iter().find_map(|path| {
+            decisions::forbidding(&current, path)
+                .filter(|_| decisions::forbidding(&told, path).is_none())
                 .map(|d| d.number.clone())
         }))
+    }
+
+    /// Send the card `test` back to write its tests again. They are no longer pinned, and the
+    /// builds that started on them see that by [`Engine::tests_remade`].
+    fn remake_tests(&mut self, test: &Card, a: &read::AttemptRow, why: &str) -> Result<()> {
+        let ran = Some(("nonexec", 1, super::checker::Tests::default()));
+        let handoff = self.failed_handoff(test, a, "implementation", ran, why)?;
+        let now = self.now();
+        write(self.conn, |tx| {
+            crate::hold_actions::drop_pin(tx, &test.id)?;
+            handoff.save(tx, why, now)?;
+            state(tx, test, "ready", now)
+        })?;
+        Ok(())
     }
 }
 
@@ -842,7 +888,18 @@ impl Engine<'_> {
         else {
             return Ok(None);
         };
-        let mut h = self.handoff(c, &a, "recheck_failed")?;
+        self.failed_handoff(c, &a, cause, ran, detail).map(Some)
+    }
+
+    fn failed_handoff(
+        &self,
+        c: &Card,
+        a: &read::AttemptRow,
+        cause: &str,
+        ran: Option<(&str, usize, super::checker::Tests)>,
+        detail: &str,
+    ) -> Result<Handoff> {
+        let mut h = self.handoff(c, a, "recheck_failed")?;
         let none = Default::default();
         let prev = read::kv_get(self.conn, &key(c, "handoff"))?;
         h.failed(
@@ -858,7 +915,7 @@ impl Engine<'_> {
             prev.as_ref(),
         );
         h.report(&redact(detail));
-        Ok(Some(h))
+        Ok(h)
     }
 
     fn merge_infra(
@@ -947,6 +1004,10 @@ impl Engine<'_> {
                 Failure::NewDecision => {
                     kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
                     state(tx, c, "ready", now)
+                }
+                Failure::NewTests => {
+                    kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
+                    state(tx, c, "waiting", now)
                 }
             }
         })?;
