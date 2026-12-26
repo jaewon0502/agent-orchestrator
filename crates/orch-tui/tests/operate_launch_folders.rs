@@ -131,6 +131,18 @@ fn a_plan_names_the_folders_it_runs_checks_in() {
     }
 }
 
+/// Two folders whose names look the same are two folders.
+#[test]
+fn a_folder_of_a_plan_with_an_unseen_character_does_not_read_as_another_one() {
+    let folders = ["web".to_owned(), "web\u{200b}".to_owned()];
+    for locale in LANGUAGES {
+        for width in WIDTHS {
+            let shown = opened(&plan(&folders, locale), (width, 90)).draw();
+            says(&shown, r"2 · vitest (web), vitest (web\u{200b})");
+        }
+    }
+}
+
 #[test]
 fn on_a_low_window_neither_key_starts_before_every_folder_was_shown() {
     for locale in LANGUAGES {
