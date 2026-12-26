@@ -46,9 +46,9 @@ pub(super) enum Page {
     PlanModels(String),
     /// The routes that this card can take.
     CardModel(String),
-    /// The models of this goal, the choice that is not sent yet, and the companies that the
-    /// settings named when it was made.
-    GoalModels(String, models::Draft, Vec<String>),
+    /// The models of this goal, the choice that is not sent yet, and what the page knew when it
+    /// was made.
+    GoalModels(String, models::Draft, models::Seen),
 }
 
 /// An open page, and where the person was on the one below it.
@@ -139,6 +139,15 @@ impl Page {
         }
     }
 
+    /// What of the snapshot the answer to [`Self::look`] goes by. It is asked again when this
+    /// changes, and nothing is sent until then.
+    fn base(&self, s: &Snapshot) -> Option<Value> {
+        match self {
+            Self::GoalModels(..) => Some(models::routes(s)),
+            _ => None,
+        }
+    }
+
     /// The names of the rows that ↑ and ↓ select.
     fn rows(&self, v: &Side) -> Vec<String> {
         match self {
@@ -163,7 +172,9 @@ impl Page {
             Self::Skills(_) => skills::content(v),
             Self::PlanModels(goal) => models::plan_content(v, goal),
             Self::CardModel(card) => models::card_content(v, card),
-            _ => json!({ "found": v.json(), "failed": v.failed, "rows": self.rows(v) }),
+            _ => json!({
+                "found": v.json(), "failed": v.failed, "rows": self.rows(v), "base": self.base(v.s),
+            }),
         }
     }
 
@@ -224,8 +235,9 @@ impl Operate {
         }
     }
 
-    pub(super) fn over_look(&self) -> Option<Look> {
-        self.over.last()?.page.look(self.snapshot()?)
+    pub(super) fn over_look(&self) -> Option<(Look, Option<Content>)> {
+        let (page, s) = (&self.over.last()?.page, self.snapshot()?);
+        Some((page.look(s)?, page.base(s).map(Content::Home)))
     }
 
     pub(super) fn over_rows(&self) -> Option<Vec<String>> {

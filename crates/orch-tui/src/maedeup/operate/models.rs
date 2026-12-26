@@ -28,6 +28,16 @@ const VENDORS: [&str; 3] = ["anthropic", "google", "openai"];
 /// A choice that is not sent yet. `None`: the person changed nothing on the page.
 pub(super) type Draft = Option<GoalModelOverride>;
 
+/// What the page of a goal knew when the choice on it was made.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Seen {
+    /// The companies that the settings named.
+    companies: Vec<String>,
+    /// The company of every route that could work when a choice was made. A route that cannot
+    /// work is named without its company.
+    routes: BTreeMap<String, String>,
+}
+
 pub(super) fn difficulty(l: Locale, how: Difficulty) -> &'static str {
     match how {
         Difficulty::Easy => T::DifficultyEasy.text(l),
@@ -274,8 +284,8 @@ fn read(v: &Side) -> Option<Answer> {
 
 /// The companies of the settings, or the ones `seen` before while a new answer is on its way: the
 /// rows must not move under the next key.
-fn companies(v: &Side, seen: &[String]) -> Vec<String> {
-    read(v).map_or_else(|| seen.to_vec(), |answer| answer.companies)
+fn companies(v: &Side, seen: &Seen) -> Vec<String> {
+    read(v).map_or_else(|| seen.companies.clone(), |answer| answer.companies)
 }
 
 /// What becomes of a pin of the settings for this goal.
@@ -375,13 +385,13 @@ impl Choice {
         }
     }
 
-    fn take(&self, s: &Snapshot, models: &mut GoalModelOverride) {
+    /// `routes`: the companies of [`Seen`]. The pin of a route whose company nobody told stays.
+    fn take(&self, routes: &BTreeMap<String, String>, models: &mut GoalModelOverride) {
         match self {
             Self::Preset(preset) => models.preset = *preset,
             Self::Vendor(vendor) if self.on(models) => {
                 models.enabled_vendors.retain(|v| v != vendor);
-                let known = known(s);
-                let of = |id: &String| known.iter().any(|(i, m)| *i == id && m.vendor == **vendor);
+                let of = |id: &String| routes.get(id).is_some_and(|v| v == vendor);
                 models.role_pins.retain(|_, id| !of(id));
             }
             Self::Vendor(vendor) => models.enabled_vendors.push((*vendor).to_owned()),
@@ -393,6 +403,16 @@ impl Choice {
             }
         }
     }
+}
+
+/// What the outcome of a choice goes by. The attempts that run say nothing about it.
+pub(super) fn routes(s: &Snapshot) -> Value {
+    let roles = s.orchestration.roles.iter();
+    json!(
+        roles
+            .map(|r| (&r.role, &r.order, &r.active, &r.models, &r.skipped))
+            .collect::<Vec<_>>()
+    )
 }
 
 /// The routes that can work now, with their models.
@@ -454,15 +474,19 @@ fn choices(s: &Snapshot, companies: &[String]) -> Vec<Choice> {
     all
 }
 
-pub(super) fn goal_rows(v: &Side, seen: &[String]) -> Vec<String> {
+pub(super) fn goal_rows(v: &Side, seen: &Seen) -> Vec<String> {
     let all = choices(v.s, &companies(v, seen));
     all.iter().map(Choice::name).collect()
 }
 
-/// How many cards of the goal still have work to come.
+/// How many cards of the goal still have work to come, as its page counts them.
 fn cards_left(s: &Snapshot, goal: &str) -> usize {
     let open = |c: &&orch_contract::CardRow| {
-        c.goal_id == goal && !matches!(c.state, CardState::Merged | CardState::Cancelled)
+        c.goal_id == goal
+            && !matches!(
+                c.state,
+                CardState::Merged | CardState::Pinned | CardState::Cancelled
+            )
     };
     match s.cards.iter().filter(open).count() {
         0 => cards(s, goal).len(),
@@ -546,7 +570,7 @@ fn not_now<'a>(s: &'a Snapshot, role: &str, id: &str) -> Option<&'a MessageRef> 
     Some(&skip.reason)
 }
 
-pub(super) fn goal_sheet(v: &Side, goal: &str, draft: &Draft, seen: &[String]) -> Sheet {
+pub(super) fn goal_sheet(v: &Side, goal: &str, draft: &Draft, seen: &Seen) -> Sheet {
     let (l, s) = (v.l, v.s);
     let title = |text: T| Line::from(span(text.text(l), GEMINI));
     let mut lines = vec![title(match draft {
@@ -645,13 +669,7 @@ fn last_company(all: &[Choice], draft: &Draft, choice: &Choice) -> bool {
     on(choice) && !all.iter().any(|c| c != choice && on(c))
 }
 
-pub(super) fn goal_key(
-    v: &Side,
-    goal: &str,
-    draft: &Draft,
-    seen: &[String],
-    code: KeyCode,
-) -> Move {
+pub(super) fn goal_key(v: &Side, goal: &str, draft: &Draft, seen: &Seen, code: KeyCode) -> Move {
     let companies = companies(v, seen);
     let all = choices(v.s, &companies);
     match (code, all.get(v.row), draft) {
@@ -667,8 +685,12 @@ pub(super) fn goal_key(
         }
         (KeyCode::Char(' '), Some(choice), _) => {
             let mut models = draft.clone().unwrap_or_else(plainly);
-            choice.take(v.s, &mut models);
-            Move::Change(Page::GoalModels(goal.to_owned(), Some(models), companies))
+            let mut routes = seen.routes.clone();
+            let known = known(v.s).into_iter();
+            routes.extend(known.map(|(id, m)| (id.clone(), m.vendor.clone())));
+            choice.take(&routes, &mut models);
+            let seen = Seen { companies, routes };
+            Move::Change(Page::GoalModels(goal.to_owned(), Some(models), seen))
         }
         (KeyCode::Enter, _, None) => Move::Step(Step::Tell(T::ModelsUnchanged)),
         // Nothing goes out before the page shows what it comes to.
