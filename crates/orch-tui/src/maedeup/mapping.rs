@@ -785,6 +785,7 @@ fn job(l: Locale, card: &CardRow) -> Option<Job> {
         .collect();
     Some(Job {
         id: plain(&card.card_id),
+        goal: card.goal_id.clone(),
         memory_key,
         title: plain(&card.title.text),
         agent: agent.into(),
