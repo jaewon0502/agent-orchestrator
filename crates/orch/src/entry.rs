@@ -98,12 +98,9 @@ pub(crate) fn refuse(msg: Msg, args: &[(&str, &str)]) -> Reply {
     Reply::err(1, line(locale(), msg, args))
 }
 
-/// A path for the terminal: a control character in a name is not passed on.
+/// A path for the terminal: a character that it would act on or hide is not passed on.
 fn shown(path: &Path) -> String {
-    let text = path.display().to_string();
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+    light::legible(&path.display().to_string())
 }
 
 pub(crate) fn request_id() -> Option<String> {
@@ -334,6 +331,17 @@ impl Place {
         }
     }
 
+    /// Whether a question can name the folders that a start makes and registers: a yes to a name
+    /// that is shown as another one is a yes to nothing.
+    fn named(&self) -> Result<(), Reply> {
+        let whole = |path: &Path| path.to_str().is_some_and(light::shows);
+        let mut paths = [self.cwd.as_path(), &self.paths.root, self.config()].into_iter();
+        match paths.find(|path| !whole(path)) {
+            Some(path) => Err(refuse(Msg::OpenUnnamed, &[("folder", &shown(path))])),
+            None => Ok(()),
+        }
+    }
+
     /// The first-run page (§23.1). `None` where it cannot do the work: no route is missing,
     /// control files are there already, the screen cannot be drawn, or a question about an
     /// earlier installation comes first.
@@ -347,7 +355,7 @@ impl Place {
         if !new || !first::fits() {
             return None;
         }
-        let folder = match self.folder() {
+        let folder = match self.folder().and_then(|f| self.named().map(|()| f)) {
             Ok(folder) => folder,
             Err(reply) => return Some(Err(reply)),
         };
@@ -431,10 +439,11 @@ impl Place {
         } else {
             None
         };
-        if let Some(question) = question
-            && ask(&question).is_none_or(|answer| !answer.is_empty())
-        {
-            return Err(cancelled());
+        if let Some(question) = question {
+            self.named()?;
+            if ask(&question).is_none_or(|answer| !answer.is_empty()) {
+                return Err(cancelled());
+            }
         }
         // Only a person lifts a full stop, and Enter is the confirmation (§11.2, §26.6).
         let stopped = install::fully_stopped(&self.paths).map_err(install)?;

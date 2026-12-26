@@ -285,12 +285,17 @@ impl Home {
 
     /// The same at a terminal that cannot draw a screen.
     fn types_plain(&self, args: &[&str]) -> Typed<'_> {
+        self.types_at(&self.plain(), "work", args)
+    }
+
+    /// `orch` at a terminal that cannot draw a screen.
+    fn plain(&self) -> PathBuf {
         let plain = self.0.join("plain");
         script(
             &plain,
             &format!("#!/bin/sh\necho $$ > \"$ENTRY_PID\"\nTERM=dumb exec '{ORCH}' \"$@\"\n"),
         );
-        self.types_at(&plain, "work", args)
+        plain
     }
 
     fn types_at(&self, start: &Path, folder: &str, args: &[&str]) -> Typed<'_> {
@@ -1152,5 +1157,25 @@ fn a_repository_without_a_commit_is_named_before_anything_is_made() {
     let (code, text) = home.types_plain(&[]).ends();
     assert_eq!(code, 1);
     assert!(text.contains(&ko("open_no_commit")), "{text}");
+    assert!(home.untouched());
+}
+
+/// The person agrees to the folder that the question names, so one whose name a terminal would
+/// change is refused before anything is asked.
+#[test]
+fn a_folder_that_cannot_be_named_is_not_asked_about() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    for folder in ["wo\u{200b}rk", "wo\trk"] {
+        fs::create_dir(home.0.join(folder)).unwrap();
+        // With the first page of the screen, and at a terminal that cannot draw one.
+        for start in [home.start(), home.plain()] {
+            let (code, text) = home.types_at(&start, folder, &[]).ends();
+            assert!(text.contains(&ko("open_unnamed")), "{folder:?} {text}");
+            assert!(text.contains("wo?rk"), "{folder:?} {text}");
+            assert_eq!(code, 1);
+        }
+    }
     assert!(home.untouched());
 }

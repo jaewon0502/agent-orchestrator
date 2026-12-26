@@ -6,6 +6,7 @@
 //! sentence of either language.
 
 use orch_client::{ClientError, StatusReport, StopOutcome};
+use orch_contract::text::is_terminal_safe;
 use orch_contract::{
     ActionParams, ActionResponse, ActionStatus, DisplayText, EngineState, Locale, StatusJson,
     TodoItem,
@@ -200,6 +201,7 @@ messages! {
     PolicyCut = "policy_cut",
     PolicyUnread = "policy_unread",
     ActUnnamed = "act_unnamed",
+    OpenUnnamed = "open_unnamed",
 }
 
 type Catalog = BTreeMap<String, String>;
@@ -229,11 +231,19 @@ pub(crate) fn say(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
         .get(msg.key())
         .or_else(|| EN.get(msg.key()))
         .map_or(msg.key(), String::as_str);
-    let mut text = template.to_owned();
-    for (name, value) in args {
-        text = text.replace(&format!("{{{name}}}"), value);
+    // In one pass: a value may hold what reads as another placeholder.
+    let (mut text, mut rest) = (String::new(), template);
+    while let Some((before, after)) = rest.split_once('{') {
+        text.push_str(before);
+        let filled = after.split_once('}').and_then(|(name, after)| {
+            let (_, value) = args.iter().find(|(known, _)| *known == name)?;
+            Some((*value, after))
+        });
+        let (value, after) = filled.unwrap_or(("{", after));
+        text.push_str(value);
+        rest = after;
     }
-    text
+    text + rest
 }
 
 /// One line of `msg`, for a reply.
@@ -555,6 +565,17 @@ pub(crate) fn why(error: &ClientError) -> Msg {
     }
 }
 
+/// Whether a terminal shows every character of `s`, and on one line.
+pub(crate) fn shows(s: &str) -> bool {
+    !s.contains('\n') && is_terminal_safe(s)
+}
+
+/// `s` with `?` for each character that a terminal would act on or hide.
+pub(crate) fn legible(s: &str) -> String {
+    let shown = |c: char| shows(c.encode_utf8(&mut [0; 4]));
+    s.chars().map(|c| if shown(c) { c } else { '?' }).collect()
+}
+
 /// Whether `s` is plainly an id or a wire name. It has no greatest length: a cut one is no name.
 fn is_plain(s: &str) -> bool {
     let known = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':');
@@ -774,6 +795,15 @@ mod tests {
         );
         assert!(ko(Msg::StopRefused).contains("{code}"));
         assert!(!say(Locale::Ko, Msg::StopRefused, &[("code", "x")]).contains("{code}"));
+    }
+
+    /// A folder can be called as a placeholder is.
+    #[test]
+    fn a_value_is_not_read_as_part_of_the_message() {
+        let args = [("folder", "/work/{state}"), ("state", "/orch")];
+        let asked = say(Locale::En, Msg::OpenAdd, &args);
+        assert!(asked.contains("registered: /work/{state}\n"), "{asked}");
+        assert!(asked.contains("records in /orch."), "{asked}");
     }
 
     /// `orch resume` sends the person here for the name of what is stopped.
