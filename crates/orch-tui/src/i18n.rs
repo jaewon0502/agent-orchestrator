@@ -815,6 +815,7 @@ screen_text! {
     ModelsNoKeys = "models.no_keys",
     ModelsUnchanged = "models.unchanged",
     ModelsFailed = "models.failed",
+    ModelsLastCompany = "models.last_company",
     PresetFast = "models.preset.fast",
     PresetFastWhat = "models.preset.fast_what",
     PresetBalanced = "models.preset.balanced",

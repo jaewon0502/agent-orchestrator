@@ -287,3 +287,54 @@ fn a_route_that_cannot_work_now_is_not_pinned_for_a_goal() {
     assert_eq!(r.screen.notice(), Some(T::ModelNotNow));
     assert!(r.draw().contains(ko(T::ModelsNow)));
 }
+
+/// Without the engine's answer the page cannot show what the choice comes to, so Enter waits.
+#[test]
+fn a_choice_whose_outcome_could_not_be_read_is_not_sent() {
+    let mut r = plan();
+    judged_by(&r, |_| {});
+    r.key('w');
+    r.settle();
+    *r.wire.slow.lock().unwrap() = Some("orchestration");
+    go(&mut r, ko(T::PresetBest));
+    r.key(' ');
+    r.until_shown(ko(T::ModelsFailed));
+    r.settle();
+    r.enter();
+    r.idle();
+    assert_eq!(r.screen.notice(), Some(T::ModelsFailed));
+    assert!(r.none_sent());
+
+    *r.wire.slow.lock().unwrap() = None;
+    r.key('r');
+    r.settle();
+    r.enter();
+    r.idle();
+    assert_eq!(r.sent().len(), 1);
+}
+
+#[test]
+fn the_last_company_of_a_goal_stays_on() {
+    let mut r = plan();
+    judged_by(&r, |_| {});
+    r.key('w');
+    r.settle();
+    let mut on: Vec<String> = Vec::new();
+    for line in r.draw().lines() {
+        if let Some((_, name)) = line.split_once("[x] ") {
+            on.extend(name.split_whitespace().next().map(str::to_owned));
+        }
+    }
+    assert!(on.len() > 1, "{}", r.draw());
+    let last = on.pop().unwrap();
+    for name in on {
+        go(&mut r, &format!("[x] {name}"));
+        r.key(' ');
+        r.settle();
+        assert!(picked(&mut r).contains("[ ]"), "{}", r.draw());
+    }
+    go(&mut r, &format!("[x] {last}"));
+    r.key(' ');
+    assert_eq!(r.screen.notice(), Some(T::ModelsLastCompany));
+    assert!(picked(&mut r).contains("[x]"), "{}", r.draw());
+}

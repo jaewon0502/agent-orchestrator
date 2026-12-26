@@ -512,6 +512,13 @@ pub(super) fn goal_sheet(v: &Side, goal: &str, draft: &Draft) -> Sheet {
     }
 }
 
+/// Whether this turns off the only company of the page that is on. The engine takes no such choice.
+fn last_company(all: &[Choice], draft: &Draft, choice: &Choice) -> bool {
+    let models = draft.clone().unwrap_or_else(plainly);
+    let on = |c: &Choice| matches!(c, Choice::Vendor(_)) && c.on(&models);
+    on(choice) && !all.iter().any(|c| c != choice && on(c))
+}
+
 pub(super) fn goal_key(v: &Side, goal: &str, draft: &Draft, code: KeyCode) -> Move {
     let all = choices(v.s);
     match (code, all.get(v.row), draft) {
@@ -522,6 +529,9 @@ pub(super) fn goal_key(v: &Side, goal: &str, draft: &Draft, code: KeyCode) -> Mo
         {
             Move::Step(Step::Tell(T::ModelNotNow))
         }
+        (KeyCode::Char(' '), Some(choice), _) if last_company(&all, draft, choice) => {
+            Move::Step(Step::Tell(T::ModelsLastCompany))
+        }
         (KeyCode::Char(' '), Some(choice), _) => {
             let mut models = draft.clone().unwrap_or_else(plainly);
             choice.take(v.s, &mut models);
@@ -529,8 +539,9 @@ pub(super) fn goal_key(v: &Side, goal: &str, draft: &Draft, code: KeyCode) -> Mo
         }
         (KeyCode::Enter, _, None) => Move::Step(Step::Tell(T::ModelsUnchanged)),
         // Nothing goes out before the page shows what it comes to.
-        (KeyCode::Enter, _, Some(_)) if v.found.is_none() && !v.failed => {
-            Move::Step(Step::Tell(T::Loading))
+        (KeyCode::Enter, _, Some(_)) if read(v).is_none() => {
+            let lost = v.failed || v.found.is_some();
+            Move::Step(Step::Tell(if lost { T::ModelsFailed } else { T::Loading }))
         }
         (KeyCode::Enter, _, Some(models)) => {
             let params = P::GoalSetModels {
