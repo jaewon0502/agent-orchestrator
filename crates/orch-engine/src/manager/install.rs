@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use orch_contract::{
-    DetectReport, DoctorReport, FolderKind, JudgeDiversity, MessageKey, MessageRef, PersonalSkill,
-    RouteProposal, TodoItem,
+    DetectReport, DisplayText, DoctorReport, FolderKind, JudgeDiversity, MessageKey, MessageRef,
+    PersonalSkill, RouteProposal, TextOrigin, TodoItem,
 };
 use orch_store::read;
 use orch_store::work::{self, RepoRow};
@@ -956,6 +956,17 @@ pub fn shows_control(paths: &StatePaths, dir: &Path, row: Option<&TodoItem>) -> 
     }
 }
 
+/// All that the control folder `dir` changes, while its plan is the one of `plan_hash`: a row
+/// holds only the first of a long change (§27.1). `None` for another plan or one that cannot be
+/// read here. It takes no lock.
+#[must_use]
+pub fn control_changes(paths: &StatePaths, dir: &Path, plan_hash: &str) -> Option<DisplayText> {
+    let conn = orch_store::open_read_only(paths.db()).ok()?;
+    let plan = apply::plan(&conn, dir).ok()?;
+    let same = plan.changed && plan.hash == plan_hash;
+    same.then(|| DisplayText::new(plan.review_text, TextOrigin::Human))
+}
+
 /// The report of `orch doctor` (§22.4) for what was `found` on the machine, with the limits
 /// seen last and the personal skills under `home`. It is kept for the settings and the
 /// skills are scanned again, unless a manager runs: only it writes then. A check makes no
@@ -1232,6 +1243,13 @@ mod tests {
                 );
             }
         }
+        // All of a change is read only from the files that its plan was made from.
+        let hash = |row: &Option<TodoItem>| row.as_ref()?.control_apply.clone();
+        let [asked, other] = [&rows[1], &rows[2]].map(|row| hash(row).unwrap().plan_hash);
+        fs::write(&policy, &states[1]).unwrap();
+        let whole = control_changes(&p.paths, &dir, &asked);
+        assert_eq!(whole, rows[1].as_ref().unwrap().detail);
+        assert_eq!(control_changes(&p.paths, &dir, &other), None);
         // A manager of another version says neither the plan nor what is wrong.
         let mut old = rows[1].clone().unwrap();
         old.control_apply = None;

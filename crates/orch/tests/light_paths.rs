@@ -930,6 +930,29 @@ fn changes_without_a_plan_are_shown_and_not_applied() {
     assert!(asked.iter().all(|args| args["params"].is_null()));
 }
 
+/// §27.1: a row holds only the first of a long change, which may end in a value that a person has
+/// to see. Without the files that it was made from, no more of it can be shown.
+#[test]
+fn a_change_that_is_not_shown_whole_is_not_applied() {
+    let mut view = scenario(include_str!(
+        "../../orch-mock/scenarios/control_apply_review.json"
+    ));
+    view["todo"]["decide_now"][0]["detail"]["truncated"] = json!(true);
+    let changes = view["todo"]["decide_now"][0]["detail"]["text"].clone();
+    let root = Root::new();
+    let asked = answering(&root, "operate", move |_| view.clone());
+    let out = root.command(&["policy", "diff"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let shown = format!("{}\u{2026}\n", changes.as_str().unwrap());
+    assert_eq!(said(out.stdout), shown);
+    let out = root.command(&["policy", "apply"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(said(out.stderr), ko("policy_cut", &[]) + "\n");
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().all(|args| args["params"].is_null()));
+}
+
 /// The log of `count` events, a page at a time as the engine gives it.
 fn event_page(count: i64, args: &Value) -> Value {
     let end = args["before"].as_i64().unwrap_or(count + 1);

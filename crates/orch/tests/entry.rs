@@ -1074,6 +1074,17 @@ fn a_terminal_without_the_screen_reads_and_confirms_what_the_screens_do() {
     answers(apply, &ask, "\r", 0, &ko("act_applied"));
     assert!(run(&["policy", "diff"], 0).contains(&ko("policy_same")));
 
+    // A change longer than a row holds (§27.1) is shown to its end before it is applied.
+    let long = "# why\n".repeat(500) + &before.replace("_pct = 20", "_pct = 40");
+    fs::write(&policy, long).unwrap();
+    assert!(run(&["policy", "diff"], 0).contains("+human_reserve_pct = 40"));
+    let mut orch = home.types(apply);
+    orch.shows("+human_reserve_pct = 40");
+    orch.shows(&ask);
+    orch.types("\r");
+    orch.shows(&ko("act_applied"));
+    assert_eq!(orch.ends().0, 0);
+
     let paths = StatePaths::new(home.state());
     let offerings = orch_engine::manager::install::offerings(&paths).unwrap();
     let id = offerings[0].id.as_str();

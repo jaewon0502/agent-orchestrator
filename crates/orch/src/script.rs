@@ -84,9 +84,7 @@ pub(crate) fn run(words: &[OsString]) -> Reply {
         }),
         ["events", ref options @ ..] => events(options).unwrap_or_else(|| mistaken("events")),
         ["log", "attempt", id] if is(Kind::Attempt, id) => log(id),
-        ["policy", "diff"] => {
-            changed().map_or_else(|said| said, |(_, changes)| Reply::out(0, changes))
-        }
+        ["policy", "diff"] => diff(),
         ["policy", "apply"] => apply(),
         _ => mistaken(words[0]),
     }
@@ -342,9 +340,9 @@ fn waiting() -> Result<Option<TodoItem>, Reply> {
     }
 }
 
-/// That row with what the files change. `Err` says that nothing waits, or why the files cannot be
-/// applied.
-fn changed() -> Result<(TodoItem, String), Reply> {
+/// That row with what the files change, whole if it can be read. `Err` says that nothing waits, or
+/// why the files cannot be applied.
+fn changed() -> Result<(TodoItem, DisplayText), Reply> {
     let l = locale();
     let Some(row) = waiting()? else {
         return Err(Reply::out(0, line(l, Msg::PolicySame, &[])));
@@ -362,12 +360,25 @@ fn changed() -> Result<(TodoItem, String), Reply> {
         }
         return Err(Reply::err(1, said));
     }
-    let Some(changes) = &row.detail else {
+    let Some(mut changes) = row.detail.clone() else {
         return Err(Reply::err(1, line(l, Msg::PolicyNoPlan, &[])));
     };
-    let more = if changes.truncated { "\u{2026}" } else { "" };
-    let changes = format!("{}{more}\n", changes.text);
+    if changes.truncated
+        && let (Ok(at), Some(plan)) = (crate::place(), &row.control_apply)
+        && let Some(whole) = install::control_changes(&at.paths, &at.control, &plan.plan_hash)
+    {
+        changes = whole;
+    }
     Ok((row, changes))
+}
+
+fn diff() -> Reply {
+    let (_, changes) = match changed() {
+        Ok(found) => found,
+        Err(reply) => return reply,
+    };
+    let more = if changes.truncated { "\u{2026}" } else { "" };
+    Reply::out(0, format!("{}{more}\n", changes.text))
 }
 
 fn apply() -> Reply {
@@ -379,10 +390,14 @@ fn apply() -> Reply {
     let Some(plan) = &row.control_apply else {
         return Reply::err(1, line(locale(), Msg::PolicyNoPlan, &[]));
     };
+    // The hash names all of the changes, so a yes to some of them is none (§27.4).
+    if changes.truncated {
+        return Reply::err(1, line(locale(), Msg::PolicyCut, &[]));
+    }
     let plan_hash = plan.plan_hash.clone();
     light::act(
         ActionParams::ControlApply { plan_hash },
         Some(&row),
-        |asked| agreed(&format!("{changes}{asked}")),
+        |asked| agreed(&format!("{}\n{asked}", changes.text)),
     )
 }

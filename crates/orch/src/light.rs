@@ -194,6 +194,7 @@ messages! {
     LogGone = "log_gone",
     PolicySame = "policy_same",
     PolicyNoPlan = "policy_no_plan",
+    PolicyCut = "policy_cut",
     PolicyUnread = "policy_unread",
 }
 
