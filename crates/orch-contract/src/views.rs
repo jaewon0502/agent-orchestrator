@@ -1025,6 +1025,9 @@ pub struct Briefing {
     /// it names all of them, or the engine that made the briefing did not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub one_way_left_out: Option<i64>,
+    /// The full tests that did not run for this goal, as `PrepareProgress.suites_left_out`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suites_left_out: Option<Vec<SuiteLeftOut>>,
 }
 
 impl Briefing {

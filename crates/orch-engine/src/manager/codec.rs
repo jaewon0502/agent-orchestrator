@@ -290,6 +290,33 @@ mod tests {
         assert_eq!(spec_sha256(&spec).len(), 64);
     }
 
+    /// The form of a check in a folder (change note `20261226-part-folders.md`). A reader that
+    /// does not know it ignores keys it does not know, so a `cwd` beside `runner` would run at the
+    /// top: inside `part` the reader finds no `runner` and refuses the card.
+    #[test]
+    fn a_check_in_a_folder_is_refused_and_never_read_as_one_at_the_top() {
+        let expect = json!({"tests_min": 1, "failed": 0, "skipped": 0});
+        let part = json!({"cwd": "web", "runner": "vitest", "argv": ["npx", "vitest", "run"]});
+        let folder = json!({"part": part, "expect": expect});
+        let top = json!({"runner": "pytest", "argv": ["pytest"], "expect": expect});
+        assert!(criterion(&top).is_ok());
+        assert_eq!(criterion(&folder).unwrap_err(), "done_criteria: no runner");
+        let card = |criteria: &Value| {
+            json!({"slug": "s", "kind": "chore", "title": "t", "instructions": "i",
+                "owns_paths": ["web/a.ts"], "done_criteria": criteria})
+        };
+        assert!(spec_from_value(&card(&json!([top]))).is_ok());
+        assert!(spec_from_value(&card(&json!([top, folder]))).is_err());
+        // Nor by the reader of a card file.
+        let file =
+            |criteria: Value| crate::cards::parse_cards(&json!([card(&criteria)]).to_string());
+        assert!(file(json!([top])).is_ok());
+        assert!(file(json!([top, folder])).is_err());
+        // `repo:<id>:full_test` of more than one suite is a list, which is no check either.
+        assert!(criterion(&json!([top])).is_err());
+        assert!(criterion(&json!([folder])).is_err());
+    }
+
     #[test]
     fn missing_keys_take_the_defaults() {
         let v = json!({"slug": "s", "kind": "chore", "title": "t", "instructions": "i"});

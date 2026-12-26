@@ -1,5 +1,5 @@
 {
-  "about": "Screen 5 with the results the person asked for: every requirement of the blueprint with its cards, the tests that show it and whether it is met, one of them not checked by any test; the findings of the judges that stopped no merge, worst first; how the checks ended and how large the change is. Somebody moved the branch orch/G3, so the banner suggests another name and landing_apply sends exactly that name (DESIGN.md §25.6, §27.5 landing_apply, §27.10 RequirementResult, JudgeNote, CheckCounts, ChangeSize). The briefing also says which model made and which judged how many cards (`BriefStats.pairs`), how many changes of protected files and how many false tests were stopped (`TrustedBase`), and who approved the hard-to-undo change (`OneWayFlag.approval`). The diff names the cards of each file and their kinds. Undoing the last merge is refused at once with its reason: the person has the landed branch open (`undo.refused.branch_checked_out`).",
+  "about": "Screen 5 with the results the person asked for: every requirement of the blueprint with its cards, the tests that show it and whether it is met, one of them not checked by any test; the findings of the judges that stopped no merge, worst first; how the checks ended and how large the change is. Somebody moved the branch orch/G3, so the banner suggests another name and landing_apply sends exactly that name (DESIGN.md §25.6, §27.5 landing_apply, §27.10 RequirementResult, JudgeNote, CheckCounts, ChangeSize). The briefing also says which model made and which judged how many cards (`BriefStats.pairs`), how many changes of protected files and how many false tests were stopped (`TrustedBase`), and who approved the hard-to-undo change (`OneWayFlag.approval`). The diff names the cards of each file and their kinds. Undoing the last merge is refused at once with its reason: the person has the landed branch open (`undo.refused.branch_checked_out`). Two full tests did not run for this goal, and the briefing says which and why (`Briefing.suites_left_out`); a screen of another contract version reads them in `items` (§27.1).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -1148,6 +1148,30 @@
             "truncated": false
           }
         }
+      ],
+      "suites_left_out": [
+        {
+          "check_id": "full_test:go@worker",
+          "runner": "go",
+          "cwd": "worker",
+          "reason": "tool",
+          "detail": {
+            "key": "prepare.detail.suite_no_tool",
+            "args": {
+              "tool": "go"
+            },
+            "text_args": {}
+          },
+          "checked_at": 1765392030.0
+        },
+        {
+          "check_id": "full_test:jest@legacy",
+          "runner": "jest",
+          "cwd": "legacy",
+          "reason": "person",
+          "detail": null,
+          "checked_at": 1765392000.0
+        }
       ]
     },
     "briefings": [
@@ -1462,7 +1486,31 @@
         "verify_share": {
           "target": 0.7,
           "actual": 0.67
-        }
+        },
+        "suites_left_out": [
+          {
+            "check_id": "full_test:go@worker",
+            "runner": "go",
+            "cwd": "worker",
+            "reason": "tool",
+            "detail": {
+              "key": "prepare.detail.suite_no_tool",
+              "args": {
+                "tool": "go"
+              },
+              "text_args": {}
+            },
+            "checked_at": 1765392030.0
+          },
+          {
+            "check_id": "full_test:jest@legacy",
+            "runner": "jest",
+            "cwd": "legacy",
+            "reason": "person",
+            "detail": null,
+            "checked_at": 1765392000.0
+          }
+        ]
       }
     ],
     "proof": {

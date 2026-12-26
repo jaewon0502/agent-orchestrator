@@ -272,7 +272,8 @@ impl Preparation {
         };
         let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
         let stack = Stack::designed(bp);
-        if !stacks(conn, cx, &s.folder)?.contains(&stack) {
+        // This engine runs every check at the top, which is not what a design in folders says.
+        if bp.contracts.in_folders() || !stacks(conn, cx, &s.folder)?.contains(&stack) {
             refuse_unchecked(conn, &s.goal_id, now)?;
             return Ok((None, true));
         }
@@ -362,6 +363,7 @@ impl Preparation {
             failed_detail: None,
             log_tail: Vec::new(),
             skipped_detail: None,
+            suites_left_out: None,
         });
         Ok((heard, progress))
     }
@@ -417,6 +419,7 @@ impl Preparation {
             failed_detail: Some(detail),
             log_tail,
             skipped_detail: None,
+            suites_left_out: None,
         };
         let menu = drive::prepare_menu();
         session::update_prepare(conn, &self.goal_id, &progress, Some(&menu), now)
@@ -526,6 +529,7 @@ fn refuse_unchecked(conn: &mut Connection, goal_id: &str, now: f64) -> Result<()
         }),
         log_tail: Vec::new(),
         skipped_detail: None,
+        suites_left_out: None,
     };
     let mut menu = drive::prepare_menu();
     menu.actions

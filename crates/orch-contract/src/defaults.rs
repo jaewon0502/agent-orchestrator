@@ -1,7 +1,7 @@
 //! Defaults of contract fields whose sketch gives a value other than empty, zero or false.
 
-pub(crate) fn default_commandspec_cwd() -> String {
-    ".".to_owned()
+pub(crate) fn top_folder() -> String {
+    crate::TOP_FOLDER.to_owned()
 }
 
 pub(crate) fn default_featuremapchecks_max_bytes() -> i64 {
