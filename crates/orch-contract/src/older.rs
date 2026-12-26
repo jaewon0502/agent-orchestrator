@@ -130,11 +130,12 @@ const LATER_FIELDS: &[(&str, &str, &Later)] = &[
 ];
 
 /// Whether the screens of this contract version show the folder of every check and package of a
-/// design, and the full tests that the person took out. While they do not, the engine treats a
-/// design in folders for them as for an older screen. The value changes only together with the
-/// screen that shows them. That is a contract change, so it comes with a note, and a screen built
-/// before it is one of an older version.
-pub const SCREENS_SHOW_FOLDERS: bool = false;
+/// design, and the full tests that the person took out. They do since the note
+/// `20261226-show-folders.md`, so the engine sends them a design in folders and lets them confirm
+/// and start it. A screen built before that note is one of an older version and gets none. Without
+/// the screens that show them this has to be `false`: the engine then treats every screen as such
+/// an older one.
+pub const SCREENS_SHOW_FOLDERS: bool = true;
 
 /// The places of a design that is a field of its session.
 const DESIGNS: [(&str, &str); 2] = [("snapshot", "phase0/*"), ("phase0_update", "session")];
