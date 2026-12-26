@@ -902,6 +902,11 @@ pub fn bundle_gate_passed(bundle: &ProofBundle) -> bool {
     !bundle.artifacts.is_empty() && !bundle.artifacts.iter().any(missed)
 }
 
+/// Whether any proof of `bundle` was run at all.
+pub(crate) fn any_ran(bundle: &ProofBundle) -> bool {
+    bundle.artifacts.iter().any(|a| a.status != "skipped")
+}
+
 /// Whether `artifact` keeps its bundle from passing.
 pub(crate) fn missed(artifact: &ProofArtifact) -> bool {
     artifact.required && (artifact.status != "pass" || artifact.flaky)

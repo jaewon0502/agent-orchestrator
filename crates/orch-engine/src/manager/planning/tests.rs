@@ -3880,6 +3880,42 @@ fn proofs_are_not_run_on_the_last_merge_while_main_cannot_be_read() -> Test {
     Ok(())
 }
 
+/// What was stored of a run in which nothing ran is no evidence of its commit.
+#[test]
+fn proofs_of_which_none_ran_are_run_again_on_main_as_it_is_then() -> Test {
+    let script = Script::default();
+    let (mut room, git, main, ran) = Room::without_main(&script)?;
+    let (mut proofs, mut planning) = (Proofs::default(), Planning::default());
+    let mut at = |room: &mut Room, now| {
+        room.clock.0.set(now);
+        go_on(room, &mut proofs, &mut planning);
+    };
+    for now in [21.0, 82.0, 143.0] {
+        at(&mut room, now);
+    }
+    let shown = room.proof(Milestone::M1).ok_or("no proof")?;
+    let again = ActionParams::ProofRerun {
+        bundle_id: shown.bundle_id.clone(),
+    };
+    assert_eq!(
+        room.decide("r-1", again.clone()).status,
+        ActionStatus::Accepted
+    );
+    assert!(room.rows().is_empty(), "it runs again");
+    assert_eq!(room.decide("r-2", again).status, ActionStatus::Stale);
+    at(&mut room, 205.0);
+    assert!(!ran.exists(), "main is still gone");
+    assert_eq!(room.proof(Milestone::M1), Some(shown));
+
+    let newer = git.commit_for_tree(&git.tree_of(&main)?, Some(&main))?;
+    git.set_ref(crate::mergeq::MAIN_REF, &newer)?;
+    at(&mut room, 266.0);
+    let now = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!((now.sha, now.artifacts[0].status.as_str()), (newer, "pass"));
+    assert!(room.rows().is_empty());
+    Ok(())
+}
+
 /// A person can skip the goal's end-to-end card. A proof that fails later is repaired all the
 /// same: a repair cannot bring another such card, so none may be asked of it.
 #[test]

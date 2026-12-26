@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::blueprint::{BlueprintError, load_blueprint};
 use super::drive::{self, Drive, Step};
-use super::proof::{ProofSelector, bundle_gate_passed, load_bundle};
+use super::proof::{ProofSelector, any_ran, bundle_gate_passed, load_bundle};
 
 /// The goals of `repo`, or of all, whose cards are being worked on or were all merged, before
 /// their completion briefing.
@@ -117,7 +117,12 @@ fn rerun_key(goal_id: &str, milestone: Milestone) -> String {
     format!("proof:rerun:{goal_id}:{}", milestone.as_str())
 }
 
-/// The commit a person asked to prove again.
+/// Whether a person asked for the proofs again.
+fn rerun_asked(conn: &Connection, goal_id: &str, milestone: Milestone) -> Result<bool, StoreError> {
+    Ok(read::kv_get(conn, &rerun_key(goal_id, milestone))?.is_some())
+}
+
+/// The commit a person asked to prove again, `None` for `main` as it is.
 pub(crate) fn rerun_sha(
     conn: &Connection,
     goal_id: &str,
@@ -127,13 +132,16 @@ pub(crate) fn rerun_sha(
         .and_then(|v| v["sha"].as_str().map(str::to_owned)))
 }
 
+/// Prove the commit of `bundle` again. One in which nothing ran is no evidence of its commit,
+/// which may not even be known to be `main`: then `main` is read anew.
 pub(crate) fn request_rerun(
     tx: &Transaction<'_>,
     bundle: &ProofBundle,
     now: f64,
 ) -> Result<(), StoreError> {
     let key = rerun_key(&bundle.goal_id, bundle.milestone);
-    kv_set(tx, &key, &json!({"sha": bundle.sha}), now)
+    let sha = any_ran(bundle).then_some(&bundle.sha);
+    kv_set(tx, &key, &json!({"sha": sha}), now)
 }
 
 pub(crate) fn clear_rerun(
@@ -170,7 +178,7 @@ pub(crate) fn due(
     let Some(at) = merged_at(conn, goal_id, milestone)? else {
         return Ok(false);
     };
-    if rerun_sha(conn, goal_id, milestone)?.is_some() {
+    if rerun_asked(conn, goal_id, milestone)? {
         return Ok(true);
     }
     let latest = latest(conn, goal_id, milestone)?;
@@ -187,7 +195,7 @@ pub(crate) fn failing(conn: &Connection, goal_id: &str) -> Result<Option<ProofBu
             continue;
         };
         if merged_at(conn, goal_id, milestone)?.is_none_or(|at| bundle.created_at < at)
-            || rerun_sha(conn, goal_id, milestone)?.is_some()
+            || rerun_asked(conn, goal_id, milestone)?
             || drive::load(conn, goal_id, Step::Fix)?.ask.is_some()
         {
             continue;
