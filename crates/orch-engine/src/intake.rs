@@ -1272,6 +1272,9 @@ mod tests {
         assert!(same_test("test_a", "t.py::test_a"));
         assert!(same_test("t.py::C::test_a", "test_a"));
         assert!(!same_test("t.py::test_ab", "t.py::test_a"));
+        // The titles of JavaScript have no parameters.
+        assert!(!same_test("t.test.ts::rows", "t.test.ts::rows[0]"));
+        assert!(same_test("t.test.ts::rows[0]", "t.test.ts::rows[0]"));
     }
 
     #[test]

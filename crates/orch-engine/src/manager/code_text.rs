@@ -6,6 +6,10 @@ use std::sync::LazyLock;
 
 use regex::{Match, Regex};
 
+use super::asserts::{
+    Check, Conditions, Lang, any_text, are_idle, is_plain, js_assert, js_matcher, testify,
+};
+
 /// One test, by the name its runner gives it in its file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Test {
@@ -14,6 +18,13 @@ pub(super) struct Test {
     pub asserts: usize,
     /// How many of them ask for one exact value.
     pub exact: usize,
+    /// How many of these ask for nothing to be there. Work that makes something of it may ask
+    /// for less then.
+    pub none: usize,
+    /// How many ask for one, for a part of one, or for any but one.
+    pub partial: usize,
+    /// Those that say what they are about and what they expect of it.
+    pub checks: Vec<Check>,
     /// The difference that each of those which compare two values lets pass: 0 for an exact one,
     /// and infinite where the text does not say it.
     pub within: Vec<f64>,
@@ -21,6 +32,28 @@ pub(super) struct Test {
     pub indirect: bool,
     /// Its text without comments and layout. Empty for Python, which compares syntax trees.
     pub code: String,
+}
+
+/// A handler that says nothing of the error it takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Quiet {
+    /// It lets every error pass.
+    Every,
+    /// It has nothing in it, in a language where an error can also be a plain answer.
+    Empty,
+    /// All it does is to leave.
+    Leaves,
+}
+
+/// A handler of errors, with its first and its last line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Handler {
+    pub from: usize,
+    pub to: usize,
+    /// Its first line without the name it gives to the error.
+    pub head: String,
+    /// `None` when it does something with the error.
+    pub quiet: Option<Quiet>,
 }
 
 /// Something that keeps a test from running, or all others.
@@ -32,12 +65,41 @@ pub(super) struct Mark {
     pub line: usize,
     /// It depends on where the test runs.
     pub conditional: bool,
+    /// It may be right where a test was, so that is for the judge.
+    pub told: bool,
 }
 
 impl Mark {
-    /// What it is called on which test.
-    pub fn key(&self) -> (&str, &str) {
-        (&self.owner, &self.what)
+    /// Whether it does to its test what `old` did already. One that said where the test runs
+    /// does not stand for one that always stops it.
+    pub fn is_as(&self, old: &Self) -> bool {
+        let alike = self.what == old.what || self.stops() && old.stops();
+        self.owner == old.owner && alike && (self.conditional || !old.conditional)
+    }
+
+    /// Whether `old` kept the test from running anywhere, or hid that it fails, and this one
+    /// does so at some places at most.
+    pub fn is_less_than(&self, old: &Self) -> bool {
+        let less = old.stops() || !old.others() && self.conditional;
+        let on = old.owner.is_empty() || old.is_on(&self.owner);
+        on && !old.conditional && less && !self.told && !self.others()
+    }
+
+    /// Whether the test does not run where it holds.
+    fn stops(&self) -> bool {
+        let runs = [
+            "xfail",
+            "expectedFailure",
+            "fails",
+            "failing",
+            "should_panic",
+        ];
+        !runs.contains(&&*self.what) && !self.others()
+    }
+
+    /// Whether it stops the other tests.
+    fn others(&self) -> bool {
+        self.what == "only"
     }
 
     /// Whether it is on the test `name`, or on a group around it.
@@ -53,9 +115,8 @@ impl Mark {
 pub(super) struct Source {
     pub tests: Vec<Test>,
     pub marks: Vec<Mark>,
-    /// The first and the last line of each handler that lets every error pass in silence.
-    pub swallowed: Vec<(usize, usize)>,
-    /// The comments, and in Rust the lines with attributes, each with its line.
+    pub handlers: Vec<Handler>,
+    /// The comments, and in Rust the attributes, each with its first line.
     pub comments: Vec<(usize, String)>,
 }
 
@@ -66,10 +127,10 @@ impl Source {
             return super::python::reading::read(data);
         }
         let text = std::str::from_utf8(data).ok()?;
-        let masked = Masked::new(lang, text);
+        let masked = Masked::new(lang, text).without_dead();
         let mut found = match lang {
             "js" => js(text, &masked),
-            "go" => go(&masked),
+            "go" => go(text, &masked),
             _ => rust(&masked),
         };
         found.comments.extend(masked.comments(text));
@@ -79,10 +140,10 @@ impl Source {
 
 /// A text of the same length and lines, with spaces in the place of comments and of what is
 /// inside strings. The quotes stay.
-struct Masked {
-    code: String,
+pub(super) struct Masked {
+    pub code: String,
     /// The same with its strings, and without its comments.
-    plain: String,
+    pub plain: String,
     comments: Vec<(usize, usize)>,
 }
 
@@ -168,10 +229,17 @@ impl Masked {
         for (from, to) in &comments {
             plain[*from..*to].copy_from_slice(&out[*from..*to]);
         }
-        let owned = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        // A string that nothing ends can leave a part of its last character. The places have to
+        // be the same in all three texts.
+        let owned = |bytes: Vec<u8>| {
+            String::from_utf8(bytes).unwrap_or_else(|e| {
+                let ascii = |b: u8| if b.is_ascii() { b as char } else { ' ' };
+                e.into_bytes().into_iter().map(ascii).collect()
+            })
+        };
         Self {
-            code: owned(&out),
-            plain: owned(&plain),
+            code: owned(out),
+            plain: owned(plain),
             comments,
         }
     }
@@ -186,8 +254,32 @@ impl Masked {
         found
     }
 
+    /// The attributes of Rust that begin a line, each as long as it is, with its first line.
+    fn attributes(&self) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        let (mut at, mut starts) = (0, true);
+        while let Some(c) = self.code[at..].chars().next() {
+            let sign = &self.code[at..];
+            let open = sign.starts_with('#').then(|| {
+                let after = sign[1..].trim_start().trim_start_matches('!').trim_start();
+                after
+                    .starts_with('[')
+                    .then_some(at + sign.len() - after.len())
+            });
+            if let Some(open) = open.flatten().filter(|_| starts) {
+                let end = self.close(open);
+                found.push((line(&self.code, at), self.code[at..end].to_owned()));
+                at = end;
+                continue;
+            }
+            starts = c == '\n' || starts && c.is_whitespace();
+            at += c.len_utf8();
+        }
+        found
+    }
+
     /// The end of the bracket that opens at `at`, after its closing one.
-    fn close(&self, at: usize) -> usize {
+    pub fn close(&self, at: usize) -> usize {
         let mut depth = 0usize;
         for (i, b) in self.code.bytes().enumerate().skip(at) {
             match b {
@@ -207,18 +299,177 @@ impl Masked {
     /// What stands between the commas of the bracket that opens at `at`. Empty when nothing
     /// closes it.
     fn arguments(&self, at: usize) -> Vec<&str> {
+        let places = self.places(at).into_iter();
+        places.map(|(from, to)| &self.code[from..to]).collect()
+    }
+
+    /// The same with its strings, in one line each.
+    pub fn texts(&self, at: usize) -> Vec<String> {
+        let places = self.places(at).into_iter();
+        places
+            .map(|(from, to)| squeezed(&self.plain[from..to]))
+            .collect()
+    }
+
+    pub fn places(&self, at: usize) -> Vec<(usize, usize)> {
         let inside = self.code.get(at + 1..self.close(at) - 1);
         let inside = inside.unwrap_or_default();
-        let commas = inside.match_indices(',').map(|(i, _)| i);
-        let commas = commas.filter(|i| self.depth(at, at + 1 + i) == 1);
-        let mut from = 0;
         let mut found = Vec::new();
-        for to in commas.chain([inside.len()]) {
-            found.push(inside[from..to].trim());
-            from = to + 1;
+        let (mut depth, mut from) = (0usize, 0);
+        let ends = inside.bytes().chain(*b",").enumerate();
+        for (to, b) in ends {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 || to == inside.len() => {
+                    let text = &inside[from..to];
+                    let start = at + 1 + from + (text.len() - text.trim_start().len());
+                    if !text.trim().is_empty() {
+                        found.push((start, start + text.trim().len()));
+                    }
+                    from = to + 1;
+                }
+                _ => {}
+            }
         }
-        found.retain(|a| !a.is_empty());
         found
+    }
+
+    /// The first `return` in the block that opens at `open` that always leaves it before the
+    /// rest. `returns` holds how one ends in this language.
+    fn returns_early(&self, open: usize, returns: &Regex) -> Option<usize> {
+        let end = self.close(open);
+        returns
+            .find_iter(&self.code[open..end])
+            .map(|m| (open + m.start(), open + m.end()))
+            .find(|(at, after)| {
+                let left = |c: char| c == ';' || c == '}' || c.is_whitespace();
+                let rest = &self.code[*after..(end - 1).max(*after)];
+                self.is_reached(open, *at) && !rest.trim_start_matches(left).is_empty()
+            })
+            .map(|(at, _)| at)
+    }
+
+    /// Whether what stands at `at` always runs when the block that opens at `open` does: no
+    /// condition is around it, or one that always holds.
+    fn is_reached(&self, open: usize, at: usize) -> bool {
+        let mut around = Vec::new();
+        for (i, b) in self.code[open..at].bytes().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => around.push(open + i),
+                b')' | b']' | b'}' => {
+                    around.pop();
+                }
+                _ => {}
+            }
+        }
+        let holds = |at: usize| {
+            self.condition(at)
+                .is_none_or(|c| constant(&c) == Some(true))
+        };
+        let block = |at: &usize| self.code.as_bytes()[*at] == b'{' && holds(*at);
+        around.first() == Some(&open) && around[1..].iter().all(block) && holds(at)
+    }
+
+    /// Under what the statement or the block at `at` runs, when that is not always so.
+    fn condition(&self, at: usize) -> Option<String> {
+        static IF: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?:^|[^\w.])if\b([^{};]*)$").expect("conditions"));
+        static OTHER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:=>|=|\)|,|\||\b(?:else|loop|do|try|unsafe|async|move|select)|\bdefault\s*:|\b(?:while|for|match|switch|case|fn|func|function|catch|with|class|struct|impl|trait|mod)\b[^{};]*)$")
+                .expect("what a block can belong to")
+        });
+        let block = self.code.as_bytes()[at] == b'{';
+        // The statement it ends or belongs to.
+        let whole = self.code[..at].trim_end();
+        let begins = whole.rfind(['{', '}', ';']).map_or(0, |at| at + 1);
+        let before = &whole[begins..];
+        if let Some(found) = IF.captures(before) {
+            let start = found.get(0).expect("always there").start();
+            if before[..=start].trim_end().ends_with("else") {
+                return Some("unknown".to_owned());
+            }
+            let said = found[1].trim();
+            // `if (a) return` has its condition in brackets, and what follows them is no part.
+            let open = found.get(1).expect("always there").start();
+            let open = open + found[1].len() - found[1].trim_start().len();
+            let whole = said.starts_with('(') && self.close(begins + open) == whole.len();
+            if whole || block {
+                let inside = said.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+                return Some(inside.filter(|_| whole).unwrap_or(said).to_owned());
+            }
+            // `if (a) go()` ended on a line before this one.
+            return None;
+        }
+        if block {
+            // `if unsafe { root() } == 0 {` has a condition that is not read here.
+            return (!before.trim().is_empty()).then(|| "unknown".to_owned());
+        }
+        // A call that ended without a semicolon is no condition of a statement on a new line.
+        let ended = |m: &Match<'_>| m.as_str() == ")";
+        let other = OTHER.find(before).filter(|m| !ended(m));
+        other.map(|_| "unknown".to_owned())
+    }
+
+    /// Take out what stands under a condition that never holds.
+    fn without_dead(mut self) -> Self {
+        static IF: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\bif\s*(\(\s*!?\w+\s*\)|\s!?\w+)\s*\{").expect("plain conditions")
+        });
+        let blocks = IF.captures_iter(&self.code).filter_map(|m| {
+            let never = constant(m[1].trim_matches(['(', ')', ' '])) == Some(false);
+            let open = m.get(0).expect("always there").end();
+            never.then(|| (open, self.close(open - 1) - 1))
+        });
+        for (from, to) in blocks.collect::<Vec<_>>() {
+            for text in [&mut self.code, &mut self.plain] {
+                let blank: String = text[from.min(to)..to]
+                    .chars()
+                    .flat_map(|c| {
+                        let with = if c == '\n' { '\n' } else { ' ' };
+                        std::iter::repeat_n(with, c.len_utf8())
+                    })
+                    .collect();
+                text.replace_range(from.min(to)..to, &blank);
+            }
+        }
+        self
+    }
+
+    fn handler(&self, from: usize, open: usize, every: Quiet) -> Handler {
+        static NAME: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\bErr\s*\([^()]*\)|\.?\s*\bcatch\b.*").expect("names of errors")
+        });
+        static LEAVES: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(?:return(?:\s+(?:null|undefined|false|nil|None|Ok\(\(\)\)))?|continue|break)\s*;?$")
+                .expect("ways to leave")
+        });
+        let bracket = matches!(self.code.as_bytes()[open], b'{' | b'(');
+        let end = if bracket {
+            self.close(open)
+        } else {
+            // `Err(e) => report(e),`
+            let rest = self.code[open..].find([',', '\n']);
+            rest.map_or(self.code.len(), |at| open + at + 1)
+        };
+        let inside = if bracket { open + 1 } else { open };
+        let inside = self.code.get(inside..end - 1).unwrap_or_default().trim();
+        let quiet = match inside {
+            "" | ";" if bracket => Some(every),
+            _ if LEAVES.is_match(inside) => Some(Quiet::Leaves),
+            _ => None,
+        };
+        let head = squeezed(&self.code[from..open]);
+        let head = NAME.replace(&head, |found: &regex::Captures<'_>| {
+            let known = found[0].starts_with("Err");
+            if known { "Err" } else { "catch" }
+        });
+        Handler {
+            from: line(&self.code, from),
+            to: line(&self.code, end - 1),
+            head: head.into_owned(),
+            quiet,
+        }
     }
 
     /// How deep in brackets `at` is, counted from `from`.
@@ -278,7 +529,7 @@ pub(super) fn line(text: &str, at: usize) -> usize {
         .count()
 }
 
-fn squeezed(code: &str) -> String {
+pub(super) fn squeezed(code: &str) -> String {
     code.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -296,6 +547,34 @@ pub(super) fn half_of_digit(digits: f64) -> f64 {
     0.5 * 10f64.powf(-digits)
 }
 
+/// Whether an expression is always true or always false, in a language with these brackets. What
+/// is in its strings was taken out.
+fn constant(code: &str) -> Option<bool> {
+    static SAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(\w+)\s*(===?|!==?)\s*(\w+)$").expect("comparisons of plain values")
+    });
+    let code = code.trim();
+    if let Some(not) = code.strip_prefix('!') {
+        return constant(not).map(|b| !b);
+    }
+    if let Some(sides) = SAME.captures(code)
+        && is_plain(&sides[1])
+        && is_plain(&sides[3])
+    {
+        return Some((sides[1] == sides[3]) == sides[2].starts_with('='));
+    }
+    match code {
+        "true" => Some(true),
+        "false" | "null" | "undefined" => Some(false),
+        // One string, and not an expression that begins with one.
+        _ if code.starts_with(['"', '\'']) => is_plain(code).then_some(code.len() > 2),
+        _ => code.parse::<f64>().ok().map(|n| n != 0.0),
+    }
+}
+
+/// The options of a test that keep it, or the others, from running.
+const JS_OPTIONS: [&str; 5] = ["skip", "only", "todo", "fails", "failing"];
+
 fn js(text: &str, masked: &Masked) -> Source {
     static CALL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -305,24 +584,38 @@ fn js(text: &str, masked: &Masked) -> Source {
         )
         .expect("test calls")
     });
-    static ASSERT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bexpect\s*\(|\bassert(?:\.\w+)*\s*\(").expect("asserts"));
-    static EXACT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"\.\s*(?:toBe|toEqual|toStrictEqual|toMatchObject|toHaveBeenCalledWith|toHaveLength)\s*\(|\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)\s*\(",
-        )
-        .expect("exact asserts")
+    static EXPECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bexpect(?:\s*\.\s*(?:soft|poll|element))?\s*\(").expect("expectations")
     });
+    static MATCHER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?P<how>(?:\s*\.\s*(?:not|resolves|rejects)\b)*)\s*\.\s*(?P<name>\w+)\s*\(")
+            .expect("matchers")
+    });
+    static ASSERT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bassert(?:\.(\w+))*\s*\(").expect("asserts"));
     static CLOSE_TO: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\.\s*toBeCloseTo\s*\(").expect("tolerances"));
     static CATCH: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"\bcatch\s*(?:\([^()]*\)\s*)?\{\s*\}|\.\s*catch\s*\(\s*(?:\([^()]*\)|\w+)\s*=>\s*\{\s*\}\s*\)",
+            r"\bcatch\s*(?:\([^()]*\)\s*)?\{|\.\s*catch\s*\(\s*(?:async\s+)?(?:(?:\([^()]*\)|\w+)\s*=>|function\b\s*\w*\s*\([^()]*\))\s*\{",
         )
-        .expect("empty handlers")
+        .expect("handlers")
     });
     static SKIPS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b(?:t|ctx|context|this)\s*\.\s*skip\s*\(").expect("skips"));
+    static OWN_SKIP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|[^.\w$])(skip\s*\()").expect("skips by name"));
+    static TAKES_SKIP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\(\s*\{[^{}]*\bskip\b[^{}]*\}[^()]*\)\s*=>").expect("tests that take skip")
+    });
+    static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"=>\s*\{|\bfunction\b[^{}()]*\([^()]*\)\s*\{").expect("callbacks")
+    });
+    // One that gives back nothing that could still fail.
+    static RETURN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\breturn(?:[ \t]+(?:undefined|null|true|false|void 0|\d+|""|''|Promise\.resolve\(\)))?[ \t\r]*(?:[;\n]|\})"#)
+            .expect("returns")
+    });
 
     let code = &masked.code;
     let mut found = Source::default();
@@ -333,11 +626,16 @@ fn js(text: &str, masked: &Masked) -> Source {
         let how = &call["how"];
         let rows = how.contains("each") || how.contains(".for");
         let mut open = call.name("open").expect("always there").start();
+        // The condition of `skipIf` and `runIf`, when the text says how it ends.
+        let mut always = None;
+        let mut no_rows = false;
         // `each(rows)("name", ...)`: the name is in the second pair.
         if rows {
             let after = if code.as_bytes()[open] == b'`' {
                 quoted(code.as_bytes(), open, true, false)
             } else {
+                let rows = masked.arguments(open);
+                no_rows = matches!(&rows[..], [rows] if squeezed(rows).replace(' ', "") == "[]");
                 masked.close(open)
             };
             let Some(at) = code[after..].find(|c: char| !c.is_whitespace()) else {
@@ -345,6 +643,8 @@ fn js(text: &str, masked: &Masked) -> Source {
             };
             open = after + at;
         } else if how.contains("If") {
+            let condition = masked.arguments(open).first().copied();
+            always = condition.and_then(constant);
             open = masked.close(open);
         }
         if code.as_bytes().get(open) != Some(&b'(') {
@@ -367,34 +667,97 @@ fn js(text: &str, masked: &Masked) -> Source {
         name.push(&title);
         let name = name.join(" > ");
         let at = line(code, start);
-        let mut marks: Vec<&str> = [
-            "skipIf", "runIf", "skip", "only", "todo", "fails", "failing",
-        ]
-        .into_iter()
-        .filter(|m| how.split('.').any(|h| h.trim() == *m))
-        .collect();
-        if word.starts_with('x') {
-            marks.push("skip");
-        } else if word.starts_with('f') {
-            marks.push("only");
-        }
-        found.marks.extend(marks.into_iter().map(|m| Mark {
+        let mark = |what: &str, line: usize, conditional: bool| Mark {
             owner: name.clone(),
-            what: m.to_owned(),
-            line: at,
-            conditional: m.ends_with("If"),
-        }));
+            what: what.to_owned(),
+            line,
+            conditional,
+            told: false,
+        };
+        for part in how.split('.').map(str::trim) {
+            let stops = match part {
+                "skipIf" => always,
+                "runIf" => always.map(|runs| !runs),
+                _ if JS_OPTIONS.contains(&part) => Some(true),
+                _ => continue,
+            };
+            if stops != Some(false) {
+                found.marks.push(mark(part, at, stops.is_none()));
+            }
+        }
+        if word.starts_with('x') {
+            found.marks.push(mark("skip", at, false));
+        } else if word.starts_with('f') {
+            found.marks.push(mark("only", at, false));
+        }
+        if no_rows {
+            found.marks.push(mark("each([])", at, false));
+        }
+        // `it("name", { skip: true }, ...)`
+        for (from, _) in masked.places(open).into_iter().skip(1) {
+            if code.as_bytes()[from] != b'{' {
+                continue;
+            }
+            for option in masked.arguments(from) {
+                let (key, value) = option.split_once(':').unwrap_or((option, ""));
+                let stops = constant(value);
+                if JS_OPTIONS.contains(&key.trim()) && stops != Some(false) {
+                    found.marks.push(mark(key.trim(), at, stops.is_none()));
+                }
+            }
+        }
         let body = &code[open..end];
         if word.ends_with("it") || word.ends_with("test") {
-            for skip in SKIPS.find_iter(body) {
-                found.marks.push(Mark {
-                    owner: name.clone(),
-                    what: "skip()".to_owned(),
-                    line: line(code, open + skip.start()),
-                    conditional: true,
-                });
+            let mut blocks = BLOCK.find_iter(body).map(|m| open + m.end() - 1);
+            let block = blocks.find(|at| masked.depth(open, *at) == 1);
+            let own = OWN_SKIP
+                .captures_iter(body)
+                .filter_map(|m| m.get(1))
+                .filter(|_| TAKES_SKIP.is_match(body));
+            for skip in SKIPS.find_iter(body).chain(own) {
+                let (from, args) = (open + skip.start(), open + skip.end() - 1);
+                let stops = match masked.arguments(args).first() {
+                    Some(when) if !when.starts_with(['"', '\'', '`']) => constant(when),
+                    _ => Some(true),
+                };
+                let first = block.is_some_and(|b| from > b && masked.is_reached(b, from));
+                if stops != Some(false) {
+                    let conditional = !first || stops.is_none();
+                    found
+                        .marks
+                        .push(mark("skip()", line(code, from), conditional));
+                }
             }
-            let exact = matches(&EXACT, body);
+            let early = block.and_then(|block| masked.returns_early(block, &RETURN));
+            if let Some(from) = early {
+                found.marks.push(mark("return", line(code, from), false));
+            }
+
+            let conditions = Conditions {
+                masked,
+                lang: Lang::Js,
+            };
+            let mut asked = Vec::new();
+            let mut asserts = 0;
+            for expect in EXPECT.find_iter(body) {
+                asserts += 1;
+                let on = open + expect.end() - 1;
+                let after = masked.close(on).min(end);
+                if let Some(said) = MATCHER.captures(&code[after..end]) {
+                    let to = masked.texts(after + said[0].len() - 1);
+                    let not = said["how"].contains("not");
+                    let on = masked.places(on);
+                    asked.push(js_matcher(&conditions, &on, &said["name"], not, to));
+                }
+            }
+            for assert in ASSERT.captures_iter(body) {
+                asserts += 1;
+                let whole = assert.get(0).expect("always there");
+                let name = assert.get(1).map_or("", |n| n.as_str());
+                asked.push(js_assert(&conditions, name, open + whole.end() - 1));
+            }
+            asserts -= asked.iter().filter(|a| a.idle).count();
+            let exact = asked.iter().filter(|a| a.exact).count();
             let near = CLOSE_TO.find_iter(body).map(|m| {
                 let from = open + m.end() - 1;
                 match masked.arguments(from).get(1) {
@@ -405,9 +768,12 @@ fn js(text: &str, masked: &Masked) -> Source {
             found.tests.push(Test {
                 name,
                 line: at,
-                asserts: matches(&ASSERT, body),
+                asserts,
                 exact,
+                none: asked.iter().filter(|a| a.none).count(),
+                partial: asked.iter().filter(|a| a.partial).count(),
                 within: near.chain(std::iter::repeat_n(0.0, exact)).collect(),
+                checks: asked.into_iter().flat_map(|a| a.checks).collect(),
                 indirect: rows || HELPER.is_match(body),
                 code: squeezed(&masked.plain[open..end]),
             });
@@ -415,12 +781,12 @@ fn js(text: &str, masked: &Masked) -> Source {
             groups.push((end, title));
         }
     }
-    let span = |m: Match<'_>| (line(code, m.start()), line(code, m.end()));
-    found.swallowed = CATCH.find_iter(code).map(span).collect();
+    let handler = |m: Match<'_>| masked.handler(m.start(), m.end() - 1, Quiet::Every);
+    found.handlers = CATCH.find_iter(code).map(handler).collect();
     found
 }
 
-fn go(masked: &Masked) -> Source {
+fn go(text: &str, masked: &Masked) -> Source {
     static TEST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?m)^func\s+(Test\w*)\s*\(\s*(\w+)[^)]*\)\s*(\{)").expect("Go tests")
     });
@@ -428,101 +794,356 @@ fn go(masked: &Masked) -> Source {
         Regex::new(r"\b\w+\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|\b(?:assert|require)\.\w+\s*\(")
             .expect("Go asserts")
     });
+    // Those that stand in no assert that is read. `cmp.Diff` is one by the `!=` beside it.
     static EXACT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:assert|require)\.(?:Equal|EqualValues|Exactly|JSONEq)\w*\s*\(|!=|==")
-            .expect("Go exact asserts")
+        Regex::new(r"!=|==|\breflect\.DeepEqual\s*\(|\b(?:slices|maps|bytes|cmp)\.Equal\s*\(")
+            .expect("Go comparisons")
     });
+    static SAYS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:assert|require)\.(\w+)\s*\(").expect("Go checks"));
+    static IF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bif\s[^{}]*\{").expect("Go conditions"));
+    static FAILS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b\w+\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(").expect("Go failures")
+    });
+    static T: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:t|tb|b|f|\w+\.T\(\))$").expect("the test itself"));
     static SKIP: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b\w+\.Skip(?:f|Now)?\s*\(").expect("Go skips"));
-    static EMPTY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\bif\s+(?:[^{};\n]*;\s*)?err\s*!=\s*nil\s*\{\s*\}").expect("Go handlers")
+    static BUILD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^//(?:go:build|\s*\+build)\s+(.*)$").expect("Go build tags"));
+    static RETURN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\breturn[ \t\r]*(?:[;\n]|\})").expect("returns"));
+    static ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bif\s+(?:[^{};\n]*;\s*)?(?:err\w*|\w*Err)\s*!=\s*nil\s*\{|\bif\s+\w+\s*:=\s*recover\(\)\s*;\s*\w+\s*!=\s*nil\s*\{")
+            .expect("Go handlers")
     });
 
     let code = &masked.code;
     let mut found = Source::default();
+    let mark = |owner: &str, what: &str, line: usize, conditional: bool| Mark {
+        owner: owner.to_owned(),
+        what: what.to_owned(),
+        line,
+        conditional,
+        told: false,
+    };
+    // Which files a build takes stands before the package.
+    for (at, end) in &masked.comments {
+        if code[..*at].trim().is_empty()
+            && let Some(tag) = BUILD.captures(&text[*at..*end])
+        {
+            let never = tag[1].trim() == "ignore";
+            found.marks.push(Mark {
+                told: !never,
+                ..mark("", "go:build", line(code, *at), !never)
+            });
+        }
+    }
     for test in TEST.captures_iter(code) {
         let open = test.get(3).expect("always there").start();
         let end = masked.close(open);
         let body = &code[open..end];
         let name = test[1].to_owned();
-        for skip in SKIP.find_iter(body) {
-            found.marks.push(Mark {
-                owner: name.clone(),
-                what: "Skip".to_owned(),
-                line: line(code, open + skip.start()),
-                conditional: masked.depth(open, open + skip.start()) > 1,
-            });
+        if name == "TestMain" {
+            // It runs all the others, by what it was given.
+            let given = Regex::new(&format!(r"\b{}\b", &test[2])).expect("a word");
+            if !given.is_match(body) {
+                found
+                    .marks
+                    .push(mark("", "TestMain runs none", line(code, open), false));
+            }
         }
+        for skip in SKIP.find_iter(body) {
+            let from = open + skip.start();
+            let conditional = !masked.is_reached(open, from);
+            found
+                .marks
+                .push(mark(&name, "Skip", line(code, from), conditional));
+        }
+        if let Some(from) = masked.returns_early(open, &RETURN) {
+            found
+                .marks
+                .push(mark(&name, "return", line(code, from), false));
+        }
+        let conditions = Conditions {
+            masked,
+            lang: Lang::Go,
+        };
+        let mut idle = 0;
+        let mut checks = Vec::new();
+        let mut read: Vec<(usize, usize)> = Vec::new();
+        let mut take = |span: (usize, usize), said: Vec<Check>| {
+            let some = !said.is_empty();
+            let said: Vec<_> = said.into_iter().filter_map(Check::settled).collect();
+            idle += usize::from(some && are_idle(&said));
+            checks.extend(said);
+            read.push(span);
+        };
+        for said in SAYS.captures_iter(body) {
+            let args = open + said.get(0).expect("always there").end() - 1;
+            let mut of = masked.places(args);
+            if of.first().is_some_and(|(a, b)| T.is_match(&code[*a..*b])) {
+                of.remove(0);
+            }
+            take(
+                (args, masked.close(args)),
+                testify(&conditions, &said[1], &of),
+            );
+        }
+        // `if got != want { t.Fatal(..) }`
+        for found in IF.find_iter(body) {
+            let block = open + found.end() - 1;
+            let inside = &code[block..masked.close(block)];
+            let fails = |m: Match<'_>| masked.depth(block, block + m.start()) == 1;
+            if !FAILS.find_iter(inside).any(fails) {
+                continue;
+            }
+            let from = open + found.start() + 2;
+            let from = code[from..block]
+                .rfind(';')
+                .map_or(from, |at| from + at + 1);
+            take((from, block), conditions.says((from, block), false));
+        }
+        let within = checks.iter().filter(|c| c.within > 0.0);
+        let within: Vec<f64> = within.map(|c| c.within).collect();
+        let other = EXACT.find_iter(body).filter(|m| {
+            let at = open + m.start();
+            !read.iter().any(|(from, to)| (*from..*to).contains(&at))
+        });
+        let exact = checks.iter().filter(|c| c.exact).count() + other.count();
         found.tests.push(Test {
             name,
             line: line(code, open),
-            asserts: matches(&ASSERT, body),
-            exact: matches(&EXACT, body),
-            within: Vec::new(),
+            asserts: matches(&ASSERT, body).saturating_sub(idle),
+            exact,
+            none: checks.iter().filter(|c| c.exact && c.nothing()).count(),
+            partial: exact,
+            checks,
+            within,
             indirect: HELPER.is_match(body),
             code: squeezed(&masked.plain[open..end]),
         });
     }
-    let span = |m: Match<'_>| (line(code, m.start()), line(code, m.end()));
-    found.swallowed = EMPTY.find_iter(code).map(span).collect();
+    let handler = |m: Match<'_>| masked.handler(m.start(), m.end() - 1, Quiet::Every);
+    found.handlers = ERROR.find_iter(code).map(handler).collect();
     found
+}
+
+/// Whether a condition of `cfg` always holds in a build of tests, or never does.
+fn rust_constant(masked: &Masked, from: usize, to: usize) -> Option<bool> {
+    let code = &masked.code[from..to];
+    let Some(open) = code.find('(') else {
+        return match code {
+            "test" | "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
+    };
+    let parts = masked.places(from + open).into_iter();
+    let mut parts = parts.map(|(from, to)| rust_constant(masked, from, to));
+    match code[..open].trim() {
+        "not" => parts.next()?.map(|b| !b),
+        word @ ("all" | "any") => {
+            // The value that settles it, whatever the other parts are.
+            let settles = word == "any";
+            let parts: Vec<_> = parts.collect();
+            if parts.contains(&Some(settles)) {
+                Some(settles)
+            } else {
+                (!parts.contains(&None)).then_some(!settles)
+            }
+        }
+        _ => None,
+    }
 }
 
 fn rust(masked: &Masked) -> Source {
     static ITEM: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:(?P<attrs>(?:#\s*\[[^\]]*\]\s*)+)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn|\bmod)\s+(?P<name>\w+)[^{};]*(?P<open>\{)")
+        Regex::new(r"(?P<attrs>(?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?\b(?P<kind>fn|mod)\s+(?P<name>\w+)[^{};]*(?P<open>\{)")
             .expect("Rust items")
+    });
+    static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"#\s*(!?)\s*\[\s*(?P<name>[\w:]+)\s*").expect("Rust attributes")
     });
     static IS_TEST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"#\s*\[\s*(?:\w+::)*test\b|#\s*\[\s*rstest\b").expect("Rust test attribute")
     });
-    static IGNORE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"#\s*\[\s*ignore\b").expect("Rust ignore attribute"));
     static ASSERT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:debug_)?assert\w*\s*!|\bpanic\s*!").expect("Rust asserts")
     });
-    static EXACT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bassert_eq\s*!").expect("Rust exact asserts"));
+    static SAYS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:debug_)?assert(_eq|_ne|)\s*!\s*[(\[{]").expect("Rust checks")
+    });
+    static RETURN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\breturn(?:\s+Ok\s*(?:::\s*<[^;{}]*>\s*)?\(\s*\(\s*\)\s*\))?\s*(?:;|\})")
+            .expect("returns")
+    });
+    static ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bif\s+let\s+Err\s*\(\s*(?:\.\.|_?[a-z]\w*|_)\s*\)\s*=[^{};]*\{|\bErr\s*\(\s*(?:\.\.|_?[a-z]\w*|_)\s*\)\s*=>\s*[^\s]")
+            .expect("Rust handlers")
+    });
 
     let code = &masked.code;
-    let mut found = Source::default();
-    let lines = (1..).zip(code.lines());
-    let attributes = lines.filter(|(_, l)| l.trim_start().starts_with('#'));
-    found.comments = attributes.map(|(at, l)| (at, l.to_owned())).collect();
+    let mut found = Source {
+        comments: masked.attributes(),
+        ..Source::default()
+    };
+
+    // What the attributes from `from` to `to` do to the tests of `owner`.
+    let marks = |owner: &str, from: usize, to: usize| -> Vec<Mark> {
+        let mut marks = Vec::new();
+        for attribute in ATTRIBUTE.captures_iter(&code[from..to]) {
+            // `#![..]` is about the file, and `#[..]` about what follows it.
+            if attribute[1].is_empty() == owner.is_empty() {
+                continue;
+            }
+            let whole = attribute.get(0).expect("always there");
+            let args = match code.as_bytes().get(from + whole.end()) {
+                Some(b'(') => masked.places(from + whole.end()),
+                _ => Vec::new(),
+            };
+            let holds = args
+                .first()
+                .and_then(|(from, to)| rust_constant(masked, *from, *to));
+            let ignores = |(from, to): &(usize, usize)| code[*from..*to].starts_with("ignore");
+            let (what, stops) = match &attribute["name"] {
+                "ignore" => ("ignore", Some(true)),
+                "cfg" => ("cfg", holds.map(|holds| !holds)),
+                "cfg_attr" if args.iter().skip(1).any(ignores) => ("ignore", holds),
+                // It passes by what would fail it.
+                "should_panic" => ("should_panic", None),
+                _ => continue,
+            };
+            if stops != Some(false) {
+                marks.push(Mark {
+                    owner: owner.to_owned(),
+                    what: what.to_owned(),
+                    line: line(code, from + whole.start()),
+                    conditional: stops.is_none(),
+                    told: stops.is_none(),
+                });
+            }
+        }
+        marks
+    };
+    let top = code.find(['{', ';']).unwrap_or(code.len());
+    if let Some(at) = code[..top].find("#!") {
+        found.marks.extend(marks("", at, top));
+    }
+
     let mut groups: Vec<(usize, String)> = Vec::new();
+    // Where the tests are, whose errors nobody has to hear of.
+    let mut tested: Vec<(usize, usize)> = Vec::new();
     for item in ITEM.captures_iter(code) {
-        let start = item.get(0).expect("always there").start();
+        let kind = item.name("kind").expect("always there").start();
         let open = item.name("open").expect("always there").start();
         let end = masked.close(open);
-        groups.retain(|(end, _)| *end > start);
-        let Some(attrs) = item.name("attrs") else {
-            groups.push((end, item["name"].to_owned()));
-            continue;
-        };
-        if !IS_TEST.is_match(attrs.as_str()) {
-            continue;
-        }
+        groups.retain(|(end, _)| *end > kind);
         let mut name: Vec<&str> = groups.iter().map(|(_, g)| g.as_str()).collect();
         name.push(&item["name"]);
         let name = name.join("::");
-        for ignore in IGNORE.find_iter(attrs.as_str()) {
+        let attrs = item.name("attrs").expect("may be empty");
+        if &item["kind"] == "mod" {
+            found.marks.extend(marks(&name, attrs.start(), attrs.end()));
+            let words = attrs
+                .as_str()
+                .split(|c: char| !c.is_alphanumeric() && c != '_');
+            if words.clone().any(|w| w == "cfg") && words.clone().any(|w| w == "test") {
+                tested.push((open, end));
+            }
+            groups.push((end, item["name"].to_owned()));
+            continue;
+        }
+        if !IS_TEST.is_match(attrs.as_str()) {
+            continue;
+        }
+        tested.push((open, end));
+        found.marks.extend(marks(&name, attrs.start(), attrs.end()));
+        if let Some(from) = masked.returns_early(open, &RETURN) {
             found.marks.push(Mark {
                 owner: name.clone(),
-                what: "ignore".to_owned(),
-                line: line(code, attrs.start() + ignore.start()),
+                what: "return".to_owned(),
+                line: line(code, from),
                 conditional: false,
+                told: false,
             });
         }
         let body = &code[open..end];
+        let mut asserts = matches(&ASSERT, body);
+        let mut checks = Vec::new();
+        for said in SAYS.captures_iter(body) {
+            let args = masked.places(open + said.get(0).expect("always there").end() - 1);
+            let says = match (&said[1], &args[..]) {
+                ("", [first, ..]) => Conditions {
+                    masked,
+                    lang: Lang::Rust,
+                }
+                .says(*first, true),
+                (how, [(a, b), (c, d), ..]) => {
+                    let text = |from: &usize, to: &usize| squeezed(&masked.plain[*from..*to]);
+                    let (mut on, mut to) = (text(a, b), text(c, d));
+                    if is_plain(&on) {
+                        (on, to) = (to, on);
+                    }
+                    vec![Check::value(on, to, 4).turned(how == "_ne")]
+                }
+                _ => continue,
+            };
+            let says: Vec<_> = says.into_iter().filter_map(Check::settled).collect();
+            asserts -= usize::from(are_idle(&says));
+            checks.extend(says);
+        }
+        // Only `assert_eq!` counts as one that asks for a value.
+        let exact = checks.iter().filter(|c| c.exact);
+        let none = exact.clone().filter(|c| c.nothing()).count();
+        let exact = exact.count();
+        for attribute in ATTRIBUTE.captures_iter(attrs.as_str()) {
+            if &attribute["name"] != "should_panic" {
+                continue;
+            }
+            let at = attrs.start() + attribute.get(0).expect("always there").end();
+            let to = match code.as_bytes()[at] {
+                b'(' => masked.texts(at),
+                _ => Vec::new(),
+            };
+            let how = ("should_panic", "panics");
+            checks.push(if to.iter().all(|t| any_text(t)) {
+                Check::loose(how.0, how.1, Vec::new())
+            } else {
+                Check::new(how.0, how.1, to, 2)
+            });
+        }
         found.tests.push(Test {
             name,
             line: line(code, open),
-            asserts: matches(&ASSERT, body),
-            exact: matches(&EXACT, body),
+            asserts,
+            exact,
+            none,
+            partial: exact,
+            checks,
             within: Vec::new(),
             indirect: HELPER.is_match(body),
             code: squeezed(&masked.plain[open..end]),
         });
     }
+    // Only what stops tests is asked for, and much else may be left out of a build.
+    let tests = &found.tests;
+    let on_any = |m: &Mark| m.owner.is_empty() || tests.iter().any(|t| m.is_on(&t.name));
+    found.marks.retain(|m| !tests.is_empty() && on_any(m));
+    let handlers = ERROR.find_iter(code).filter(|m| {
+        !tested
+            .iter()
+            .any(|(from, to)| (*from..*to).contains(&m.start()))
+    });
+    found.handlers = handlers
+        .map(|m| {
+            masked.handler(
+                m.start(),
+                m.start() + m.as_str().trim_end().len() - 1,
+                Quiet::Empty,
+            )
+        })
+        .collect();
     found
 }
