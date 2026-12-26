@@ -22,6 +22,7 @@ use orch_harness::event::{
 
 use super::cli::{Straying, ledger};
 use super::*;
+use crate::test_program::install;
 
 #[derive(Default)]
 struct Script {
@@ -5012,9 +5013,9 @@ fn slow_python(dir: &Path, python: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let wrapper = dir.join("python3");
     let (slow, started) = (dir.join("slow"), dir.join("started"));
     let slow_text = slow.display();
-    fs::write(
+    install(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nif [ -e '{slow_text}' ]; then\n  touch '{}'\n  i=0\n  \
              while [ -e '{slow_text}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n  \
              if [ -e '{slow_text}' ]; then touch '{slow_text}.expired'; fi\n\
@@ -5022,9 +5023,7 @@ fn slow_python(dir: &Path, python: &Path) -> (PathBuf, PathBuf, PathBuf) {
             started.display(),
             python.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (wrapper, slow, started)
 }
 
