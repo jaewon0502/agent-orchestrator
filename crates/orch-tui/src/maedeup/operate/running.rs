@@ -753,7 +753,9 @@ fn menu_key(v: &View, code: KeyCode) -> Step {
         },
         KeyCode::Char('2') => return log_of_goal(v),
         KeyCode::Char('3') => P::GoalCancel { goal_id },
-        KeyCode::Char('4') => return Step::Over(Page::GoalModels(goal_id, None, Vec::new())),
+        KeyCode::Char('4') => {
+            return Step::Over(Page::GoalModels(goal_id, None, Default::default()));
+        }
         // These mean the same wherever they are pressed on the page (§26.11).
         KeyCode::Char('p' | 'f' | 'e') => return list_key(v, code),
         _ => return Step::Nothing,

@@ -972,7 +972,7 @@ impl Operate {
             });
         let wanted = match &self.compose {
             Some(compose) => Some((compose.look(), None)),
-            None if !self.over.is_empty() => self.over_look().map(|look| (look, None)),
+            None if !self.over.is_empty() => self.over_look(),
             None => wanted,
         };
         let Some((want, base)) = wanted else {
@@ -2424,7 +2424,7 @@ impl Operate {
                 }
             }
             (phase, Char('w')) if models::open(phase) => {
-                let page = over::Page::GoalModels(s.goal_id.clone(), None, Vec::new());
+                let page = over::Page::GoalModels(s.goal_id.clone(), None, Default::default());
                 self.open_over(page, now);
             }
             (Phase::Launching, Char(' ')) => {

@@ -7,6 +7,7 @@ use orch_contract::{ActionParams as P, Locale, ModelPreset, OrchestrationView};
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering::SeqCst;
 
 const CARD: &str = "C00011";
 
@@ -575,6 +576,107 @@ fn every_company_is_there_when_none_has_a_route() {
     go(&mut r, "[x] Google");
     r.key(' ');
     assert_eq!(r.screen.notice(), Some(T::ModelsLastCompany));
+}
+
+/// `data` whose routes become those of `later` while a page is open, at 20 s.
+fn then(mut data: Value, later: &Value) -> Value {
+    let orchestration = &later["snapshot"]["orchestration"];
+    let event = json!({"kind": "orchestration", "orchestration": orchestration});
+    let script = data["script"].as_array_mut().unwrap();
+    script.push(json!({"after_s": 20, "event": event}));
+    data
+}
+
+/// The routes changed under the open page, so what the choice comes to is asked anew. Nothing is
+/// sent before that answer is on the page.
+#[test]
+fn routes_that_change_under_the_page_are_asked_about_again_before_a_choice_is_sent() {
+    let mut r = models_page(&then(scenario("s3_models"), &blocked("google")));
+    go(&mut r, ko(T::PresetBest));
+    r.key(' ');
+    r.settle();
+    assert!(!r.draw().contains(ko(T::SameCompany)), "{}", r.draw());
+    judged_by(&r, |judges| {
+        judges["active"].as_array_mut().unwrap().remove(0);
+        judges["models"].as_array_mut().unwrap().remove(0);
+    });
+    *r.wire.slow.lock().unwrap() = Some("orchestration");
+    r.advance(15.0);
+    r.until_shown(NO_ROUTE);
+    r.settle();
+    r.enter();
+    r.idle();
+    assert!(r.none_sent(), "{}", r.draw());
+
+    *r.wire.slow.lock().unwrap() = None;
+    r.key('r');
+    r.until_shown(ko(T::SameCompany));
+    r.settle();
+    r.enter();
+    r.idle();
+    assert_eq!(r.sent().len(), 1);
+}
+
+/// How many attempts run says nothing about the choice, and changes often.
+#[test]
+fn an_attempt_that_starts_does_not_ask_about_the_models_again() {
+    let mut later = scenario("s3_models");
+    later["snapshot"]["orchestration"]["roles"][0]["running_attempts"] = 7.into();
+    let mut r = models_page(&then(scenario("s3_models"), &later));
+    let asked = r.wire.lookups.lock().unwrap().len();
+    r.advance(15.0);
+    let polls = r.wire.polls.load(SeqCst);
+    r.until("the feed", |r| r.wire.polls.load(SeqCst) > polls + 1);
+    r.settle();
+    assert_eq!(r.wire.lookups.lock().unwrap().len(), asked);
+}
+
+/// A pin goes with its company, also when the route was blocked after it was pinned.
+#[test]
+fn a_blocked_company_that_is_turned_off_takes_its_pin_with_it() {
+    let mut r = models_page(&then(scenario("s3_models"), &blocked("google")));
+    go(&mut r, "agy-verify");
+    r.key(' ');
+    r.settle();
+    go(&mut r, "claude-build");
+    r.key(' ');
+    r.settle();
+    r.advance(15.0);
+    r.until_shown(NO_ROUTE);
+    r.settle();
+    go(&mut r, "agy-verify");
+    assert!(picked(&mut r).contains("● 📌"), "{}", r.draw());
+    go(&mut r, "[x] Google");
+    r.key(' ');
+    r.settle();
+    go(&mut r, "agy-verify");
+    assert!(picked(&mut r).contains("○"), "{}", r.draw());
+    // The pin of the other company stays.
+    r.enter();
+    r.idle();
+    let P::GoalSetModels { r#override, .. } = r.sent().remove(0).params else {
+        panic!("another request")
+    };
+    let pins: Vec<_> = r#override.role_pins.into_iter().collect();
+    assert_eq!(pins, [("build".to_owned(), "claude-build".to_owned())]);
+}
+
+/// A test card whose tests are pinned has no work to come, as on the page of the goal.
+#[test]
+fn a_test_card_that_is_done_is_not_counted_as_left() {
+    let mut data = scenario("home_card_stages");
+    data["script"] = json!([]);
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    r.size = (160, 60);
+    judged_by(&r, |_| {});
+    r.draw_goal();
+    r.settle();
+    r.key('g');
+    r.settle();
+    r.key('4');
+    r.until_shown(ko(T::GoalModelsAbout));
+    let left = ko_with(T::ModelsAfter, &[("n", "3")]);
+    assert!(r.draw().contains(&left), "{left}:\n{}", r.draw());
 }
 
 /// The page says nothing of a company where it cannot know.
