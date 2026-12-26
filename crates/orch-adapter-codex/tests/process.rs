@@ -992,7 +992,10 @@ fn an_escaped_descendant_holding_the_pipes_does_not_time_out_a_finished_turn() {
         .unwrap();
     let escaped = Pid::from_raw(escaped).unwrap();
     let alive = test_kill_process(escaped).is_ok();
-    let _ = rustix::process::kill_process(escaped, rustix::process::Signal::KILL);
+    // The id of a process that is gone can already belong to another one.
+    if alive {
+        let _ = rustix::process::kill_process(escaped, rustix::process::Signal::KILL);
+    }
     assert!(
         alive,
         "the escaped child must outlive the run for this test"
