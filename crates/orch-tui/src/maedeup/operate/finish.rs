@@ -11,7 +11,8 @@ use super::{
 use crate::{
     link::briefing,
     maedeup::{
-        mapping::{check, model_name, notice, plain},
+        facts::product,
+        mapping::{check, model_name, notice, plain, vendor},
         theme::*,
     },
 };
@@ -545,11 +546,13 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
     outputs(l, b, out);
     heading(l, T::TrustedBase, out);
     if let Some(base) = &b.trusted_base {
-        let tests = format!(
-            "{} · {}",
-            base.acceptance_count,
-            plain(&base.acceptance_ref)
-        );
+        let (count, at) = (base.acceptance_count, &base.acceptance_ref);
+        // The refs of Git, one for each test card, say nothing to a person.
+        let tests = if at.starts_with("refs/") || at.contains(',') {
+            count.to_string()
+        } else {
+            format!("{count} · {}", plain(at))
+        };
         fact(l, T::AcceptanceTests, tests, TEXT, out);
         let none = T::NotGiven.text(l);
         fact(
@@ -559,7 +562,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
             TEXT,
             out,
         );
-        let judges = list(base.judge_vendors.iter().cloned(), none);
+        let judges = list(base.judge_vendors.iter().map(|id| vendor(l, id)), none);
         fact(l, T::Judges, judges, TEXT, out);
         for stub in &base.stubs_assumptions {
             out.push(Line::from(span(format!("  {}", notice(l, stub)), TEXT)));
@@ -583,15 +586,32 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
     }
     if !b.amendments.is_empty() {
         heading(l, T::Amendments, out);
-        for a in &b.amendments {
+        // A lowered bar comes first, with what it may mean (§27.10).
+        let (lowered, rest): (Vec<_>, Vec<_>) =
+            b.amendments.iter().partition(|a| a.kind == "weaken");
+        for a in lowered.into_iter().chain(rest) {
             let tests = list(a.tests.iter().cloned(), "");
             let text = format!(
                 "  {} · {} · {tests} · {}",
                 plain(&a.card_id),
-                plain(&a.kind),
-                plain(&a.decided_by)
+                match &*a.kind {
+                    "weaken" => T::AmendWeaken.text(l).into(),
+                    "neutral" => T::AmendNeutral.text(l).into(),
+                    "strengthen" => T::AmendStrengthen.text(l).into(),
+                    kind => plain(kind),
+                },
+                match &*a.decided_by {
+                    "human" => T::AmendHuman.text(l).into(),
+                    "auto" => T::AmendAuto.text(l).into(),
+                    by => plain(by),
+                }
             );
-            out.push(Line::from(span(text, TEXT)));
+            let weakens = a.kind == "weaken";
+            out.push(Line::from(span(text, if weakens { GOLD } else { TEXT })));
+            if weakens {
+                let text = format!("    {}", T::Weakens.text(l));
+                out.push(Line::from(span(text, GOLD)));
+            }
         }
     }
     if !b.lessons.is_empty() || !b.idle_rules.is_empty() {
@@ -750,8 +770,10 @@ pub(super) fn results(l: Locale, b: &Briefing, undone: &[&str], out: &mut Lines)
             Some(p) if p > 0.0 && p < 1.0 => "<1%".to_owned(),
             Some(p) => format!("{p:.0}%"),
         };
-        let alone = s.limits.iter().filter(|o| o.vendor == d.vendor).count() == 1;
-        let name = if alone { &d.vendor } else { &d.account };
+        let mut name = product(&d.vendor);
+        if s.limits.iter().filter(|o| o.vendor == d.vendor).count() > 1 {
+            name.push_str(&format!("({})", d.account));
+        }
         format!("{name} {used}")
     });
     fact(l, T::LimitUse, list(limits, none), TEXT, out);

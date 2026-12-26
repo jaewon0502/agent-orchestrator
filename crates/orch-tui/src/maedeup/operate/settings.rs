@@ -12,7 +12,7 @@ use super::{
 use crate::{
     i18n,
     maedeup::{
-        mapping::{notice, plain},
+        mapping::{notice, plain, route_and_id},
         theme::*,
     },
 };
@@ -171,12 +171,22 @@ fn name(l: Locale, key: K) -> String {
     serde_json::from_value(message).map_or_else(|_| key.as_str().into(), |m| notice(l, &m))
 }
 
+/// A choice as the engine names it, but a route by its name too.
+fn choice(l: Locale, label: &MessageRef) -> String {
+    match (label.key, label.args.get("offering_id")) {
+        (MessageKey::ValueOffering, Some(Scalar::Str(id))) => {
+            T::StopRoute.fill(l, &[("name", &route_and_id(l, id))])
+        }
+        _ => notice(l, label),
+    }
+}
+
 fn value(l: Locale, row: &SettingRow) -> String {
     let named = |value: &Scalar| {
         let option = row.options.iter().find(|o| o.value == *value);
         option.map_or_else(
             || plain(&i18n::format_value(value)),
-            |o| notice(l, &o.label),
+            |o| choice(l, &o.label),
         )
     };
     match row.key.shape() {
@@ -186,7 +196,10 @@ fn value(l: Locale, row: &SettingRow) -> String {
             list(ids, T::NotSet.text(l))
         }
         SettingShape::Map => {
-            let pins = row.map.iter().map(|(role, id)| format!("{role} {id}"));
+            let pins = row
+                .map
+                .iter()
+                .map(|(role, id)| format!("{role} {}", route_and_id(l, id)));
             list(pins, T::NotPinned.text(l))
         }
     }
@@ -273,7 +286,7 @@ pub(super) fn list_sheet(v: &Side) -> Sheet {
                     T::TurnOff
                 };
                 let color = if why.is_some() { GOLD } else { TEXT };
-                (format!("{} · {state}", plain(id)), color, does)
+                (format!("{} · {state}", route_and_id(l, id)), color, does)
             }
             Kind::Set(set) => {
                 let text = format!("{}  {}", name(l, set.key), value(l, set));
@@ -434,7 +447,7 @@ pub(super) fn sheet(v: &Side, key: K) -> Sheet {
                 let mark = if picked { "▸" } else { " " };
                 let dot = if c.now { "●" } else { "○" };
                 let mut spans = vec![span(
-                    format!("{mark} {dot} {}", notice(l, &c.label)),
+                    format!("{mark} {dot} {}", choice(l, &c.label)),
                     if picked { WHITE } else { TEXT },
                 )];
                 if key.shape() == SettingShape::List && picked && !c.now {
