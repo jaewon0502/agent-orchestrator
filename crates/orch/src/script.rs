@@ -217,6 +217,17 @@ fn newer(
     Ok(rows)
 }
 
+/// Whether `page` is one before the place `before` in the log, and names a place before itself for
+/// the next one (§27.10). Another page would come twice, or be asked for without end.
+fn follows(page: &EventPage, before: Option<i64>) -> bool {
+    let (first, last) = (page.rows.first(), page.rows.last());
+    page.rows.is_sorted_by(|a, b| a.n < b.n)
+        && before.is_none_or(|before| last.is_none_or(|row| row.n < before))
+        && page
+            .before
+            .is_none_or(|next| first.is_some_and(|row| next <= row.n))
+}
+
 /// `orch events [-f] [--level warn|high] [--json]`. `None` for any other form.
 fn events(options: &[&str]) -> Option<Reply> {
     let (mut follow, mut json, mut args) = (false, false, json!({}));
@@ -234,7 +245,13 @@ fn events(options: &[&str]) -> Option<Reply> {
         if let Some(before) = before {
             args["before"] = json!(before);
         }
-        orch_client::state_root().and_then(|root| orch_client::query(&root, "events", &args))
+        let page: EventPage = orch_client::state_root()
+            .and_then(|root| orch_client::query(&root, "events", &args))?;
+        if follows(&page, before) {
+            Ok(page)
+        } else {
+            Err(ClientError::Protocol("another event page".into()))
+        }
     };
     let mut last = None;
     loop {

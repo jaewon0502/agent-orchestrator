@@ -1094,6 +1094,27 @@ fn followed_events_come_once_each_and_in_order() {
     );
 }
 
+/// An answer that is not the page before the place asked for would be printed twice, or be asked
+/// for without end.
+#[test]
+fn followed_events_end_at_a_page_of_another_place() {
+    let root = Root::new();
+    let mut looks = 0;
+    answering(&root, "operate", move |request| {
+        looks += 1;
+        // The newest page whatever is asked for.
+        event_page(
+            if looks == 1 { 1 } else { 370 },
+            &json!({"level": request["args"]["level"]}),
+        )
+    });
+    let (code, written, ..) = on_a_terminal(root.command(&["events", "-f"]));
+    assert_eq!(code, Some(1));
+    let text = said(written);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(text.ends_with(&(ko("read_at_terminal", &[]) + "\r\n")));
+}
+
 #[test]
 fn the_log_of_an_attempt_is_printed_whole_or_not_at_all() {
     let root = Root::new();
