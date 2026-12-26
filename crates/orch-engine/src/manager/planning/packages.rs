@@ -3,16 +3,16 @@
 //! is known by its text then, and goes or changes only as long as nobody changed that. What a
 //! person wrote stays as it is, with the version it has.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::{fs, io};
 
 use orch_contract::{Ecosystem, PackageChange};
 use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
 use super::{confirmed, draft};
-use crate::dependencies::{self, python_name};
+use crate::dependencies::{self, Entry, crate_name, python_name};
 use crate::manager::engine::Result;
 use crate::manager::envcache::{Written, entry};
 use crate::manager::worker_status::MissingDependency;
@@ -70,11 +70,31 @@ pub(super) fn of_others(
     Ok(found)
 }
 
+/// `text` in the one spelling of what its package manager does not tell from others.
+fn plain(ecosystem: Ecosystem, text: &str) -> String {
+    match ecosystem {
+        Ecosystem::Pypi => text.replace(['_', '.'], "-").to_ascii_lowercase(),
+        Ecosystem::Crates => crate_name(text),
+        _ => text.to_owned(),
+    }
+}
+
 fn same(ecosystem: Ecosystem, one: &str, other: &str) -> bool {
     match ecosystem {
         Ecosystem::Pypi => python_name(one) == python_name(other),
-        _ => one == other,
+        _ => plain(ecosystem, one) == plain(ecosystem, other),
     }
+}
+
+/// Whether one of `all` is the package `of`, or in the same Go module, which `key` is then.
+fn needed(all: &[MissingDependency], of: &Wrote, key: &str) -> bool {
+    all.iter().filter(|p| p.ecosystem == of.ecosystem).any(|p| {
+        let in_module = || {
+            let below = p.name.strip_prefix(key);
+            below.is_some_and(|b| b.is_empty() || b.starts_with('/'))
+        };
+        same(p.ecosystem, &p.name, &of.name) || p.ecosystem == Ecosystem::Go && in_module()
+    })
 }
 
 /// Bring the manifest of the project in `folder` to the `wanted` packages, where an earlier
@@ -87,55 +107,101 @@ pub(super) fn settle<E>(
     others: &[MissingDependency],
     change: &mut dyn FnMut(&MissingDependency) -> std::result::Result<Written, E>,
 ) -> std::result::Result<Settled, E> {
-    let named = |all: &[MissingDependency], of: &Wrote| {
-        all.iter()
-            .any(|p| p.ecosystem == of.ecosystem && same(of.ecosystem, &p.name, &of.name))
+    let own = |w: &Wrote| {
+        let there = entry(folder, w.ecosystem, &w.name)?;
+        (there.text == w.entry).then(|| (w.clone(), there.key))
     };
-    let own = |w: &&Wrote| entry(folder, w.ecosystem, &w.name).as_ref() == Some(&w.entry);
-    let mut mine: Vec<Wrote> = wrote.iter().filter(own).cloned().collect();
+    // Before anything is changed: taking one out can move another.
+    let own: Vec<_> = wrote.iter().filter_map(own).collect();
     let mut files = BTreeMap::new();
-    let (keep, drop): (Vec<Wrote>, Vec<Wrote>) = mine.into_iter().partition(|w| named(wanted, w));
-    mine = keep;
-    for old in drop {
-        if named(others, &old) {
-            continue;
-        }
-        let gone = remove(folder, &old, change)?;
-        if gone.is_empty() {
+    let mut mine = Vec::new();
+    for (old, key) in own {
+        if needed(wanted, &old, &key) {
             mine.push(old);
+        } else if !needed(others, &old, &key) {
+            let gone = remove(folder, &old, change)?;
+            if gone.is_empty() {
+                mine.push(old);
+            }
+            files.extend(gone);
         }
-        files.extend(gone);
     }
     for asked in wanted {
         let is_it =
             |w: &Wrote| w.ecosystem == asked.ecosystem && same(w.ecosystem, &w.name, &asked.name);
         let old = mine.iter().position(is_it).map(|at| mine.remove(at));
-        let there = entry(folder, asked.ecosystem, &asked.name);
-        match old {
+        let said = plain(asked.ecosystem, &asked.spec());
+        let before = entry(folder, asked.ecosystem, &asked.name);
+        match &old {
             // Another version of the package may be there by now, which stays with the same design.
-            Some(old) if old.spec == asked.spec() => {
-                mine.push(old);
+            Some(old) if plain(old.ecosystem, &old.spec) == said => {
+                mine.push(old.clone());
                 continue;
             }
             // A package manager may keep the old version when it is asked for none.
             Some(old) if asked.version_spec.is_none() => {
-                files.extend(remove(folder, &old, change)?);
+                files.extend(remove(folder, old, change)?);
             }
-            Some(_) => {}
-            None if there.is_some() => continue,
-            None => {}
+            None if before.as_ref().is_some_and(|e| e.there) => continue,
+            _ => {}
         }
-        files.extend(change(asked)?);
-        if let Some(entry) = entry(folder, asked.ecosystem, &asked.name) {
+        files.extend(match old {
+            Some(_) => change(asked)?,
+            None => add(folder, asked, before.as_ref(), change)?,
+        });
+        let now = entry(folder, asked.ecosystem, &asked.name);
+        // What was there in the same words is not of this preparation.
+        if let Some(now) = now.filter(|now| old.is_some() || before.as_ref() != Some(now)) {
             mine.push(Wrote {
                 ecosystem: asked.ecosystem,
                 name: asked.name.clone(),
                 spec: asked.spec(),
-                entry,
+                entry: now.text,
             });
         }
     }
+    // One change can move what another one wrote: `go get` raises what a module needs.
+    mine.retain_mut(|w| {
+        let now = entry(folder, w.ecosystem, &w.name);
+        now.is_some_and(|now| {
+            w.entry = now.text;
+            true
+        })
+    });
     Ok(Settled { files, wrote: mine })
+}
+
+/// Add `asked`, which the manifest does not give the project yet, whatever it says of it `before`.
+/// `go get` takes the newest version where none is named. One that the module has already stays, and
+/// so does that of a module a person asked for, where the package is in it.
+fn add<E>(
+    folder: &Path,
+    asked: &MissingDependency,
+    before: Option<&Entry>,
+    change: &mut dyn FnMut(&MissingDependency) -> std::result::Result<Written, E>,
+) -> std::result::Result<Written, E> {
+    let required = before
+        .filter(|_| asked.ecosystem == Ecosystem::Go)
+        .and_then(|before| {
+            let named = format!("require {} ", before.key);
+            let (_, version) = before.text.lines().find_map(|l| l.split_once(&named))?;
+            Some((&before.key, version))
+        });
+    let Some((module, version)) = required else {
+        return change(asked);
+    };
+    let mut asked = asked.clone();
+    if *module == asked.name && asked.version_spec.is_none() {
+        asked.version_spec = Some(version.to_owned());
+    }
+    let there = Go::read(folder);
+    let files = change(&asked)?;
+    let now = entry(folder, asked.ecosystem, &asked.name);
+    if there.keeps("") || now.is_none_or(|now| now.key != *module) {
+        return Ok(files);
+    }
+    there.restore();
+    Ok(Vec::new())
 }
 
 /// Take `old` out again. Go takes a module out by changing every other one that needs it, so
@@ -145,9 +211,15 @@ fn remove<E>(
     old: &Wrote,
     change: &mut dyn FnMut(&MissingDependency) -> std::result::Result<Written, E>,
 ) -> std::result::Result<Written, E> {
+    let there = entry(folder, old.ecosystem, &old.name);
     let asked = MissingDependency {
         ecosystem: old.ecosystem,
-        name: old.name.clone(),
+        // As the manifest has it: cargo wants that very name, and Go a module.
+        name: match old.ecosystem {
+            Ecosystem::Crates | Ecosystem::Go => there.map(|e| e.key),
+            _ => None,
+        }
+        .unwrap_or_else(|| old.name.clone()),
         version_spec: None,
         change: PackageChange::Remove,
         reason: String::new(),
@@ -155,25 +227,46 @@ fn remove<E>(
     if old.ecosystem != Ecosystem::Go {
         return change(&asked);
     }
-    let kept = ["go.mod", "go.sum"].map(|name| (folder.join(name), fs::read(folder.join(name))));
-    let required = || -> BTreeSet<String> {
-        let text = fs::read_to_string(folder.join("go.mod")).unwrap_or_default();
-        let mut all = dependencies::required(&text);
-        all.retain(|line| !old.entry.ends_with(line.as_str()));
-        all
-    };
-    let before = required();
+    let there = Go::read(folder);
     let files = change(&asked)?;
-    if before.is_subset(&required()) {
+    if there.keeps(&old.entry) {
         return Ok(files);
     }
-    for (path, data) in kept {
-        let _ = match data {
-            Ok(data) => fs::write(path, data),
-            Err(_) => fs::remove_file(path),
-        };
-    }
+    there.restore();
     Ok(Vec::new())
+}
+
+/// The files of a Go module as they were before a change.
+struct Go<'a> {
+    folder: &'a Path,
+    files: [(&'static str, io::Result<Vec<u8>>); 2],
+}
+
+impl<'a> Go<'a> {
+    fn read(folder: &'a Path) -> Self {
+        let files = ["go.mod", "go.sum"].map(|name| (name, fs::read(folder.join(name))));
+        Self { folder, files }
+    }
+
+    /// Whether everything a person asked for is still as it was. The lines of `own` are not theirs.
+    fn keeps(&self, own: &str) -> bool {
+        let required = |text: &[u8]| dependencies::required(&String::from_utf8_lossy(text));
+        let before = self.files[0].1.as_deref().map(required).unwrap_or_default();
+        let now = fs::read(self.folder.join("go.mod"));
+        let now = now.as_deref().map(required).unwrap_or_default();
+        let mut theirs = before.iter();
+        theirs.all(|line| now.contains(line) || own.lines().any(|own| own.ends_with(line.as_str())))
+    }
+
+    fn restore(self) {
+        for (name, data) in self.files {
+            let path = self.folder.join(name);
+            let _ = match data {
+                Ok(data) => fs::write(path, data),
+                Err(_) => fs::remove_file(path),
+            };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +414,277 @@ mod tests {
             assert_eq!(now, if taken { after } else { before });
             assert_eq!(done.files.is_empty(), !taken);
             assert_eq!(done.wrote.len(), usize::from(!taken));
+        }
+    }
+
+    /// A manager of packages that writes each time what `says` gives for what it is asked.
+    fn settled(
+        file: &Path,
+        wanted: &[MissingDependency],
+        wrote: &[Wrote],
+        says: &dyn Fn(&str) -> Option<String>,
+    ) -> (Vec<String>, Vec<Wrote>) {
+        let mut all = Vec::new();
+        let mut change = |asked: &MissingDependency| -> std::result::Result<Written, ()> {
+            let verb = match asked.change {
+                PackageChange::Remove => "remove ",
+                _ => "",
+            };
+            let what = format!("{verb}{}", asked.spec());
+            let new = says(&what);
+            all.push(what);
+            let Some(new) = new else {
+                return Ok(Vec::new());
+            };
+            fs::write(file, &new).unwrap();
+            let name = file.file_name().unwrap().to_str().unwrap();
+            Ok(vec![(name.to_owned(), new.into_bytes())])
+        };
+        let folder = file.parent().unwrap();
+        let done = settle(folder, wanted, wrote, &[], &mut change).unwrap();
+        (all, done.wrote)
+    }
+
+    /// A bound, another source or a dependency of tests does not give a package to the project.
+    #[test]
+    fn a_package_that_a_manifest_only_mentions_is_added() {
+        use Ecosystem::{Crates, Go, Npm, Pypi};
+        let uv = |table: &str| format!("[project]\nname = \"m\"\n{table}\n");
+        let go = |line: &str| format!("module m\n\n{line}\n");
+        for (ecosystem, file, text, name, asks) in [
+            (
+                Pypi,
+                "pyproject.toml",
+                uv("[tool.uv]\nconstraint-dependencies = [\"p<2\"]"),
+                "p",
+                "p",
+            ),
+            (
+                Pypi,
+                "pyproject.toml",
+                uv("[tool.uv]\noverride-dependencies = [\"p<2\"]"),
+                "p",
+                "p",
+            ),
+            (
+                Pypi,
+                "pyproject.toml",
+                uv("[tool.uv.sources]\np = { path = \"x\" }"),
+                "p",
+                "p",
+            ),
+            (
+                Pypi,
+                "pyproject.toml",
+                uv("[dependency-groups]\ndev = [\"p<2\"]"),
+                "p",
+                "",
+            ),
+            (
+                Pypi,
+                "pyproject.toml",
+                uv("dependencies = [\"p<2\"]"),
+                "p",
+                "",
+            ),
+            (
+                Npm,
+                "package.json",
+                r#"{"overrides": {"p": "1"}}"#.to_owned(),
+                "p",
+                "p",
+            ),
+            (
+                Npm,
+                "package.json",
+                r#"{"resolutions": {"p": "1"}}"#.to_owned(),
+                "p",
+                "p",
+            ),
+            (
+                Npm,
+                "package.json",
+                r#"{"devDependencies": {"p": "1"}}"#.to_owned(),
+                "p",
+                "",
+            ),
+            (
+                Go,
+                "go.mod",
+                go("exclude x.org/p v1.0.0"),
+                "x.org/p",
+                "x.org/p",
+            ),
+            (
+                Go,
+                "go.mod",
+                go("replace x.org/p => ../p"),
+                "x.org/p",
+                "x.org/p",
+            ),
+            // The version that another module needs, and not the newest.
+            (
+                Go,
+                "go.mod",
+                go("require x.org/p v1.0.0 // indirect"),
+                "x.org/p",
+                "x.org/p@v1.0.0",
+            ),
+            (Go, "go.mod", go("require x.org/p v1.0.0"), "x.org/p", ""),
+            (
+                Crates,
+                "Cargo.toml",
+                "[dev-dependencies]\np = \"1\"\n".to_owned(),
+                "p",
+                "p",
+            ),
+            (
+                Crates,
+                "Cargo.toml",
+                "[build-dependencies]\np = \"1\"\n".to_owned(),
+                "p",
+                "p",
+            ),
+            (
+                Crates,
+                "Cargo.toml",
+                "[target.'cfg(windows)'.dependencies]\np = \"1\"\n".to_owned(),
+                "p",
+                "p",
+            ),
+            (
+                Crates,
+                "Cargo.toml",
+                "[dependencies]\np = \"1\"\n".to_owned(),
+                "p",
+                "",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = dir.path().join(file);
+            fs::write(&at, &text).unwrap();
+            let (all, wrote) = settled(&at, &asked(ecosystem, &[(name, "")]), &[], &|_| None);
+            assert_eq!(all.concat(), asks, "{text}");
+            assert_eq!(wrote, [], "{text}");
+        }
+    }
+
+    /// `go get` of a package raises the module it is in, and one below that is a module of its own.
+    #[test]
+    fn a_go_package_leaves_the_version_of_the_module_a_person_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("go.mod");
+        let theirs = "module m\n\nrequire x.org/p v1.0.0\n";
+        let raised = "module m\n\nrequire x.org/p v1.9.0\n";
+        let nested =
+            "module m\n\nrequire x.org/p v1.9.0\n\nrequire x.org/p/s3 v1.0.0 // indirect\n";
+        for (new, stays) in [(raised, theirs), (nested, nested)] {
+            fs::write(&at, theirs).unwrap();
+            let wanted = asked(Ecosystem::Go, &[("x.org/p/s3", "")]);
+            let (all, wrote) = settled(&at, &wanted, &[], &|_| Some(new.to_owned()));
+            assert_eq!(all, ["x.org/p/s3"]);
+            assert_eq!(fs::read_to_string(&at).unwrap(), stays);
+            assert_eq!(wrote.len(), usize::from(stays == nested));
+        }
+    }
+
+    /// cargo writes `serde_json` where it is asked for `serde-json`, and takes out only that.
+    #[test]
+    fn a_crate_goes_by_the_name_it_has_in_the_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("Cargo.toml");
+        fs::write(&at, "[dependencies]\n").unwrap();
+        let says = |what: &str| {
+            Some(match what {
+                "serde-json" => "[dependencies]\nserde_json = \"1\"\n".to_owned(),
+                _ => "[dependencies]\n".to_owned(),
+            })
+        };
+        let named = |name| asked(Ecosystem::Crates, &[(name, "")]);
+        let (all, wrote) = settled(&at, &named("serde-json"), &[], &says);
+        assert_eq!(all, ["serde-json"]);
+        let (all, wrote) = settled(&at, &named("serde_json"), &wrote, &says);
+        assert_eq!(all, [""; 0]);
+        let (all, wrote) = settled(&at, &[], &wrote, &says);
+        assert_eq!(all, ["remove serde_json"]);
+        assert_eq!(wrote, []);
+    }
+
+    /// `go get` of one module raises another one that it needs.
+    #[test]
+    fn a_module_that_a_later_one_raised_is_still_of_the_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("go.mod");
+        fs::write(&at, "module m\n").unwrap();
+        let says = |what: &str| {
+            let lines = match what {
+                "x.org/a@v1.0.0" => "require x.org/a v1.0.0 // indirect\n",
+                "x.org/b" => "require x.org/a v1.2.0 // indirect\nrequire x.org/b v1.0.0\n",
+                "remove x.org/a" => "require x.org/b v1.0.0\n",
+                _ => "",
+            };
+            Some(format!("module m\n{lines}"))
+        };
+        let wanted = asked(Ecosystem::Go, &[("x.org/a", "v1.0.0"), ("x.org/b", "")]);
+        let (_, wrote) = settled(&at, &wanted, &[], &says);
+        let (all, wrote) = settled(&at, &[], &wrote, &says);
+        assert_eq!(all, ["remove x.org/a", "remove x.org/b"]);
+        assert_eq!(wrote, []);
+    }
+
+    /// What a person writes beside an entry makes it theirs. What Go writes there does not.
+    #[test]
+    fn an_entry_with_a_remark_of_a_person_stays() {
+        for (ecosystem, file, new, noted, stays) in [
+            (
+                Ecosystem::Pypi,
+                "requirements.txt",
+                "p\n",
+                "p  # keep\n",
+                true,
+            ),
+            (
+                Ecosystem::Pypi,
+                "pyproject.toml",
+                "[project]\ndependencies = [\n  \"p>=1\",\n]\n",
+                "[project]\ndependencies = [\n  \"p>=1\", # keep\n]\n",
+                true,
+            ),
+            (
+                Ecosystem::Crates,
+                "Cargo.toml",
+                "[dependencies]\np = \"1\"\n",
+                "[dependencies]\np = \"1\" # keep\n",
+                true,
+            ),
+            (
+                Ecosystem::Go,
+                "go.mod",
+                "module m\nrequire p v1.0.0 // indirect\n",
+                "module m\nrequire p v1.0.0 // indirect; keep\n",
+                true,
+            ),
+            (
+                Ecosystem::Go,
+                "go.mod",
+                "module m\nrequire p v1.0.0 // indirect\n",
+                "module m\nrequire p v1.0.0\n",
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = dir.path().join(file);
+            let head = new.lines().next().unwrap();
+            let empty = if head == "p" { "" } else { head };
+            fs::write(&at, empty).unwrap();
+            let wanted = asked(ecosystem, &[("p", "")]);
+            let says = |what: &str| Some(if what == "p" { new } else { empty }.to_owned());
+            let (_, wrote) = settled(&at, &wanted, &[], &says);
+            assert_eq!(wrote.len(), 1, "{new}");
+            fs::write(&at, noted).unwrap();
+            let (all, wrote) = settled(&at, &[], &wrote, &says);
+            assert_eq!(all.is_empty(), stays, "{noted}");
+            assert_eq!(wrote, [], "{noted}");
         }
     }
 }

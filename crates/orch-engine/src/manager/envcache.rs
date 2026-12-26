@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::local::{Problem, TAIL, execute};
 use super::worker_status::MissingDependency;
-use crate::dependencies::{self, python_name};
+use crate::dependencies::{self, Entry, python_name};
 use crate::loopback::Stubs;
 use crate::stacks::{Stack, Tools, toolchain_env};
 use crate::state::StatePaths;
@@ -754,7 +754,7 @@ fn installed_requirements(folder: &Path) -> Vec<String> {
 
 /// What the manifest of the project in `folder` says of the package `name`, `None` when it does not
 /// name it. For pip that is any file of requirements that is installed.
-pub(super) fn entry(folder: &Path, ecosystem: Ecosystem, name: &str) -> Option<String> {
+pub(super) fn entry(folder: &Path, ecosystem: Ecosystem, name: &str) -> Option<Entry> {
     let installer = Installer::keeps(ecosystem, folder)?;
     let manifest = installer.files()[0].to_owned();
     let files = match installer {
@@ -768,11 +768,15 @@ pub(super) fn entry(folder: &Path, ecosystem: Ecosystem, name: &str) -> Option<S
             Installer::Pip => installer.lock(),
             _ => file,
         };
-        let said = dependencies::entry(kind, &data, name)?;
-        Some(format!("{file}: {said}"))
+        let mut said = dependencies::entry(kind, &data, name)?;
+        said.text = format!("{file}: {}", said.text);
+        Some(said)
     });
-    let said: Vec<String> = said.collect();
-    (!said.is_empty()).then(|| said.join("\n"))
+    said.reduce(|one, more| Entry {
+        text: format!("{}\n{}", one.text, more.text),
+        there: one.there || more.there,
+        ..one
+    })
 }
 
 /// The commands that make a change, in order. `uv` and `cargo` keep the versions of the other
