@@ -116,6 +116,7 @@ impl RouteWait {
     pub(crate) fn shown(&self) -> PlanningWait {
         let skip = |(id, gap): &(String, RouteGap)| {
             Some(RouteSkip {
+                vendor: None,
                 offering_id: id.clone(),
                 reason: MessageRef {
                     key: gap.reason()?,

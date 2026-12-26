@@ -83,6 +83,10 @@ impl Routes {
             )
     }
 
+    fn vendor(&self, offering: &str) -> Option<String> {
+        Some(self.offerings.get(offering)?.model_vendor.clone())
+    }
+
     /// Why `offering` takes no work now, as the manager chooses routes
     /// (`manager::engine::offering_available`). A full stop is the engine's state, not a
     /// route's.
@@ -195,6 +199,7 @@ fn role_of(
     for (o, why) in routes {
         match known.skipped(&o.id, &stops, &off).or(why) {
             Some(key) => view.skipped.push(RouteSkip {
+                vendor: known.vendor(&o.id),
                 offering_id: o.id,
                 reason: message(key, &[]),
             }),
@@ -319,6 +324,7 @@ pub(super) fn build_orchestration_view(
         for id in &role.order {
             match routes.skipped(id, &stops, &off) {
                 Some(key) => role.skipped.push(RouteSkip {
+                    vendor: routes.vendor(id),
                     offering_id: id.clone(),
                     reason: message(key, &[]),
                 }),
@@ -727,6 +733,9 @@ mod tests {
                 (Some("model-two"), None, ModelConfidence::Requested),
             ]
         );
+        // A company with no route left is in no model above.
+        let shut = build_role.skipped.iter().find(|s| s.offering_id == "shut");
+        assert_eq!(shut.and_then(|s| s.vendor.as_deref()), Some("vendor-d"));
         let skipped: Vec<_> = build_role
             .skipped
             .iter()
