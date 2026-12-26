@@ -7,7 +7,7 @@ use crossterm::event::KeyCode;
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::atomic::Ordering::SeqCst, time::Duration};
 
 /// The home with the working card selected.
 fn on_card(data: &Value, card: &str) -> Rig {
@@ -271,11 +271,18 @@ fn the_page_that_was_read_is_found_again_when_the_last_reading_failed() {
     r.key('r');
     r.until_shown("line-2-19");
     unreadable(&r);
-    for _ in 0..3 {
-        r.settle();
-    }
+    // The link connects again after such an answer. The attempt ends before it can, so that the
+    // screen comes back to the end of it, and no other reading takes the connection away.
+    r.until("a reading that failed", |r| !r.screen.connected());
+    r.wire.down.store(true, SeqCst);
+    r.until("the engine to be away", |r| !r.screen.connected());
+    let shown = r.draw();
+    assert!(!shown.contains(ko(T::KeysLog)), "{shown}");
     r.advance(5.0);
+    r.wire.down.store(false, SeqCst);
+    r.until("a connection", |r| r.screen.connected());
     r.settle();
+    assert!(r.draw().contains(ko(T::KeysLog)), "{}", r.draw());
     r.press(KeyCode::Left);
     says_that_it_ended(&mut r);
     assert!(r.draw().contains("2/3"), "{}", r.draw());

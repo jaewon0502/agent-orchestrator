@@ -232,8 +232,23 @@ impl Operate {
         }
     }
 
+    /// Whether the selection became another one too short ago for a key to be meant for it.
+    fn row_is_new(&mut self, now: Instant) -> bool {
+        self.see_rows(now);
+        self.row_since
+            .is_some_and(|at| now.saturating_duration_since(at) < SETTLE)
+    }
+
     /// Run a key of the selected row. `false` leaves the key to the home itself.
     pub(super) fn act_on_home(&mut self, code: KeyCode, now: Instant) -> bool {
+        use KeyCode::{Down, PageDown, PageUp, Tab, Up};
+        let fell = self.home.cards_focused() && !self.home.on_cards;
+        if fell && matches!(code, Up | Down | PageUp | PageDown | Tab) {
+            // Without a row the person can only choose a card here, so the next Enter is meant
+            // for it. With rows left, `Tab` leads back to one that may be new. A row that went
+            // without being drawn yet still counts: `see_rows` notes it afterwards.
+            self.row_since = None;
+        }
         let Some(name) = running::key_name(code).filter(|n| ROW_KEYS.contains(&n.as_str())) else {
             return false;
         };
@@ -246,6 +261,11 @@ impl Operate {
         }
         if self.home.cards_focused() {
             if name == "enter" {
+                // The keys fell to the cards when the last row went. Enter was meant for it.
+                if fell && self.row_is_new(now) {
+                    self.tell(T::Changed);
+                    return true;
+                }
                 self.press(code, 0, now);
                 match self.act_of_card() {
                     Ok(act) => return self.run_act(act, code, now),
@@ -259,11 +279,7 @@ impl Operate {
             return false;
         }
         // The key was meant for the row that was drawn before.
-        self.see_rows(now);
-        if self
-            .row_since
-            .is_some_and(|at| now.saturating_duration_since(at) < SETTLE)
-        {
+        if self.row_is_new(now) {
             self.tell(T::Changed);
             return true;
         }

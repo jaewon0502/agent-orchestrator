@@ -148,6 +148,15 @@ pub fn mentions(sentence: &str) -> bool {
     })
 }
 
+/// The goal that `sentence` names by its id.
+#[must_use]
+pub fn goal(sentence: &str) -> Option<String> {
+    sentence.split_whitespace().find_map(|word| {
+        let id = parts(word).0.to_ascii_uppercase();
+        parse_id(&id, Some(Kind::Goal)).is_ok().then_some(id)
+    })
+}
+
 /// The one action `sentence` names, or `None` when it says anything else.
 #[must_use]
 pub fn read(sentence: &str) -> Option<Intent> {

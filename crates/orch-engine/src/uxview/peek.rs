@@ -150,8 +150,9 @@ impl PeekStore {
 
     /// Record one parsed adapter [`Event`] into the attempt's timeline.
     ///
-    /// Ignores unknown attempts, non-finite timestamps, empty text chunks, and non-error
-    /// `ToolResult` / `Init` / `Result` / `Unknown` events.
+    /// Ignores unknown attempts, non-finite timestamps, empty text chunks, usage that is still
+    /// allowed (only an observation of the limit, §26.2), and non-error `ToolResult` / `Init` /
+    /// `Result` / `Unknown` events.
     pub fn record_event(&mut self, attempt_id: &str, at: f64, event: &Event) {
         self.record_body(attempt_id, at, &event.body);
     }
@@ -230,6 +231,7 @@ impl PeekStore {
                 let summary = display_capped(&text, TextOrigin::Worker, MAX_ENTRY_SUMMARY_CHARS);
                 trace.push_entry(at, "error", Some(kind_name.to_owned()), summary, true);
             }
+            EventBody::RateLimit(rl) if rl.status == RateStatus::Allowed => {}
             EventBody::RateLimit(rl) => {
                 let status = rate_status_label(rl.status);
                 let window = rl
@@ -666,7 +668,20 @@ mod tests {
                 text: "Matching response shape to tests.\n".into(),
             })),
         );
-        // Non-error ToolResult does not clutter timeline.
+        // Neither the usage that the CLI reports at its start nor a non-error ToolResult
+        // clutters the timeline.
+        store.record_event(
+            "A31",
+            1_765_399_765.0,
+            &ev(EventBody::RateLimit(RateLimit {
+                status: RateStatus::Allowed,
+                window: Some("seven_day".into()),
+                resets_at: None,
+                utilization: Some(0.13),
+                overage_enabled: None,
+                using_overage: None,
+            })),
+        );
         store.record_event(
             "A31",
             1_765_399_770.0,
