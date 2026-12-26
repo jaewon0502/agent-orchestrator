@@ -428,6 +428,56 @@ fn feedback_adds_tests_and_takes_none_away() -> Test {
     Ok(())
 }
 
+#[test]
+fn feedback_that_waits_for_an_account_says_so() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    let id = room.says("Give the notes colours");
+    room.exhaust(500.0)?;
+    prove(&mut room, &script);
+    assert_eq!(room.became(&id).0, "received");
+    let rows = room.decide_now();
+    let titles: Vec<_> = rows.iter().map(|i| i.title.key).collect();
+    assert_eq!(titles, [MessageKey::TodoPhase0WaitingNoRouteTitle]);
+    Ok(())
+}
+
+/// The changed cards run on `main`. Without it the planner would get an empty folder, and nothing
+/// would hold its paths against the files there.
+#[test]
+fn feedback_is_not_planned_while_main_cannot_be_read() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    let id = room.says("Give the notes colours");
+    let mut whole = card("whole-test", "test", "M3", "whole-test", true);
+    whole["instructions"] = json!("Show the coloured notes");
+    script.say(&answer(&[whole], &[(&id, &["whole-test"])]));
+    let (git, main) = room.lose_main()?;
+    let before = room.row("whole-test");
+    let mut planning = Planning::default();
+    planning.connect(Box::new(script.clone()));
+    let mut at = |room: &mut Room, now| {
+        room.clock.0.set(now);
+        go_on(room, &mut Proofs::default(), &mut planning);
+    };
+    for now in [21.0, 82.0, 143.0] {
+        assert!(!crate::control::repository_changed(&room.db)?);
+        at(&mut room, now);
+        assert!(calls(&script).is_empty(), "at {now}");
+        assert_eq!(room.became(&id).0, "received");
+        assert_eq!(room.row("whole-test"), before);
+    }
+    assert!(crate::control::repository_changed(&room.db)?);
+
+    git.set_ref(crate::mergeq::MAIN_REF, &main)?;
+    at(&mut room, 204.0);
+    assert_eq!(calls(&script).len(), 1);
+    let tree = script.trees.lock().unwrap().last().cloned().flatten();
+    assert_eq!(tree, Some(git.tree_of(&main)?));
+    assert_eq!(room.became(&id), ("applied".into(), vec![before.id]));
+    Ok(())
+}
+
 /// A criterion of the person's own card file outlives a change of the tests.
 #[test]
 fn feedback_keeps_a_criterion_its_new_tests_do_not_cover() -> Test {

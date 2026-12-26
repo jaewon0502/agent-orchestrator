@@ -1253,7 +1253,11 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
 /// Whether the last reading of this place says that its memory runs short.
 fn presses(place: &PlaceRow) -> bool {
     let blocked = place.blocked_reason.as_ref().map(|why| why.key);
-    blocked == Some(MessageKey::PlaceBlockedMemory)
+    let memory = [
+        MessageKey::PlaceBlockedMemory,
+        MessageKey::PlaceBlockedMemoryGrowth,
+    ];
+    blocked.is_some_and(|why| memory.contains(&why))
         || blocked != Some(MessageKey::PlaceBlockedStaleSample)
             && matches!(
                 place.pressure.as_deref(),
@@ -1766,7 +1770,7 @@ mod tests {
             board
                 .blockers
                 .iter()
-                .any(|row| row == "이 컴퓨터 · 메모리 부족")
+                .any(|row| row.starts_with("이 컴퓨터 · 메모리 부족"))
         );
     }
 
@@ -1823,10 +1827,13 @@ mod tests {
             args: Default::default(),
             text_args: Default::default(),
         });
-        assert_eq!(
-            blockers([admission; 3], &mut snap),
-            ["이 컴퓨터 · 메모리 부족"]
-        );
+        let says = "이 컴퓨터 · 메모리 부족 · 다른 프로그램을 닫으면 도움이 됨";
+        assert_eq!(blockers([admission; 3], &mut snap), [says]);
+        // Also where a number of workers would help, the page about the memory is the one to open.
+        let place = &mut snap.places[0];
+        place.pressure = Some("normal".into());
+        place.blocked_reason.as_mut().unwrap().key = MessageKey::PlaceBlockedMemoryGrowth;
+        assert!(project(&snap).pressure);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use crate::human::server::{Handler, PeerContext};
 use crate::manager::apply;
 use crate::manager::engine::Engine;
 use crate::manager::ports::{Check, CheckResult, Checker, Review, Verdict, Work, WorkResult};
+use crate::manager::proofs::Proofs;
 use crate::manager::resident::tests::{Nothing, StepClock, Test, apply_policy, registered};
 use crate::manager::resident::{Resident, Step as Tick};
 use crate::peercheck::{PeerLevel, PeerVerdict};
@@ -115,9 +116,11 @@ impl Planner for Script {
             std::thread::sleep(Duration::from_millis(2));
             next = self.answers.lock().unwrap().pop_front();
         }
+        let answer = next.unwrap_or(Err(WorkerFailure::Transient));
+        let ran = answer != Err(WorkerFailure::SeatBusy);
         PlanReply {
-            answer: next.unwrap_or(Err(WorkerFailure::Transient)),
-            usage: Some(Usage {
+            answer,
+            usage: ran.then(|| Usage {
                 input: 10,
                 output: 5,
                 past_limit: self.past_limit.map(Box::new),
@@ -255,6 +258,26 @@ impl Room {
         )
         .unwrap();
         snap.todo.decide_now
+    }
+
+    /// What the goal says the manager does for it.
+    fn stage(&self) -> Option<MessageKey> {
+        let facts = EngineFacts::new("run", 1.0);
+        let mut versions = crate::uxview::TodoVersions::new();
+        let now = self.clock.now();
+        let snap = crate::uxview::explained(&self.db, &facts, now, &mut versions).unwrap();
+        let goal = snap.goals.into_iter().find(|g| g.goal_id == self.goal);
+        goal.unwrap().stage.map(|stage| stage.key)
+    }
+
+    /// No account is left for a model call until `until`.
+    fn exhaust(&self, until: f64) -> Test {
+        self.db.execute(
+            "INSERT INTO limit_state(limit_owner, window_name, exhausted_until, updated_at)
+             SELECT DISTINCT limit_owner, '', ?1, 1.0 FROM offerings",
+            [until],
+        )?;
+        Ok(())
     }
 
     fn rows(&self) -> Vec<TodoKind> {
@@ -1441,11 +1464,7 @@ fn a_question_a_stop_interrupts_is_asked_by_the_next_manager() -> Test {
 fn a_goal_without_a_free_account_says_why_and_goes_on_when_one_is_back() -> Test {
     let room = Room::new(ApprovalMode::ReviewImportant)?;
     let script = Script::new(&[QUESTIONS]);
-    room.db.execute(
-        "INSERT INTO limit_state(limit_owner, window_name, exhausted_until, updated_at)
-         SELECT DISTINCT limit_owner, '', 500.0, 1.0 FROM offerings",
-        [],
-    )?;
+    room.exhaust(500.0)?;
     // The row, and why each account is passed over and until when.
     let waits = |room: &Room| {
         let rows = room.decide_now();
@@ -1529,6 +1548,143 @@ fn a_goal_whose_first_call_finds_no_login_asks_for_one() -> Test {
     script.say(QUESTIONS);
     room.clock.0.set(11.0 + ROUTE_REST_S);
     settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    Ok(())
+}
+
+/// A room whose planning calls may use `offerings`, in this order.
+fn room_planned_by(offerings: &str) -> Test<Room> {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let (_, others) = apply::tests::ROUTES
+        .split_once("[roles.test]")
+        .ok_or("no roles")?;
+    let text = format!("[roles.plan]\nofferings = [{offerings}]\n[roles.test]{others}");
+    let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", &text);
+    let plan = apply::plan(&room.db, policy.path())?;
+    apply::apply(&mut room.db, policy.path(), &plan.hash, 1.0)?;
+    Ok(room)
+}
+
+/// The harness and the effort of each call so far.
+fn used(room: &Room) -> Test<Vec<String>> {
+    let mut q = room.db.prepare(
+        "SELECT o.harness || ' ' || COALESCE(o.effort, '-') FROM ledger l
+         JOIN offerings o ON o.id = l.offering_id ORDER BY l.rowid",
+    )?;
+    let ids = q.query_map([], |r| r.get(0))?;
+    Ok(ids.collect::<std::result::Result<_, _>>()?)
+}
+
+const MAX: &str = "{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }";
+const HIGH: &str =
+    "{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'high' }";
+const OTHER: &str = "{ harness = 'agy', route = 'google_plan', model = 'other' }";
+
+/// A provider that is out for long looks like a passing failure each time (§5). Routes that
+/// differ only in the model or the effort are one account (§4.2).
+#[test]
+fn an_account_that_fails_three_times_in_a_row_gives_way_to_the_next_one() -> Test {
+    for (offerings, next) in [
+        (MAX.to_owned(), None),
+        (format!("{MAX}, {HIGH}"), None),
+        (format!("{MAX}, {OTHER}"), Some("agy -")),
+        (format!("{MAX}, {HIGH}, {OTHER}"), Some("agy -")),
+    ] {
+        let room = room_planned_by(&offerings)?;
+        let script = Script::default();
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        let waits = |room: &Room| {
+            let mut rows = room.decide_now().into_iter();
+            rows.any(|i| i.title.key == MessageKey::TodoPhase0WaitingNoRouteTitle)
+        };
+        for now in [10.0, 71.0, 132.0] {
+            assert!(!waits(&room), "it is only tried again");
+            room.clock.0.set(now);
+            settle(&mut resident);
+        }
+        assert_eq!(used(&room)?, ["claude max"; 3], "{offerings}");
+        script.say(QUESTIONS);
+        room.clock.0.set(193.0);
+        settle(&mut resident);
+        if let Some(next) = next {
+            assert_eq!(used(&room)?[3..], [next], "{offerings}");
+        } else {
+            assert!(waits(&room), "nobody is left to ask: {offerings}");
+            let wait = drive::load(&room.db, &room.goal, Step::Questions)?.wait;
+            assert_eq!(wait.and_then(|w| w.until), Some(132.0 + ROUTE_REST_S));
+            room.clock.0.set(131.0 + ROUTE_REST_S);
+            settle(&mut resident);
+            assert_eq!(used(&room)?.len(), 3, "{offerings}");
+            room.clock.0.set(133.0 + ROUTE_REST_S);
+            settle(&mut resident);
+        }
+        assert_eq!(room.phase(), GoalPhase::Questioning);
+    }
+    Ok(())
+}
+
+/// The failures of an account count together, whichever of its routes was asked.
+#[test]
+fn the_failures_of_two_routes_of_one_account_count_together() -> Test {
+    let room = room_planned_by(&format!("{MAX}, {HIGH}, {OTHER}"))?;
+    let script = Script::default();
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    for now in [10.0, 71.0, 132.0, 193.0] {
+        room.clock.0.set(now);
+        if now == 132.0 {
+            let max = "UPDATE offerings SET disabled = 1 WHERE effort = 'max'";
+            room.db.execute(max, [])?;
+        }
+        settle(&mut resident);
+    }
+    let asked = ["claude max", "claude max", "claude high", "agy -"];
+    assert_eq!(used(&room)?, asked);
+    Ok(())
+}
+
+/// What one route alone is to blame for leaves the other routes of its account free.
+#[test]
+fn a_failure_of_one_route_leaves_the_others_of_its_account() -> Test {
+    for failure in [
+        WorkerFailure::ModelUnavailable,
+        WorkerFailure::PolicyBlock,
+        WorkerFailure::Timeout,
+    ] {
+        let room = room_planned_by(&format!("{MAX}, {HIGH}, {OTHER}"))?;
+        let script = Script::default();
+        script.answers.lock().unwrap().push_back(Err(failure));
+        script.say(QUESTIONS);
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        for now in [10.0, 71.0] {
+            room.clock.0.set(now);
+            settle(&mut resident);
+        }
+        assert_eq!(used(&room)?, ["claude max", "claude high"], "{failure:?}");
+        assert_eq!(room.phase(), GoalPhase::Questioning);
+    }
+    Ok(())
+}
+
+/// The one login home of an account is in use while a worker or a judge runs on it.
+#[test]
+fn an_account_whose_login_home_is_in_use_is_asked_again_each_minute() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::default();
+    let (failed, busy) = (WorkerFailure::Transient, WorkerFailure::SeatBusy);
+    let answers = [failed, busy, failed, busy, busy].map(Err);
+    script.answers.lock().unwrap().extend(answers);
+    script.say(QUESTIONS);
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    for (calls, now) in (1..).zip([10.0, 71.0, 132.0, 193.0, 254.0, 315.0]) {
+        room.clock.0.set(now);
+        settle(&mut resident);
+        assert_eq!(script.asked().len(), calls);
+        assert!(calls == 6 || room.rows().is_empty(), "nobody has to act");
+    }
     assert_eq!(room.phase(), GoalPhase::Questioning);
     Ok(())
 }
@@ -3481,10 +3637,14 @@ impl Room {
 
 /// Drive the proofs, and the planner, without the cards' own work.
 fn prove(room: &mut Room, script: &Script) {
-    let mut proofs = crate::manager::proofs::Proofs::default();
     let mut planning = Planning::default();
     planning.connect(Box::new(script.clone()));
-    let git = Arc::new(crate::manager::runtime::registered(&room.paths, &room.db, "R1").unwrap());
+    go_on(room, &mut Proofs::default(), &mut planning);
+}
+
+/// [`prove`] with what an earlier step of the same manager left.
+fn go_on(room: &mut Room, proofs: &mut Proofs, planning: &mut Planning) {
+    let git = Arc::new(crate::manager::runtime::canonical(&room.paths, &room.db, "R1").unwrap());
     let guard = FolderGuard::default();
     let mut idle = 0;
     while idle < 20 {
@@ -3616,6 +3776,304 @@ fn a_repair_adds_cards_to_the_failed_milestone_and_opens_a_done_goal() -> Test {
     prove(&mut room, &script);
     let now = room.proof(Milestone::M1).ok_or("no proof")?;
     assert_eq!(now.artifacts[0].status, "pass");
+    Ok(())
+}
+
+/// The row of the failed proof goes with the person's answer, so something else has to say what
+/// comes of it (§25.1, §27.12).
+#[test]
+fn a_repair_says_that_it_is_planned_or_that_it_waits_for_an_account() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    room.merge(None, 20.0)?;
+    prove(&mut room, &script);
+    let failed = room.proof(Milestone::M1).ok_or("no proof")?;
+    let done = Some(MessageKey::StageMilestoneProofDone);
+    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
+    assert_eq!(room.stage(), done, "that of M3");
+    let fix = ActionParams::ProofFixCard {
+        bundle_id: failed.bundle_id,
+    };
+    assert_eq!(room.decide("r-1", fix).status, ActionStatus::Accepted);
+    assert!(room.rows().is_empty());
+    assert_eq!(room.stage(), Some(MessageKey::StageRepairPlanning));
+
+    room.exhaust(500.0)?;
+    prove(&mut room, &script);
+    assert_eq!(room.stage(), done);
+    let [row] = &room.decide_now()[..] else {
+        return Err("not one row".into());
+    };
+    assert_eq!(row.kind, TodoKind::Phase0Waiting);
+    assert_eq!(row.title.key, MessageKey::TodoPhase0WaitingNoRouteTitle);
+    assert_eq!((row.created_at, row.actions.len()), (21.0, 0));
+    let facts = EngineFacts::new("run", 1.0);
+    let snap = crate::uxview::snapshot(&room.db, &facts, 21.0, &mut Default::default())?;
+    let mut notes = snap.todo.fyi.iter();
+    assert!(notes.any(|i| i.kind == TodoKind::LimitsExhausted));
+
+    script.say(
+        &json!({"cards": [
+            card("repair-test", "test", "M2", "repair-test", true),
+            card("repair", "build", "M2", "repair-test", false),
+        ]})
+        .to_string(),
+    );
+    room.clock.0.set(500.0);
+    prove(&mut room, &script);
+    assert!(room.rows().is_empty() && room.stage() == done);
+    let goal = read::get_goal(&room.db, "G2")?.ok_or("no goal")?;
+    assert_eq!(goal.state, "active", "the repair is under way");
+    Ok(())
+}
+
+/// §26.4: proofs that cannot even be started are tried twice more, and then are a person's.
+#[test]
+fn proofs_that_cannot_be_run_get_the_row_after_the_third_try() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("added")?;
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let main = git.rev_parse(crate::mergeq::MAIN_REF)?;
+    room.merge(None, 20.0)?;
+    room.db
+        .execute("UPDATE merges SET candidate_sha = ?1", [&main])?;
+    let (objects, away) = (git.path.join("objects"), git.path.join("away"));
+    fs::rename(&objects, &away)?;
+    let (mut proofs, mut planning) = (Proofs::default(), Planning::default());
+    for now in [21.0, 82.0, 143.0] {
+        assert!(room.rows().is_empty() && gate::holds_briefing(&room.db, &room.goal)?);
+        room.clock.0.set(now);
+        go_on(&mut room, &mut proofs, &mut planning);
+    }
+    let [row] = &room.decide_now()[..] else {
+        return Err("not one row".into());
+    };
+    assert_eq!(row.kind, TodoKind::ProofFailed);
+    let count = |name: &str| row.title.args[name].clone();
+    assert_eq!(
+        (count("not_run"), count("failed")),
+        (Scalar::Int(1), Scalar::Int(0))
+    );
+    let shown = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(shown.sha, main);
+    // It is for the person now, also a minute later.
+    room.clock.0.set(204.0);
+    go_on(&mut room, &mut proofs, &mut planning);
+    assert_eq!(room.proof(Milestone::M1).as_ref(), Some(&shown));
+
+    fs::rename(&away, &objects)?;
+    let again = ActionParams::ProofRerun {
+        bundle_id: shown.bundle_id,
+    };
+    assert_eq!(room.decide("r-1", again).status, ActionStatus::Accepted);
+    room.clock.0.set(205.0);
+    go_on(&mut room, &mut proofs, &mut planning);
+    let now = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(now.artifacts[0].status, "pass");
+    Ok(())
+}
+
+impl Room {
+    /// The cards of M1 merged, `main` gone with all its commits left, and an interpreter that writes
+    /// down that it ran. The commit of `main`, and where that is written.
+    fn without_main(script: &Script) -> Test<(Self, crate::gitops::Canonical, String, PathBuf)> {
+        let mut room = Self::launched(script)?;
+        let ran = room.python.with_extension("ran");
+        let writes = format!("#!/bin/sh\necho >> '{}'\necho added\n", ran.display());
+        fs::write(&room.python, writes)?;
+        let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+        room.merge(Some("M1"), 20.0)?;
+        let main = room.lose_main()?.1;
+        room.db
+            .execute("UPDATE merges SET candidate_sha = ?1", [&main])?;
+        Ok((room, git, main, ran))
+    }
+
+    /// Take `main` away and leave its commits. The repository, and the commit it was on.
+    fn lose_main(&self) -> Test<(crate::gitops::Canonical, String)> {
+        let git = crate::manager::runtime::registered(&self.paths, &self.db, "R1")?;
+        let main = git.rev_parse(crate::mergeq::MAIN_REF)?;
+        git.run(
+            &["update-ref", "-d", crate::mergeq::MAIN_REF],
+            crate::gitops::Run::default(),
+        )?;
+        Ok((git, main))
+    }
+}
+
+/// The database still names the commit of the last merge, but nothing says that it is `main`.
+#[test]
+fn proofs_are_not_run_on_the_last_merge_while_main_cannot_be_read() -> Test {
+    let script = Script::default();
+    let (mut room, git, main, ran) = Room::without_main(&script)?;
+    let preview = room.paths.root.join("previews").join(&room.goal);
+    let (mut proofs, mut planning) = (Proofs::default(), Planning::default());
+    for now in [21.0, 82.0, 143.0] {
+        assert!(room.rows().is_empty() && gate::holds_briefing(&room.db, &room.goal)?);
+        assert_eq!(room.proof(Milestone::M1), None);
+        room.clock.0.set(now);
+        go_on(&mut room, &mut proofs, &mut planning);
+        assert!(!ran.exists() && !preview.exists(), "at {now}");
+    }
+    let [row] = &room.decide_now()[..] else {
+        return Err("not one row".into());
+    };
+    assert_eq!(row.kind, TodoKind::ProofFailed);
+    let counts = ["not_run", "failed"].map(|name| row.title.args[name].clone());
+    assert_eq!(counts, [Scalar::Int(1), Scalar::Int(0)]);
+    let shown = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(shown.artifacts[0].status, "skipped");
+
+    git.set_ref(crate::mergeq::MAIN_REF, &main)?;
+    let again = ActionParams::ProofRerun {
+        bundle_id: shown.bundle_id,
+    };
+    assert_eq!(room.decide("r-1", again).status, ActionStatus::Accepted);
+    room.clock.0.set(205.0);
+    go_on(&mut room, &mut proofs, &mut planning);
+    let now = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!((now.sha, now.artifacts[0].status.as_str()), (main, "pass"));
+    assert!(ran.exists() && preview.exists());
+    Ok(())
+}
+
+/// What was stored of a run in which nothing ran is no evidence of its commit.
+#[test]
+fn proofs_of_which_none_ran_are_run_again_on_main_as_it_is_then() -> Test {
+    let script = Script::default();
+    let (mut room, git, main, ran) = Room::without_main(&script)?;
+    let (mut proofs, mut planning) = (Proofs::default(), Planning::default());
+    let mut at = |room: &mut Room, now| {
+        room.clock.0.set(now);
+        go_on(room, &mut proofs, &mut planning);
+    };
+    for now in [21.0, 82.0, 143.0] {
+        at(&mut room, now);
+    }
+    let shown = room.proof(Milestone::M1).ok_or("no proof")?;
+    let again = ActionParams::ProofRerun {
+        bundle_id: shown.bundle_id.clone(),
+    };
+    assert_eq!(
+        room.decide("r-1", again.clone()).status,
+        ActionStatus::Accepted
+    );
+    assert!(room.rows().is_empty(), "it runs again");
+    assert_eq!(room.decide("r-2", again).status, ActionStatus::Stale);
+    at(&mut room, 205.0);
+    assert!(!ran.exists(), "main is still gone");
+    assert_eq!(room.proof(Milestone::M1), Some(shown));
+
+    let newer = git.commit_for_tree(&git.tree_of(&main)?, Some(&main))?;
+    git.set_ref(crate::mergeq::MAIN_REF, &newer)?;
+    at(&mut room, 266.0);
+    let now = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!((now.sha, now.artifacts[0].status.as_str()), (newer, "pass"));
+    assert!(room.rows().is_empty());
+    Ok(())
+}
+
+/// The row of proofs that did not run offers a repair, too. Its cards run on `main`.
+#[test]
+fn a_repair_is_not_planned_while_main_cannot_be_read() -> Test {
+    let script = Script::default();
+    let (mut room, git, main, _) = Room::without_main(&script)?;
+    let (mut proofs, mut planning) = (Proofs::default(), Planning::default());
+    planning.connect(Box::new(script.clone()));
+    let mut at = |room: &mut Room, now| {
+        room.clock.0.set(now);
+        go_on(room, &mut proofs, &mut planning);
+    };
+    for now in [21.0, 82.0, 143.0] {
+        at(&mut room, now);
+    }
+    let shown = room.proof(Milestone::M1).ok_or("no proof")?;
+    let fix = ActionParams::ProofFixCard {
+        bundle_id: shown.bundle_id,
+    };
+    let asked = script.asked().len();
+    let accepted = |r: ActionResponse| r.status == ActionStatus::Accepted;
+    assert!(accepted(room.decide("r-1", fix.clone())));
+    for now in [205.0, 266.0, 327.0] {
+        assert!(room.rows().is_empty(), "before {now}");
+        at(&mut room, now);
+        assert_eq!(script.asked().len(), asked, "at {now}");
+    }
+    assert_eq!(room.rows(), [TodoKind::ProofFailed], "for the person again");
+
+    git.set_ref(crate::mergeq::MAIN_REF, &main)?;
+    script.say(
+        &json!({"cards": [
+            card("repair-test", "test", "M2", "repair-test", true),
+            card("repair", "build", "M2", "repair-test", false),
+        ]})
+        .to_string(),
+    );
+    assert!(accepted(room.decide("r-2", fix)));
+    at(&mut room, 388.0);
+    assert_eq!(script.asked().len(), asked + 1);
+    assert!(room.rows().is_empty(), "the repair is under way");
+    Ok(())
+}
+
+/// The cards run on `main`. Without it the planner would get an empty folder.
+#[test]
+fn no_cards_are_planned_while_main_cannot_be_read() -> Test {
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    run_until_settled(&room, &script);
+    room.confirm();
+    // Prepared, and the first call for its cards gets no answer.
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Planning);
+    let (git, main) = room.lose_main()?;
+    let asked = script.asked().len();
+    let mut planning = Planning::default();
+    planning.connect(Box::new(script.clone()));
+    let mut at = |room: &mut Room, now| {
+        room.clock.0.set(now);
+        go_on(room, &mut Proofs::default(), &mut planning);
+    };
+    for now in [2000.0, 2061.0, 2122.0] {
+        assert!(!crate::control::repository_changed(&room.db)?);
+        at(&mut room, now);
+        assert_eq!(script.asked().len(), asked, "at {now}");
+    }
+    // Nothing else may look at the repository now, and the goal would wait unseen.
+    assert!(crate::control::repository_changed(&room.db)?);
+
+    git.set_ref(crate::mergeq::MAIN_REF, &main)?;
+    script.say(&cards());
+    at(&mut room, 2183.0);
+    assert_eq!(script.asked().len(), asked + 1);
+    let tree = script.trees.lock().unwrap().last().cloned().flatten();
+    assert_eq!(tree, Some(git.tree_of(&main)?));
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    Ok(())
+}
+
+/// Without a `main` a repository is a new project only while orch never gave it one.
+#[test]
+fn a_later_goal_is_not_asked_about_as_a_new_project_while_main_is_gone() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    let (git, main) = room.lose_main()?;
+    room.goal = room.start(ApprovalMode::ReviewImportant)?;
+    let asked = script.asked().len();
+    let mut planning = Planning::default();
+    planning.connect(Box::new(script.clone()));
+    script.say(QUESTIONS);
+    room.clock.0.set(21.0);
+    go_on(&mut room, &mut Proofs::default(), &mut planning);
+    assert_eq!(script.asked().len(), asked);
+    assert_eq!(room.phase(), GoalPhase::Intake);
+
+    git.set_ref(crate::mergeq::MAIN_REF, &main)?;
+    room.clock.0.set(82.0);
+    go_on(&mut room, &mut Proofs::default(), &mut planning);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
     Ok(())
 }
 

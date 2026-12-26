@@ -310,7 +310,10 @@ impl Planning {
             shown.reproduced = seen;
         }
         let answer = match reply.answer {
-            Ok(answer) => answer,
+            Ok(answer) => {
+                self.faltered.remove(&task.offering.limit_owner);
+                answer
+            }
             Err(_) if crate::control::full_stop_since(conn, task.since)? => return Ok(true),
             Err(failure) => {
                 orch_store::write(conn, |tx| wanted.save(tx, now))?;

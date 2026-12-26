@@ -351,6 +351,41 @@ pub fn generate_goal_done_briefing(
     verify_share_target: f64,
     now: f64,
 ) -> Result<Option<Briefing>, StoreError> {
+    goal_done(conn, git, goal_id, verify_share_target, now, false)
+}
+
+/// [`generate_goal_done_briefing`] for a goal whose briefing keeps failing: a fact it only adds
+/// and that cannot be read is left out. Without the list of hard-to-undo changes Auto does not
+/// land the goal, as nobody would hear of them.
+///
+/// # Errors
+/// As [`generate_goal_done_briefing`], for what no briefing goes without.
+pub(crate) fn generate_plain_briefing(
+    conn: &mut Connection,
+    git: Option<&Canonical>,
+    goal_id: &str,
+    verify_share_target: f64,
+    now: f64,
+) -> Result<Option<Briefing>, StoreError> {
+    goal_done(conn, git, goal_id, verify_share_target, now, true)
+}
+
+/// `fact`, or nothing where a `plain` briefing goes without it.
+fn added<T: Default>(plain: bool, fact: Result<T, StoreError>) -> Result<T, StoreError> {
+    match fact {
+        Err(_) if plain => Ok(T::default()),
+        fact => fact,
+    }
+}
+
+fn goal_done(
+    conn: &mut Connection,
+    git: Option<&Canonical>,
+    goal_id: &str,
+    verify_share_target: f64,
+    now: f64,
+    plain: bool,
+) -> Result<Option<Briefing>, StoreError> {
     parse_canonical_id(goal_id, Some(Kind::Goal))
         .map_err(|_| StoreError::Invalid("invalid goal_id"))?;
     if !now.is_finite() || !verify_share_target.is_finite() {
@@ -401,18 +436,26 @@ pub fn generate_goal_done_briefing(
     let duration_s = (period_to - period_from).max(0.0).round() as u64;
 
     let actions = goal_done_actions(undo_merge_id.is_some(), standing > 0, &landing);
-    let (models, limits) = facts::work(conn, Some(goal_id), period_from, period_to)?;
-    let api_usd_est = facts::paid(conn, Some(goal_id), period_from, period_to)?;
-    let outputs = facts::outputs(conn, goal_id)?;
+    let (models, limits) = added(
+        plain,
+        facts::work(conn, Some(goal_id), period_from, period_to),
+    )?;
+    let api_usd_est = added(
+        plain,
+        facts::paid(conn, Some(goal_id), period_from, period_to),
+    )?;
+    let outputs = added(plain, facts::outputs(conn, goal_id))?;
     let change = match git {
-        Some(git) => facts::change(conn, git, goal_id)?,
+        Some(git) => added(plain, facts::change(conn, git, goal_id))?,
         None => None,
     };
-    let trusted_base = facts::trusted_base(conn, goal_id, change.as_ref())?;
-    let judge_notes = facts::judge_notes(conn, goal_id)?;
-    let amendments = facts::amendments(conn, goal_id)?;
-    let pairs = facts::pairs(conn, goal_id)?;
-    let (one_way, one_way_left_out) = facts::one_way(conn, Some(goal_id), period_from, period_to)?;
+    let trusted_base = added(plain, facts::trusted_base(conn, goal_id, change.as_ref()))?;
+    let judge_notes = added(plain, facts::judge_notes(conn, goal_id))?;
+    let amendments = added(plain, facts::amendments(conn, goal_id))?;
+    let pairs = added(plain, facts::pairs(conn, goal_id))?;
+    let one_way = facts::one_way(conn, Some(goal_id), period_from, period_to);
+    let untold = one_way.is_err();
+    let (one_way, one_way_left_out) = added(plain, one_way)?;
 
     let briefing = orch_store::write(conn, |tx| {
         let briefing_id = next_briefing_id(tx)?;
@@ -472,6 +515,9 @@ pub fn generate_goal_done_briefing(
         {
             v4::set_goal_phase(tx, goal_id, "briefing", now)?;
         }
+        if untold {
+            crate::manager::finish::leaves_landing(tx, goal_id)?;
+        }
         Ok(b)
     })?;
     Ok(Some(briefing))
@@ -513,8 +559,10 @@ pub(crate) fn refresh_landing(
     briefing.actions = goal_done_actions(undo_merge_id.is_some(), standing > 0, &landing);
     briefing.undo_merge_id = undo_merge_id;
     briefing.landing = Some(landing);
-    (briefing.one_way, briefing.one_way_left_out) =
-        facts::one_way(tx, Some(goal_id), briefing.period_from, briefing.period_to)?;
+    // A plain briefing is without them because they cannot be read.
+    if let Ok(found) = facts::one_way(tx, Some(goal_id), briefing.period_from, briefing.period_to) {
+        (briefing.one_way, briefing.one_way_left_out) = found;
+    }
     let payload = serde_json::to_value(&briefing)
         .map_err(|_| StoreError::Invalid("failed to serialize goal_done briefing"))?;
     v4::set_briefing_payload(tx, &id, &payload)

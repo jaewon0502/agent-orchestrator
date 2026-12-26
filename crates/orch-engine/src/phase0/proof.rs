@@ -704,17 +704,7 @@ pub(crate) fn execute_cli_proofs(
         });
     }
 
-    Ok(ProofBundle {
-        bundle_id: req.bundle_id.to_owned(),
-        goal_id: req.goal_id.to_owned(),
-        milestone: req.milestone,
-        card_id: req.card_id.map(str::to_owned),
-        sha: req.sha.to_owned(),
-        playbook: req.playbook,
-        artifacts,
-        unexercised_transitions: Vec::new(),
-        created_at: req.now,
-    })
+    Ok(bundle(req, artifacts))
 }
 
 fn title(run: &CliExecution, display: &str) -> MessageRef {
@@ -848,6 +838,27 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The bundle of a run that could not be started: every step is in it as not run.
+pub(crate) fn none_ran(req: &CliProofRunRequest<'_>) -> ProofBundle {
+    let steps = req.steps.iter().enumerate();
+    let artifacts = steps.map(|(idx, step)| not_run(req, step, idx)).collect();
+    bundle(req, artifacts)
+}
+
+fn bundle(req: &CliProofRunRequest<'_>, artifacts: Vec<ProofArtifact>) -> ProofBundle {
+    ProofBundle {
+        bundle_id: req.bundle_id.to_owned(),
+        goal_id: req.goal_id.to_owned(),
+        milestone: req.milestone,
+        card_id: req.card_id.map(str::to_owned),
+        sha: req.sha.to_owned(),
+        playbook: req.playbook,
+        artifacts,
+        unexercised_transitions: Vec::new(),
+        created_at: req.now,
+    }
+}
+
 fn not_run(req: &CliProofRunRequest<'_>, step: &ProofStep, idx: usize) -> ProofArtifact {
     let message = |key, args, text_args| MessageRef {
         key,
@@ -889,6 +900,11 @@ fn not_run(req: &CliProofRunRequest<'_>, step: &ProofStep, idx: usize) -> ProofA
 #[must_use]
 pub fn bundle_gate_passed(bundle: &ProofBundle) -> bool {
     !bundle.artifacts.is_empty() && !bundle.artifacts.iter().any(missed)
+}
+
+/// Whether any proof of `bundle` was run at all.
+pub(crate) fn any_ran(bundle: &ProofBundle) -> bool {
+    bundle.artifacts.iter().any(|a| a.status != "skipped")
 }
 
 /// Whether `artifact` keeps its bundle from passing.

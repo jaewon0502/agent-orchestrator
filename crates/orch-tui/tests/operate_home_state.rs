@@ -241,3 +241,23 @@ fn without_permission_no_goal_is_said_to_wait_for_an_answer() {
         assert!(why.is_none() || opened[0].is_some());
     }
 }
+
+/// What the person can do about it comes before what orch does, so that a small home that cuts
+/// the end of the line still names the key.
+#[test]
+fn a_wait_for_memory_names_the_setting_that_can_start_it_sooner() {
+    for (locale, key) in [("ko", "(홈에서 o)"), ("en", "(home: o)")] {
+        for width in [80, 100, 160] {
+            let mut data = scenario("home_card_stages");
+            data["script"] = json!([]);
+            data["snapshot"]["modes"]["locale"] = json!(locale);
+            data["snapshot"]["places"][0]["blocked_reason"] =
+                json!({"key": "place.blocked.memory_growth", "args": {}, "text_args": {}});
+            let mut r = Rig::home(&data);
+            r.size = (width, 40);
+            r.settle();
+            let shown = r.draw();
+            assert!(shown.contains(key), "{locale} {width}\n{shown}");
+        }
+    }
+}

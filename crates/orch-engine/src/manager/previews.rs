@@ -246,7 +246,7 @@ impl Previews {
         paths: &StatePaths,
         repo: &str,
     ) -> Result<Option<(String, Job)>> {
-        for goal_id in gate::running_goals(conn, repo)? {
+        for goal_id in gate::running_goals(conn, Some(repo))? {
             if self.retry_at.contains_key(&goal_id) {
                 continue;
             }
@@ -302,7 +302,7 @@ fn left_over(conn: &Connection, paths: &StatePaths, repo: &str) -> Result<Option
     if !previews.is_dir() {
         return Ok(None);
     }
-    let mut keep: BTreeSet<_> = gate::running_goals(conn, repo)?.into_iter().collect();
+    let mut keep: BTreeSet<_> = gate::running_goals(conn, Some(repo))?.into_iter().collect();
     let mut stmt = conn
         .prepare("SELECT g.id FROM goals g JOIN kv k ON k.key = 'goal:' || g.id || ':m1_preview'")
         .map_err(StoreError::from)?;

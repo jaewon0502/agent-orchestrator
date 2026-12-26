@@ -299,11 +299,20 @@ impl<'a> Places<'a> {
         self.reported.clear();
     }
 
-    /// Forget why cards waited that no longer wait for a worker or a verdict.
+    /// Forget why cards waited that no longer wait for a worker, a check, a verdict or a merge.
     pub(super) fn keep_waiting(&mut self, cards: &[Card]) {
         self.reported.retain(|id, _| {
             cards.iter().any(|card| {
-                card.id == *id && matches!(card.state, CardState::Ready | CardState::Judging)
+                card.id == *id
+                    && matches!(
+                        card.state,
+                        CardState::Ready
+                            | CardState::Checking
+                            | CardState::RedCheck
+                            | CardState::Judging
+                            | CardState::Queued
+                            | CardState::Merging
+                    )
             })
         });
     }
@@ -356,12 +365,7 @@ impl<'a> Places<'a> {
                 // The gap after a shed (§17.5) keeps the sizes even under the person's number:
                 // without it the place fills again at the bare reserve and sheds again.
                 let held = admission::readmit_held_back(state, reservations, new_peak);
-                let (reservations, new_peak): (&[Reservation], i64) = if self.ctl.forecast {
-                    (reservations, new_peak)
-                } else {
-                    (&[], 0)
-                };
-                let decision = match point {
+                let decide = |reservations: &[Reservation], new_peak| match point {
                     Point::Mac(point) => admission::decide_mac(
                         &self.ctl.mac_window(),
                         reservations,
@@ -383,12 +387,20 @@ impl<'a> Places<'a> {
                         },
                     ),
                 };
+                let decision = if self.ctl.forecast {
+                    decide(reservations, new_peak)
+                } else {
+                    decide(&[], 0)
+                };
                 self.blocked.extend(decision.reasons.iter().map(reason));
-                self.refused = decision
-                    .reasons
-                    .iter()
-                    .find_map(short_of)
-                    .map(|key| (now, key));
+                let key = decision.reasons.iter().find_map(short_of);
+                // The person's number would let it in now ([`Self::set_max_workers`]).
+                let forecast = self.ctl.forecast && !decision.admit && decide(&[], 0).admit;
+                let key = key.map(|key| match forecast {
+                    true => MessageKey::PlaceBlockedMemoryGrowth,
+                    false => key,
+                });
+                self.refused = key.map(|key| (now, key));
                 return decision.admit;
             } else {
                 self.blocked
@@ -753,11 +765,17 @@ mod tests {
         assert_eq!(row(2.0, &|p| p.h = 6 << 30, 0).0, Some(4.0));
         assert_eq!(row(290.0, &|_| (), 0).0, Some(4.0));
         assert_eq!(row(10.0, &|_| (), 0).0, Some(6.0));
-        // A worker that does not fit shows at once, for as long as one waits.
-        let short = Some(MessageKey::PlaceBlockedMemory);
+        // A worker that does not fit shows at once, for as long as one waits. What is free now
+        // would do for one more, so a number of workers in the settings lets it in.
+        let short = Some(MessageKey::PlaceBlockedMemoryGrowth);
         assert_eq!(row(2.0, &|_| (), 20 << 30).2, short);
         assert_eq!(row(60.0, &|_| (), 0).2, short);
         assert_eq!(row(40.0, &|_| (), 0).2, None);
+        // No number does with a busy CPU as well.
+        let busy = |load| move |p: &mut MacPoint| (p.load1, p.ncpu) = (Some(load), Some(8));
+        let full = Some(MessageKey::PlaceBlockedMemory);
+        assert_eq!(row(2.0, &busy(16.0), 20 << 30).2, full);
+        assert_eq!(row(100.0, &busy(1.0), 0).2, None);
         // What closes admission needs no worker that asks.
         let disk = Some(MessageKey::PlaceBlockedDisk);
         assert_eq!(row(2.0, &|p| p.disk_free = Some(1 << 30), 0).2, disk);
@@ -849,6 +867,14 @@ mod tests {
             .collect();
         places.keep_waiting(&cards);
         assert_eq!(round(&mut places, &[small, large])?, 7);
+
+        // A check that waits beside a worker asks at every step.
+        let mut checking = cards;
+        for state in [CardState::Checking, CardState::RedCheck, CardState::Queued] {
+            checking.iter_mut().for_each(|card| card.state = state);
+            places.keep_waiting(&checking);
+            assert_eq!(round(&mut places, &[small, large])?, 7, "{state:?}");
+        }
         Ok(())
     }
 }

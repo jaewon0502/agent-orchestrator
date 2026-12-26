@@ -9,14 +9,17 @@ use serde_json::json;
 
 use super::blueprint::{BlueprintError, load_blueprint};
 use super::drive::{self, Drive, Step};
-use super::proof::{ProofSelector, bundle_gate_passed, load_bundle};
+use super::proof::{ProofSelector, any_ran, bundle_gate_passed, load_bundle};
 
-/// The goals of `repo` whose cards are being worked on or were all merged, before their
-/// completion briefing.
-pub(crate) fn running_goals(conn: &Connection, repo: &str) -> Result<Vec<String>, StoreError> {
+/// The goals of `repo`, or of all, whose cards are being worked on or were all merged, before
+/// their completion briefing.
+pub(crate) fn running_goals(
+    conn: &Connection,
+    repo: Option<&str>,
+) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT g.id FROM goals g JOIN phase0_sessions s ON s.goal_id = g.id \
-         WHERE g.repo_id = ?1 AND g.state IN ('active', 'done') AND g.phase = 'running' \
+         WHERE (?1 IS NULL OR g.repo_id = ?1) AND g.state IN ('active', 'done') AND g.phase = 'running' \
          ORDER BY g.id",
     )?;
     let rows = stmt.query_map([repo], |r| r.get(0))?;
@@ -114,7 +117,12 @@ fn rerun_key(goal_id: &str, milestone: Milestone) -> String {
     format!("proof:rerun:{goal_id}:{}", milestone.as_str())
 }
 
-/// The commit a person asked to prove again.
+/// Whether a person asked for the proofs again.
+fn rerun_asked(conn: &Connection, goal_id: &str, milestone: Milestone) -> Result<bool, StoreError> {
+    Ok(read::kv_get(conn, &rerun_key(goal_id, milestone))?.is_some())
+}
+
+/// The commit a person asked to prove again, `None` for `main` as it is.
 pub(crate) fn rerun_sha(
     conn: &Connection,
     goal_id: &str,
@@ -124,13 +132,16 @@ pub(crate) fn rerun_sha(
         .and_then(|v| v["sha"].as_str().map(str::to_owned)))
 }
 
+/// Prove the commit of `bundle` again. One in which nothing ran is no evidence of its commit,
+/// which may not even be known to be `main`: then `main` is read anew.
 pub(crate) fn request_rerun(
     tx: &Transaction<'_>,
     bundle: &ProofBundle,
     now: f64,
 ) -> Result<(), StoreError> {
     let key = rerun_key(&bundle.goal_id, bundle.milestone);
-    kv_set(tx, &key, &json!({"sha": bundle.sha}), now)
+    let sha = any_ran(bundle).then_some(&bundle.sha);
+    kv_set(tx, &key, &json!({"sha": sha}), now)
 }
 
 pub(crate) fn clear_rerun(
@@ -167,7 +178,7 @@ pub(crate) fn due(
     let Some(at) = merged_at(conn, goal_id, milestone)? else {
         return Ok(false);
     };
-    if rerun_sha(conn, goal_id, milestone)?.is_some() {
+    if rerun_asked(conn, goal_id, milestone)? {
         return Ok(true);
     }
     let latest = latest(conn, goal_id, milestone)?;
@@ -184,7 +195,7 @@ pub(crate) fn failing(conn: &Connection, goal_id: &str) -> Result<Option<ProofBu
             continue;
         };
         if merged_at(conn, goal_id, milestone)?.is_none_or(|at| bundle.created_at < at)
-            || rerun_sha(conn, goal_id, milestone)?.is_some()
+            || rerun_asked(conn, goal_id, milestone)?
             || drive::load(conn, goal_id, Step::Fix)?.ask.is_some()
         {
             continue;
@@ -209,9 +220,41 @@ pub(crate) fn unbriefed_goals(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+fn unwritten_key(goal_id: &str) -> String {
+    format!("goal:{goal_id}:briefing_unwritten")
+}
+
+/// How often in a row the completion briefing of the goal could not be written, and when last.
+pub(crate) fn unwritten(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<(u32, f64)>, StoreError> {
+    let kept = read::kv_get(conn, &unwritten_key(goal_id))?;
+    Ok(kept.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+pub(crate) fn note_unwritten(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    tries: u32,
+    now: f64,
+) -> Result<(), StoreError> {
+    kv_set(tx, &unwritten_key(goal_id), &json!([tries, now]), now)
+}
+
+pub(crate) fn clear_unwritten(tx: &Transaction<'_>, goal_id: &str) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM kv WHERE key = ?1", [&unwritten_key(goal_id)])?;
+    Ok(())
+}
+
 /// Whether proofs still hold back the completion briefing of a goal whose cards are merged.
 pub(crate) fn holds_briefing(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
-    if drive::load(conn, goal_id, Step::Fix)?.ask.is_some() || failing(conn, goal_id)?.is_some() {
+    Ok(goes_on(conn, goal_id)? || failing(conn, goal_id)?.is_some())
+}
+
+/// Whether the manager still has proofs to run for the goal, or a repair to plan.
+pub(crate) fn goes_on(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
+    if drive::load(conn, goal_id, Step::Fix)?.ask.is_some() {
         return Ok(true);
     }
     for (milestone, _) in steps(conn, goal_id)? {

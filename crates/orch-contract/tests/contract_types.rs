@@ -580,6 +580,10 @@ fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
             MessageKey::ConfirmGoalSetAuto,
             MessageKey::ActionGoalSetApprovalModeLabel,
         ),
+        (
+            MessageKey::PlaceBlockedMemoryGrowth,
+            MessageKey::PlaceBlockedMemory,
+        ),
     ] {
         assert!(former.args().is_empty() && former.text_args().is_empty());
         let mut title = json!({"key": new, "args": {"harness": "agy"}, "text_args": {}});
