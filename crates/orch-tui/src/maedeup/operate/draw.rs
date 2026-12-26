@@ -535,6 +535,7 @@ fn head(l: Locale, goal: &str, stage: &str, mode: ApprovalMode) -> String {
 
 impl Operate {
     fn sheet(&self, l: Locale) -> Option<Sheet> {
+        self.folders_at.set(None);
         if let Some(compose) = &self.compose {
             self.frame.as_ref()?;
             return Some(self.compose_sheet(l, compose));
@@ -1180,12 +1181,12 @@ impl Operate {
                 .clamp(base, end.max(base));
         }
         self.row_read.set(true);
-        if let Some(focus) = focus {
+        if let Some(part) = focus.or(self.folders_at.get()) {
             let text = || {
-                let spans = lines[focus.0..focus.1].iter().flat_map(|line| &line.spans);
+                let spans = lines[part.0..part.1].iter().flat_map(|line| &line.spans);
                 spans.map(|s| s.content.as_ref()).collect()
             };
-            offset = self.follow_reading(rows(focus), text, body.width, height, offset);
+            offset = self.follow_reading(rows(part), text, body.width, height, offset);
         }
         self.unseen.borrow_mut().retain(|answer| {
             !answers.iter().any(|(shown, at)| {
@@ -1241,10 +1242,15 @@ impl Operate {
         self.painted.set(self.frame.is_some());
     }
 
-    /// The selected row and its version, if its Enter lets a change in.
+    /// The selected row and its version, if its Enter lets a change in, or the design in folders
+    /// that Enter confirms.
     fn lets_in(&self) -> Option<(String, i64)> {
         if self.at_home() || !self.over.is_empty() {
             return None;
+        }
+        if self.folders_at.get().is_some() {
+            let design = self.session()?.blueprint.as_ref()?;
+            return Some((design.goal_id.clone(), design.version));
         }
         if !self.open.is_empty() {
             let row = running::takes_plan(&self.page()?.1)?;

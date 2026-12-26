@@ -3,7 +3,7 @@
 #[path = "support/operate.rs"]
 mod rig;
 
-use orch_contract::Locale;
+use orch_contract::{ActionKind, Locale};
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
@@ -18,8 +18,12 @@ fn still(name: &str, locale: Locale) -> Value {
 }
 
 fn page(data: &Value, width: u16) -> Rig {
+    sized(data, (width, 90))
+}
+
+fn sized(data: &Value, size: (u16, u16)) -> Rig {
     let mut r = Rig::home(data);
-    r.size = (width, 90);
+    r.size = size;
     r.settle();
     r.draw_goal();
     r.settle();
@@ -420,6 +424,184 @@ fn a_past_summary_names_them_as_well() {
             r.enter();
             r.until_shown(T::Results.text(locale));
             says(&r.draw(), &reasons, width);
+        }
+    }
+}
+
+/// Enter confirms the page as it is, folded too. Nothing is taken out here, the person chose the
+/// packages, and there is no version before, so no other rule keeps these rows in view.
+#[test]
+fn every_folder_of_a_design_is_in_view_before_it_can_be_confirmed() {
+    for locale in [Locale::Ko, Locale::En] {
+        for width in WIDTHS {
+            let mut data = still("s1_web", locale);
+            let mut session = scenario("s1_web")["script"][0]["event"]["session"].take();
+            let blueprint = &mut session["blueprint"];
+            let from = parts(locale);
+            let from = &from["snapshot"]["phase0"][0]["blueprint"]["contracts"]["environment"];
+            blueprint["contracts"]["environment"]["packages"] = from["packages"].clone();
+            blueprint["field_origins"]["contracts.environment.packages"] = json!("human");
+            // A check that is no full test, and that neither list names.
+            let spec = &mut blueprint["contracts"]["verification"];
+            let mut more = spec["checks"][1].clone();
+            more["check_id"] = json!("acceptance");
+            more["scope"] = json!("acceptance");
+            more["cwd"] = json!("e2e");
+            spec["checks"].as_array_mut().unwrap().push(more);
+            data["snapshot"]["phase0"][0] = session;
+            let mut r = page(&data, width);
+            let shown = r.draw();
+            let checks = format!(
+                "{} 3 · vitest (web), pytest (api), pytest (e2e)",
+                T::Checks.text(locale)
+            );
+            let packages = format!("{} react (web/admin), vite", T::Packages.text(locale));
+            says(&shown, &[&checks, &packages], width);
+            never(&shown, &["npx vitest run"], width);
+            r.enter();
+            r.until("the word to the engine", |r| !r.sent().is_empty());
+            assert_eq!(r.kinds(), [ActionKind::BlueprintConfirm]);
+        }
+    }
+}
+
+/// Ten folders with long names, one of them longer than a line of the smallest window.
+fn many() -> Vec<String> {
+    let long = |i: usize| format!("services/payments-gateway-europe-{i}/worker");
+    let longest = "one-folder-whose-name-is-longer-than-a-line-of-the-smallest-window";
+    (0..9).map(long).chain([longest.into()]).collect()
+}
+
+/// A full test in each of `many`, and a package in a folder of its own.
+fn fill(session: &mut Value) {
+    let contracts = &mut session["blueprint"]["contracts"];
+    let web = scenario("s1_web")["script"][0]["event"]["session"]["blueprint"].take();
+    let one = &web["contracts"]["verification"]["checks"][0];
+    let (mut checks, mut ids) = (Vec::new(), Vec::new());
+    for folder in many() {
+        let mut check = one.clone();
+        let id = format!("full_test:vitest@{folder}");
+        check["check_id"] = json!(id);
+        check["cwd"] = json!(folder);
+        checks.push(check);
+        ids.push(id);
+    }
+    let spec = &mut contracts["verification"];
+    spec["checks"] = json!(checks);
+    spec["m1_checks"] = json!(ids);
+    spec["full_test"] = json!(ids);
+    contracts["environment"]["packages"] = json!([{"ecosystem": "npm", "name": "react",
+        "version_spec": null, "source": "npm", "approved_by": "blueprint",
+        "request_id": null, "cwd": "web/admin"}]);
+}
+
+/// The design as it opens on a window of this size. A higher one would have shown it already.
+fn opened(data: &Value, seconds: f64, size: (u16, u16)) -> Rig {
+    let mut r = Rig::opening(data, seconds, OPERATE, false);
+    r.size = size;
+    r.until("a connection", |r| r.screen.connected());
+    r.settle();
+    if r.screen.open_goal().is_none() {
+        r.key('g');
+    }
+    r.settle();
+    r
+}
+
+/// Press Enter until it confirms. Returns the page at each press.
+fn enter_until_sent(r: &mut Rig) -> Vec<String> {
+    let mut seen = Vec::new();
+    loop {
+        assert!(seen.len() < 20, "never sent:\n{}", r.draw());
+        assert!(r.none_sent(), "{}", r.draw());
+        seen.push(joined(&r.draw()));
+        r.enter();
+        if r.screen.notice() != Some(T::RowUnread) {
+            break;
+        }
+        r.settle();
+    }
+    r.until("the word to the engine", |r| !r.sent().is_empty());
+    assert_eq!(r.kinds(), [ActionKind::BlueprintConfirm]);
+    seen
+}
+
+/// As on the row of a change that is hard to undo, Enter shows the next part until all of it was
+/// on the screen, and then it confirms.
+#[test]
+fn on_a_low_window_enter_shows_every_folder_before_it_confirms() {
+    for locale in [Locale::Ko, Locale::En] {
+        for size in [(48, 15), (80, 15), (100, 15), (160, 15), (48, 24)] {
+            let mut data = still("s1_web", locale);
+            let mut session = scenario("s1_web")["script"][0]["event"]["session"].take();
+            fill(&mut session);
+            data["snapshot"]["phase0"][0] = session;
+            let mut r = opened(&data, 0.0, size);
+            let seen = enter_until_sent(&mut r);
+            assert!(seen.len() > 1 || size.0 > 100, "{size:?}\n{seen:#?}");
+            for folder in many().iter().map(String::as_str).chain(["web/admin"]) {
+                assert!(
+                    seen.iter().any(|shown| shown.contains(folder)),
+                    "{size:?} {folder}\n{seen:#?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn another_width_or_another_version_of_the_design_is_read_again() {
+    const LOW: (u16, u16) = (48, 15);
+    let mut data = scenario("s1_stale_confirm");
+    for version in 0..2 {
+        fill(&mut data["script"][version]["event"]["session"]);
+    }
+    let open = |size| opened(&data, 7.0, size);
+    let mut r = open((160, 90));
+    r.size = LOW;
+    r.settle();
+    r.settle();
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::RowUnread), "{}", r.draw());
+    assert!(r.none_sent());
+
+    let presses = enter_until_sent(&mut open(LOW)).len();
+    assert!(presses > 1);
+    let mut r = open(LOW);
+    for _ in 1..presses {
+        r.enter();
+        r.settle();
+    }
+    assert!(r.none_sent());
+    r.advance(20.0);
+    r.until_shown("v2");
+    r.settle();
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::RowUnread), "{}", r.draw());
+    assert!(r.none_sent());
+    enter_until_sent(&mut r);
+}
+
+/// Nothing of this is asked of a design at the top.
+#[test]
+fn a_design_at_the_top_is_folded_and_confirmed_as_before() {
+    for locale in [Locale::Ko, Locale::En] {
+        for size in [(48, 15), (48, 90), (80, 90), (100, 90), (160, 90)] {
+            let mut data = still("s1_web", locale);
+            let mut session = scenario("s1_web")["script"][0]["event"]["session"].take();
+            for check in session["blueprint"]["contracts"]["verification"]["checks"]
+                .as_array_mut()
+                .unwrap()
+            {
+                check.as_object_mut().unwrap().remove("cwd");
+            }
+            data["snapshot"]["phase0"][0] = session;
+            let mut r = opened(&data, 0.0, size);
+            let checks = format!("{} 2 ·", T::Checks.text(locale));
+            never(&r.draw(), &[&checks], size.0);
+            r.enter();
+            r.until("the word to the engine", |r| !r.sent().is_empty());
+            assert_eq!(r.kinds(), [ActionKind::BlueprintConfirm]);
         }
     }
 }

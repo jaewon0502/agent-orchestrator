@@ -273,6 +273,14 @@ fn a_window_made_larger_approves_nothing_at_once() {
         assert_eq!(r.screen.notice(), Some(T::Changed));
         r.settle();
         r.enter();
+        // The small window has not shown the folders of its checks yet (§25.2).
+        for _ in 0..5 {
+            if r.screen.notice() == Some(T::RowUnread) {
+                assert!(r.none_sent(), "{before:?} {after:?}");
+                r.settle();
+                r.enter();
+            }
+        }
         r.until("the approval", |r| !r.sent().is_empty());
         assert_eq!(r.kinds(), [ActionKind::BlueprintConfirm]);
     }
