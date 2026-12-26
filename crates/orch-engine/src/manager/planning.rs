@@ -39,6 +39,7 @@ use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::engine::{Error, Result, offering_available};
 use super::envcache::{Project, Recipe};
 use super::finish;
+use super::integrity;
 use super::logins::waits_for_login;
 use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
@@ -70,7 +71,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long a route that failed is left out, and how long a goal waits after any failure.
 const ROUTE_REST_S: f64 = 900.0;
 const RETRY_S: f64 = 60.0;
-/// Failed readings of the person's repository before the goal goes on to where a person sees it.
+/// Calls in a row that an account may fail for a passing reason before it rests too.
+const ROUTE_TRIES: u32 = 3;
+/// Failed readings of a repository before the goal goes on to where a person sees it.
 const SOURCE_TRIES: u32 = 3;
 
 /// One read-only model call.
@@ -198,11 +201,15 @@ pub(super) struct Planning {
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
-    /// How often in a row the person's repository could not be read, by goal.
+    /// How often in a row the person's repository or `main` could not be read, by goal.
     unread: BTreeMap<String, u32>,
+    /// How often in a row an account gave no answer for a passing reason, by `limit_owner`.
+    faltered: BTreeMap<String, u32>,
     /// Routes left out for a while, by offering: until when, and what a goal that waits for one
     /// says of it.
     resting: BTreeMap<String, (f64, RouteGap)>,
+    /// Accounts left out with all their routes, by `limit_owner`: until when.
+    resting_accounts: BTreeMap<String, f64>,
     /// The CLI of a call that could not start for want of a login.
     pub(super) no_login: Option<String>,
     /// What became of feedback, for the screens.
@@ -364,7 +371,10 @@ impl Planning {
         };
         self.unread.remove(&task.goal_id);
         let answer = match reply.answer {
-            Ok(answer) => answer,
+            Ok(answer) => {
+                self.faltered.remove(&task.offering.limit_owner);
+                answer
+            }
             // The stop ended the call, and a person lifted it before this step.
             Err(_) if crate::control::full_stop_since(conn, task.since)? => return Ok(true),
             Err(failure) => {
@@ -409,7 +419,8 @@ impl Planning {
         self.rest(conn, used, failure, now)
     }
 
-    /// Leave out the route of a call that gave no answer for as long as `failure` says.
+    /// Leave out the route of a call that gave no answer, or its account, for as long as
+    /// `failure` says.
     fn rest(
         &mut self,
         conn: &mut Connection,
@@ -417,7 +428,19 @@ impl Planning {
         failure: WorkerFailure,
         now: f64,
     ) -> Result<()> {
+        if failure == WorkerFailure::SeatBusy {
+            // It says nothing about the route, and a turn that ends frees a home.
+            return blocked(conn, "no login home is free for the planning call", now);
+        }
+        let faltered = self.faltered.remove(&used.limit_owner).unwrap_or(0) + 1;
         match failure {
+            WorkerFailure::Transient | WorkerFailure::NotStarted => {
+                self.faltered.insert(used.limit_owner.clone(), faltered);
+                if faltered >= ROUTE_TRIES {
+                    let owner = used.limit_owner.clone();
+                    self.resting_accounts.insert(owner, now + ROUTE_REST_S);
+                }
+            }
             WorkerFailure::LimitReached
             | WorkerFailure::LimitUntil(_)
             | WorkerFailure::ModelLimit(..)
@@ -430,7 +453,6 @@ impl Planning {
                     failure.apply_route(tx, used, workers.iter(), now)
                 })?;
             }
-            WorkerFailure::Transient | WorkerFailure::NotStarted => {}
             // As for a verifier: the failure may repeat, but says nothing about the workers
             // on the same route.
             _ => {
@@ -447,6 +469,48 @@ impl Planning {
         blocked(conn, "planning call failed", now)
     }
 
+    /// Note that a repository could not be read, and whether the goal tries it again later.
+    fn read_again(
+        &mut self,
+        conn: &mut Connection,
+        goal_id: &str,
+        reason: &str,
+        now: f64,
+    ) -> Result<bool> {
+        blocked(conn, reason, now)?;
+        let tries = self.unread.entry(goal_id.to_owned()).or_default();
+        *tries += 1;
+        if *tries >= SOURCE_TRIES {
+            return Ok(false);
+        }
+        self.retry_at.insert(goal_id.to_owned(), now + RETRY_S);
+        Ok(true)
+    }
+
+    /// `main` could not be read, or is gone although the manager put one there: planned without
+    /// its files, the answer would be a guess. Try it again each minute. The third time a person
+    /// gets to see it: the row of the proof that a repair is for comes back, and for the other
+    /// steps the repository is looked at, since nothing else may do that now.
+    fn main_unread(
+        &mut self,
+        conn: &mut Connection,
+        cx: &Context<'_>,
+        goal_id: &str,
+        step: Step,
+        now: f64,
+    ) -> Result<()> {
+        if self.read_again(conn, goal_id, "main cannot be read", now)? {
+            return Ok(());
+        }
+        self.unread.remove(goal_id);
+        if step == Step::Fix {
+            return forget(conn, goal_id);
+        }
+        self.retry_at.insert(goal_id.to_owned(), now + RETRY_S);
+        integrity::intact(conn, cx.git, cx.repo, now)?;
+        Ok(())
+    }
+
     /// The person's repository could not be read and there is no `main` to plan from. Try it
     /// again a few times. After that the goal goes on without a model, by the engine's plain
     /// design, to the preparation: that needs the same commit and shows which step fails.
@@ -458,11 +522,7 @@ impl Planning {
         step: Step,
         now: f64,
     ) -> Result<()> {
-        blocked(conn, "the repository could not be read", now)?;
-        let tries = self.unread.entry(goal_id.to_owned()).or_default();
-        *tries += 1;
-        if *tries < SOURCE_TRIES {
-            self.retry_at.insert(goal_id.to_owned(), now + RETRY_S);
+        if self.read_again(conn, goal_id, "the repository could not be read", now)? {
             return Ok(());
         }
         if step == Step::Questions {
@@ -496,6 +556,7 @@ impl Planning {
         let now = cx.clock.now();
         self.retry_at.retain(|_, at| *at > now);
         self.resting.retain(|_, (at, _)| *at > now);
+        self.resting_accounts.retain(|_, at| *at > now);
         if !self.connected {
             return self.replan(conn, cx);
         }
@@ -512,7 +573,7 @@ impl Planning {
             };
             changed |= self.step(conn, cx, &goal, now)?;
         }
-        for id in gate::running_goals(conn, cx.repo)? {
+        for id in gate::running_goals(conn, Some(cx.repo))? {
             if drive::load(conn, &id, Step::Fix)?.ask.is_none() {
                 continue;
             }
@@ -582,7 +643,7 @@ impl Planning {
         }
         let goal = load(conn, goal_id)?;
         match (&goal, feedback::next(conn, goal_id, goal.as_ref())?) {
-            (_, feedback::Next::Wait) => Ok(false),
+            (_, feedback::Next::Wait) => self.route_is_back(conn, goal_id, Step::Feedback, now),
             (Some(goal), feedback::Next::Ask) => self.call(conn, cx, goal, Step::Feedback, now),
             _ => {
                 let waiting = crate::feedback::waiting(conn, goal_id)?;
@@ -598,6 +659,24 @@ impl Planning {
         self.retry_at.contains_key(goal_id)
     }
 
+    /// End the wait of `step` for an account once one is free: what it waits for now is another
+    /// call.
+    fn route_is_back(
+        &self,
+        conn: &mut Connection,
+        goal_id: &str,
+        step: Step,
+        now: f64,
+    ) -> Result<bool> {
+        let mut state = drive::load(conn, goal_id, step)?;
+        if state.wait.is_none() || self.route(conn, now)?.is_err() {
+            return Ok(false);
+        }
+        state.wait = None;
+        orch_store::write(conn, |tx| drive::save(tx, goal_id, &state, now))?;
+        Ok(true)
+    }
+
     /// Start the model call of `step`, when none runs and a route is free.
     fn call(
         &mut self,
@@ -608,7 +687,10 @@ impl Planning {
         now: f64,
     ) -> Result<bool> {
         let s = &goal.session;
-        if self.planner.is_none() || self.waiting(&s.goal_id) {
+        if self.planner.is_none() {
+            return self.route_is_back(conn, &s.goal_id, step, now);
+        }
+        if self.waiting(&s.goal_id) {
             return Ok(false);
         }
         if current(conn, &s.goal_id, step)?.is_none() {
@@ -692,15 +774,20 @@ impl Planning {
         let Some(stamp) = current(conn, &s.goal_id, step)? else {
             return Ok(false);
         };
-        let cancel = Arc::new(AtomicBool::new(false));
         // The cards run on `main`, so they are planned from it.
-        let source = match step {
-            Step::Questions | Step::Blueprint => Source::to_read(conn, cx, s)?,
-            Step::Cards | Step::Fix | Step::Feedback => None,
+        let (source, of_cards) = match step {
+            Step::Questions | Step::Blueprint => (Source::to_read(conn, cx, s)?, false),
+            Step::Cards | Step::Fix | Step::Feedback => (None, true),
         };
+        let tree = main_tree(cx.git);
+        if tree.is_none() && (of_cards || !seed::is_known_main(conn, cx.repo, None)?) {
+            self.main_unread(conn, cx, &s.goal_id, step, now)?;
+            return Ok(true);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
         let mut call = PlanCall {
             git: Arc::clone(cx.git),
-            tree: main_tree(cx.git),
+            tree,
             goal_id: s.goal_id.clone(),
             offering: offering.clone(),
             schema,
@@ -761,8 +848,11 @@ impl Planning {
             return Ok(Err(wait(RouteGap::NoRoute, None, Vec::new())));
         };
         let stops = read::active_stops(conn)?;
-        let rests =
-            |o: &Offering, at: f64| self.resting.get(&o.id).is_some_and(|(end, _)| *end > at);
+        let rests = |o: &Offering, at: f64| {
+            let account = self.resting_accounts.get(&o.limit_owner);
+            self.resting.get(&o.id).is_some_and(|(end, _)| *end > at)
+                || account.is_some_and(|end| *end > at)
+        };
         let free = |at: f64| -> Result<Option<&Offering>> {
             let off = applied::unavailable(conn, at)?;
             let workers = config.workers.iter();
@@ -802,6 +892,7 @@ impl Planning {
             }
         }
         ends.extend(self.resting.values().map(|(end, _)| end));
+        ends.extend(self.resting_accounts.values());
         ends.extend(off.tries());
         ends.sort_by(f64::total_cmp);
         for at in ends {

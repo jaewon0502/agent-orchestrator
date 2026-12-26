@@ -2,10 +2,10 @@
 //! the queue pause, a hold row for each lineage held after three failures and each card held
 //! as blocked, and the manager's notices that are to-do kinds.
 //!
-//! Holds of the other kinds (`card_problem`, `infra`, `overlap`) show on their card row only, but
-//! for several cards that the same failure of a tool holds (`covers`): §26.4 gives `unhold` rows
-//! to the three-strike, `blocked`, `human_undo` and `one_way` holds, and the last two come with
-//! schema 4 (α15).
+//! Holds of the other kinds (`card_problem`, `overlap`) show on their card row only: §26.4 gives
+//! `unhold` rows to the three-strike, `blocked`, `infra`, `human_undo` and `one_way` holds, and
+//! the last two come with schema 4 (α15). Several cards that the same failure of a tool holds
+//! share one (`covers`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -204,7 +204,8 @@ fn m1_preview_row(goal_id: &str, preview: &Preview) -> TodoItem {
     item
 }
 
-/// A goal in screens 0 to 3 that a person has to move on.
+/// A goal in screens 0 to 3 that a person has to move on, or a running one whose repair or
+/// feedback waits for an account.
 pub(super) struct Phase0Row {
     kind: TodoKind,
     goal_id: String,
@@ -290,6 +291,21 @@ pub(super) fn phase0_rows(
             actions,
             no_route: turn.wait.is_some(),
         });
+    }
+    // Launched goals have no session on the board.
+    for goal in goals.iter().filter(|g| g.phase == GoalPhase::Running) {
+        let wait = |step| drive::load(conn, &goal.goal_id, step).map(|turn| turn.wait);
+        let wait = match wait(drive::Step::Fix)? {
+            None => wait(drive::Step::Feedback)?,
+            found => found,
+        };
+        rows.extend(wait.map(|wait| Phase0Row {
+            kind: TodoKind::Phase0Waiting,
+            goal_id: goal.goal_id.clone(),
+            created_at: wait.since,
+            actions: Vec::new(),
+            no_route: true,
+        }));
     }
     Ok(rows)
 }

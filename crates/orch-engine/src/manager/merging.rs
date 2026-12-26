@@ -30,6 +30,11 @@ use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::sizing::effective_size;
 
+/// How long a goal whose completion briefing failed waits for the next try, and the failure in a
+/// row from which on a plain briefing takes its place.
+const BRIEF_RETRY_S: f64 = 60.0;
+const BRIEF_TRIES: u32 = 3;
+
 /// The pure queue interface is infallible. Propagate read errors before
 /// acting on its answer so an unreadable FAIL can never authorize a merge.
 struct Lookup<'a> {
@@ -1127,15 +1132,17 @@ impl Engine<'_> {
     /// Make the completion briefing of every finished Screen 0 goal still in phase `running`: the
     /// goals finished just now, and any left by a crash between the `done` write and its
     /// briefing. The goal's `done` is already committed and no longer `active`, so a failed
-    /// briefing must not skip the source compare or the other goals, nor fail the tick. Like
-    /// the away briefing after a lost lease it is best effort: a failure leaves the goal in
-    /// phase `done` (still landable) and a warning event. A briefing that is not ready yet
-    /// (`Ok(None)`, e.g. a failed required proof) leaves the goal `running` for a later pass.
+    /// briefing must not skip the source compare or the other goals, nor fail the tick. It leaves
+    /// a warning event and is tried again [`BRIEF_RETRY_S`] later; from the [`BRIEF_TRIES`]th
+    /// failure on, a plain one takes its place. A briefing that is not ready yet (`Ok(None)`,
+    /// e.g. a failed required proof) leaves the goal `running` for a later pass.
     fn brief_finished_goals(&mut self, only_goal: Option<&str>, now: f64) -> Result<bool> {
+        use crate::phase0::gate;
+        use crate::uxview::briefing;
         if orch_store::user_version(self.conn)? < 4 {
             return Ok(false);
         }
-        let goals = crate::phase0::gate::unbriefed_goals(self.conn, Some(self.repo))?;
+        let goals = gate::unbriefed_goals(self.conn, Some(self.repo))?;
         if goals.is_empty() {
             return Ok(false);
         }
@@ -1145,46 +1152,42 @@ impl Engine<'_> {
             .iter()
             .filter(|id| only_goal.is_none_or(|only| only == id.as_str()))
         {
-            if crate::phase0::gate::holds_briefing(self.conn, goal_id)? {
+            let (failed, last) = gate::unwritten(self.conn, goal_id)?.unwrap_or_default();
+            if (failed > 0 && now < last + BRIEF_RETRY_S)
+                || gate::holds_briefing(self.conn, goal_id)?
+            {
                 continue;
             }
-            match crate::uxview::briefing::generate_goal_done_briefing(
-                self.conn,
-                Some(self.git),
-                goal_id,
-                share_target,
-                now,
-            ) {
-                Ok(Some(_)) => {
-                    crate::estimate::record_goal(self.conn, goal_id, now);
-                    write(self.conn, |tx| {
-                        event(
-                            tx,
-                            "goal_state",
-                            Level::Info,
-                            &[("goal", goal_id), ("repo", self.repo)],
-                            json!({"state":"done","briefing":true}),
-                            now,
-                        )
-                    })?;
-                    changed = true;
+            let git = Some(self.git);
+            let ids = [("goal", goal_id.as_str()), ("repo", self.repo)];
+            let mut made =
+                briefing::generate_goal_done_briefing(self.conn, git, goal_id, share_target, now);
+            if let Err(err) = &made {
+                let reason = py_prefix(&redact(&err.to_string()), 300).to_owned();
+                let _ = write(self.conn, |tx| {
+                    gate::note_unwritten(tx, goal_id, failed + 1, now)?;
+                    let log = json!({"state":"running","briefing":false,"reason":reason});
+                    event(tx, "goal_state", Level::Warn, &ids, log, now)
+                });
+                changed = true;
+                if failed + 1 >= BRIEF_TRIES {
+                    made = briefing::generate_plain_briefing(
+                        self.conn,
+                        git,
+                        goal_id,
+                        share_target,
+                        now,
+                    );
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    let reason = py_prefix(&redact(&err.to_string()), 300).to_owned();
-                    let _ = write(self.conn, |tx| {
-                        orch_store::v4::set_goal_phase(tx, goal_id, "done", now)?;
-                        event(
-                            tx,
-                            "goal_state",
-                            Level::Warn,
-                            &[("goal", goal_id), ("repo", self.repo)],
-                            json!({"state":"done","briefing":false,"reason":reason}),
-                            now,
-                        )
-                    });
-                    changed = true;
-                }
+            }
+            if let Ok(Some(_)) = made {
+                crate::estimate::record_goal(self.conn, goal_id, now);
+                write(self.conn, |tx| {
+                    gate::clear_unwritten(tx, goal_id)?;
+                    let log = json!({"state":"done","briefing":true});
+                    event(tx, "goal_state", Level::Info, &ids, log, now)
+                })?;
+                changed = true;
             }
         }
         Ok(changed)

@@ -821,8 +821,8 @@ fn hold_kind(card: &read::CardRow, lineage: Option<&LineageRow>) -> HoldKind {
 
 /// The rows of the holds a person decides on: one per lineage held after three failures, on
 /// the card whose failure was the third (the other cards waited behind it and were held with
-/// it), one per card held as blocked or human-undone, and one for all cards that a tool or a
-/// service holds in the same way (§27.4 `covers`).
+/// it), one for all cards that a tool or a service holds in the same way (§27.4 `covers`), and
+/// one per other card held as blocked, human-undone or for the infrastructure.
 fn holds<'a>(
     conn: &Connection,
     cards: &[&Card<'a>],
@@ -831,33 +831,6 @@ fn holds<'a>(
 ) -> Result<Vec<HoldRow<'a>>, StoreError> {
     let mut struck: BTreeMap<&str, Vec<&'a read::CardRow>> = BTreeMap::new();
     let mut rows = Vec::new();
-    for c in cards.iter().filter(|c| c.state == CardState::Held) {
-        let lineage = lineages
-            .get(c.row.lineage_id.as_str())
-            .and_then(Option::as_ref);
-        match hold_kind(c.row, lineage) {
-            HoldKind::Strikes => struck.entry(&c.row.lineage_id).or_default().push(c.row),
-            HoldKind::OneWay => rows.push(HoldRow {
-                card: c.row,
-                covers: Vec::new(),
-                blocked: false,
-                one_way: Some(oneway::of_card(conn, &c.row.id)?),
-                strikes: 0,
-                premise_report: None,
-                refused: workspace_refusal(conn, c.row)?,
-            }),
-            HoldKind::Blocked | HoldKind::HumanUndo => rows.push(HoldRow {
-                card: c.row,
-                covers: Vec::new(),
-                blocked: true,
-                one_way: None,
-                strikes: 0,
-                premise_report: None,
-                refused: workspace_refusal(conn, c.row)?,
-            }),
-            _ => {}
-        }
-    }
     let mut alike: BTreeMap<&str, Vec<&'a read::CardRow>> = BTreeMap::new();
     for c in cards {
         if let Some(cause) = shared_cause(c.row) {
@@ -878,6 +851,35 @@ fn holds<'a>(
                 premise_report: None,
                 refused: None,
             });
+        }
+    }
+    let grouped: HashSet<String> = rows.iter().flat_map(|r| r.covers.clone()).collect();
+    for c in cards.iter().filter(|c| c.state == CardState::Held) {
+        let lineage = lineages
+            .get(c.row.lineage_id.as_str())
+            .and_then(Option::as_ref);
+        match hold_kind(c.row, lineage) {
+            HoldKind::Strikes => struck.entry(&c.row.lineage_id).or_default().push(c.row),
+            HoldKind::OneWay => rows.push(HoldRow {
+                card: c.row,
+                covers: Vec::new(),
+                blocked: false,
+                one_way: Some(oneway::of_card(conn, &c.row.id)?),
+                strikes: 0,
+                premise_report: None,
+                refused: workspace_refusal(conn, c.row)?,
+            }),
+            HoldKind::Infra if grouped.contains(&c.row.id) => {}
+            HoldKind::Blocked | HoldKind::HumanUndo | HoldKind::Infra => rows.push(HoldRow {
+                card: c.row,
+                covers: Vec::new(),
+                blocked: true,
+                one_way: None,
+                strikes: 0,
+                premise_report: None,
+                refused: workspace_refusal(conn, c.row)?,
+            }),
+            _ => {}
         }
     }
     let has_strikes = !struck.is_empty() && conn.table_exists(None, "lineage_strikes")?;

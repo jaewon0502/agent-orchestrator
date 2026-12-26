@@ -563,6 +563,63 @@ fn feedback_waits_for_the_new_plan_and_the_next_plan_knows_it() -> Test {
     Ok(())
 }
 
+/// The accounts are back, and what the feedback waits for now is the one planner.
+#[test]
+fn feedback_that_waits_for_another_call_does_not_say_that_no_account_is_free() -> Test {
+    let script = Script {
+        waits: true,
+        ..Script::default()
+    };
+    let no_route = |room: &Room| {
+        let mut rows = room.decide_now().into_iter();
+        rows.any(|i| i.title.key == MessageKey::TodoPhase0WaitingNoRouteTitle)
+    };
+
+    // A repair is planned first.
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    room.merge(Some("M1"), 20.0)?;
+    prove(&mut room, &script);
+    let failed = room.proof(Milestone::M1).ok_or("no proof")?;
+    room.says("Make the notes blue");
+    room.exhaust(500.0)?;
+    prove(&mut room, &script);
+    let fix = ActionParams::ProofFixCard {
+        bundle_id: failed.bundle_id,
+    };
+    assert_eq!(room.decide("r-1", fix).status, ActionStatus::Accepted);
+    prove(&mut room, &script);
+    for step in [Step::Fix, Step::Feedback] {
+        assert!(drive::load(&room.db, &room.goal, step)?.wait.is_some());
+    }
+    assert!(no_route(&room));
+    script.asked.lock().unwrap().clear();
+    room.clock.0.set(500.0);
+    step_planning(&mut room, Some(&script), || !script.asked().is_empty());
+    assert!(calls(&script).is_empty(), "the repair is planned");
+    assert!(!no_route(&room));
+    assert_eq!(room.stage(), Some(MessageKey::StageRepairPlanning));
+
+    // So is a new plan for a card, once the person lets the card go on.
+    let mut room = Room::reviewed(&script, "auto", &said(&[], ""))?;
+    room.db.execute(
+        "INSERT INTO stops (scope, target, created_at) VALUES ('card', ?1, 1)",
+        [ADD],
+    )?;
+    room.says("Make the notes blue");
+    room.exhaust(500.0)?;
+    prove(&mut room, &script);
+    assert!(no_route(&room));
+    room.db.execute("UPDATE stops SET cleared_at = 2", [])?;
+    prove(&mut room, &script);
+    assert!(no_route(&room), "the new plan has no account either");
+    room.clock.0.set(500.0);
+    step_planning(&mut room, Some(&script), || !script.asked().is_empty());
+    assert!(calls(&script).is_empty(), "the card is planned again");
+    assert!(!no_route(&room));
+    Ok(())
+}
+
 #[test]
 fn feedback_leaves_alone_what_a_plan_takes_the_place_of() -> Test {
     // The person stopped the card, so its plan waits. The feedback does not.

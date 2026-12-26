@@ -2272,8 +2272,8 @@ fn a_failed_goal_done_briefing_still_settles_the_goal_and_requests_the_source_co
     let clock = Manual(std::cell::Cell::new(100.0));
     finish_the_only_card(&mut f, &clock);
     assert_eq!(briefings(&f), 0);
-    // Still landable, and not retried every tick.
-    assert_eq!(goal_phase(&f), "done");
+    // It is tried again, and not every tick.
+    assert_eq!(goal_phase(&f), "running");
     let events = read::list_events(&f.conn, None, None, 100).unwrap();
     let warned: Vec<_> = events
         .iter()
@@ -2287,7 +2287,34 @@ fn a_failed_goal_done_briefing_still_settles_the_goal_and_requests_the_source_co
             .unwrap()
             .contains("briefing write failed")
     );
-    clock.0.set(200.0);
+    clock.0.set(150.0);
+    assert!(!f.timed(&clock).tick().unwrap());
+    f.conn.execute_batch("DROP TRIGGER no_briefing").unwrap();
+    clock.0.set(161.0);
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("briefing", 1));
+}
+
+/// A stored value that only a detail of the briefing reads does not keep the goal from its end.
+#[test]
+fn a_briefing_that_fails_three_times_is_made_without_what_cannot_be_read() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(100.0));
+    f.conn
+        .execute(
+            "INSERT INTO events (n, id, ts, kind, level, subject_ids, payload)
+             VALUES (-1, 'E0', 1, 'unheld', 'info', json_object('card', ?1), '{')",
+            [CARD],
+        )
+        .unwrap();
+    finish_the_only_card(&mut f, &clock);
+    for (now, phase, made) in [(161.0, "running", 0), (222.0, "briefing", 1)] {
+        assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("running", 0));
+        clock.0.set(now);
+        assert!(f.timed(&clock).tick().unwrap());
+        assert_eq!((goal_phase(&f).as_str(), briefings(&f)), (phase, made));
+    }
+    clock.0.set(300.0);
     assert!(!f.timed(&clock).tick().unwrap());
 }
 

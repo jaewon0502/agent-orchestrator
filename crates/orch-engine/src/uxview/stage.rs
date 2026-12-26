@@ -15,6 +15,7 @@ use crate::hold_actions::premise_report;
 use crate::manager::codec::card_from_row;
 use crate::manager::premise::{replanned, stopped};
 use crate::manager::rules::test_card_ids;
+use crate::phase0::{drive, gate};
 use crate::router::Diversity;
 
 /// The verb and the stage of a card that is checked, judged or merged, or that waits for its
@@ -161,7 +162,7 @@ pub(super) fn conflict(conn: &Connection, card_id: &str) -> Result<Option<Messag
 }
 
 /// What the manager does for each goal that runs, and not for one of its cards: the proofs of a
-/// milestone. That they are all there is told until the next merge.
+/// milestone, and the plan of a repair. That the proofs are all there is told until the next merge.
 pub(super) fn goals(
     conn: &Connection,
     underway: &Underway,
@@ -190,6 +191,13 @@ pub(super) fn goals(
             ];
             let done = message(MessageKey::StageMilestoneProofDone, &done);
             stages.insert(row.get(0)?, done);
+        }
+    }
+    for goal in gate::running_goals(conn, None)? {
+        let fix = drive::load(conn, &goal, drive::Step::Fix)?;
+        // Without an account the goal has a row that says so.
+        if fix.ask.is_some() && fix.wait.is_none() {
+            stages.insert(goal, message(MessageKey::StageRepairPlanning, &[]));
         }
     }
     if let Some(run) = underway.proofs.as_ref().filter(|run| run.count.total > 0) {
