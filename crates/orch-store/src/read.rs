@@ -731,6 +731,17 @@ pub fn active_stops(conn: &Connection) -> Result<Vec<StopRow>, StoreError> {
     )
 }
 
+/// The vendors and offerings with a stop that was lifted, the last one first.
+pub fn past_stops(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    query(
+        conn,
+        "SELECT target FROM stops WHERE cleared_at IS NOT NULL \
+         AND scope IN ('vendor', 'offering') GROUP BY target ORDER BY MAX(id) DESC",
+        &[],
+        |row| Ok(row.get("target")?),
+    )
+}
+
 /// A `kv` value, parsed, or `None` when the key is missing.
 pub fn kv_get(conn: &Connection, key: &str) -> Result<Option<Value>, StoreError> {
     query_one(conn, "SELECT value FROM kv WHERE key = ?", &[&key], |row| {

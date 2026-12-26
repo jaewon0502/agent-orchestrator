@@ -9,6 +9,7 @@
 //! and keep the projection in memory (α08b). What the screens get besides (the models at work,
 //! the orchestration view, why a card waits) is added by [`explained`].
 
+pub(crate) mod autocomplete;
 pub mod briefing;
 pub(crate) mod card_spec;
 pub mod diagnosis;

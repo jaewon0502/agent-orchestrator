@@ -2,7 +2,7 @@
 use super::{T, draw::Sheet, over::Side, page::Lines, peek::model};
 use crate::maedeup::{
     facts::{commander, run_mode, share},
-    mapping::{duration, notice, plain, playbook},
+    mapping::{duration, notice, plain, playbook, route},
     theme::*,
 };
 use orch_contract::{CommanderState, LeaseState, Locale, RoleRouteView};
@@ -18,16 +18,20 @@ fn role(l: Locale, r: &RoleRouteView, out: &mut Lines) {
         "test" => T::RoleTest.text(l).into(),
         "build" => T::RoleBuild.text(l).into(),
         "verify" => T::RoleVerify.text(l).into(),
+        "chore" => T::FirstChore.text(l).into(),
         other => plain(other),
     };
-    let order: Vec<String> = r.order.iter().map(|id| plain(id)).collect();
+    let skipped = r.skipped.iter().map(|skip| &skip.offering_id);
+    let all: Vec<_> = r.order.iter().chain(skipped).map(|id| &**id).collect();
+    let route = |id: &str| route(l, id, &all);
+    let order: Vec<String> = r.order.iter().map(|id| route(id)).collect();
     let running = r.running_attempts.to_string();
     let running = T::MakeupRunning.fill(l, &[("n", &running)]);
     out.push(Line::default());
     out.push(fact(&name, format!("{} · {running}", order.join(" → "))));
     // The routes a role can use now stand in its order, each with its model.
     for (n, id) in r.active.iter().enumerate() {
-        let mut text = format!("  {}", plain(id));
+        let mut text = format!("  {}", route(id));
         if let Some(info) = r.models.get(n) {
             text.push_str(&format!(" · {}", model(l, info)));
         }
@@ -47,7 +51,7 @@ fn role(l: Locale, r: &RoleRouteView, out: &mut Lines) {
             format!(
                 "  {} {}: {}",
                 T::MakeupSkipped.text(l),
-                plain(&skip.offering_id),
+                route(&skip.offering_id),
                 notice(l, &skip.reason)
             ),
             MUTED,
