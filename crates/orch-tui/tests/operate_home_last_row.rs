@@ -274,3 +274,84 @@ fn a_row_that_changed_behind_the_cards_runs_nothing_at_once() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// The row goes while the feed is lost. The home is empty for a while and then has the cards
+/// alone, but the row was the last thing that the person read there.
+#[test]
+fn a_row_that_went_while_the_feed_was_lost_opens_no_card() {
+    for (wait, opens) in [(0, false), (749, false), (750, true)] {
+        let mut r = on_the_last_row();
+        r.screen.home_mut().refresh(None);
+        r.draw();
+        r.advance(GOES);
+        // Longer than the guard, so that only the return can start it.
+        r.now += millis(5000);
+        r.draw();
+        // The feed can say more than once that it is lost.
+        r.screen.home_mut().refresh(None);
+        drawn_without_the_row(&mut r);
+        r.now += millis(wait);
+        r.enter();
+        assert_eq!(opened(&mut r, FIRST), opens, "{wait}\n{}", r.draw());
+        let told = (!opens).then_some(T::Changed);
+        assert_eq!(r.screen.notice(), told, "{wait}");
+        assert!(r.none_sent());
+    }
+}
+
+/// A feed that comes back without any row, as before, has changed nothing.
+#[test]
+fn a_feed_that_comes_back_the_same_opens_the_card_at_once() {
+    let mut r = last_row_gone(&[]);
+    r.now += millis(5000);
+    r.screen.home_mut().refresh(None);
+    r.draw();
+    r.now += millis(5000);
+    drawn_without_the_row(&mut r);
+    r.enter();
+    assert!(opened(&mut r, FIRST), "{}", r.draw());
+}
+
+/// The row goes behind another page. Nobody can see that there, so the time to read counts from
+/// the return to the home.
+#[test]
+fn a_row_that_went_behind_another_page_opens_no_card() {
+    let mut wrong = Vec::new();
+    // The settings, the events and the page of the goal.
+    for page in ['o', 'e', 'g'] {
+        for (wait, opens) in [(0, false), (749, false), (750, true)] {
+            let mut r = on_the_last_row();
+            r.key(page);
+            r.settle();
+            assert!(!r.draw().contains("1/1"), "{page}\n{}", r.draw());
+            r.advance(GOES);
+            r.refresh();
+            // The row is gone for long, all behind the page.
+            r.draw();
+            r.now += millis(5000);
+            r.draw();
+            r.press(KeyCode::Esc);
+            drawn_without_the_row(&mut r);
+            r.now += millis(wait);
+            r.enter();
+            if opened(&mut r, FIRST) != opens || r.screen.notice() == Some(T::Changed) && opens {
+                wrong.push((page, wait));
+            }
+            assert!(r.none_sent());
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Nothing changed behind the page, so the first Enter after it is meant for what is there.
+#[test]
+fn a_page_that_nothing_changed_behind_delays_no_enter() {
+    let mut r = last_row_gone(&[]);
+    r.now += millis(5000);
+    r.key('o');
+    r.settle();
+    r.press(KeyCode::Esc);
+    r.draw();
+    r.enter();
+    assert!(opened(&mut r, FIRST), "{}", r.draw());
+}

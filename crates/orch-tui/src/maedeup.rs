@@ -222,6 +222,8 @@ pub struct Maedeup {
     writable: bool,
     /// The last reading put another row, or a newer version of it, where the selected one was.
     moved: bool,
+    /// The row that was selected when the feed was lost, until it is back.
+    lost: Option<(String, i64)>,
     /// The recovery banner that the person closed.
     closed: Option<String>,
     /// ↑ and ↓ select a card and not a row (§26.11 `Tab`).
@@ -270,6 +272,7 @@ impl Maedeup {
             help: Cell::new(0),
             writable: false,
             moved: false,
+            lost: None,
             closed: None,
             on_cards: false,
             card: None,
@@ -495,7 +498,16 @@ impl Maedeup {
         // A new snapshot must receive a fresh set of per-attempt readings.
         // Explicit standalone --agent-pid labels never contain a middle dot.
         self.local.retain(|row| !row.label.contains('·'));
+        if snapshot.is_none() {
+            self.lost = self.selected_row().cloned().or(self.lost.take());
+        }
         self.replace_board(board);
+        if snapshot.is_some()
+            && let Some(row) = self.lost.take()
+        {
+            // The loss emptied the home. A row that went meanwhile was still the last one read.
+            self.moved |= self.selected_row() != Some(&row);
+        }
     }
 
     fn replace_board(&mut self, board: Board) {

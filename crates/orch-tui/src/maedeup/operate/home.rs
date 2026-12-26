@@ -225,9 +225,11 @@ impl Operate {
         true
     }
 
-    /// Notice when the feed of the home put another row under the selection.
+    /// Notice when the feed of the home put another row under the selection. Behind another page
+    /// nobody can read it, so the time counts from when the home is on the screen again.
     pub(super) fn see_rows(&mut self, now: Instant) {
-        if self.home.take_moved() {
+        let shown = !self.goal_page && self.over.is_empty() && self.compose.is_none();
+        if shown && self.home.take_moved() {
             self.row_since = Some(now);
         }
     }
