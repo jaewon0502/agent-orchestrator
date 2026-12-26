@@ -1081,6 +1081,44 @@ fn a_hold_is_lifted_only_on_a_route_that_can_be_named() {
     }
 }
 
+/// §27.4: the row names every kind of change, and its detail only the first files of a long list
+/// or none. The yes takes the repository as it is, so the question has the kinds.
+#[test]
+fn the_question_about_a_changed_repository_names_every_kind_of_change() {
+    let names = json!({"text": "config; hooks: pre-commit", "origin": "worker", "tainted": true,
+        "truncated": true});
+    for detail in [json!(null), names] {
+        let changed = include_str!("../../orch-mock/scenarios/home_repo_changed.json");
+        let mut view = scenario(changed);
+        let rows = view["todo"]["decide_now"].as_array_mut().unwrap();
+        let row = rows.iter_mut().find(|r| r["repo_changes"].is_array());
+        row.unwrap()["detail"] = detail.clone();
+        let root = Root::new();
+        answering(&root, "operate", move |request| {
+            let args = &request["args"];
+            if request["op"] == "ux_query" {
+                view.clone()
+            } else if args["params"]["scope"] == "all" {
+                json!({"request_id": args["request_id"], "status": "rejected",
+                    "error": {"code": "not_found", "message": {"key": "error.not_found"}}})
+            } else {
+                confirming(request)
+            }
+        });
+        let (code, text) = agreeing(root.command(&["resume"]));
+        for kind in ["저장소 설정이 바뀜", "Git 훅이 바뀜"] {
+            assert!(text.contains(kind), "{text}");
+        }
+        let cut = text.contains("hooks: pre-commit\u{2026}");
+        assert_eq!(cut, detail.is_object(), "{text}");
+        assert!(
+            text.contains(&ko("act_ask_resume", &[("target", "R1")])),
+            "{text}"
+        );
+        assert_eq!(code, Some(0));
+    }
+}
+
 #[test]
 fn the_changed_settings_files_are_shown_with_what_is_wrong_in_them() {
     let review = scenario(include_str!(

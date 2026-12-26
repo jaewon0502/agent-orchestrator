@@ -7,13 +7,16 @@
 
 use orch_client::{ClientError, StatusReport, StopOutcome};
 use orch_contract::{
-    ActionParams, ActionResponse, ActionStatus, EngineState, Locale, StatusJson, TodoItem,
+    ActionParams, ActionResponse, ActionStatus, DisplayText, EngineState, Locale, StatusJson,
+    TodoItem,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::LazyLock;
+
+use crate::entry::worded;
 
 pub(crate) const USAGE: &str = "orch [--mouse | --no-mouse]\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop [--card <id> | --offering <id> | --vendor <name>]\norch pause\norch resume [--card <id> | --offering <id> | --vendor <name>]\norch goal list [--json]\norch goal show <goal> [--json]\norch goal cancel <goal>\norch events [-f] [--level warn|high] [--json]\norch log attempt <attempt>\norch offering enable|disable <id>\norch policy diff|apply";
 
@@ -386,16 +389,28 @@ pub(crate) fn question(params: &ActionParams) -> Result<String, Reply> {
     Ok(say(locale(), words(params).0, &names))
 }
 
+/// `text`, on one line.
+pub(crate) fn short(text: &DisplayText) -> String {
+    let more = if text.truncated { "\u{2026}" } else { "" };
+    text.text.replace('\n', " ") + more
+}
+
 /// As [`question`] for a resume that lifts what `row` tells of: what changed in a repository is
-/// shown with it (§7.1).
+/// shown with it (§7.1). The row names every kind of change, and the files only as far as its
+/// detail goes (§27.4).
 pub(crate) fn resume_question(params: &ActionParams, row: &TodoItem) -> Result<String, Reply> {
     let asked = question(params)?;
-    let Some(detail) = row.detail.as_ref().filter(|_| row.repo_changes.is_some()) else {
+    let Some(kinds) = &row.repo_changes else {
         return Ok(asked);
     };
-    let more = if detail.truncated { "\u{2026}" } else { "" };
-    let detail: String = detail.text.chars().filter(|c| !c.is_control()).collect();
-    let detail = detail + more;
+    let kinds: Vec<_> = kinds.iter().map(worded).collect();
+    let detail = match (kinds.join(", "), row.detail.as_ref().map(short)) {
+        // The repository is as it was before.
+        (kinds, None) if kinds.is_empty() => return Ok(asked),
+        (kinds, None) => kinds,
+        (kinds, Some(files)) if kinds.is_empty() => files,
+        (kinds, Some(files)) => format!("{kinds} ({files})"),
+    };
     let changed = say(locale(), Msg::ActPausedFor, &[("detail", &detail)]);
     Ok(format!("{changed}\n{asked}"))
 }

@@ -20,7 +20,7 @@ use orch_engine::uxview::peek::valid_raw_log_page;
 use serde_json::{Value, json};
 
 use crate::entry::{agreed, worded};
-use crate::light::{self, Msg, Reply, exit_code, line, locale, plain, say, why};
+use crate::light::{self, Msg, Reply, exit_code, line, locale, plain, say, short, why};
 
 /// The first words of the commands of §19.3 that this file or a later version runs. Another form
 /// of one is a mistake, never a goal: a sentence that starts with one goes in quotes.
@@ -114,12 +114,6 @@ fn board() -> Result<Snapshot, Reply> {
     orch_client::state_root()
         .and_then(|root| orch_client::query(&root, "snapshot", &json!({})))
         .map_err(|e| unread(&e))
-}
-
-/// `text`, on one line.
-fn short(text: &DisplayText) -> String {
-    let more = if text.truncated { "\u{2026}" } else { "" };
-    text.text.replace('\n', " ") + more
 }
 
 /// The contract's name of a state or a level.
