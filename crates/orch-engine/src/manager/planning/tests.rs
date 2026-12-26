@@ -29,6 +29,7 @@ use crate::test_program::install;
 use crate::uxview::card_spec;
 
 mod feedback;
+mod folders;
 mod guards;
 
 const QUESTIONS: &str = r#"{"questions":[{"topic":"scope","prompt":"Where do notes live?","options":["A file","A database","Memory"]}]}"#;

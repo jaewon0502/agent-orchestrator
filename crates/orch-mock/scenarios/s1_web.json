@@ -1,7 +1,7 @@
 {
-  "about": "Screen 1 for a web demo: the blueprint arrives with the prototype playbook chosen automatically, the main states and their transitions; Enter confirms it and preparation starts (DESIGN.md §25.2).",
+  "about": "Screen 1 for a web demo: the blueprint arrives with the prototype playbook chosen automatically, the main states and their transitions. The repository has two full tests, vitest in web and pytest in api, each with its folder (`JUnitCheck.cwd`). Enter confirms it and preparation starts (DESIGN.md §25.2, §27.8 rule 6).",
   "snapshot": {
-    "contract_version": "2.0",
+    "contract_version": "current",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -99,11 +99,17 @@
         "attachments": [],
         "folder": {
           "path_display": "~/work/demo",
-          "kind": "empty",
-          "default_branch": null,
-          "dirty_files": null,
-          "manifests": [],
-          "languages": []
+          "kind": "git",
+          "default_branch": "main",
+          "dirty_files": 0,
+          "manifests": [
+            "api/pyproject.toml",
+            "web/package.json"
+          ],
+          "languages": [
+            "python",
+            "typescript"
+          ]
         },
         "approval_mode": "review_important",
         "questions": [],
@@ -135,11 +141,17 @@
           "attachments": [],
           "folder": {
             "path_display": "~/work/demo",
-            "kind": "empty",
-            "default_branch": null,
-            "dirty_files": null,
-            "manifests": [],
-            "languages": []
+            "kind": "git",
+            "default_branch": "main",
+            "dirty_files": 0,
+            "manifests": [
+              "api/pyproject.toml",
+              "web/package.json"
+            ],
+            "languages": [
+              "python",
+              "typescript"
+            ]
           },
           "approval_mode": "review_important",
           "questions": [],
@@ -192,9 +204,48 @@
                 "spec_version": 1,
                 "hash": "vs-g1-1",
                 "seed_check": "seed_smoke",
-                "checks": [],
-                "m1_checks": [],
-                "full_test": [],
+                "checks": [
+                  {
+                    "kind": "junit",
+                    "check_id": "full_test:vitest@web",
+                    "runner": "vitest",
+                    "argv": [
+                      "npx",
+                      "vitest",
+                      "run"
+                    ],
+                    "scope": "full",
+                    "expect": {
+                      "tests_min": 1,
+                      "failed": 0,
+                      "skipped": 0
+                    },
+                    "cwd": "web"
+                  },
+                  {
+                    "kind": "junit",
+                    "check_id": "full_test:pytest@api",
+                    "runner": "pytest",
+                    "argv": [
+                      "pytest"
+                    ],
+                    "scope": "full",
+                    "expect": {
+                      "tests_min": 1,
+                      "failed": 0,
+                      "skipped": 0
+                    },
+                    "cwd": "api"
+                  }
+                ],
+                "m1_checks": [
+                  "full_test:vitest@web",
+                  "full_test:pytest@api"
+                ],
+                "full_test": [
+                  "full_test:vitest@web",
+                  "full_test:pytest@api"
+                ],
                 "network": "none",
                 "gpu": "none",
                 "metric_scoring": "local",
@@ -218,6 +269,11 @@
                     "lang": "typescript",
                     "manager": "npm",
                     "version": "22"
+                  },
+                  {
+                    "lang": "python",
+                    "manager": "uv",
+                    "version": "3.12"
                   }
                 ],
                 "packages": [],
@@ -398,11 +454,17 @@
             "attachments": [],
             "folder": {
               "path_display": "~/work/demo",
-              "kind": "empty",
-              "default_branch": null,
-              "dirty_files": null,
-              "manifests": [],
-              "languages": []
+              "kind": "git",
+              "default_branch": "main",
+              "dirty_files": 0,
+              "manifests": [
+                "api/pyproject.toml",
+                "web/package.json"
+              ],
+              "languages": [
+                "python",
+                "typescript"
+              ]
             },
             "approval_mode": "review_important",
             "questions": [],
@@ -455,9 +517,48 @@
                   "spec_version": 1,
                   "hash": "vs-g1-1",
                   "seed_check": "seed_smoke",
-                  "checks": [],
-                  "m1_checks": [],
-                  "full_test": [],
+                  "checks": [
+                    {
+                      "kind": "junit",
+                      "check_id": "full_test:vitest@web",
+                      "runner": "vitest",
+                      "argv": [
+                        "npx",
+                        "vitest",
+                        "run"
+                      ],
+                      "scope": "full",
+                      "expect": {
+                        "tests_min": 1,
+                        "failed": 0,
+                        "skipped": 0
+                      },
+                      "cwd": "web"
+                    },
+                    {
+                      "kind": "junit",
+                      "check_id": "full_test:pytest@api",
+                      "runner": "pytest",
+                      "argv": [
+                        "pytest"
+                      ],
+                      "scope": "full",
+                      "expect": {
+                        "tests_min": 1,
+                        "failed": 0,
+                        "skipped": 0
+                      },
+                      "cwd": "api"
+                    }
+                  ],
+                  "m1_checks": [
+                    "full_test:vitest@web",
+                    "full_test:pytest@api"
+                  ],
+                  "full_test": [
+                    "full_test:vitest@web",
+                    "full_test:pytest@api"
+                  ],
                   "network": "none",
                   "gpu": "none",
                   "metric_scoring": "local",
@@ -481,6 +582,11 @@
                       "lang": "typescript",
                       "manager": "npm",
                       "version": "22"
+                    },
+                    {
+                      "lang": "python",
+                      "manager": "uv",
+                      "version": "3.12"
                     }
                   ],
                   "packages": [],

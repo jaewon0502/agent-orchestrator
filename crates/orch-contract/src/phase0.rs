@@ -480,6 +480,21 @@ pub struct CommonContracts {
     pub work: WorkPlan,
 }
 
+impl CommonContracts {
+    /// Whether a check or a package is in a folder other than the top. A screen that does not
+    /// show folders is not sent such a design and may not confirm or start it (§27.1).
+    #[must_use]
+    pub fn in_folders(&self) -> bool {
+        let mut checks = self.verification.checks.iter();
+        checks.any(|c| matches!(c, Check::JUnitCheck(c) if c.cwd != TOP_FOLDER))
+            || self
+                .environment
+                .packages
+                .iter()
+                .any(|p| p.cwd != TOP_FOLDER)
+    }
+}
+
 /// DESIGN.md §27.7 `ArenaSpec`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -729,6 +744,60 @@ impl StepStatus {
     }
 }
 
+/// DESIGN.md §27.7 `LeftOutReason`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum LeftOutReason {
+    /// The person took it out of the design, until they put it back.
+    #[serde(rename = "person")]
+    Person,
+    /// The tool or the lockfile is missing. Looked at again by each preparation, as `collect` is.
+    #[serde(rename = "tool")]
+    Tool,
+    /// Its tests cannot be collected.
+    #[serde(rename = "collect")]
+    Collect,
+}
+
+impl LeftOutReason {
+    pub const ALL: [LeftOutReason; 3] = [
+        LeftOutReason::Person,
+        LeftOutReason::Tool,
+        LeftOutReason::Collect,
+    ];
+
+    /// The JSON value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LeftOutReason::Person => "person",
+            LeftOutReason::Tool => "tool",
+            LeftOutReason::Collect => "collect",
+        }
+    }
+}
+
+/// DESIGN.md §27.7 `SuiteLeftOut`: a full test of the repository that does not run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuiteLeftOut {
+    /// `JUnitCheck.check_id`. A screen shows `runner` and `cwd` and never takes the id apart.
+    pub check_id: String,
+    pub runner: String,
+    /// As `JUnitCheck.cwd`, but the top is written too.
+    #[serde(
+        serialize_with = "crate::json::folder",
+        deserialize_with = "crate::json::folder_from"
+    )]
+    pub cwd: String,
+    pub reason: LeftOutReason,
+    /// A `prepare.detail.suite_*` line. `None` for `person`.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub detail: Option<MessageRef>,
+    /// When the engine last saw that it cannot run; for `person`, when they took it out.
+    #[serde(serialize_with = "crate::json::finite")]
+    pub checked_at: f64,
+}
+
 /// DESIGN.md §27.7 `PrepareProgress`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -741,6 +810,10 @@ pub struct PrepareProgress {
     /// after the contract was fixed (§27.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_detail: Option<MessageRef>,
+    /// Every full test that does not run, each with its own reason. `None`: not known, which is
+    /// not the empty list. Added after the contract was fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suites_left_out: Option<Vec<SuiteLeftOut>>,
 }
 
 /// DESIGN.md §27.7 `FailureMenu`.

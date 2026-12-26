@@ -23,6 +23,7 @@ pub const MAX_PEEK_ENTRIES: usize = 200;
 /// Lines per `raw_log` page.
 pub const RAW_LOG_PAGE_LINES: usize = 80;
 /// Maximum raw log lines kept per attempt (50 pages x 80 lines), preserving stable page indices.
+/// One more line says that the rest was dropped.
 pub const MAX_RAW_LINES: usize = RAW_LOG_PAGE_LINES * 50;
 /// Maximum attempts retained in memory at once.
 pub const MAX_TRACKED_ATTEMPTS: usize = 64;
@@ -430,12 +431,23 @@ impl AttemptTrace {
         i64::try_from(pages).unwrap_or(i64::MAX)
     }
 
+    /// Whether no more line is kept. The first one dropped leaves a line that says so.
+    fn raw_full(&mut self) -> bool {
+        let full = self.raw_lines.len() >= MAX_RAW_LINES;
+        if full && !self.raw_truncated {
+            self.raw_truncated = true;
+            let cut = format!("[log cut: only the first {MAX_RAW_LINES} lines are kept]");
+            self.raw_lines
+                .push(DisplayText::new(cut, TextOrigin::Worker));
+        }
+        full
+    }
+
     fn flush_pending_raw(&mut self, redactor: &Redactor) {
         let overflow = self.raw_pending_overflow;
         let line = std::mem::take(&mut self.raw_pending);
         self.raw_pending_overflow = false;
-        if self.raw_lines.len() >= MAX_RAW_LINES {
-            self.raw_truncated = true;
+        if self.raw_full() {
             return;
         }
         if overflow {
@@ -447,8 +459,7 @@ impl AttemptTrace {
         }
         let cleaned = sanitize_and_redact(&line, redactor);
         for sub in cleaned.split('\n') {
-            if self.raw_lines.len() >= MAX_RAW_LINES {
-                self.raw_truncated = true;
+            if self.raw_full() {
                 break;
             }
             self.raw_lines
@@ -634,6 +645,24 @@ mod tests {
 
     fn ev(body: EventBody) -> Event {
         Event::new("claude", body)
+    }
+
+    #[test]
+    fn a_log_that_was_cut_says_so_in_one_last_line() {
+        let mut store = PeekStore::new();
+        assert!(store.start_attempt("A1", "C00001", None));
+        let last = |store: &PeekStore| {
+            let pages = store.raw_log_page("A1", 0).unwrap().pages;
+            let page = store.raw_log_page("A1", pages - 1).unwrap();
+            assert!(valid_raw_log_page(&page));
+            (pages, page.lines.last().unwrap().text.clone())
+        };
+        store.record_raw_chunk("A1", &"line\n".repeat(MAX_RAW_LINES));
+        assert_eq!(last(&store), (50, "line".to_owned()));
+        store.record_raw_chunk("A1", "one more\nand another\n");
+        let cut = "[log cut: only the first 4000 lines are kept]";
+        assert_eq!(last(&store), (51, cut.to_owned()));
+        assert_eq!(store.raw_log_page("A1", 50).unwrap().lines.len(), 1);
     }
 
     #[test]

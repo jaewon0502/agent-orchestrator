@@ -1201,6 +1201,7 @@ mod tests {
                         skipped: 0,
                     },
                     scope: orch_contract::CheckScope::Full,
+                    cwd: orch_contract::TOP_FOLDER.to_owned(),
                 },
             ));
         save_blueprint(&mut room.db, &bp).map_err(|e| format!("{e:?}"))?;

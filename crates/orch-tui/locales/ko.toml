@@ -643,6 +643,9 @@ brief.landing.auto_failed = "목표 {goal_id}의 결과를 저절로 반영하�
 confirm.goal_set_auto = "목표 {goal_id}를 Auto로 바꿀까요? 설계안 확정, 공개 저장소의 패키지 설치, 되돌리기 어려운 변경의 병합, 끝난 결과의 반영을 묻지 않고 진행합니다."
 undo.refused.main_moved = "orch가 병합하지 않은 커밋이 main에 있어서 되돌리지 않았어요. ‘지금 결정 필요’에서 바뀐 저장소를 확인해 주세요."
 violation.no_success_proof = "마일스톤 {milestone}에 성공을 확인할 필수 증명이 없어요"
+prepare.detail.suite_left_out = "{path}의 테스트를 불러오지 못해 이번 검사에서 뺐어요. 다음 준비 때 다시 확인해요."
+prepare.detail.suite_no_tool = "{tool} 도구가 없어 이번 검사에서 뺐어요. 다음 준비 때 다시 확인해요."
+prepare.detail.suite_no_lockfile = "잠금 파일({file})이 없어 이번 검사에서 뺐어요. 다음 준비 때 다시 확인해요."
 
 ui.doctor.no_report = "아직 통합 점검 보고서가 없습니다. 터미널에서 orch doctor를 실행하세요."
 ui.source.engine = "엔진"

@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use orch_contract::{
-    DetectReport, DoctorReport, FolderKind, JudgeDiversity, MessageKey, MessageRef, PersonalSkill,
-    RouteProposal,
+    DetectReport, DisplayText, DoctorReport, FolderKind, JudgeDiversity, MessageKey, MessageRef,
+    PersonalSkill, RouteProposal, TextOrigin, TodoItem,
 };
 use orch_store::read;
 use orch_store::work::{self, RepoRow};
@@ -656,6 +656,21 @@ pub fn startable(folder: &Path, guard: &FolderGuard) -> Result<()> {
     start_branch(&source, kind, branch).map(drop)
 }
 
+/// The folder that [`register`] works on for `folder`, which a question about it names: the one
+/// of the repository it is known as, else the one a new row would hold. Nothing is made.
+///
+/// # Errors
+/// A refused folder, or a database failure.
+pub fn meant(paths: &StatePaths, folder: &Path, guard: &FolderGuard) -> Result<PathBuf> {
+    if paths.db().exists()
+        && let Some(id) = registered(paths, folder, guard)?
+        && let Some(known) = folder_of(paths, &id)?
+    {
+        return Ok(known);
+    }
+    source_of(folder, guard).map(|(source, ..)| source)
+}
+
 /// The repository already registered for `folder`. It takes no lock, so it also answers
 /// while a manager runs.
 ///
@@ -763,13 +778,48 @@ pub fn register(
     guard: &FolderGuard,
     now: f64,
 ) -> Result<String> {
+    let any = register_if(paths, folder, guard, now, |_| true)?;
+    any.map_err(|_| InstallError::FolderRefused)
+}
+
+/// As [`register`], but only while it works on `shown`, the folder that [`meant`] gave and that
+/// a person said yes to. The inner error is the folder it would work on now; nothing is made or
+/// changed then.
+///
+/// # Errors
+/// As [`register`].
+pub fn register_shown(
+    paths: &StatePaths,
+    folder: &Path,
+    shown: &Path,
+    guard: &FolderGuard,
+    now: f64,
+) -> Result<std::result::Result<String, PathBuf>> {
+    register_if(paths, folder, guard, now, |source| source == shown)
+}
+
+/// Register the folder that `folder` stands for if it is `agreed`, else give it back. It is
+/// looked up once, so that what is agreed is what is registered.
+fn register_if(
+    paths: &StatePaths,
+    folder: &Path,
+    guard: &FolderGuard,
+    now: f64,
+    agreed: impl Fn(&Path) -> bool,
+) -> Result<std::result::Result<String, PathBuf>> {
     let (source, kind, branch) = source_of(folder, guard)?;
     let (_lock, mut conn) = runtime::lock_state(paths)?;
     if let Some(repo) = find(&conn, &source, kind)? {
+        if !agreed(Path::new(&repo.source_path)) {
+            return Ok(Err(repo.source_path.into()));
+        }
         if let (FolderKind::Git, Some(branch)) = (kind, &branch) {
             follow_branch(&mut conn, &repo, branch)?;
         }
-        return Ok(repo.id);
+        return Ok(Ok(repo.id));
+    }
+    if !agreed(&source) {
+        return Ok(Err(source));
     }
     let branch = start_branch(&source, kind, branch)?;
     let source_path = source.to_str().ok_or(InstallError::FolderRefused)?;
@@ -795,7 +845,7 @@ pub fn register(
         work::insert_repo(tx, &row, now)?;
         kv_set(tx, &format!("repo:{id}:integrity"), &baseline, now)
     })?;
-    Ok(id)
+    Ok(Ok(id))
 }
 
 /// Apply the control files of `dir` when none were applied before: on the first screen
@@ -929,6 +979,44 @@ pub fn offerings(paths: &StatePaths) -> Result<Vec<Offering>> {
     Ok(apply::applied_config(&conn).map_or_else(Vec::new, |c| c.offerings()))
 }
 
+/// Whether `row`, the `control_apply` row that a manager shows, or none, tells of the control
+/// folder `dir` as it is now. A manager looks at the folder between its steps, so a change shows
+/// a little later. What cannot be compared here counts as shown. It takes no lock.
+#[must_use]
+pub fn shows_control(paths: &StatePaths, dir: &Path, row: Option<&TodoItem>) -> bool {
+    // A manager of another version says neither which plan its row shows nor what is refused.
+    if row.is_some_and(|r| r.control_apply.is_none() && r.violations.is_none()) {
+        return true;
+    }
+    let Ok(conn) = orch_store::open_read_only(paths.db()) else {
+        return true;
+    };
+    match apply::plan(&conn, dir) {
+        Ok(plan) => {
+            let shown = row.and_then(|r| r.control_apply.as_ref());
+            shown.map(|c| &c.plan_hash) == plan.changed.then_some(&plan.hash)
+                && row.is_none_or(|r| r.violations.is_none())
+        }
+        Err(ApplyFailure::Refused(problems)) => {
+            let mut found = apply::refusals(&problems);
+            found.truncate(TodoItem::VIOLATIONS_MAX);
+            row.and_then(|r| r.violations.as_ref()) == Some(&found)
+        }
+        Err(_) => true,
+    }
+}
+
+/// All that the control folder `dir` changes, while its plan is the one of `plan_hash`: a row
+/// holds only the first of a long change (§27.1). `None` for another plan or one that cannot be
+/// read here. It takes no lock.
+#[must_use]
+pub fn control_changes(paths: &StatePaths, dir: &Path, plan_hash: &str) -> Option<DisplayText> {
+    let conn = orch_store::open_read_only(paths.db()).ok()?;
+    let plan = apply::plan(&conn, dir).ok()?;
+    let same = plan.changed && plan.hash == plan_hash;
+    same.then(|| DisplayText::new(plan.review_text, TextOrigin::Human))
+}
+
 /// The report of `orch doctor` (§22.4) for what was `found` on the machine, with the limits
 /// seen last and the personal skills under `home`. It is kept for the settings and the
 /// skills are scanned again, unless a manager runs: only it writes then. A check makes no
@@ -1028,6 +1116,8 @@ fn with_store(
 mod tests {
     use super::*;
     use crate::manager::apply;
+    use crate::uxview::{EngineFacts, TodoVersions, snapshot};
+    use orch_contract::TodoKind;
     use std::process::Command;
 
     type Test = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -1150,6 +1240,70 @@ mod tests {
         let plan = apply::plan(&conn, &dir).unwrap();
         apply::apply(&mut conn, &dir, &plan.hash, 100.0).unwrap();
         apply::applied_config(&conn).unwrap()
+    }
+
+    /// §27.4: the row of the look before the last edit tells of other files than there are now.
+    #[test]
+    fn a_control_row_shows_the_files_it_was_made_from() {
+        let p = place().unwrap();
+        prepare(&p.paths, &p.config).unwrap();
+        let dir = p.config.join("control");
+        let claude = Found {
+            claude: true,
+            ..Found::default()
+        };
+        write_control(&dir, &claude).unwrap();
+        applied(&p);
+        let conn = orch_store::open_read_only(p.paths.db()).unwrap();
+        // What a manager that looks now shows.
+        let look = || {
+            let mut facts = EngineFacts::new("run-1", 200.0);
+            match apply::plan(&conn, &dir) {
+                Ok(plan) => facts.note_plan(Some(&plan), 200.0),
+                Err(ApplyFailure::Refused(problems)) => {
+                    facts.note_refusal(&apply::refusals(&problems), 200.0);
+                }
+                Err(e) => panic!("{e}"),
+            }
+            let view = snapshot(&conn, &facts, 200.0, &mut TodoVersions::new()).unwrap();
+            let mut rows = view.todo.decide_now.into_iter();
+            rows.find(|row| row.kind == TodoKind::ControlApply)
+        };
+        let policy = dir.join("policy.toml");
+        let first = fs::read_to_string(&policy).unwrap();
+        let edit = |to: &str| first.replace("human_reserve_pct = 20", to);
+        let states = [
+            first.clone(),
+            edit("human_reserve_pct = 30"),
+            edit("human_reserve_pct = 40"),
+            edit("human_reserve_pct = 'x'"),
+            edit("human_reserve_pct = "),
+        ];
+        let rows = states.each_ref().map(|text| {
+            fs::write(&policy, text).unwrap();
+            look()
+        });
+        for (i, text) in states.iter().enumerate() {
+            fs::write(&policy, text).unwrap();
+            for (j, row) in rows.iter().enumerate() {
+                assert_eq!(
+                    shows_control(&p.paths, &dir, row.as_ref()),
+                    i == j,
+                    "{i} {j}"
+                );
+            }
+        }
+        // All of a change is read only from the files that its plan was made from.
+        let hash = |row: &Option<TodoItem>| row.as_ref()?.control_apply.clone();
+        let [asked, other] = [&rows[1], &rows[2]].map(|row| hash(row).unwrap().plan_hash);
+        fs::write(&policy, &states[1]).unwrap();
+        let whole = control_changes(&p.paths, &dir, &asked);
+        assert_eq!(whole, rows[1].as_ref().unwrap().detail);
+        assert_eq!(control_changes(&p.paths, &dir, &other), None);
+        // A manager of another version says neither the plan nor what is wrong.
+        let mut old = rows[1].clone().unwrap();
+        old.control_apply = None;
+        assert!(shows_control(&p.paths, &dir, Some(&old)));
     }
 
     #[test]
@@ -1418,9 +1572,22 @@ mod tests {
             registered(&p.paths, &repo, &p.guard).map_err(|e| format!("{e:?}"))?,
             None
         );
-        let id = register(&p.paths, &repo, &p.guard, 100.0).map_err(|e| format!("{e:?}"))?;
+        let sub = repo.join("sub");
+        let means = |folder| meant(&p.paths, folder, &p.guard).map_err(|e| format!("{e:?}"));
+        assert_eq!(means(&sub)?, repo);
+        let shown = |shown: &Path| {
+            let done = register_shown(&p.paths, &sub, shown, &p.guard, 100.0);
+            done.map_err(|e| format!("{e:?}"))
+        };
+        // The person was shown the folder before it was in a repository.
+        assert_eq!(shown(&sub)?, Err(repo.clone()));
+        assert_eq!(rows(&p.paths), 0);
+        let id = shown(&repo)?.map_err(|other| format!("{other:?}"))?;
+        assert_eq!(shown(&repo)?, Ok(id.clone()));
+        assert_eq!(shown(&sub)?, Err(repo.clone()));
         // A folder inside it is the same repository.
-        for folder in [&repo, &repo.join("sub")] {
+        for folder in [&repo, &sub] {
+            assert_eq!(means(folder)?, repo);
             assert_eq!(
                 register(&p.paths, folder, &p.guard, 101.0).map_err(|e| format!("{e:?}"))?,
                 id

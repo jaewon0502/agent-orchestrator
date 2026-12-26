@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use orch_contract::{
     ArtifactForm, Blueprint, Check, CommandSpec, Ecosystem, EnvVar, GuardrailCheck, GuardrailKind,
-    GuardrailSpec, GuardrailTool, Milestone, PackageSpec, SkeletonEntry, SkeletonKind,
+    GuardrailSpec, GuardrailTool, Milestone, PackageSpec, SkeletonEntry, SkeletonKind, TOP_FOLDER,
 };
 use serde_json::{Map, Value};
 
@@ -526,6 +526,7 @@ pub fn packages(rules: &[GuardrailSpec]) -> Vec<PackageSpec> {
             source: "blueprint".to_owned(),
             approved_by: "blueprint_confirm".to_owned(),
             request_id: None,
+            cwd: TOP_FOLDER.to_owned(),
         })
         .collect()
 }
