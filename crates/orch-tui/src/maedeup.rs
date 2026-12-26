@@ -257,6 +257,9 @@ pub struct Maedeup {
     on_cards: bool,
     /// The selected card. It can have left the table since.
     card: Option<CardKey>,
+    /// The person selected that card, and no row since. The first card is marked by itself, and
+    /// where a row comes to a home without one the keys go to it: neither is the person's choice.
+    chose_card: bool,
     /// Whether the person unfolded or folded the memory panel. Without a choice it opens while
     /// memory runs short.
     memory_open: Option<bool>,
@@ -303,6 +306,7 @@ impl Maedeup {
             refused: false,
             closed: None,
             on_cards: false,
+            chose_card: false,
             card: None,
             memory_open: None,
             logins: None,
@@ -446,6 +450,7 @@ impl Maedeup {
             Some(Hit::Row(index)) => self.select(index),
             Some(Hit::Card(key)) => {
                 self.on_cards = true;
+                self.chose_card = true;
                 self.card = Some(key);
             }
             None => {}
@@ -468,11 +473,11 @@ impl Maedeup {
         self.card_index().and(self.card.as_ref())
     }
 
-    /// The card that the keys of the person are meant for, also where it is gone. They can be
-    /// left on an empty table.
+    /// The card that the keys of the person are meant for, also where it is gone or a row came
+    /// that took the keys.
     fn meant_card(&self) -> Option<&CardKey> {
-        let left = self.on_cards && self.board.jobs.is_empty();
-        self.card.as_ref().filter(|_| left || self.cards_focused())
+        let meant = self.chose_card || self.cards_focused();
+        self.card.as_ref().filter(|_| meant)
     }
 
     /// The first card in view, with the selected one in it while the keys act on cards.
@@ -724,6 +729,7 @@ impl Maedeup {
 
     fn select(&mut self, index: usize) {
         self.on_cards = false;
+        self.chose_card &= !self.has_rows();
         self.selected = index.min(self.board.decisions.len().saturating_sub(1));
         self.reset_scroll();
     }
@@ -864,20 +870,19 @@ impl Maedeup {
             Up | Down | PageDown | PageUp if matches!(self.page, Review | Bottlenecks) => {
                 self.read_on(&self.scroll, key.code);
             }
-            // Without the feed nothing is there to select, and what was selected comes back.
+            // Nothing is there to select, and what was selected can come back.
             Tab | Up | Down | PageUp | PageDown
-                if self.page == Home
-                    && self.source == Source::Offline
-                    && self.board.jobs.is_empty()
-                    && !self.has_rows() => {}
+                if self.page == Home && self.board.jobs.is_empty() && !self.has_rows() => {}
             Tab if self.page == Home => {
                 self.on_cards = self.has_cards() && !self.cards_focused();
+                self.chose_card = self.cards_focused();
                 if self.cards_focused() && self.card_index().is_none() {
                     self.move_card(0);
                 }
             }
             Up | Down | PageUp | PageDown if self.page == Home && self.cards_focused() => {
                 let page = isize::try_from(view.page_rows.max(1)).unwrap_or(1);
+                self.chose_card = true;
                 self.move_card(match key.code {
                     Up => -1,
                     Down => 1,

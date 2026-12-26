@@ -280,6 +280,13 @@ impl Operate {
             // without being drawn yet still counts: `see_rows` notes it afterwards.
             self.row_since = None;
         }
+        let off = self.home.chose_card && self.home.has_rows() && !self.home.cards_focused();
+        let moves = matches!(code, Up | Down | PageUp | PageDown);
+        if off && (moves || code == Tab && !self.home.has_cards()) && self.row_is_new(now) {
+            // It was meant for the cards, which had the keys until this row came.
+            self.tell(T::Changed);
+            return true;
+        }
         let Some(name) = running::key_name(code).filter(|n| ROW_KEYS.contains(&n.as_str())) else {
             return false;
         };

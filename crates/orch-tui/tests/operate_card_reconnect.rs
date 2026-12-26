@@ -53,16 +53,6 @@ fn wait(r: &mut Rig, millis: u64) {
     r.now += Duration::from_millis(millis);
 }
 
-fn lose(r: &mut Rig) {
-    r.wire.down.store(true, SeqCst);
-    r.until("the loss", |r| !r.screen.connected());
-}
-
-fn back(r: &mut Rig) {
-    r.wire.down.store(false, SeqCst);
-    r.until("a connection", |r| r.screen.connected());
-}
-
 fn replace(r: &Rig, now: &Value) {
     *r.mock.lock().unwrap() = MockEngine::from_json(&now.to_string()).unwrap();
 }
@@ -73,7 +63,7 @@ fn reconnect(r: &mut Rig, loss: Loss, now: &Value) {
         r.key('t');
         r.draw();
     }
-    lose(r);
+    r.lose();
     if loss != Loss::Short {
         r.screen.home_mut().refresh(None);
         r.draw();
@@ -81,17 +71,17 @@ fn reconnect(r: &mut Rig, loss: Loss, now: &Value) {
         r.draw();
     }
     if loss == Loss::Twice {
-        back(r);
+        r.reconnect();
         r.refresh();
         r.draw();
-        lose(r);
+        r.lose();
         for _ in 0..2 {
             r.screen.home_mut().refresh(None);
             r.draw();
         }
     }
     replace(r, now);
-    back(r);
+    r.reconnect();
     r.refresh();
     r.draw();
     if loss == Loss::Hidden {
@@ -155,7 +145,7 @@ fn stopped(r: &Rig) -> Vec<String> {
 
 #[test]
 fn the_selected_card_stays_in_any_order() {
-    let mut wrong = Vec::new();
+    let mut cases = Vec::new();
     for (rows, size) in [true, false]
         .into_iter()
         .zip([SIZES; 2])
@@ -164,53 +154,63 @@ fn the_selected_card_stays_in_any_order() {
         for loss in LOSSES {
             for card in [FIRST, SECOND] {
                 for order in [[FIRST, SECOND], [SECOND, FIRST]] {
-                    let case = format!("{rows} {size:?} {loss:?} {card} {order:?}");
-                    let mut r = on_card(rows, card, size);
-                    reconnect(&mut r, loss, &data(rows, &order));
-                    let shown = r.draw();
-                    let at = order.map(|id| shown.find(id));
-                    assert!(at[0] < at[1], "{case}\n{shown}");
-                    if picked(&shown) != Some(card) {
-                        wrong.push(format!("{case}: selected {:?}", picked(&shown)));
-                        continue;
-                    }
-                    r.enter();
-                    assert_eq!(opened(&mut r), Some(card), "{case}");
-                    assert!(r.none_sent(), "{case}");
+                    cases.push((rows, size, loss, card, order));
                 }
             }
         }
     }
+    let wrong = side_by_side(cases, |(rows, size, loss, card, order)| {
+        let mut wrong = Vec::new();
+        let case = format!("{rows} {size:?} {loss:?} {card} {order:?}");
+        let mut r = on_card(rows, card, size);
+        reconnect(&mut r, loss, &data(rows, &order));
+        let shown = r.draw();
+        let at = order.map(|id| shown.find(id));
+        assert!(at[0] < at[1], "{case}\n{shown}");
+        if picked(&shown) != Some(card) {
+            wrong.push(format!("{case}: selected {:?}", picked(&shown)));
+            return wrong;
+        }
+        r.enter();
+        assert_eq!(opened(&mut r), Some(card), "{case}");
+        assert!(r.none_sent(), "{case}");
+        wrong
+    });
     assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
 }
 
 /// `s` takes the card along, and Enter needs the time to read it.
 #[test]
 fn s_stops_the_selected_card_and_no_other() {
-    let mut wrong = Vec::new();
+    let mut cases = Vec::new();
     for rows in [true, false] {
         for loss in LOSSES {
             for before in WAITS {
                 for (after, sends) in [(0, false), (749, false), (750, true)] {
-                    let mut r = on_card(rows, SECOND, (100, 45));
-                    reconnect(&mut r, loss, &data(rows, &[FIRST, SECOND]));
-                    wait(&mut r, before);
-                    r.key('s');
-                    let line = target(&mut r).unwrap_or_default();
-                    wait(&mut r, after);
-                    r.enter();
-                    r.idle();
-                    let want: &[&str] = if sends { &[SECOND] } else { &[] };
-                    if !line.contains(SECOND) || stopped(&r) != want {
-                        let sent = stopped(&r);
-                        wrong.push(format!(
-                            "{rows} {loss:?} +{before} +{after}: {line} {sent:?}"
-                        ));
-                    }
+                    cases.push((rows, loss, before, after, sends));
                 }
             }
         }
     }
+    let wrong = side_by_side(cases, |(rows, loss, before, after, sends)| {
+        let mut wrong = Vec::new();
+        let mut r = on_card(rows, SECOND, (100, 45));
+        reconnect(&mut r, loss, &data(rows, &[FIRST, SECOND]));
+        wait(&mut r, before);
+        r.key('s');
+        let line = target(&mut r).unwrap_or_default();
+        wait(&mut r, after);
+        r.enter();
+        r.idle();
+        let want: &[&str] = if sends { &[SECOND] } else { &[] };
+        if !line.contains(SECOND) || stopped(&r) != want {
+            let sent = stopped(&r);
+            wrong.push(format!(
+                "{rows} {loss:?} +{before} +{after}: {line} {sent:?}"
+            ));
+        }
+        wrong
+    });
     assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
 }
 
@@ -242,6 +242,7 @@ fn stops_nothing(r: &mut Rig, told: T) {
 /// person selects something.
 #[test]
 fn a_card_that_is_gone_leaves_nothing_selected() {
+    let mut cases = Vec::new();
     for rows in [true, false] {
         for size in SIZES {
             for loss in LOSSES {
@@ -252,71 +253,80 @@ fn a_card_that_is_gone_leaves_nothing_selected() {
                         _ => continue,
                     };
                     for &before in waits {
-                        let goal = &now["snapshot"]["cards"][0]["goal_id"];
-                        let case = format!("{rows} {size:?} {loss:?} {goal} +{before}");
-                        let mut r = on_card(rows, SECOND, size);
-                        reconnect(&mut r, loss, &now);
-                        wait(&mut r, before);
-                        assert_eq!(picked(&r.draw()), None, "{case}");
-                        if before % 2 == 0 {
-                            r.enter();
-                            assert_eq!(r.screen.notice(), Some(T::RowGone), "{case}");
-                            assert_eq!(opened(&mut r), None, "{case}");
-                            // Another press, and not the same one held down.
-                            wait(&mut r, 750);
-                        }
-                        r.key('s');
-                        stops_nothing(&mut r, T::RowGone);
-                        r.press(KeyCode::Esc);
-                        // The arrows select a card, and the keys work again.
-                        r.press(KeyCode::Down);
-                        assert_eq!(picked(&r.draw()), Some(FIRST), "{case}");
-                        r.key('s');
-                        assert!(target(&mut r).unwrap().contains(FIRST), "{case}");
-                        assert!(r.none_sent());
+                        cases.push((rows, size, loss, now.clone(), before));
                     }
                 }
             }
         }
     }
+    side_by_side(cases, |(rows, size, loss, now, before)| {
+        let goal = &now["snapshot"]["cards"][0]["goal_id"];
+        let case = format!("{rows} {size:?} {loss:?} {goal} +{before}");
+        let mut r = on_card(rows, SECOND, size);
+        reconnect(&mut r, loss, &now);
+        wait(&mut r, before);
+        assert_eq!(picked(&r.draw()), None, "{case}");
+        if before % 2 == 0 {
+            r.enter();
+            assert_eq!(r.screen.notice(), Some(T::RowGone), "{case}");
+            assert_eq!(opened(&mut r), None, "{case}");
+            // Another press, and not the same one held down.
+            wait(&mut r, 750);
+        }
+        r.key('s');
+        stops_nothing(&mut r, T::RowGone);
+        r.press(KeyCode::Esc);
+        // The arrows select a card, and the keys work again.
+        r.press(KeyCode::Down);
+        assert_eq!(picked(&r.draw()), Some(FIRST), "{case}");
+        r.key('s');
+        assert!(target(&mut r).unwrap().contains(FIRST), "{case}");
+        assert!(r.none_sent());
+        Vec::new()
+    });
 }
 
 /// The card merged, so that it cannot be stopped any more, or it left the table: while the home
 /// was shown, or over a loss.
 #[test]
 fn s_never_stands_on_everything_for_a_card() {
+    let mut cases = Vec::new();
     for rows in [true, false] {
         for lost in [false, true] {
             for (by_menu, gone) in [(false, false), (true, false), (false, true), (true, true)] {
-                let mut now = data(rows, &[FIRST, SECOND]);
-                let card = &mut now["snapshot"]["cards"][1];
-                card["state"] = json!("merged");
-                let mut event = json!({"kind": "card_upsert", "card": card});
-                if gone {
-                    now = data(rows, &[FIRST]);
-                    event = json!({"kind": "card_removed", "card_id": SECOND});
-                }
-                let mut before = data(rows, &[FIRST, SECOND]);
-                before["script"] = json!([{"after_s": 100.0, "event": event}]);
-                let mut r = on_card_of(&before, rows, SECOND, (100, 45));
-                if lost {
-                    reconnect(&mut r, Loss::Seen, &now);
-                } else {
-                    let polls = r.wire.polls.load(SeqCst);
-                    r.advance(100.0);
-                    r.until("the news", |r| r.wire.polls.load(SeqCst) > polls + 3);
-                    r.refresh();
-                    r.settle();
-                }
-                if by_menu {
-                    stop_by_menu(&mut r);
-                } else {
-                    r.key('s');
-                }
-                stops_nothing(&mut r, T::RowGone);
+                cases.push((rows, lost, by_menu, gone));
             }
         }
     }
+    let wrong = side_by_side(cases, |(rows, lost, by_menu, gone)| {
+        let mut now = data(rows, &[FIRST, SECOND]);
+        let card = &mut now["snapshot"]["cards"][1];
+        card["state"] = json!("merged");
+        let mut event = json!({"kind": "card_upsert", "card": card});
+        if gone {
+            now = data(rows, &[FIRST]);
+            event = json!({"kind": "card_removed", "card_id": SECOND});
+        }
+        let mut before = data(rows, &[FIRST, SECOND]);
+        before["script"] = json!([{"after_s": 100.0, "event": event}]);
+        let mut r = on_card_of(&before, rows, SECOND, (100, 45));
+        if lost {
+            reconnect(&mut r, Loss::Seen, &now);
+        } else {
+            r.advance(100.0);
+            r.take_news();
+            r.refresh();
+            r.settle();
+        }
+        if by_menu {
+            stop_by_menu(&mut r);
+        } else {
+            r.key('s');
+        }
+        stops_nothing(&mut r, T::RowGone);
+        Vec::new()
+    });
+    assert!(wrong.is_empty());
 }
 
 /// The page of what can be stopped, by the menu of all commands.
@@ -353,57 +363,69 @@ fn the_menu_of_commands_leads_to_the_same_card() {
 /// The engine started again, with or without a loss that the home was drawn in.
 #[test]
 fn the_selected_card_stays_over_a_restart() {
+    let mut cases = Vec::new();
     for rows in [true, false] {
         for loss in LOSSES {
             for (cards, stays) in [(&[FIRST, SECOND][..], true), (&[FIRST], false)] {
-                let mut now = data(rows, cards);
-                assert_eq!(now["snapshot"]["run_id"], "run-1");
-                now["snapshot"]["run_id"] = json!("run-2");
-                let mut r = on_card(rows, SECOND, (100, 45));
-                reconnect(&mut r, loss, &now);
-                let shown = r.draw();
-                assert_eq!(picked(&shown), stays.then_some(SECOND), "{loss:?}\n{shown}");
-                r.key('s');
-                if stays {
-                    assert!(target(&mut r).unwrap().contains(SECOND));
-                } else {
-                    stops_nothing(&mut r, T::RowGone);
-                }
+                cases.push((rows, loss, cards, stays));
             }
         }
     }
+    let wrong = side_by_side(cases, |(rows, loss, cards, stays)| {
+        let mut now = data(rows, cards);
+        assert_eq!(now["snapshot"]["run_id"], "run-1");
+        now["snapshot"]["run_id"] = json!("run-2");
+        let mut r = on_card(rows, SECOND, (100, 45));
+        reconnect(&mut r, loss, &now);
+        let shown = r.draw();
+        assert_eq!(picked(&shown), stays.then_some(SECOND), "{loss:?}\n{shown}");
+        r.key('s');
+        if stays {
+            assert!(target(&mut r).unwrap().contains(SECOND));
+        } else {
+            stops_nothing(&mut r, T::RowGone);
+        }
+        Vec::new()
+    });
+    assert!(wrong.is_empty());
 }
 
 /// Nothing can be selected on the empty home, so no key there moves the person elsewhere.
 #[test]
 fn keys_during_the_loss_change_no_focus() {
     use KeyCode::{Down, PageDown, PageUp, Tab, Up};
+    let mut cases = Vec::new();
     for on_cards in [true, false] {
         for key in [Tab, Up, Down, PageUp, PageDown] {
-            let now = data(true, &[FIRST, SECOND]);
-            let mut r = if on_cards {
-                on_card(true, SECOND, (100, 45))
-            } else {
-                let mut r = Rig::home(&now);
-                r.settle();
-                r
-            };
-            lose(&mut r);
-            r.screen.home_mut().refresh(None);
-            r.draw();
-            r.press(key);
-            back(&mut r);
-            r.refresh();
-            let shown = r.draw();
-            let to_rows = shown.contains(ko(T::HomeToRows));
-            assert_eq!(to_rows, on_cards, "{on_cards} {key:?}\n{shown}");
-            assert_eq!(
-                picked(&shown),
-                on_cards.then_some(SECOND),
-                "{key:?}\n{shown}"
-            );
+            cases.push((on_cards, key));
         }
     }
+    let wrong = side_by_side(cases, |(on_cards, key)| {
+        let now = data(true, &[FIRST, SECOND]);
+        let mut r = if on_cards {
+            on_card(true, SECOND, (100, 45))
+        } else {
+            let mut r = Rig::home(&now);
+            r.settle();
+            r
+        };
+        r.lose();
+        r.screen.home_mut().refresh(None);
+        r.draw();
+        r.press(key);
+        r.reconnect();
+        r.refresh();
+        let shown = r.draw();
+        let to_rows = shown.contains(ko(T::HomeToRows));
+        assert_eq!(to_rows, on_cards, "{on_cards} {key:?}\n{shown}");
+        assert_eq!(
+            picked(&shown),
+            on_cards.then_some(SECOND),
+            "{key:?}\n{shown}"
+        );
+        Vec::new()
+    });
+    assert!(wrong.is_empty());
 }
 
 /// The work of the card was open all the time, over the home or beside it.
@@ -413,10 +435,10 @@ fn the_card_under_its_open_work_stays_selected() {
         let mut r = on_card(true, SECOND, (width, 45));
         r.enter();
         assert_eq!(opened(&mut r), Some(SECOND));
-        lose(&mut r);
+        r.lose();
         r.screen.home_mut().refresh(None);
         r.draw();
-        back(&mut r);
+        r.reconnect();
         r.refresh();
         let shown = r.draw();
         let beside = (width == 120).then_some(SECOND);
@@ -456,43 +478,48 @@ fn a_card_far_down_stays_in_view() {
 /// The last row went with the loss, so the keys fell to a card that the person never chose.
 #[test]
 fn a_card_that_the_keys_fell_to_is_not_taken_at_once() {
-    let mut wrong = Vec::new();
+    let mut cases = Vec::new();
     for loss in [Loss::Seen, Loss::Hidden, Loss::Twice] {
         for (before, takes) in [(0, false), (749, false), (750, true)] {
             for key in ['s', '\n'] {
-                let mut r = Rig::home(&data(true, &[FIRST, SECOND]));
-                r.settle();
-                wait(&mut r, 5000);
-                reconnect(&mut r, loss, &data(false, &[FIRST, SECOND]));
-                wait(&mut r, before);
-                if key == 's' {
-                    r.key('s');
-                    if takes {
-                        assert!(target(&mut r).unwrap().contains(FIRST), "{loss:?}");
-                    } else {
-                        stops_nothing(&mut r, T::Changed);
-                    }
-                    continue;
-                }
-                r.enter();
-                let page = opened(&mut r).is_some();
-                let told = r.screen.notice() == Some(T::Changed);
-                if (page, told) != (takes, !takes) {
-                    wrong.push(format!("{loss:?} +{before}: page {page} told {told}"));
-                }
-                assert!(r.none_sent());
+                cases.push((loss, before, takes, key));
             }
         }
     }
+    let wrong = side_by_side(cases, |(loss, before, takes, key)| {
+        let mut wrong = Vec::new();
+        let mut r = Rig::home(&data(true, &[FIRST, SECOND]));
+        r.settle();
+        wait(&mut r, 5000);
+        reconnect(&mut r, loss, &data(false, &[FIRST, SECOND]));
+        wait(&mut r, before);
+        if key == 's' {
+            r.key('s');
+            if takes {
+                assert!(target(&mut r).unwrap().contains(FIRST), "{loss:?}");
+            } else {
+                stops_nothing(&mut r, T::Changed);
+            }
+            return wrong;
+        }
+        r.enter();
+        let page = opened(&mut r).is_some();
+        let told = r.screen.notice() == Some(T::Changed);
+        if (page, told) != (takes, !takes) {
+            wrong.push(format!("{loss:?} +{before}: page {page} told {told}"));
+        }
+        assert!(r.none_sent());
+        wrong
+    });
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The page of what can be stopped was open all the time.
 #[test]
 fn an_open_stop_page_selects_no_other_row() {
-    let mut wrong = Vec::new();
     let gone = [data(false, &[FIRST]), of_another_goal(false)];
     let kept = [data(false, &[FIRST, SECOND]), data(false, &[SECOND, FIRST])];
+    let mut cases = Vec::new();
     for size in SIZES {
         for times in [1, 2] {
             for (now, stays) in gone
@@ -501,48 +528,53 @@ fn an_open_stop_page_selects_no_other_row() {
                 .chain(kept.iter().map(|d| (d, true)))
             {
                 for before in WAITS {
-                    let mut r = on_card(false, SECOND, size);
-                    r.key('s');
-                    r.settle();
-                    assert!(target(&mut r).unwrap().contains(SECOND));
-                    for _ in 0..times {
-                        lose(&mut r);
-                        r.screen.home_mut().refresh(None);
-                        r.draw();
-                        wait(&mut r, 5000);
-                        replace(&r, now);
-                        back(&mut r);
-                        r.refresh();
-                        r.draw();
-                    }
-                    wait(&mut r, before);
-                    let line = target(&mut r);
-                    r.enter();
-                    r.idle();
-                    let goal = &now["snapshot"]["cards"][0]["goal_id"];
-                    let case = format!("{size:?} x{times} {goal} stays {stays} +{before}");
-                    let sent = stopped(&r);
-                    let right = if stays {
-                        let want: &[&str] = if before < 750 { &[] } else { &[SECOND] };
-                        line.as_ref().is_some_and(|l| l.contains(SECOND)) && sent == want
-                    } else {
-                        line.is_none() && sent.is_empty() && r.screen.notice() == Some(T::RowGone)
-                    };
-                    if !right {
-                        wrong.push(format!("{case}: {line:?} {sent:?} {:?}", r.screen.notice()));
-                    } else if !stays {
-                        // Another reading of the engine selects nothing either.
-                        r.advance(1.0);
-                        r.settle();
-                        assert_eq!(target(&mut r), None, "{case}");
-                        r.press(KeyCode::Down);
-                        assert!(target(&mut r).is_some(), "{case}");
-                        assert!(r.none_sent());
-                    }
+                    cases.push((size, times, now, stays, before));
                 }
             }
         }
     }
+    let wrong = side_by_side(cases, |(size, times, now, stays, before)| {
+        let mut wrong = Vec::new();
+        let mut r = on_card(false, SECOND, size);
+        r.key('s');
+        r.settle();
+        assert!(target(&mut r).unwrap().contains(SECOND));
+        for _ in 0..times {
+            r.lose();
+            r.screen.home_mut().refresh(None);
+            r.draw();
+            wait(&mut r, 5000);
+            replace(&r, now);
+            r.reconnect();
+            r.refresh();
+            r.draw();
+        }
+        wait(&mut r, before);
+        let line = target(&mut r);
+        r.enter();
+        r.idle();
+        let goal = &now["snapshot"]["cards"][0]["goal_id"];
+        let case = format!("{size:?} x{times} {goal} stays {stays} +{before}");
+        let sent = stopped(&r);
+        let right = if stays {
+            let want: &[&str] = if before < 750 { &[] } else { &[SECOND] };
+            line.as_ref().is_some_and(|l| l.contains(SECOND)) && sent == want
+        } else {
+            line.is_none() && sent.is_empty() && r.screen.notice() == Some(T::RowGone)
+        };
+        if !right {
+            wrong.push(format!("{case}: {line:?} {sent:?} {:?}", r.screen.notice()));
+        } else if !stays {
+            // Another reading of the engine selects nothing either.
+            r.advance(1.0);
+            r.settle();
+            assert_eq!(target(&mut r), None, "{case}");
+            r.press(KeyCode::Down);
+            assert!(target(&mut r).is_some(), "{case}");
+            assert!(r.none_sent());
+        }
+        wrong
+    });
     assert!(
         wrong.is_empty(),
         "{} {:#?}",
@@ -562,7 +594,7 @@ fn a_stop_is_sent_once_over_a_loss() {
     r.until("the loss", |r| !r.screen.connected());
     r.screen.home_mut().refresh(None);
     r.draw();
-    back(&mut r);
+    r.reconnect();
     r.refresh();
     r.settle();
     wait(&mut r, 5000);
