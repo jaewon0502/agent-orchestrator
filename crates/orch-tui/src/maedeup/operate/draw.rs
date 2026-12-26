@@ -460,7 +460,9 @@ impl Operate {
     fn sheet(&self, l: Locale) -> Option<Sheet> {
         if let Some(compose) = &self.compose {
             self.frame.as_ref()?;
-            return Some(self.compose_sheet(l, compose));
+            let mut sheet = self.compose_sheet(l, compose);
+            sheet.lines.splice(0..0, self.suggestion_line(l));
+            return Some(sheet);
         }
         if !self.over.is_empty() {
             return self.over_sheet();
@@ -1236,8 +1238,10 @@ impl Operate {
 
     /// The emergency stop is always the first key named (§26.11). Returns the rows used.
     pub(super) fn foot(&self, l: Locale, keys: T, r: Rect, b: &mut Buffer) -> u16 {
-        let keys = if self.asking() || self.dialog.is_some() {
+        let keys = if self.asking() {
             T::KeysDialog
+        } else if let Some(dialog) = &self.dialog {
+            dialog.keys()
         } else if self.leaving.is_some() {
             T::KeysExit
         } else if self.palette.is_some() {
@@ -1274,6 +1278,8 @@ impl Operate {
     /// In `r`, or in the larger `most` if the question or its keys need more.
     pub(super) fn draw_modal(&self, l: Locale, r: Rect, most: Rect, b: &mut Buffer) {
         let mut lines = Vec::new();
+        // The frame, its margin and the column that `spare` leaves free.
+        let width = r.width.saturating_sub(5);
         let challenge = self.frame.as_ref().and_then(|f| f.challenge());
         if let Some(c) = challenge {
             lines.push(Line::from(span(notice(l, &c.op_label), WHITE)));
@@ -1287,6 +1293,17 @@ impl Operate {
             lines.push(Line::from(span(dialog.title.text(l), WHITE)));
             if let Some(detail) = &dialog.detail {
                 lines.push(Line::from(span(detail.clone(), TEXT)));
+            }
+            for (n, (answer, _)) in dialog.answers.iter().enumerate() {
+                if dialog.answers.len() > 1 {
+                    let (mark, color) = if n == dialog.row {
+                        ("▸", GOLD)
+                    } else {
+                        (" ", TEXT)
+                    };
+                    let text = format!("{mark} {}  {answer}", n + 1);
+                    lines.push(Line::from(span(one_row(&text, width), color)));
+                }
             }
         } else if let Some(leaving) = &self.leaving {
             lines = leaving.lines(l);
@@ -1302,14 +1319,13 @@ impl Operate {
         } else {
             return;
         }
-        let keys = match &self.leaving {
-            _ if challenge.is_some() || self.dialog.is_some() => T::KeysDialog,
-            Some(leaving) if leaving.waits() => T::ExitWaits,
-            Some(_) => T::KeysExit,
-            None => T::KeysPick,
+        let keys = match (&self.dialog, &self.leaving) {
+            _ if challenge.is_some() => T::KeysDialog,
+            (Some(dialog), _) => dialog.keys(),
+            (_, Some(leaving)) if leaving.waits() => T::ExitWaits,
+            (_, Some(_)) => T::KeysExit,
+            _ => T::KeysPick,
         };
-        // The frame, its margin and the column that `spare` leaves free.
-        let width = r.width.saturating_sub(5);
         let asked = count(&lines, width) as u16;
         lines.push(Line::from(span(keys.text(l), GOLD)));
         // The question grows with its text, and never hides the keys that answer it.
@@ -1339,6 +1355,7 @@ impl Operate {
     }
 
     pub(super) fn draw_draft(&self, l: Locale, r: Rect, b: &mut Buffer) {
+        let ghost = self.ghost();
         let mut draft = self.draft.borrow_mut();
         let Some(draft) = draft.as_mut() else { return };
         let title = match draft.purpose {
@@ -1398,8 +1415,27 @@ impl Operate {
         );
         if inner.contains(at) && self.dialog.is_none() && self.leaving.is_none() && !self.asking() {
             self.cursor.set(Some(at));
+            if let Some(rest) = ghost {
+                let free = Rect::new(at.x, at.y, inner.right() - at.x, 1);
+                clipped(b, free, 0, &rest, MUTED);
+            }
         }
     }
+}
+
+/// `text` cut to one row, so that a long title leaves room for the other answers.
+fn one_row(text: &str, width: u16) -> String {
+    if text.width() <= width.into() {
+        return text.to_owned();
+    }
+    let mut end = 0;
+    for (at, g) in text.grapheme_indices(true) {
+        if text[..at + g.len()].width() >= width.into() {
+            break;
+        }
+        end = at + g.len();
+    }
+    format!("{}…", &text[..end])
 }
 
 /// The text of a page as it can be copied: whole lines, without spaces at their ends.
