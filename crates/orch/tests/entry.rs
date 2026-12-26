@@ -736,6 +736,77 @@ fn a_subfolder_works_with_the_python_of_its_repository() {
     orch.opens();
     orch.quits();
     assert_eq!(orch.ends().0, 0);
+    let db = orch_store::open_read_only(StatePaths::new(home.state()).db()).unwrap();
+    let all = "SELECT group_concat(source_path) FROM repos";
+    let registered: String = db.query_row(all, [], |r| r.get(0)).unwrap();
+    assert_eq!(registered, home.0.join("work").to_str().unwrap());
+}
+
+/// The yes registers the repository around the folder, so the question names that one: on the
+/// first page of the screen, at a terminal that cannot draw one, and once there are settings.
+#[test]
+fn a_subfolder_is_asked_about_as_its_repository() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    fs::create_dir(home.0.join("work/sub")).unwrap();
+    let work = home.0.join("work");
+    let work = work.to_str().unwrap();
+    let names_it = |text: &str| {
+        assert!(text.contains(work), "{text}");
+        assert!(!text.contains("work/sub"), "{text}");
+    };
+
+    let mut orch = home.types_in("work/sub", &[]);
+    orch.draws("ui.operate.first.folder");
+    orch.shows("2.1.337");
+    orch.types("\u{1b}");
+    names_it(&orch.ends().1);
+
+    let mut orch = home.types_at(&home.plain(), "work/sub", &[]);
+    orch.shows("2.1.337");
+    orch.types("q\r");
+    orch.shows(&ko("open_cancelled"));
+    names_it(&orch.ends().1);
+    assert!(home.untouched());
+
+    let control = home.0.join("config/control");
+    fs::create_dir_all(&control).unwrap();
+    fs::write(control.join("routes.toml"), "").unwrap();
+    let mut orch = home.types_at(&home.plain(), "work/sub", &[]);
+    orch.shows(&ko("open_add"));
+    orch.types("q\r");
+    orch.shows(&ko("open_cancelled"));
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1);
+    names_it(&text);
+    assert!(!home.state().exists());
+}
+
+/// A yes is for the folder that was shown. One that became part of a repository since then
+/// would register that repository instead.
+#[test]
+fn a_folder_that_became_another_after_the_question_is_not_registered() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    fs::create_dir_all(home.0.join("work/sub/.venv/bin")).unwrap();
+    fs::copy(
+        home.0.join("work/.venv/bin/python"),
+        home.0.join("work/sub/.venv/bin/python"),
+    )
+    .unwrap();
+    let mut orch = home.types_at(&home.plain(), "work/sub", &[]);
+    orch.shows(&format!("{}\r", home.0.join("work/sub").display()));
+    home.repository();
+    orch.types("\r");
+    orch.shows(&about(
+        "open_changed",
+        home.0.join("work").to_str().unwrap(),
+    ));
+    assert_eq!(orch.ends().0, 1);
+    assert!(home.untouched());
 }
 
 /// §23.1: without a git it can use, orch cannot tell what a repository is.

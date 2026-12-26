@@ -202,6 +202,7 @@ messages! {
     PolicyUnread = "policy_unread",
     ActUnnamed = "act_unnamed",
     OpenUnnamed = "open_unnamed",
+    OpenChanged = "open_changed",
 }
 
 type Catalog = BTreeMap<String, String>;

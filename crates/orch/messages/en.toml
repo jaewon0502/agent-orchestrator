@@ -64,6 +64,7 @@ open_unanswered = "There is a manager but its answer cannot be read, so no other
 open_elsewhere = "The manager is working in {folder} now. It takes one folder at a time. To use this folder, run orch stop first."
 open_folder_refused = "orch cannot start in this folder: {folder}. Open it inside a project folder."
 open_unnamed = "Not started: the name of this folder has characters that a terminal hides or cannot show as they are: {folder}. Rename it, then open orch again."
+open_changed = "Not started: the folder to register is another one now than the one shown: {folder}. Open orch again."
 open_no_commit = "This Git repository has no commit yet. Make the first one, then open orch again."
 open_no_branch = "This Git repository has commits, but no branch to start from. Check out a branch with a commit, then open orch again."
 open_no_cli = "No usable CLI was found. Install claude, agy or codex and log in, then open orch again."

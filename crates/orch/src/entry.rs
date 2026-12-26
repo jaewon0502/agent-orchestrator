@@ -331,11 +331,16 @@ impl Place {
         }
     }
 
-    /// Whether a question can name the folders that a start makes and registers: a yes to a name
-    /// that is shown as another one is a yes to nothing.
-    fn named(&self) -> Result<(), Reply> {
+    /// The folder a yes given here is for: the repository's top in a folder inside one.
+    fn meant(&self) -> Result<PathBuf, Reply> {
+        install::meant(&self.paths, &self.cwd, &self.guard()).map_err(|e| failed(self, &e))
+    }
+
+    /// Whether a question can name the folders that a start makes and registers, `folder` among
+    /// them: a yes to a name that is shown as another one is a yes to nothing.
+    fn named(&self, folder: &Path) -> Result<(), Reply> {
         let whole = |path: &Path| path.to_str().is_some_and(light::shows);
-        let mut paths = [self.cwd.as_path(), &self.paths.root, self.config()].into_iter();
+        let mut paths = [folder, &self.cwd, &self.paths.root, self.config()].into_iter();
         match paths.find(|path| !whole(path)) {
             Some(path) => Err(refuse(Msg::OpenUnnamed, &[("folder", &shown(path))])),
             None => Ok(()),
@@ -355,19 +360,26 @@ impl Place {
         if !new || !first::fits() {
             return None;
         }
-        let folder = match self.folder().and_then(|f| self.named().map(|()| f)) {
-            Ok(folder) => folder,
+        let asked = || {
+            let folder = self.folder()?;
+            let meant = self.meant()?;
+            self.named(&meant)?;
+            Ok((folder, meant))
+        };
+        let (folder, meant) = match asked() {
+            Ok(folders) => folders,
             Err(reply) => return Some(Err(reply)),
         };
         let places = Places {
             state: shown(&self.paths.root),
             config: shown(self.config()),
-            folder: shown(&self.cwd),
+            folder: shown(&meant),
         };
         let setup = FirstRun {
             place: self,
             probe: self.probe(),
             folder,
+            meant,
             logged_in: Cell::new(false),
         };
         Some(match first::open(&setup, locale(), places) {
@@ -418,7 +430,8 @@ impl Place {
         {
             return Err(cancelled());
         }
-        let folder = shown(&self.cwd);
+        let meant = self.meant()?;
+        let folder = shown(&meant);
         let question = if let Some(found) = &found {
             let args = [
                 ("found", clis(&machine, Msg::OpenFound).join("\n")),
@@ -440,7 +453,7 @@ impl Place {
             None
         };
         if let Some(question) = question {
-            self.named()?;
+            self.named(&meant)?;
             if ask(&question).is_none_or(|answer| !answer.is_empty()) {
                 return Err(cancelled());
             }
@@ -454,22 +467,28 @@ impl Place {
             self.offer(&probe, &machine.clis, ask);
         }
         tell(Msg::OpenStarting, &[]);
-        for note in self.make(&probe, found.as_ref(), stopped)? {
+        for note in self.make(&probe, &meant, found.as_ref(), stopped)? {
             let _ = note.emit();
         }
         Ok(())
     }
 
-    /// What the person agreed to: the folders, the first control files for `first` when nothing
-    /// was applied before, the pinned CLIs and the manager. Gives what is worth telling though
-    /// the manager started.
+    /// What the person agreed to: the folders, `meant` as the one to register, the first control
+    /// files for `first` when nothing was applied before, the pinned CLIs and the manager. Gives
+    /// what is worth telling though the manager started.
     fn make(
         &self,
         probe: &Probe,
+        meant: &Path,
         first: Option<&Found>,
         stopped: bool,
     ) -> Result<Vec<Reply>, Reply> {
         let install = |e: InstallError| failed(self, &e);
+        // A `git init` above this folder since the question makes it part of another one.
+        let now = self.meant()?;
+        if now != meant {
+            return Err(refuse(Msg::OpenChanged, &[("folder", &shown(&now))]));
+        }
         let first = first.filter(|found| !found.harnesses().is_empty());
         // A manager that runs without a route shows new control files as a change to confirm.
         if matches!(answering(&self.paths.root), Ok(true)) {
@@ -723,6 +742,8 @@ struct FirstRun<'a> {
     place: &'a Place,
     probe: Probe,
     folder: FolderInfo,
+    /// The folder the page names.
+    meant: PathBuf,
     /// A CLI's own login was opened in a folder of orch, which stays.
     logged_in: Cell<bool>,
 }
@@ -762,9 +783,10 @@ impl first::Setup for FirstRun<'_> {
     }
 
     fn start(&self, (_, found): &Self::Found, left_out: &[String]) -> Self::Done {
+        let found = found.clone().without(left_out);
         let notes = self
             .place
-            .make(&self.probe, Some(&found.clone().without(left_out)), false)?;
+            .make(&self.probe, &self.meant, Some(&found), false)?;
         self.place.leave_out(left_out);
         Ok(notes)
     }
