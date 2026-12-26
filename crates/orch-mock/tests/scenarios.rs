@@ -1738,10 +1738,11 @@ fn s1_playbook_auto_picks_bugfix_from_a_stack_trace_and_k_switches_it() {
         },
     );
     assert_eq!(mock.act(&k).unwrap().status, ActionStatus::Done);
+    // Version 2 turns the milestones round at once, and the planner writes version 3 (§25.2).
     let bp2 = blueprint_of(&mock);
     assert_eq!(
         (bp2.version, bp2.playbook, bp2.playbook_auto),
-        (2, PlaybookKind::Feature, false)
+        (3, PlaybookKind::Feature, false)
     );
     assert_eq!(mock.state().goals[0].playbook, PlaybookKind::Feature);
     // `k` makes it the person's choice (§25.1).
