@@ -463,6 +463,11 @@ impl Project {
         self.packages.iter().any(Environment::links)
     }
 
+    /// Whether any of its packages are installed.
+    pub(super) fn installed(&self) -> bool {
+        !self.packages.is_empty()
+    }
+
     /// With the address variables of `stubs`, which end when it does.
     #[must_use]
     pub fn with_stubs(mut self, stubs: &Stubs) -> Self {
@@ -565,6 +570,11 @@ impl Cache {
             packages: recipes.iter().filter_map(|r| self.known(r)).collect(),
             addresses: Vec::new(),
         }
+    }
+
+    /// Whether all that the project in `folder` asks for is installed.
+    pub(super) fn has(&self, folder: &Path) -> bool {
+        Recipe::all(folder).iter().all(|r| self.known(r).is_some())
     }
 
     fn last(&self, recipe: &Recipe) -> String {

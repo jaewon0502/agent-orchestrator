@@ -22,6 +22,7 @@
 //!   a filter driver, which the merge's checkout would run. The scratch tree and canonical are
 //!   repositories the manager made, so undo's own runner serves them.
 
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -250,15 +251,28 @@ impl ConfiguredUndoChecks {
         for item in selected {
             let passed = match &item.kind {
                 UndoCheckKind::Guardrail(check) => {
+                    let theirs: RefCell<Option<Project>> = RefCell::default();
                     let find = |dir: &Path| {
                         let stopped = || cancel.load(Ordering::Relaxed);
                         if dir == worktree {
                             return local::findings_with(dir, check, &project, &stopped);
                         }
-                        let other = self.cache.as_ref().map(|c| c.project(dir));
-                        local::findings_with(dir, check, &other.unwrap_or_default(), &stopped)
+                        let theirs = theirs.borrow();
+                        let theirs = theirs.as_ref().ok_or(local::Problem::NoRunner)?;
+                        local::findings_with(dir, check, theirs, &stopped)
                     };
-                    guards::undone(check, worktree, &find, before)
+                    // The packages of main are those of its own manifest and lock file, whatever
+                    // settings it is given next. Without them a tool finds what is not there.
+                    let before = |dir: &Path| {
+                        let there = before(dir);
+                        let of = |c: &Cache| {
+                            (c.has(dir) || !project.installed()).then(|| c.project(dir))
+                        };
+                        let packages = self.cache.as_ref().map_or(Some(Project::default()), of);
+                        theirs.replace(packages);
+                        there
+                    };
+                    guards::undone(check, worktree, &find, &before)
                 }
                 _ => run_undo_check_item(worktree, &project, item, cancel)?,
             };
@@ -5164,6 +5178,91 @@ pub(super) mod tests {
             let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
             let passed = checks.run(wt.path(), RevertCheckScope::TreeChanged);
             assert_eq!(passed.unwrap(), passes, "{tool} {exit}: {says}");
+        }
+    }
+
+    /// The files of a checkout.
+    type Files<'a> = &'a [(&'a str, &'a str)];
+
+    fn lay(dir: &Path, files: Files<'_>) {
+        for (name, text) in files {
+            fs::write(dir.join(name), text).unwrap();
+        }
+    }
+
+    /// Whether the guardrail lets an undo pass that leads from the files `main` to `after`.
+    fn lets(checks: &ConfiguredUndoChecks, after: Files<'_>, main: Files<'_>) -> bool {
+        let wt = tempfile::tempdir().unwrap();
+        lay(wt.path(), after);
+        let before = |dir: &Path| {
+            lay(dir, main);
+            true
+        };
+        let scope = RevertCheckScope::TreeChanged;
+        let failed = checks.first_failure(wt.path(), scope, &before, &AtomicBool::new(false));
+        failed.unwrap().is_none()
+    }
+
+    /// The packages of main are those of its own lock file, also with the settings of the undone
+    /// tree, which are in the file that names the packages.
+    #[test]
+    fn main_is_measured_with_its_own_packages() {
+        use crate::manager::envcache::{Base, Recipe};
+        use crate::stacks::Tools;
+        use crate::test_program::install;
+
+        let bin = tempfile::tempdir().unwrap();
+        let linter = bin.path().join("linter");
+        install(
+            &linter,
+            "#!/bin/sh\n[ -f theirs.py ] || { echo '[]'; exit 0; }\n\
+             echo '[{\"code\":\"F401\",\"filename\":\"theirs.py\",\"location\":{\"row\":1}}]'\n\
+             exit 1\n",
+        );
+        let uv = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo uv 1; exit 0; }}\n\
+             bin=\"$UV_PROJECT_ENVIRONMENT/bin\"; mkdir -p \"$bin\"\n\
+             printf '#!/bin/sh\\n' > \"$bin/python\"; chmod +x \"$bin/python\"\n\
+             cp '{}' \"$bin/orch-test-linter\"\n",
+            linter.display()
+        );
+        install(&bin.path().join("uv"), &uv);
+        let mut f = RepoFixture::new();
+        guarded_profile(&mut f.conn, "ruff", "");
+        let mut checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        for item in &mut checks.checks {
+            if let UndoCheckKind::Guardrail(check) = &mut item.kind {
+                check.command.argv = vec!["orch-test-linter".to_owned()];
+            }
+        }
+        let state = tempfile::tempdir().unwrap();
+        let cache = Cache::of(&StatePaths::new(state.path().join("state")));
+        checks.cache = Some(cache.clone());
+
+        let theirs = ("theirs.py", "import os\n");
+        let after = [
+            ("pyproject.toml", "[project]\n"),
+            ("uv.lock", "old"),
+            theirs,
+        ];
+        let main = [
+            ("pyproject.toml", "[project]\ndependencies = [\"p\"]\n"),
+            ("uv.lock", "new"),
+            theirs,
+        ];
+        let tools = Tools::new(bin.path().into());
+        for (files, passes) in [(&after, false), (&main, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            lay(dir.path(), files);
+            let recipe = Recipe::read(Stack::Pytest, dir.path()).unwrap();
+            let base = Base {
+                python: Path::new("/nowhere/python"),
+                identity: "one",
+                tools: &tools,
+            };
+            cache.get(&recipe, dir.path(), base, &|| false).unwrap();
+            // Without the packages of main nothing says what the tool finds there.
+            assert_eq!(lets(&checks, &after, &main), passes);
         }
     }
 
