@@ -12,7 +12,8 @@ use std::sync::atomic::Ordering::SeqCst;
 
 /// The script ends with the briefing before this time.
 const FINISHED: f64 = 35.0;
-const CHECKS: [&str; 3] = ["lint", "full_test:pytest@api", "full_test:vitest@web"];
+/// The page writes each as it is: no language has a word for the first.
+const CHECKS: [&str; 3] = ["own_check", "full_test:pytest@api", "full_test:vitest@web"];
 /// The commit that the landing took: canonical main had moved on since the finish.
 const LANDED: &str = "77aa001";
 
@@ -52,16 +53,23 @@ fn reconnect(r: &mut Rig) {
     r.settle();
 }
 
-/// The landing chosen, asked about and said yes to.
-fn land(r: &mut Rig) {
+/// The landing chosen, asked about and said yes to. The engine has the new briefing only when the
+/// yes goes out: opening the menu and the question each may read the old one again. Returns how
+/// often the page had asked for it by then.
+fn land(r: &mut Rig, after: Value) -> usize {
     r.key('2');
     r.until_shown(ko(T::PickLanding));
     r.settle();
     r.key('1');
     r.until_shown(ko(T::KeysDialog));
     r.settle();
+    let mut answers = r.wire.answers.lock().unwrap();
+    answers.insert("briefing".into(), after);
+    drop(answers);
+    let before = asked(r);
     r.enter();
     r.until("the answer", |r| r.sent().len() == 2);
+    before
 }
 
 #[test]
@@ -94,16 +102,10 @@ fn a_landing_leaves_the_checks_and_the_commit_of_the_proofs_as_they_were() {
         .to_owned();
     assert_ne!(proved, LANDED);
     let mut r = page(&data);
-    let before = asked(&r);
     let mut after = data["queries"]["briefing"].clone();
     after["landing"] = json!({"target": "branch", "state": "landed", "ref": "orch/G3",
         "sha_short": LANDED, "at": 1_765_400_050.0});
-    r.wire
-        .answers
-        .lock()
-        .unwrap()
-        .insert("briefing".into(), after);
-    land(&mut r);
+    let before = land(&mut r, after);
     r.until("the page after it", |r| !r.screen.busy());
     r.until_shown(ko(T::Results));
     r.settle();
