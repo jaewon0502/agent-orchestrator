@@ -3823,6 +3823,63 @@ fn proofs_that_cannot_be_run_get_the_row_after_the_third_try() -> Test {
     Ok(())
 }
 
+impl Room {
+    /// The cards of M1 merged, `main` gone with all its commits left, and an interpreter that writes
+    /// down that it ran. The commit of `main`, and where that is written.
+    fn without_main(script: &Script) -> Test<(Self, crate::gitops::Canonical, String, PathBuf)> {
+        let mut room = Self::launched(script)?;
+        let ran = room.python.with_extension("ran");
+        let writes = format!("#!/bin/sh\necho >> '{}'\necho added\n", ran.display());
+        fs::write(&room.python, writes)?;
+        let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+        let main = git.rev_parse(crate::mergeq::MAIN_REF)?;
+        room.merge(Some("M1"), 20.0)?;
+        room.db
+            .execute("UPDATE merges SET candidate_sha = ?1", [&main])?;
+        git.run(
+            &["update-ref", "-d", crate::mergeq::MAIN_REF],
+            crate::gitops::Run::default(),
+        )?;
+        Ok((room, git, main, ran))
+    }
+}
+
+/// The database still names the commit of the last merge, but nothing says that it is `main`.
+#[test]
+fn proofs_are_not_run_on_the_last_merge_while_main_cannot_be_read() -> Test {
+    let script = Script::default();
+    let (mut room, git, main, ran) = Room::without_main(&script)?;
+    let preview = room.paths.root.join("previews").join(&room.goal);
+    let (mut proofs, mut planning) = (Proofs::default(), Planning::default());
+    for now in [21.0, 82.0, 143.0] {
+        assert!(room.rows().is_empty() && gate::holds_briefing(&room.db, &room.goal)?);
+        assert_eq!(room.proof(Milestone::M1), None);
+        room.clock.0.set(now);
+        go_on(&mut room, &mut proofs, &mut planning);
+        assert!(!ran.exists() && !preview.exists(), "at {now}");
+    }
+    let [row] = &room.decide_now()[..] else {
+        return Err("not one row".into());
+    };
+    assert_eq!(row.kind, TodoKind::ProofFailed);
+    let counts = ["not_run", "failed"].map(|name| row.title.args[name].clone());
+    assert_eq!(counts, [Scalar::Int(1), Scalar::Int(0)]);
+    let shown = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(shown.artifacts[0].status, "skipped");
+
+    git.set_ref(crate::mergeq::MAIN_REF, &main)?;
+    let again = ActionParams::ProofRerun {
+        bundle_id: shown.bundle_id,
+    };
+    assert_eq!(room.decide("r-1", again).status, ActionStatus::Accepted);
+    room.clock.0.set(205.0);
+    go_on(&mut room, &mut proofs, &mut planning);
+    let now = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!((now.sha, now.artifacts[0].status.as_str()), (main, "pass"));
+    assert!(ran.exists() && preview.exists());
+    Ok(())
+}
+
 /// A person can skip the goal's end-to-end card. A proof that fails later is repaired all the
 /// same: a repair cannot bring another such card, so none may be asked of it.
 #[test]

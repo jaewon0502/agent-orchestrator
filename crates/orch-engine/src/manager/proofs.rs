@@ -555,13 +555,13 @@ impl Proofs {
                 {
                     continue;
                 }
-                let sha = match gate::rerun_sha(conn, &goal_id, milestone)? {
-                    Some(sha) => sha,
-                    // Without the repository the run itself fails, which a person hears of in
-                    // the end.
+                // Without a `main` that can be read nothing says which commit to prove. The last
+                // merge then only names the run that failed, which a person hears of in the end.
+                let (sha, unread) = match gate::rerun_sha(conn, &goal_id, milestone)? {
+                    Some(sha) => (sha, false),
                     None => match git.rev_parse(crate::mergeq::MAIN_REF) {
-                        Ok(sha) => sha,
-                        Err(e) => last_merged(conn, repo)?.ok_or(e)?,
+                        Ok(sha) => (sha, false),
+                        Err(e) => (last_merged(conn, repo)?.ok_or(e)?, true),
                     },
                 };
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -594,7 +594,12 @@ impl Proofs {
                 };
                 let thread = std::thread::Builder::new()
                     .name("orch-proof".to_owned())
-                    .spawn(move || job.run(&git, &|| stop.load(Ordering::Relaxed), &told))
+                    .spawn(move || {
+                        if unread {
+                            return Err("main cannot be read");
+                        }
+                        job.run(&git, &|| stop.load(Ordering::Relaxed), &told)
+                    })
                     .map_err(|_| Error::Invalid("cannot start the proof thread"))?;
                 self.task = Some(Task {
                     goal_id,
@@ -610,7 +615,7 @@ impl Proofs {
     }
 }
 
-/// The commit the last merge left on `main`.
+/// The commit the last merge left on `main`, by the database alone.
 fn last_merged(conn: &Connection, repo: &str) -> Result<Option<String>> {
     let mut stmt = conn
         .prepare(
