@@ -77,7 +77,8 @@ fn prepare_seed(job: &Work<'_>, seed: &str) -> Result<(String, Vec<String>), Can
     // The manager alone changes these, and may have by now (§9.3, X27).
     let changes = job.git.changes::<&str>(job.start_tree, seed, &[])?;
     globs.extend(nonexec::dependencies(job.git, &changes)?);
-    let reset = restore(&mut entries, &start, &globs, job.decisions);
+    let owns = &job.card.spec.owns_paths;
+    let reset = restore(&mut entries, &start, &globs, owns, job.decisions);
     if reset.is_empty() {
         return Ok((seed.to_owned(), reset));
     }
@@ -113,6 +114,7 @@ fn restore(
     seed: &mut Entries,
     start: &Entries,
     globs: &[String],
+    owns: &[String],
     decisions: &[Decision],
 ) -> Vec<String> {
     let paths: BTreeSet<_> = seed
@@ -121,7 +123,9 @@ fn restore(
         .filter(|p| seed.get(*p) != start.get(*p))
         .filter(|p| {
             let path = glob_text(p);
-            protected::matches_any(&path, globs, false)
+            // The worktree is made of the seed alone, so no worker could put such a path back.
+            !protected::matches_any(&path, owns, false)
+                || protected::matches_any(&path, globs, false)
                 || decisions::forbidding(decisions, &path).is_some()
         })
         .cloned()
@@ -242,7 +246,7 @@ mod tests {
         ]);
         let globs = write_deny_globs(CardKind::Chore, &["qa/**".into()], &[], None);
         assert_eq!(
-            restore(&mut seed, &start, &globs, &[]),
+            restore(&mut seed, &start, &globs, &["**".into()], &[]),
             ["conftest.py", "pytest.ini", "qa/extra"]
         );
         let mut expected = start;
@@ -294,6 +298,7 @@ mod tests {
         }
         fs::create_dir(files.join("old"))?;
         fs::write(files.join("old/a.py"), "forbidden by a decision")?;
+        fs::write(files.join("other.txt"), "of no path of the card")?;
         let seed = snapshot()?;
         let criterion = |dir: &str| DoneCriterion {
             runner: "pytest".into(),
@@ -306,6 +311,11 @@ mod tests {
         };
         let mut spec = CardSpec::new("app", CardKind::Build, "Build", "Implement");
         spec.done_criteria.push(criterion("card"));
+        spec.owns_paths = [
+            "src/**", "qa/**", "card/**", "full/**", "old/**", "*.ini", "*.json", "req*",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Running);
         let job = Work {
             git: &git,
@@ -349,6 +359,7 @@ mod tests {
                 "card/check_x.py",
                 "full/check_x.py",
                 "old/a.py",
+                "other.txt",
                 "pytest.ini",
                 "qa/unit/check_x.py",
                 "requirements.txt"
