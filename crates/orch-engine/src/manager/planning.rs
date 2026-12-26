@@ -71,7 +71,7 @@ const ROUTE_REST_S: f64 = 900.0;
 const RETRY_S: f64 = 60.0;
 /// Calls in a row that an account may fail for a passing reason before it rests too.
 const ROUTE_TRIES: u32 = 3;
-/// Failed readings of the person's repository before the goal goes on to where a person sees it.
+/// Failed readings of a repository before the goal goes on to where a person sees it.
 const SOURCE_TRIES: u32 = 3;
 
 /// One read-only model call.
@@ -199,7 +199,8 @@ pub(super) struct Planning {
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
-    /// How often in a row the person's repository could not be read, by goal.
+    /// How often in a row the person's repository, or `main` for a repair, could not be read, by
+    /// goal.
     unread: BTreeMap<String, u32>,
     /// How often in a row an account gave no answer for a passing reason, by `limit_owner`.
     faltered: BTreeMap<String, u32>,
@@ -467,6 +468,24 @@ impl Planning {
         blocked(conn, "planning call failed", now)
     }
 
+    /// Note that a repository could not be read, and whether the goal tries it again later.
+    fn read_again(
+        &mut self,
+        conn: &mut Connection,
+        goal_id: &str,
+        reason: &str,
+        now: f64,
+    ) -> Result<bool> {
+        blocked(conn, reason, now)?;
+        let tries = self.unread.entry(goal_id.to_owned()).or_default();
+        *tries += 1;
+        if *tries >= SOURCE_TRIES {
+            return Ok(false);
+        }
+        self.retry_at.insert(goal_id.to_owned(), now + RETRY_S);
+        Ok(true)
+    }
+
     /// The person's repository could not be read and there is no `main` to plan from. Try it
     /// again a few times. After that the goal goes on without a model, by the engine's plain
     /// design, to the preparation: that needs the same commit and shows which step fails.
@@ -478,11 +497,7 @@ impl Planning {
         step: Step,
         now: f64,
     ) -> Result<()> {
-        blocked(conn, "the repository could not be read", now)?;
-        let tries = self.unread.entry(goal_id.to_owned()).or_default();
-        *tries += 1;
-        if *tries < SOURCE_TRIES {
-            self.retry_at.insert(goal_id.to_owned(), now + RETRY_S);
+        if self.read_again(conn, goal_id, "the repository could not be read", now)? {
             return Ok(());
         }
         if step == Step::Questions {
@@ -691,6 +706,15 @@ impl Planning {
                     forget(conn, &s.goal_id)?;
                     return Ok(true);
                 };
+                // Planned without the files its cards run on, a repair would be a guess. The
+                // person gets the row of the proof back in the end.
+                if main_tree(cx.git).is_none() {
+                    if !self.read_again(conn, &s.goal_id, "main cannot be read", now)? {
+                        self.unread.remove(&s.goal_id);
+                        forget(conn, &s.goal_id)?;
+                    }
+                    return Ok(true);
+                }
                 let slugs: Vec<String> = read::list_cards(
                     conn,
                     read::CardFilter {

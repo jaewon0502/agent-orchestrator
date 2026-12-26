@@ -3916,6 +3916,49 @@ fn proofs_of_which_none_ran_are_run_again_on_main_as_it_is_then() -> Test {
     Ok(())
 }
 
+/// The row of proofs that did not run offers a repair, too. Its cards run on `main`.
+#[test]
+fn a_repair_is_not_planned_while_main_cannot_be_read() -> Test {
+    let script = Script::default();
+    let (mut room, git, main, _) = Room::without_main(&script)?;
+    let (mut proofs, mut planning) = (Proofs::default(), Planning::default());
+    planning.connect(Box::new(script.clone()));
+    let mut at = |room: &mut Room, now| {
+        room.clock.0.set(now);
+        go_on(room, &mut proofs, &mut planning);
+    };
+    for now in [21.0, 82.0, 143.0] {
+        at(&mut room, now);
+    }
+    let shown = room.proof(Milestone::M1).ok_or("no proof")?;
+    let fix = ActionParams::ProofFixCard {
+        bundle_id: shown.bundle_id,
+    };
+    let asked = script.asked().len();
+    let accepted = |r: ActionResponse| r.status == ActionStatus::Accepted;
+    assert!(accepted(room.decide("r-1", fix.clone())));
+    for now in [205.0, 266.0, 327.0] {
+        assert!(room.rows().is_empty(), "before {now}");
+        at(&mut room, now);
+        assert_eq!(script.asked().len(), asked, "at {now}");
+    }
+    assert_eq!(room.rows(), [TodoKind::ProofFailed], "for the person again");
+
+    git.set_ref(crate::mergeq::MAIN_REF, &main)?;
+    script.say(
+        &json!({"cards": [
+            card("repair-test", "test", "M2", "repair-test", true),
+            card("repair", "build", "M2", "repair-test", false),
+        ]})
+        .to_string(),
+    );
+    assert!(accepted(room.decide("r-2", fix)));
+    at(&mut room, 388.0);
+    assert_eq!(script.asked().len(), asked + 1);
+    assert!(room.rows().is_empty(), "the repair is under way");
+    Ok(())
+}
+
 /// A person can skip the goal's end-to-end card. A proof that fails later is repaired all the
 /// same: a repair cannot bring another such card, so none may be asked of it.
 #[test]
