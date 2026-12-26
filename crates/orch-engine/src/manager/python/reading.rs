@@ -1,7 +1,7 @@
 //! What the tests of a Python file check, and where its code lets errors pass (DESIGN.md §27.8
 //! rule 14).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use ruff_python_ast::comparable::ComparableExpr;
@@ -64,10 +64,13 @@ pub(in crate::manager) fn read(data: &[u8]) -> Option<Source> {
             first: false,
             found: &mut found.marks,
             swallowed: &mut found.swallowed,
+            of_pytest: of_pytest(body),
             at: &at,
         };
         for stmt in body {
             marks.first = true;
+            // A class may leave its tests to those that are made from it.
+            marks.no_test(stmt, false);
             marks.visit_stmt(stmt);
         }
         Some(found)
@@ -121,12 +124,55 @@ fn constant(e: &Expr) -> Option<bool> {
     }
 }
 
+/// A condition of a mark of pytest, which runs one that is a string.
+fn mark_condition(e: &Expr) -> Option<bool> {
+    match e {
+        Expr::StringLiteral(s) => match s.value.to_str().trim() {
+            "True" | "1" => Some(true),
+            "False" | "0" => Some(false),
+            _ => None,
+        },
+        _ => constant(e),
+    }
+}
+
+/// Whether a mark that stops a test under any of `conditions` always does, or never does.
+/// Without one it always does.
+fn stops(conditions: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let all: Vec<_> = conditions.collect();
+    if all.is_empty() || all.contains(&Some(true)) {
+        Some(true)
+    } else {
+        (!all.contains(&None)).then_some(false)
+    }
+}
+
 /// The argument of the call that is named `name`, and otherwise the one at `at`.
 fn argument<'a>(call: &'a ExprCall, name: &str, at: usize) -> Option<&'a Expr> {
     let keywords = &call.arguments.keywords;
     let named = |arg: Option<&str>| arg == Some(name);
     let keyword = keywords.iter().find(|k| named(k.arg.as_deref()));
     keyword.map_or_else(|| call.arguments.args.get(at), |k| Some(&k.value))
+}
+
+/// What the file calls the functions of pytest that stop a test, when it takes them by name.
+fn of_pytest(body: &[Stmt]) -> HashMap<String, String> {
+    let mut found = HashMap::new();
+    for stmt in body {
+        let (names, prefix) = match stmt {
+            Stmt::ImportFrom(i) if i.module.as_deref() == Some("pytest") => (&i.names, "pytest."),
+            Stmt::Import(i) => (&i.names, ""),
+            _ => continue,
+        };
+        for name in names {
+            let full = format!("{prefix}{}", name.name);
+            if full.starts_with("pytest") {
+                let local = name.asname.as_ref().unwrap_or(&name.name);
+                found.insert(local.to_string(), full);
+            }
+        }
+    }
+    found
 }
 
 fn float(e: &Expr) -> Option<f64> {
@@ -382,6 +428,8 @@ struct Marks<'b> {
     first: bool,
     found: &'b mut Vec<Mark>,
     swallowed: &'b mut Vec<(usize, usize)>,
+    /// See [`of_pytest`].
+    of_pytest: HashMap<String, String>,
     at: &'b dyn Fn(TextSize) -> usize,
 }
 
@@ -395,7 +443,31 @@ impl Marks<'_> {
             what: what.to_owned(),
             line: (self.at)(at),
             conditional,
+            told: false,
         });
+    }
+
+    /// `__test__ = False`: pytest takes none of the tests here.
+    fn no_test(&mut self, stmt: &Stmt, told: bool) {
+        if let Stmt::Assign(a) = stmt
+            && a.targets.iter().any(|t| dotted(t) == "__test__")
+            && constant(&a.value) == Some(false)
+        {
+            self.mark("__test__", stmt.start(), told);
+            if let Some(mark) = self.found.last_mut() {
+                mark.told = told;
+            }
+        }
+    }
+
+    /// The name with what the file calls pytest or its function put right.
+    fn full(&self, name: String) -> String {
+        let (first, rest) = name.split_once('.').unwrap_or((&name, ""));
+        match self.of_pytest.get(first) {
+            Some(full) if rest.is_empty() => full.clone(),
+            Some(full) => format!("{full}.{rest}"),
+            None => name,
+        }
     }
 
     /// Look at a function or a class under its own name.
@@ -409,7 +481,13 @@ impl Marks<'_> {
             self.decorator(&d.expression);
             self.visit_expr(&d.expression);
         }
-        for stmt in body {
+        for (i, stmt) in body.iter().enumerate() {
+            if function && is_test(name) && stmt.is_return_stmt() && i + 1 < body.len() {
+                self.mark("return", stmt.start(), false);
+            }
+            if !function {
+                self.no_test(stmt, true);
+            }
             self.first = function;
             self.visit_stmt(stmt);
         }
@@ -421,14 +499,19 @@ impl Marks<'_> {
         let last = name.rsplit('.').next().unwrap_or_default();
         if !name.contains("mark.") && UNITTEST.contains(&last) {
             let condition = match e {
-                Expr::Call(c) if last != "skip" => c.arguments.args.first(),
+                Expr::Call(c) if last.starts_with("skip") && last != "skip" => {
+                    argument(c, "condition", 0)
+                }
                 _ => None,
             };
-            self.mark(
-                last,
-                e.start(),
-                condition.is_some_and(|c| constant(c) != Some(true)),
-            );
+            let stops = match condition {
+                None => Some(true),
+                Some(c) if last == "skipUnless" => constant(c).map(|runs| !runs),
+                Some(c) => constant(c),
+            };
+            if stops != Some(false) {
+                self.mark(last, e.start(), stops.is_none());
+            }
         }
     }
 }
@@ -461,7 +544,7 @@ impl<'a> Visitor<'a> for Marks<'_> {
                 return self.inside(&c.name, &c.decorator_list, &c.body, false);
             }
             Stmt::Expr(e) => {
-                let name = dotted(&e.value);
+                let name = self.full(dotted(&e.value));
                 let last = name.rsplit('.').next().unwrap_or_default();
                 let skips = matches!(
                     &*name,
@@ -473,8 +556,8 @@ impl<'a> Visitor<'a> for Marks<'_> {
                 }
             }
             Stmt::Raise(r) => {
-                let name = r.exc.as_deref().map(dotted).unwrap_or_default();
-                if name.rsplit('.').next() == Some("SkipTest") {
+                let name = self.full(r.exc.as_deref().map(dotted).unwrap_or_default());
+                if name.ends_with("SkipTest") || name == "pytest.skip.Exception" {
                     self.mark("SkipTest", r.start(), !first);
                 }
             }
@@ -497,6 +580,14 @@ impl<'a> Visitor<'a> for Marks<'_> {
                     }
                 }
             }
+            // What stands under a condition that always holds is no branch.
+            Stmt::If(i) if constant(&i.test) == Some(true) => {
+                for stmt in &i.body {
+                    self.first = first;
+                    self.visit_stmt(stmt);
+                }
+                return;
+            }
             _ => {}
         }
         visitor::walk_stmt(self, stmt);
@@ -511,11 +602,27 @@ impl<'a> Visitor<'a> for Marks<'_> {
         };
         let last = name.rsplit_once("mark.").map_or("", |(_, last)| last);
         if matches!(last, "skip" | "skipif" | "xfail") {
-            let condition = call.and_then(|c| c.arguments.args.first());
-            let conditional =
-                last != "skip" && condition.is_some_and(|c| constant(c) != Some(true));
-            self.mark(last, expr.start(), conditional);
+            let stops = match call {
+                Some(c) if last != "skip" => match argument(c, "condition", usize::MAX) {
+                    Some(condition) => mark_condition(condition),
+                    None => stops(c.arguments.args.iter().map(mark_condition)),
+                },
+                _ => Some(true),
+            };
+            if stops != Some(false) {
+                self.mark(last, expr.start(), stops.is_none());
+            }
             return;
+        }
+        let no_rows = |e: &Expr| match e {
+            Expr::List(l) => l.elts.is_empty(),
+            Expr::Tuple(t) => t.elts.is_empty(),
+            _ => false,
+        };
+        if last == "parametrize"
+            && call.is_some_and(|c| argument(c, "argvalues", 1).is_some_and(no_rows))
+        {
+            self.mark("parametrize without rows", expr.start(), false);
         }
         visitor::walk_expr(self, expr);
     }

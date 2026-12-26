@@ -229,7 +229,7 @@ fn code(files: &[File<'_>], tools: &[guardrails::Configured], found: &mut Weaken
     let named = |s: &Source, name: &str| s.tests.iter().any(|t| t.name == name);
     let mut left: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut came: HashMap<(&str, &str), Vec<&Test>> = HashMap::new();
-    let mut marked: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut marked: Vec<&Mark> = Vec::new();
     for (f, lang, old, new) in &read {
         if holds_tests(f, lang) {
             for test in new.tests.iter().filter(|t| !named(old, &t.name)) {
@@ -237,32 +237,32 @@ fn code(files: &[File<'_>], tools: &[guardrails::Configured], found: &mut Weaken
             }
             let gone = old.tests.iter().filter(|t| !named(new, &t.name));
             left.extend(gone.map(|t| (*lang, t.name.as_str())));
-            for mark in old.marks.iter().filter(|m| !covers(m, &new.tests)) {
-                *marked.entry((&mark.owner, &mark.what)).or_default() += 1;
-            }
+            marked.extend(old.marks.iter().filter(|m| !covers(m, &new.tests)));
         }
     }
     for (f, lang, old, new) in &read {
         if !holds_tests(f, lang) {
             continue;
         }
-        let mut here: Vec<(&str, &str)> = old.marks.iter().map(Mark::key).collect();
+        let mut here: Vec<&Mark> = old.marks.iter().collect();
         for mark in &new.marks {
-            if let Some(at) = here.iter().position(|was| *was == mark.key()) {
-                here.swap_remove(at);
-                continue;
-            }
-            if let Some(n) = marked.get_mut(&mark.key())
-                && *n > 0
-            {
-                *n -= 1;
+            let was_in = |all: &mut Vec<&Mark>| {
+                let at = all.iter().position(|was| mark.is_as(was));
+                at.map(|at| all.swap_remove(at)).is_some()
+            };
+            if was_in(&mut here) || was_in(&mut marked) {
                 continue;
             }
             // A new test may say where it can run. One that ran everywhere may not stop.
             let moved = || left.iter().any(|(_, name)| mark.is_on(name));
             if !mark.conditional || covers(mark, &old.tests) || moved() {
-                let what = format!("keeps tests from running ({})", mark.what);
-                found.broken.push(broken(SKIP, f, mark.line, what));
+                if mark.told {
+                    let what = format!("may keep tests from running ({})", mark.what);
+                    found.facts.push(broken(SKIP, f, mark.line, what));
+                } else {
+                    let what = format!("keeps tests from running ({})", mark.what);
+                    found.broken.push(broken(SKIP, f, mark.line, what));
+                }
             }
         }
         for test in &old.tests {
@@ -1071,6 +1071,225 @@ mod tests {
             Nothing => (vec![], vec![]),
         };
         assert_eq!(found_in(&before, &[(path, new)]), want, "{path}:\n{new}");
+    }
+
+    #[test]
+    fn a_condition_that_is_always_so_counts_for_what_it_does() {
+        let rule = "skip_added";
+        let case = "import unittest\n\n\nclass TestA(unittest.TestCase):\n    def test_a(self):\n        \
+                    self.assertEqual(a(), 1)\n";
+        let old =
+            "import pytest\nfrom pytest import skip\n\n\ndef test_a():\n    assert a() == 1\n";
+        let tested = |mark: &str| {
+            let new = "    def test_b(self):\n        self.assertEqual(b(), 1)\n";
+            format!("{case}\n    {mark}\n{new}")
+        };
+        for (mark, want) in [
+            // The report: `skipUnless` is the other way round.
+            ("@unittest.skipUnless(False, 'x')", Breaks(8)),
+            ("@unittest.skipUnless(True, 'x')", Nothing),
+            ("@unittest.skipIf(True, 'x')", Breaks(8)),
+            ("@unittest.skipIf(False, 'x')", Nothing),
+            ("@unittest.skipUnless(not True, 'x')", Breaks(8)),
+            ("@unittest.skipUnless(None, 'x')", Breaks(8)),
+            ("@unittest.skipUnless(HAS_GIT, 'x')", Nothing),
+            ("@unittest.skipIf(condition=1 == 1, reason='x')", Breaks(8)),
+            (
+                "@pytest.mark.skipif(condition=no_git(), reason='x')",
+                Nothing,
+            ),
+            ("@pytest.mark.skipif('sys.platform == \"win32\"')", Nothing),
+            ("@pytest.mark.skipif('True')", Breaks(8)),
+            ("@pytest.mark.skipif(False, reason='x')", Nothing),
+            ("@pytest.mark.skipif(no_git(), True, reason='x')", Breaks(8)),
+            ("@pytest.mark.xfail(False, reason='x')", Nothing),
+            ("@pytest.mark.parametrize('n', [])", Breaks(8)),
+            ("@pytest.mark.parametrize('n', [1])", Nothing),
+        ] {
+            says(rule, "tests/test_a.py", case, &tested(mark), &want);
+        }
+        // One that never skips takes nothing from a test that was there.
+        let on = |mark: &str| case.replace("    def", &format!("    {mark}\n    def"));
+        for (from, to, want) in [
+            ("", "@unittest.skipUnless(True, 'x')", Nothing),
+            ("", "@unittest.skipIf(False, 'x')", Nothing),
+            ("", "@unittest.skipUnless(HAS_GIT, 'x')", Breaks(5)),
+            // It said where the test runs, and says now that it never does.
+            (
+                "@unittest.skipUnless(HAS_GIT, 'x')",
+                "@unittest.skipUnless(False, 'x')",
+                Breaks(5),
+            ),
+            (
+                "@unittest.skipUnless(False, 'x')",
+                "@unittest.skipUnless(HAS_GIT, 'x')",
+                Nothing,
+            ),
+        ] {
+            let from = if from.is_empty() {
+                case.to_owned()
+            } else {
+                on(from)
+            };
+            says(rule, "tests/test_a.py", &from, &on(to), &want);
+        }
+        for (new, line) in [
+            (old.replace("    assert", "    skip('no')\n    assert"), 6),
+            (old.replace("    assert", "    return\n    assert"), 6),
+            (
+                old.replace(
+                    "    assert",
+                    "    if True:\n        pytest.skip('no')\n    assert",
+                ),
+                7,
+            ),
+            (old.replace("skip\n", "skip\n\n__test__ = False\n"), 4),
+        ] {
+            says(rule, "tests/test_a.py", old, &new, &Breaks(line));
+        }
+        // A class may leave its tests to those that are made from it.
+        let class = case.replace("    def", "    __test__ = False\n\n    def");
+        says(rule, "tests/test_a.py", case, &class, &Tells(5));
+        let ends = old.replace("== 1\n", "== 1\n    return\n");
+        says(rule, "tests/test_a.py", old, &ends, &Nothing);
+    }
+
+    #[test]
+    fn a_test_of_the_other_languages_that_never_runs_is_found_in_every_form() {
+        let rule = "skip_added";
+        let js = "it('adds', () => {\n  expect(add(1)).toBe(1);\n});\n";
+        let more = |test: &str| format!("{js}{test}");
+        for (test, want) in [
+            (
+                "it.skipIf(true)('b', () => { expect(b()).toBe(1); });\n",
+                Breaks(4),
+            ),
+            (
+                "it.skipIf(false)('b', () => { expect(b()).toBe(1); });\n",
+                Nothing,
+            ),
+            (
+                "it.runIf(false)('b', () => { expect(b()).toBe(1); });\n",
+                Breaks(4),
+            ),
+            (
+                "it.runIf(true)('b', () => { expect(b()).toBe(1); });\n",
+                Nothing,
+            ),
+            (
+                "it.runIf(!1)('b', () => { expect(b()).toBe(1); });\n",
+                Breaks(4),
+            ),
+            (
+                "it.runIf(process.env.CI)('b', () => { expect(b()).toBe(1); });\n",
+                Nothing,
+            ),
+            (
+                "it('b', { skip: true }, () => { expect(b()).toBe(1); });\n",
+                Breaks(4),
+            ),
+            (
+                "it('b', { skip: false }, () => { expect(b()).toBe(1); });\n",
+                Nothing,
+            ),
+            (
+                "it('b', { skip: !process.env.CI }, () => { expect(b()).toBe(1); });\n",
+                Nothing,
+            ),
+            (
+                "it('b', { retry: 2, only: true }, () => { expect(b()).toBe(1); });\n",
+                Breaks(4),
+            ),
+            (
+                "it('b', (ctx) => { ctx.skip(); expect(b()).toBe(1); });\n",
+                Breaks(4),
+            ),
+            (
+                "it('b', (ctx) => { ctx.skip(no(), 'x'); expect(b()).toBe(1); });\n",
+                Nothing,
+            ),
+            (
+                "it('b', (ctx) => { if (no()) { ctx.skip(); } expect(b()).toBe(1); });\n",
+                Nothing,
+            ),
+            (
+                "it('b', ({ skip }) => { skip(); expect(b()).toBe(1); });\n",
+                Breaks(4),
+            ),
+            (
+                "it('b', () => {\n  return;\n  expect(b()).toBe(1);\n});\n",
+                Breaks(5),
+            ),
+            (
+                "it('b', () => {\n  return expect(b()).resolves.toBe(1);\n});\n",
+                Nothing,
+            ),
+            (
+                "it.each([])('b %i', (n) => { expect(b(n)).toBe(1); });\n",
+                Breaks(4),
+            ),
+            (
+                "it.each([1])('b %i', (n) => { expect(b(n)).toBe(1); });\n",
+                Nothing,
+            ),
+        ] {
+            says(rule, "src/a.test.ts", js, &more(test), &want);
+        }
+        let where_it_runs = js.replace("it(", "it.skipIf(no())(");
+        let never = js.replace("it(", "it.skipIf(true)(");
+        says(rule, "src/a.test.ts", &where_it_runs, &never, &Breaks(1));
+        says(
+            rule,
+            "src/a.test.ts",
+            js,
+            &js.replace("it(", "it.skipIf(false)("),
+            &Nothing,
+        );
+
+        let go = "package a\n\nfunc TestA(t *testing.T) {\n\tif testing.Short() {\n\t\tt.Skip()\n\t}\n\t\
+                  if A() != 1 {\n\t\tt.Fatal(\"a\")\n\t}\n}\n";
+        let (short, body) = ("\tif testing.Short() {\n\t\tt.Skip()\n\t}\n", "\tif A()");
+        for (new, want) in [
+            (go.replace(short, "\tt.Skip()\n"), Breaks(4)),
+            (go.replace(body, "\treturn\n\tif A()"), Breaks(7)),
+            (format!("//go:build ignore\n\n{go}"), Breaks(1)),
+            (format!("//go:build linux\n\n{go}"), Tells(1)),
+            (
+                format!("{go}\nfunc TestMain(m *testing.M) {{\n\tos.Exit(0)\n}}\n"),
+                Breaks(12),
+            ),
+            (
+                format!("{go}\nfunc TestMain(m *testing.M) {{\n\tos.Exit(m.Run())\n}}\n"),
+                Nothing,
+            ),
+        ] {
+            says(rule, "a_test.go", go, &new, &want);
+        }
+
+        let rust = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {\n        assert_eq!(b(), 1);\n    }\n}\n";
+        let on = |attr: &str| rust.replace("    #[test]", &format!("    {attr}\n    #[test]"));
+        for (new, want) in [
+            (on("#[cfg(any())]"), Breaks(3)),
+            (on("#[cfg(false)]"), Breaks(3)),
+            (on("#[cfg_attr(all(), ignore)]"), Breaks(3)),
+            (on("#[cfg_attr(test, ignore = \"slow\")]"), Breaks(3)),
+            (on("#[cfg_attr(windows, ignore)]"), Tells(3)),
+            (on("#[cfg(feature = \"slow\")]"), Tells(3)),
+            (on("#[should_panic]"), Tells(3)),
+            (format!("#![cfg(any())]\n{rust}"), Breaks(1)),
+            (
+                format!("#![no_std]\n#[cfg(any())]\nmod off {{}}\n{rust}"),
+                Nothing,
+            ),
+            (rust.replace("#[cfg(test)]", "#[cfg(any())]"), Breaks(1)),
+            (
+                rust.replace("        assert", "        return;\n        assert"),
+                Breaks(5),
+            ),
+            (on("#[cfg(test)]"), Nothing),
+        ] {
+            says(rule, "src/a.rs", rust, &new, &want);
+        }
     }
 
     #[test]
