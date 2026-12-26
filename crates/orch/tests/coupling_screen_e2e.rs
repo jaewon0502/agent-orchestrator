@@ -13,8 +13,11 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use orch_engine::state::ManagerLock;
 
 const ORCH: &str = env!("CARGO_BIN_EXE_orch");
 const WAIT: Duration = Duration::from_secs(45);
@@ -501,7 +504,9 @@ impl Drop for Home {
         if state.is_dir() {
             let _ = fs::write(state.join("stop-request"), "0");
             let deadline = Instant::now() + Duration::from_secs(20);
-            while state.join("sockets/human/orch.sock").exists() && Instant::now() < deadline {
+            // Its socket stays behind when it was killed, its lock does not.
+            let lock = state.join("manager.lock");
+            while !ManagerLock::free(&lock) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(50));
             }
         }
@@ -528,6 +533,19 @@ impl Drop for Screen<'_> {
             unsafe { libc::kill(pid, libc::SIGHUP) };
         }
     }
+}
+
+/// Whether a line of a page is the row of this answer: its key, then its name.
+fn answers(line: &str, answer: &str) -> bool {
+    let row = line.trim_start_matches([' ', '▸']);
+    let name = row.split_once("  ").filter(|(key, _)| key.len() == 1);
+    let starts = |table| name.is_some_and(|(_, name)| name.starts_with(&fixed(table, answer)));
+    starts(&EN) || starts(&KO)
+}
+
+/// The line of a page with the mark of its selected row.
+fn marked(page: &str) -> Option<usize> {
+    page.lines().position(|l| l.starts_with(" ▸"))
 }
 
 /// What a person has before them: a page, and keys to press.
@@ -645,7 +663,7 @@ fn pressed(pages: &[(&str, usize)]) -> usize {
 
 #[test]
 fn a_key_is_pressed_again_only_on_a_page_that_did_not_take_it() {
-    let text = |key| fixed(include_str!("../../orch-tui/locales/ko.toml"), key);
+    let text = |key| fixed(&KO, key);
     let sending = text("ui.operate.sending");
     let asks = "a question";
     // The page moved on between the look that called the key lost and the next press.
@@ -666,6 +684,20 @@ fn a_key_is_pressed_again_only_on_a_page_that_did_not_take_it() {
         pressed(&[(asks, 1), (&loading, 1), ("a newer question", 9)]),
         2
     );
+}
+
+#[test]
+fn an_answer_is_found_by_the_name_of_its_row() {
+    let done = "action.hold_workspace_done.label";
+    let (open, name) = (
+        fixed(&KO, "action.hold_open_workspace.label"),
+        fixed(&KO, done),
+    );
+    assert!(answers(&format!(" ▸ 6  {name}"), done));
+    assert!(answers(&format!("   6  {}", fixed(&EN, done)), done));
+    // The row above it says what to do afterwards, and a result tells what was asked for.
+    assert!(!answers(&format!(" ▸ 4  {open} · '{name}'"), done));
+    assert!(!answers(&format!(" {name} #1"), done));
 }
 
 impl Terminal for Screen<'_> {
@@ -747,6 +779,12 @@ impl Screen<'_> {
         self.presses(key, next, |page| has(page, next))
     }
 
+    /// Start the plan on the screen now, as a person does who does not wait for its countdown.
+    #[track_caller]
+    fn launches(&mut self) {
+        self.goes("\r", "ui.operate.run.cards_now");
+    }
+
     /// Press Enter until the text of `on`, which stands on the page, is gone from it.
     #[track_caller]
     fn enters(&mut self, on: &str) -> String {
@@ -777,11 +815,9 @@ impl Screen<'_> {
             if Instant::now() >= deadline {
                 self.fails(answer, &page);
             }
-            let mut lines = page.lines();
-            let at = lines.position(|l| l.starts_with(" ▸"));
-            // The last one: above the answers, the result of an earlier request has the same name.
-            let to = page.lines().enumerate().filter(|(_, l)| has(l, answer));
-            let to = to.last().map(|(i, _)| i);
+            let at = marked(&page);
+            // The row that opens the folder names the one that ends the work in it.
+            let to = page.lines().position(|line| answers(line, answer));
             let (Some(at), Some(to)) = (at, to) else {
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -789,8 +825,9 @@ impl Screen<'_> {
             match at.cmp(&to) {
                 // The mark was back at the top when Enter came: that asks for a hint.
                 _ if has(&page, "ui.operate.ask.hint") => self.press("\u{1b}"),
-                Ordering::Less => self.press("\u{1b}[B"),
-                Ordering::Greater => self.press("\u{1b}[A"),
+                // An arrow works at once: only what decides something waits for the page.
+                Ordering::Less => self.moves("\u{1b}[B", at),
+                Ordering::Greater => self.moves("\u{1b}[A", at),
                 Ordering::Equal => {
                     self.press("\r");
                     let slow = Instant::now() + Duration::from_secs(5);
@@ -799,7 +836,28 @@ impl Screen<'_> {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    /// Say that the work in the folder is done, with nothing to add, up to the question whether
+    /// to go on.
+    #[track_caller]
+    fn hands_in(&mut self) {
+        let (note, asks) = ("ui.operate.ask.note", "ui.operate.keys.dialog");
+        let open = |p: &str| has(p, note) || has(p, asks);
+        let page = self.picks("action.hold_workspace_done.label", open);
+        if !has(&page, asks) {
+            self.goes("\r", asks);
+        }
+    }
+
+    /// Press an arrow and look until the mark left line `at`, but not for ever: the page may have
+    /// put it back there.
+    fn moves(&mut self, arrow: &str, at: usize) {
+        self.types(arrow);
+        let slow = Instant::now() + READ;
+        while Instant::now() < slow && marked(&self.page()) == Some(at) {
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -848,9 +906,20 @@ impl Screen<'_> {
     }
 }
 
+/// The texts of the screen and of `orch` itself. They are parsed once: that takes a debug build
+/// some 10 ms, and a wait looks for several texts each time it looks at the page.
+static EN: LazyLock<toml::Table> =
+    LazyLock::new(|| table(include_str!("../../orch-tui/locales/en.toml")));
+static KO: LazyLock<toml::Table> =
+    LazyLock::new(|| table(include_str!("../../orch-tui/locales/ko.toml")));
+static OWN: LazyLock<toml::Table> = LazyLock::new(|| table(include_str!("../messages/ko.toml")));
+
+fn table(text: &str) -> toml::Table {
+    text.parse().unwrap()
+}
+
 /// The longest part of a text between its placeholders.
-fn fixed(table: &str, key: &str) -> String {
-    let table: toml::Table = table.parse().unwrap();
+fn fixed(table: &toml::Table, key: &str) -> String {
     let mut parts = key.split('.');
     let first = &table[parts.next().unwrap()];
     let text = parts.fold(first, |at, part| &at[part]).as_str().unwrap();
@@ -862,7 +931,7 @@ fn fixed(table: &str, key: &str) -> String {
 
 /// A message of `orch` itself, which is Korean.
 fn ko(key: &str) -> String {
-    fixed(include_str!("../messages/ko.toml"), key)
+    fixed(&OWN, key)
 }
 
 /// Whether the screen shows the text of `key` in either of its languages. The words are the
@@ -872,8 +941,8 @@ fn has(page: &str, key: &str) -> bool {
     if !key.contains('.') {
         return page.contains(key);
     }
-    let en = fixed(include_str!("../../orch-tui/locales/en.toml"), key);
-    let ko = fixed(include_str!("../../orch-tui/locales/ko.toml"), key);
+    let en = fixed(&EN, key);
+    let ko = fixed(&KO, key);
     page.contains(&en) || page.contains(&ko)
 }
 
@@ -939,10 +1008,22 @@ impl Home {
         });
     }
 
+    /// Wait for what this test sees by itself, without `orch status`.
+    #[track_caller]
+    fn sees(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            if Instant::now() >= deadline {
+                panic!("no {what}: {:#}", self.status());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Wait until the CLI was called for this.
     #[track_caller]
     fn called(&self, kind: &str) {
-        self.until(kind, |_| self.calls().iter().any(|c| c == kind));
+        self.sees(kind, || self.calls().iter().any(|c| c == kind));
     }
 
     /// The first screen with its first goal at the blueprint.
@@ -972,15 +1053,22 @@ impl Home {
         orch
     }
 
+    /// The same goal with its plan on the screen, which starts by itself after 20 s (§25.4).
+    fn planned(&self, asked: &str) -> Screen<'_> {
+        let mut orch = self.blueprint(asked);
+        // A second Enter of a nervous hand approves nothing twice.
+        orch.goes("\r\r", "ui.operate.auto_launch");
+        orch
+    }
+
     /// The same goal with its cards running.
     fn running(&self) -> Screen<'_> {
         self.running_a("a notes command")
     }
 
     fn running_a(&self, asked: &str) -> Screen<'_> {
-        let mut orch = self.blueprint(asked);
-        // A second Enter of a nervous hand approves nothing twice.
-        orch.goes("\r\r", "ui.operate.run.cards_now");
+        let mut orch = self.planned(asked);
+        orch.launches();
         orch
     }
 
@@ -1013,7 +1101,9 @@ const CALLS: [&str; 9] = [
 #[test]
 fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     let home = Home::new();
-    let mut orch = home.running();
+    let mut orch = home.planned("a notes command");
+    // Nobody presses a key: the plan starts at the end of its countdown.
+    orch.shows("ui.operate.run.cards_now");
     orch.briefed();
     assert_eq!(home.calls(), CALLS);
     // Every step was timed, for the estimates of the next goal.
@@ -1041,10 +1131,7 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
         assert!(page.contains(proof), "{page}");
     }
     // Three planning calls, three builds and three judgements of the same size (§26.12).
-    let share = fixed(
-        include_str!("../../orch-tui/locales/ko.toml"),
-        "ui.operate.finish.share.actual",
-    );
+    let share = fixed(&KO, "ui.operate.finish.share.actual");
     assert!(page.contains(&format!("{share} 33%")), "{page}");
     orch.press("\u{1b}[B");
     let text = orch.goes("\r", "ui.operate.finish.full_text");
@@ -1214,7 +1301,7 @@ fn a_killed_manager_is_replaced(kind: &str, at: usize) {
     let mut orch = home.orch();
     orch.opens();
     let again = || home.calls().iter().filter(|c| *c == kind).count() == 2;
-    home.until("the step again", |_| again());
+    home.sees("the step again", again);
     // The page of the goal says that it went on by itself.
     orch.goes("g", "ui.operate.run.resumed");
     home.unmark(&held);
@@ -1261,8 +1348,8 @@ fn a_worker_whose_manager_was_killed_ends_by_itself() {
     let group: libc::pid_t = running["wrapper_pid"].to_string().parse().unwrap();
     home.kill_manager();
     drop(orch);
-    home.until("the end of the worker", |_| report("parent_gone").is_some());
-    home.until("the end of its group", |_| {
+    home.sees("the end of the worker", || report("parent_gone").is_some());
+    home.sees("the end of its group", || {
         // SAFETY: signal 0 only asks whether the group is there.
         unsafe { libc::kill(-group, 0) != 0 }
     });
@@ -1412,10 +1499,7 @@ fn a_blocked_card_is_held_alone_and_goes_on_once_a_person_says_so() {
     ];
     assert_eq!(others, through);
     let page = orch.goes("\r", "action.hold_retry_hint.label");
-    let lacks = fixed(
-        include_str!("../../orch-tui/locales/ko.toml"),
-        "diagnosis.blocked.missing_env",
-    );
+    let lacks = fixed(&KO, "diagnosis.blocked.missing_env");
     assert!(page.contains(&lacks.replace("{attempt}", "1")), "{page}");
 
     home.unmark("blocks-build");
@@ -1567,8 +1651,7 @@ fn a_hard_to_undo_change_put_aside_is_fixed_by_hand_and_asked_about_as_it_is_now
     let folder = fs::read_to_string(home.0.join("ran/edited")).unwrap();
     let own = "db.execute(\"DELETE FROM notes\")\n";
     fs::write(Path::new(folder.trim()).join("src/notes/add.py"), own).unwrap();
-    let asks = |p: &str| has(p, "ui.operate.keys.dialog");
-    orch.picks("action.hold_workspace_done.label", asks);
+    orch.hands_in();
     orch.enters("ui.operate.keys.dialog");
     home.until("the end of the hold", |s| s["goals"][0]["held"] == 0);
     orch.until("the end of the checks", |p| has(p, "one_way.waiting"));
@@ -1598,9 +1681,8 @@ fn a_persons_own_fix_that_fails_says_why_and_is_taken_once_it_passes() {
     fs::create_dir_all(folder.join("src/notes")).unwrap();
     fs::write(folder.join("src/notes/add.py"), "whole\n").unwrap();
 
-    let asks = |p: &str| has(p, "ui.operate.keys.dialog");
     home.mark("fails-tests");
-    orch.picks("action.hold_workspace_done.label", asks);
+    orch.hands_in();
     orch.enters("ui.operate.keys.dialog");
     let waits = [
         "ui.operate.keys.dialog",
@@ -1614,7 +1696,7 @@ fn a_persons_own_fix_that_fails_says_why_and_is_taken_once_it_passes() {
 
     home.unmark("fails-tests");
     orch.goes("\r", "action.hold_workspace_done.label");
-    orch.picks("action.hold_workspace_done.label", asks);
+    orch.hands_in();
     orch.enters("ui.operate.keys.dialog");
     home.until("the end of the hold", |s| s["goals"][0]["held"] == 0);
     orch.until("a row without the reason", |p| !p.contains("manual_fix#"));
@@ -1658,10 +1740,7 @@ fn a_design_that_breaks_a_rule_is_made_again_as_the_person_says() {
     let mut orch = home.blueprint("a notes command");
     orch.shows("violation.zones_overlap");
     // The list has this title already, and the refusal repeats it below.
-    let title = fixed(
-        include_str!("../../orch-tui/locales/ko.toml"),
-        "ui.operate.violations",
-    );
+    let title = fixed(&KO, "ui.operate.violations");
     orch.presses("\r", "the refusal", |page| {
         page.matches(&title).count() == 2
     });
@@ -1675,7 +1754,8 @@ fn a_design_that_breaks_a_rule_is_made_again_as_the_person_says() {
         page.contains(" v2 ") && !has(page, "violation.zones_overlap")
     });
     assert!(home.prompt("design").contains("one zone is enough"));
-    orch.goes("\r", "ui.operate.run.cards_now");
+    orch.goes("\r", "ui.operate.auto_launch");
+    orch.launches();
     orch.briefed();
     assert_eq!(home.status()["goals"][0]["cards_merged"], 3);
 }
