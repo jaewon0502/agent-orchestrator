@@ -170,25 +170,27 @@ impl Machine {
         (output.exit == 0).then_some(output.stdout)
     }
 
-    /// What Homebrew has of `name`, or why that is not enough. A version is in its folder before
-    /// it can be used: the link comes last, and a keg-only formula never gets one.
-    fn brew(&self, name: &str, stopped: &dyn Fn() -> bool) -> Result<Seen, MessageKey> {
+    /// What Homebrew has of `name`, or why that is not enough, and when that was installed. A
+    /// version is in its folder before it can be used: the link comes last, and a keg-only formula
+    /// never gets one.
+    fn brew(&self, name: &str, stopped: &dyn Fn() -> bool) -> (Result<Seen, MessageKey>, i64) {
         let told = self.ask("brew", &["info", "--json=v2", "--formula", name], stopped);
         let told: Value = told
             .and_then(|text| serde_json::from_slice(&text).ok())
             .unwrap_or_default();
         let formula = &told["formulae"][0];
         let Some(versions) = formula["installed"].as_array() else {
-            return Ok(Seen::Unknown);
+            return (Ok(Seen::Unknown), 0);
         };
         let Some(last) = versions.last() else {
-            return Ok(Seen::Gone);
+            return (Ok(Seen::Gone), 0);
         };
         let usable = match formula["linked_keg"].as_str() {
             None if formula["keg_only"] == true => last["version"].as_str(),
             linked => linked,
         };
-        usable.map_or(Err(MessageKey::PackageFailedPartly), |v| Ok(Seen::here(v)))
+        let seen = usable.map_or(Err(MessageKey::PackageFailedPartly), |v| Ok(Seen::here(v)));
+        (seen, last["time"].as_i64().unwrap_or(0))
     }
 
     /// What dpkg has of `name`. With `provided` another package that provides it counts too: apt
@@ -263,9 +265,25 @@ impl Job {
         if self.machine.os != "macos" {
             return Ok(self.machine.dpkg(name, provided, &stopped));
         }
-        match self.machine.brew(name, &stopped)? {
-            Seen::Here(_) if self.cut().exists() => Err(MessageKey::PackageFailedPartly),
-            seen => Ok(seen),
+        let (seen, time) = self.machine.brew(name, &stopped);
+        let there = matches!(seen, Ok(Seen::Here(_)) | Err(_));
+        if there && self.cut().exists() && !self.put_right(time) {
+            return Err(MessageKey::PackageFailedPartly);
+        }
+        seen
+    }
+
+    /// Whether the person installed the package anew since orch first saw what its own
+    /// installation left at the cut. That it did is kept in the mark, by the `time` of what it saw.
+    fn put_right(&self, time: i64) -> bool {
+        let first = fs::read_to_string(self.cut()).ok();
+        match first.and_then(|text| text.parse::<i64>().ok()) {
+            Some(first) if first != time => fs::remove_file(self.cut()).is_ok(),
+            Some(_) => false,
+            None => {
+                let _ = fs::write(self.cut(), time.to_string());
+                false
+            }
         }
     }
 
@@ -375,13 +393,13 @@ pub(super) mod tests {
     /// Homebrew with one package at most: `has` is its version, which is not linked where there is
     /// `unlinked`. An installation waits for `go` where there is `slow`, with the package in its
     /// folder where there is `poured` too. It fails where there is `broken`, and at the link where
-    /// there is `conflict`.
+    /// there is `conflict`. `time` is when the package was installed, 1 without it.
     const BREW: &str = r#"#!/bin/sh
 cd "$HERE" && echo "$*" >> brew.log
 read -r answer && exit 9
 if [ "$1" = info ]; then
   installed= linked=null keg_only=false
-  [ -e has ] && installed="{\"version\":\"$(cat has)\"}" && linked="\"$(cat has)\""
+  [ -e has ] && installed="{\"version\":\"$(cat has)\",\"time\":$(cat time 2>/dev/null || echo 1)}" && linked="\"$(cat has)\""
   [ -e unlinked ] && linked=null
   [ -e keg_only ] && linked=null keg_only=true
   echo "{\"formulae\":[{\"installed\":[$installed],\"linked_keg\":$linked,\"keg_only\":$keg_only}]}"
@@ -674,10 +692,19 @@ exit 0
         assert_eq!(why(&fake), MessageKey::PackageFailedPartly);
         assert_eq!(why(&fake), MessageKey::PackageFailedPartly);
         assert_eq!(fake.runs("install"), 1);
+        // The person removed it and installed it anew: orch has nothing left to do.
+        fake.put("time", "2");
+        assert_eq!(add(&fake), here());
+        assert_eq!(add(&fake), here());
+        assert_eq!(fake.runs("install"), 1);
+
+        // Cut off again, and this time the person only removed it.
+        let cut = fake.job(asked("ffmpeg", PackageChange::Add)).cut();
+        fs::write(&cut, "").unwrap();
+        assert_eq!(why(&fake), MessageKey::PackageFailedPartly);
         fs::remove_file(fake.root.path().join("has")).unwrap();
         assert_eq!(add(&fake), here());
-        assert_eq!(add(&fake), here());
-        assert_eq!(fake.runs("install"), 2);
+        assert_eq!((fake.runs("install"), cut.exists()), (2, false));
 
         // A keg-only formula is never linked.
         let fake = Fake::mac();
