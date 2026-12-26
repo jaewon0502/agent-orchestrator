@@ -376,10 +376,11 @@ fn repository_allowed(dir: &Path, toplevel: &Path, guard: &FolderGuard) -> bool 
 /// the repository's alone: `FETCH_HEAD`, which a fetch rewrites, and the reflogs under `logs/`,
 /// which every ref update appends to, in the canonical `git_dir` and `common_dir`. One with
 /// more than one link, symlinks followed, is a hardlink of a file elsewhere, maybe in an orch
-/// root, which would take those writes. `false` too when a `logs` directory cannot be read, or
-/// the walk reads more than `max_entries` entries or runs past `deadline`. A dangling symlink
-/// is left to [`reaches_no_orch_root`], which guards where it points. Hardlinks elsewhere are
-/// fine: `git clone --local` links the object files, which git never writes again.
+/// root, which would take those writes. `false` too when a `logs` directory cannot be read, but
+/// for one that git dropped meanwhile ([`went_away`]), or the walk reads more than `max_entries`
+/// entries or runs past `deadline`. A dangling symlink is left to [`reaches_no_orch_root`],
+/// which guards where it points. Hardlinks elsewhere are fine: `git clone --local` links the
+/// object files, which git never writes again.
 fn writes_in_place_stay_in_place(
     git_dir: &Path,
     common_dir: &Path,
@@ -395,31 +396,40 @@ fn writes_in_place_stay_in_place(
             Err(_) => return false,
         }
         match dir.join("logs").canonicalize() {
-            Ok(logs) => pending.push(logs),
+            Ok(logs) => pending.push((logs, false)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return false,
         }
     }
     let mut walked = BTreeSet::new();
     let mut entries = 0usize;
-    while let Some(dir) = pending.pop() {
-        if !walked.insert(dir.clone()) {
+    while let Some((dir, listed)) = pending.pop() {
+        if walked.contains(&dir) {
             continue;
         }
-        let Ok(list) = fs::read_dir(&dir) else {
-            return false;
+        let list = match open_dir(&dir) {
+            Ok(list) => list,
+            Err(e) if listed && went_away(&dir, &e) => continue,
+            Err(_) => return false,
         };
+        walked.insert(dir.clone());
         for entry in list {
             entries += 1;
             if entries > max_entries || Instant::now() >= deadline {
                 return false;
             }
-            let Ok(entry) = entry else {
-                return false;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if listed && went_away(&dir, &e) => break,
+                Err(_) => return false,
             };
             match fs::metadata(entry.path()) {
                 Ok(meta) if meta.is_dir() => match entry.path().canonicalize() {
-                    Ok(real) => pending.push(real),
+                    Ok(real) => {
+                        let listed = real == entry.path();
+                        pending.push((real, listed));
+                    }
+                    Err(e) if went_away(&entry.path(), &e) => {}
                     Err(_) => return false,
                 },
                 Ok(meta) if meta.is_file() && meta.nlink() > 1 => return false,
@@ -464,9 +474,9 @@ const FSMONITOR_SOCKET: &str = "fsmonitor--daemon.ipc";
 /// directory it names is walked in turn. The object store also reads the stores
 /// [`object_stores`] lists, which are guarded and walked alike. A device, FIFO or socket, or a
 /// symlink to one, is refused: git reading one as a ref waits forever or, for `/dev/zero`,
-/// takes bytes until memory runs out. `false` too when a directory cannot be read, or the walk
-/// reads more than `max_entries` entries or runs past `deadline` (a slow or huge tree a symlink
-/// leads into). [`UNCOUNTED_STORES`] count only when a path git reads leads into them.
+/// takes bytes until memory runs out. `false` too when a directory cannot be read, but for one
+/// the walk found itself and git dropped since ([`went_away`]), or the walk reads more than
+/// `max_entries` entries or runs past `deadline` (a slow or huge tree a symlink leads into). [`UNCOUNTED_STORES`] count only when a path git reads leads into them.
 fn reaches_no_orch_root(
     git_dir: &Path,
     common_dir: &Path,
@@ -481,13 +491,15 @@ fn reaches_no_orch_root(
         return false;
     };
     let roots = [git_dir.to_owned(), common_dir.to_owned()];
-    let mut pending = roots.to_vec();
-    pending.extend(stores);
+    // Each with whether the walk found it as a directory by itself, which may go away again.
+    let named = |dir| (dir, false);
+    let mut pending: Vec<(PathBuf, bool)> = roots.iter().cloned().map(named).collect();
+    pending.extend(stores.into_iter().map(named));
     let mut walked = BTreeSet::new();
     let (mut uncounted, mut in_stores, mut reentered) = (Vec::new(), false, false);
     let mut entries = 0usize;
     loop {
-        let Some(dir) = pending.pop() else {
+        let Some((dir, listed)) = pending.pop() else {
             if uncounted.is_empty() {
                 break;
             }
@@ -496,12 +508,15 @@ fn reaches_no_orch_root(
             pending.append(&mut uncounted);
             continue;
         };
-        if !walked.insert(dir.clone()) {
+        if walked.contains(&dir) {
             continue;
         }
-        let Ok(list) = fs::read_dir(&dir) else {
-            return false;
+        let list = match open_dir(&dir) {
+            Ok(list) => list,
+            Err(e) if listed && went_away(&dir, &e) => continue,
+            Err(_) => return false,
         };
+        walked.insert(dir.clone());
         let at_root = roots.contains(&dir);
         let counted = !in_stores || reentered;
         for entry in list {
@@ -511,18 +526,23 @@ fn reaches_no_orch_root(
             if entries > max_entries || Instant::now() >= deadline {
                 return false;
             }
-            let Ok(entry) = entry else {
-                return false;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if listed && went_away(&dir, &e) => break,
+                Err(_) => return false,
             };
-            let Ok(kind) = entry.file_type() else {
-                return false;
+            // Some file systems leave the type out of a listing, and the entry is asked for it.
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) if went_away(&entry.path(), &e) => continue,
+                Err(_) => return false,
             };
             let name = entry.file_name();
             if kind.is_dir() {
                 if at_root && UNCOUNTED_STORES.iter().any(|n| name == *n) {
-                    uncounted.push(entry.path());
+                    uncounted.push((entry.path(), true));
                 } else {
-                    pending.push(entry.path());
+                    pending.push((entry.path(), true));
                 }
             } else if kind.is_symlink() {
                 let Ok(real) = resolve_following_symlinks(&entry.path()) else {
@@ -535,7 +555,7 @@ fn reaches_no_orch_root(
                     Ok(meta) if is_special(meta.file_type()) => return false,
                     Ok(meta) if meta.is_dir() => {
                         reentered |= roots.iter().any(|r| r.starts_with(&real));
-                        pending.push(real);
+                        pending.push((real, false));
                     }
                     _ => {}
                 }
@@ -546,6 +566,36 @@ fn reaches_no_orch_root(
         }
     }
     true
+}
+
+/// `fs::read_dir`. A test may change the disk right before it (`tests::about_to_read`).
+fn open_dir(dir: &Path) -> std::io::Result<fs::ReadDir> {
+    #[cfg(test)]
+    tests::about_to_read(dir);
+    fs::read_dir(dir)
+}
+
+/// Whether `err`, from a look at `path`, only says that git dropped it since a walk listed it:
+/// `git gc` packs the loose objects of `objects/ab` and removes it, and the directories of a
+/// deleted branch go with it. A walk that came a moment later would not have seen it, so leaving
+/// it out makes no check weaker. A symlink that took its place, or the place of a directory
+/// above it, is not that: a dangling one gives the same error, and git would write where it
+/// points. So nothing may be at `path`, and what is left of the way there must be directories
+/// and no symlink.
+fn went_away(path: &Path, err: &std::io::Error) -> bool {
+    if err.kind() != std::io::ErrorKind::NotFound {
+        return false;
+    }
+    for left in path.ancestors() {
+        match fs::symlink_metadata(left) {
+            Ok(_) => {
+                return left != path && left.canonicalize().is_ok_and(|real| real == left);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// A block or character device, a FIFO or a socket.
@@ -2537,6 +2587,102 @@ mod tests {
         let reached = entries_under(&repo);
         assert!(walk(reached, later));
         assert!(!walk(reached - 1, later));
+    }
+
+    type Meanwhile = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static MEANWHILE: std::cell::RefCell<Option<Meanwhile>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// What somebody else does to the disk, right before a walk of this thread reads a directory.
+    pub(super) fn about_to_read(dir: &Path) {
+        MEANWHILE.with_borrow_mut(|meanwhile| {
+            if let Some(meanwhile) = meanwhile {
+                meanwhile(dir);
+            }
+        });
+    }
+
+    /// Whether the check allows a repository with a few directories that git makes and drops,
+    /// when `change` happens right before it reads the directory `at` of `.git` for the `nth`
+    /// time. `change` gets `.git`, and a root of orch's own where nothing is yet.
+    fn allowed_when(at: &str, nth: usize, change: fn(&Path, &Path)) -> bool {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("repo");
+        committed_repo(&repo, &[("a.txt", "a\n")]);
+        let git_dir = repo.join(".git").canonicalize().unwrap();
+        for dir in ["objects/zz", "refs/heads/a/b", "logs/refs/heads/a/b"] {
+            fs::create_dir_all(git_dir.join(dir)).unwrap();
+        }
+        fs::create_dir(tmp.path().join("near")).unwrap();
+        symlink("../../../../near", git_dir.join("refs/heads/near")).unwrap();
+        assert!(repository_still_allowed(&repo, &guard), "{at}: before");
+
+        let orch = guard.forbidden_roots[0].clone();
+        let at = git_dir.join(at).canonicalize().unwrap();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = seen.clone();
+        MEANWHILE.set(Some(Box::new(move |dir| {
+            if dir == at {
+                count.set(count.get() + 1);
+                if count.get() == nth {
+                    change(&git_dir, &orch);
+                }
+            }
+        })));
+        let allowed = repository_still_allowed(&repo, &guard);
+        MEANWHILE.set(None);
+        assert!(seen.get() >= nth, "the walk never came there");
+        allowed
+    }
+
+    /// `git gc` in the person's own terminal packs loose objects and drops their directories, and
+    /// a deleted branch takes the directories of its name along.
+    #[test]
+    fn a_directory_git_drops_during_the_check_is_no_reason_to_refuse() {
+        assert!(allowed_when("objects/zz", 1, |git, _| {
+            fs::remove_dir(git.join("objects/zz")).unwrap();
+        }));
+        assert!(allowed_when("refs/heads/a/b", 1, |git, _| {
+            fs::remove_dir_all(git.join("refs/heads/a")).unwrap();
+        }));
+        // The second look is the one for hardlinked reflogs.
+        assert!(allowed_when("logs/refs/heads/a/b", 2, |git, _| {
+            fs::remove_dir_all(git.join("logs/refs/heads/a")).unwrap();
+        }));
+    }
+
+    #[test]
+    fn a_directory_that_is_not_merely_gone_during_the_check_still_refuses() {
+        // A symlink in its place, or in place of a directory above it, leads into an orch root.
+        assert!(!allowed_when("objects/zz", 1, |git, orch| {
+            fs::remove_dir(git.join("objects/zz")).unwrap();
+            symlink(orch, git.join("objects/zz")).unwrap();
+        }));
+        for (at, nth) in [("refs/heads/a/b", 1), ("logs/refs/heads/a/b", 2)] {
+            assert!(!allowed_when(at, nth, |git, orch| {
+                for above in ["refs/heads/a", "logs/refs/heads/a"] {
+                    fs::remove_dir_all(git.join(above)).unwrap();
+                    symlink(orch, git.join(above)).unwrap();
+                }
+            }));
+        }
+        // It cannot be read.
+        assert!(!allowed_when("objects/zz", 1, |git, _| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let none = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(git.join("objects/zz"), none).unwrap();
+        }));
+        // The object store itself, and a directory that a symlink names.
+        assert!(!allowed_when("objects", 1, |git, _| {
+            fs::rename(git.join("objects"), git.join("was")).unwrap();
+        }));
+        assert!(!allowed_when("refs/heads/near", 1, |git, _| {
+            fs::remove_dir(git.join("../../near")).unwrap();
+        }));
     }
 
     /// git itself stalls on a FIFO in place of an alternates file, until its deadline, so
