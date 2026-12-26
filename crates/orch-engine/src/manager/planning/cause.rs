@@ -176,7 +176,7 @@ impl Planning {
             return Ok(true);
         }
         if reply.answer.is_ok() {
-            self.faltered.remove(&task.offering.id);
+            self.faltered.remove(&task.offering.limit_owner);
         }
         let ask = match reply.answer {
             Ok(answer) => match draft::cause(&answer) {

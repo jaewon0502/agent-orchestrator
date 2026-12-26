@@ -1500,26 +1500,45 @@ fn a_goal_whose_first_call_finds_no_login_asks_for_one() -> Test {
     Ok(())
 }
 
-/// A provider that is out for long looks like a passing failure each time (§5).
+/// A room whose planning calls may use `offerings`, in this order.
+fn room_planned_by(offerings: &str) -> Test<Room> {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let (_, others) = apply::tests::ROUTES
+        .split_once("[roles.test]")
+        .ok_or("no roles")?;
+    let text = format!("[roles.plan]\nofferings = [{offerings}]\n[roles.test]{others}");
+    let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", &text);
+    let plan = apply::plan(&room.db, policy.path())?;
+    apply::apply(&mut room.db, policy.path(), &plan.hash, 1.0)?;
+    Ok(room)
+}
+
+/// The harness and the effort of each call so far.
+fn used(room: &Room) -> Test<Vec<String>> {
+    let mut q = room.db.prepare(
+        "SELECT o.harness || ' ' || COALESCE(o.effort, '-') FROM ledger l
+         JOIN offerings o ON o.id = l.offering_id ORDER BY l.rowid",
+    )?;
+    let ids = q.query_map([], |r| r.get(0))?;
+    Ok(ids.collect::<std::result::Result<_, _>>()?)
+}
+
+const MAX: &str = "{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }";
+const HIGH: &str =
+    "{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'high' }";
+const OTHER: &str = "{ harness = 'agy', route = 'google_plan', model = 'other' }";
+
+/// A provider that is out for long looks like a passing failure each time (§5). Routes that
+/// differ only in the model or the effort are one account (§4.2).
 #[test]
 fn an_account_that_fails_three_times_in_a_row_gives_way_to_the_next_one() -> Test {
-    let first = "[roles.plan]\nofferings = [";
-    let two = format!("{first}{{ harness = 'agy', route = 'google_plan', model = 'other' }}, ");
-    for routes in [1, 2] {
-        let mut room = Room::new(ApprovalMode::ReviewImportant)?;
-        if routes == 2 {
-            let text = apply::tests::ROUTES.replace(first, &two);
-            let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", &text);
-            let plan = apply::plan(&room.db, policy.path())?;
-            apply::apply(&mut room.db, policy.path(), &plan.hash, 1.0)?;
-        }
-        let used = |room: &Room| -> Test<Vec<String>> {
-            let mut q = room
-                .db
-                .prepare("SELECT offering_id FROM ledger ORDER BY rowid")?;
-            let ids = q.query_map([], |r| r.get(0))?;
-            Ok(ids.collect::<std::result::Result<_, _>>()?)
-        };
+    for (offerings, next) in [
+        (MAX.to_owned(), None),
+        (format!("{MAX}, {HIGH}"), None),
+        (format!("{MAX}, {OTHER}"), Some("agy -")),
+        (format!("{MAX}, {HIGH}, {OTHER}"), Some("agy -")),
+    ] {
+        let room = room_planned_by(&offerings)?;
         let script = Script::default();
         let mut measure = || None;
         let mut resident = open(&room, &mut measure, &script);
@@ -1532,20 +1551,66 @@ fn an_account_that_fails_three_times_in_a_row_gives_way_to_the_next_one() -> Tes
             room.clock.0.set(now);
             settle(&mut resident);
         }
-        let asked = used(&room)?;
-        assert_eq!(asked.len(), 3);
-        assert!(asked.iter().all(|id| *id == asked[0]), "{asked:?}");
+        assert_eq!(used(&room)?, ["claude max"; 3], "{offerings}");
         script.say(QUESTIONS);
         room.clock.0.set(193.0);
         settle(&mut resident);
-        if routes == 1 {
-            assert!(waits(&room), "nobody is left to ask");
-            assert_eq!(used(&room)?.len(), 3);
+        if let Some(next) = next {
+            assert_eq!(used(&room)?[3..], [next], "{offerings}");
+        } else {
+            assert!(waits(&room), "nobody is left to ask: {offerings}");
+            let wait = drive::load(&room.db, &room.goal, Step::Questions)?.wait;
+            assert_eq!(wait.and_then(|w| w.until), Some(132.0 + ROUTE_REST_S));
+            room.clock.0.set(131.0 + ROUTE_REST_S);
+            settle(&mut resident);
+            assert_eq!(used(&room)?.len(), 3, "{offerings}");
             room.clock.0.set(133.0 + ROUTE_REST_S);
             settle(&mut resident);
-        } else {
-            assert_ne!(used(&room)?[3], asked[0]);
         }
+        assert_eq!(room.phase(), GoalPhase::Questioning);
+    }
+    Ok(())
+}
+
+/// The failures of an account count together, whichever of its routes was asked.
+#[test]
+fn the_failures_of_two_routes_of_one_account_count_together() -> Test {
+    let room = room_planned_by(&format!("{MAX}, {HIGH}, {OTHER}"))?;
+    let script = Script::default();
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    for now in [10.0, 71.0, 132.0, 193.0] {
+        room.clock.0.set(now);
+        if now == 132.0 {
+            let max = "UPDATE offerings SET disabled = 1 WHERE effort = 'max'";
+            room.db.execute(max, [])?;
+        }
+        settle(&mut resident);
+    }
+    let asked = ["claude max", "claude max", "claude high", "agy -"];
+    assert_eq!(used(&room)?, asked);
+    Ok(())
+}
+
+/// What one route alone is to blame for leaves the other routes of its account free.
+#[test]
+fn a_failure_of_one_route_leaves_the_others_of_its_account() -> Test {
+    for failure in [
+        WorkerFailure::ModelUnavailable,
+        WorkerFailure::PolicyBlock,
+        WorkerFailure::Timeout,
+    ] {
+        let room = room_planned_by(&format!("{MAX}, {HIGH}, {OTHER}"))?;
+        let script = Script::default();
+        script.answers.lock().unwrap().push_back(Err(failure));
+        script.say(QUESTIONS);
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        for now in [10.0, 71.0] {
+            room.clock.0.set(now);
+            settle(&mut resident);
+        }
+        assert_eq!(used(&room)?, ["claude max", "claude high"], "{failure:?}");
         assert_eq!(room.phase(), GoalPhase::Questioning);
     }
     Ok(())

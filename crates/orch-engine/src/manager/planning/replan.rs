@@ -308,7 +308,7 @@ impl Planning {
         }
         let answer = match reply.answer {
             Ok(answer) => {
-                self.faltered.remove(&task.offering.id);
+                self.faltered.remove(&task.offering.limit_owner);
                 answer
             }
             Err(_) if crate::control::full_stop_since(conn, task.since)? => return Ok(true),

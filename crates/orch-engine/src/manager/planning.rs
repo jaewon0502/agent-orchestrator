@@ -69,7 +69,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long a route that failed is left out, and how long a goal waits after any failure.
 const ROUTE_REST_S: f64 = 900.0;
 const RETRY_S: f64 = 60.0;
-/// Calls in a row that a route may fail for a passing reason before it rests too.
+/// Calls in a row that an account may fail for a passing reason before it rests too.
 const ROUTE_TRIES: u32 = 3;
 /// Failed readings of the person's repository before the goal goes on to where a person sees it.
 const SOURCE_TRIES: u32 = 3;
@@ -201,11 +201,13 @@ pub(super) struct Planning {
     retry_at: BTreeMap<String, f64>,
     /// How often in a row the person's repository could not be read, by goal.
     unread: BTreeMap<String, u32>,
-    /// How often in a row a route gave no answer for a passing reason, by offering.
+    /// How often in a row an account gave no answer for a passing reason, by `limit_owner`.
     faltered: BTreeMap<String, u32>,
     /// Routes left out for a while, by offering: until when, and what a goal that waits for one
     /// says of it.
     resting: BTreeMap<String, (f64, RouteGap)>,
+    /// Accounts left out with all their routes, by `limit_owner`: until when.
+    resting_accounts: BTreeMap<String, f64>,
     /// The CLI of a call that could not start for want of a login.
     pub(super) no_login: Option<String>,
     /// What became of feedback, for the screens.
@@ -368,7 +370,7 @@ impl Planning {
         self.unread.remove(&task.goal_id);
         let answer = match reply.answer {
             Ok(answer) => {
-                self.faltered.remove(&task.offering.id);
+                self.faltered.remove(&task.offering.limit_owner);
                 answer
             }
             // The stop ended the call, and a person lifted it before this step.
@@ -415,7 +417,8 @@ impl Planning {
         self.rest(conn, used, failure, now)
     }
 
-    /// Leave out the route of a call that gave no answer for as long as `failure` says.
+    /// Leave out the route of a call that gave no answer, or its account, for as long as
+    /// `failure` says.
     fn rest(
         &mut self,
         conn: &mut Connection,
@@ -427,13 +430,13 @@ impl Planning {
             // It says nothing about the route, and a turn that ends frees a home.
             return blocked(conn, "no login home is free for the planning call", now);
         }
-        let faltered = self.faltered.remove(&used.id).unwrap_or(0) + 1;
+        let faltered = self.faltered.remove(&used.limit_owner).unwrap_or(0) + 1;
         match failure {
             WorkerFailure::Transient | WorkerFailure::NotStarted => {
-                self.faltered.insert(used.id.clone(), faltered);
+                self.faltered.insert(used.limit_owner.clone(), faltered);
                 if faltered >= ROUTE_TRIES {
-                    let rest = (now + ROUTE_REST_S, RouteGap::NoRoute);
-                    self.resting.insert(used.id.clone(), rest);
+                    let owner = used.limit_owner.clone();
+                    self.resting_accounts.insert(owner, now + ROUTE_REST_S);
                 }
             }
             WorkerFailure::LimitReached
@@ -513,6 +516,7 @@ impl Planning {
         let now = cx.clock.now();
         self.retry_at.retain(|_, at| *at > now);
         self.resting.retain(|_, (at, _)| *at > now);
+        self.resting_accounts.retain(|_, at| *at > now);
         if !self.connected {
             return self.replan(conn, cx);
         }
@@ -795,8 +799,11 @@ impl Planning {
             return Ok(Err(wait(RouteGap::NoRoute, None, Vec::new())));
         };
         let stops = read::active_stops(conn)?;
-        let rests =
-            |o: &Offering, at: f64| self.resting.get(&o.id).is_some_and(|(end, _)| *end > at);
+        let rests = |o: &Offering, at: f64| {
+            let account = self.resting_accounts.get(&o.limit_owner);
+            self.resting.get(&o.id).is_some_and(|(end, _)| *end > at)
+                || account.is_some_and(|end| *end > at)
+        };
         let free = |at: f64| -> Result<Option<&Offering>> {
             let off = applied::unavailable(conn, at)?;
             let workers = config.workers.iter();
@@ -836,6 +843,7 @@ impl Planning {
             }
         }
         ends.extend(self.resting.values().map(|(end, _)| end));
+        ends.extend(self.resting_accounts.values());
         ends.extend(off.tries());
         ends.sort_by(f64::total_cmp);
         for at in ends {
