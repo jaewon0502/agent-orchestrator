@@ -146,6 +146,11 @@ impl Place {
         if let Some(proofs) = job.proofs {
             inputs["proofs"] = proofs.inputs();
         }
+        let forbidden = job.decisions.iter().filter(|d| !d.forbid_paths.is_empty());
+        let forbidden: Vec<_> = forbidden.map(|d| (&d.number, &d.forbid_paths)).collect();
+        if !forbidden.is_empty() {
+            inputs["decisions"] = json!(forbidden);
+        }
         // A chore's result is also read before its merge, which knows no undone tree.
         let test = job.card.spec.kind == CardKind::Test;
         if let Some(undone) = job
@@ -252,4 +257,55 @@ pub(super) fn ready(
         |r| r.get::<_, String>(0),
     )
     .is_ok_and(|r| usable(&r) == Some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decisions::{Decision, record};
+    use crate::gitops::{Git, GitOptions};
+    use crate::model::{Card, CardSpec};
+
+    /// The rules can differ on one base tree: a record runs out, and an older version of the
+    /// engine asked for none.
+    #[test]
+    fn a_result_is_kept_apart_from_one_under_other_forbidden_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default()).unwrap();
+        let git = Canonical::new(git, &tmp.path().join("r.git"));
+        let spec = CardSpec::new("a", CardKind::Chore, "A", "Edit a.txt");
+        let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Checking);
+        let place = Place {
+            id: "mac".into(),
+            image: String::new(),
+            image_id: String::new(),
+            local_policy: None,
+            tools: None,
+            shadows: Vec::new(),
+        };
+        let key = |decisions: &[Decision]| {
+            let job = Check {
+                git: &git,
+                card: &card,
+                attempt_id: "A1",
+                base_tree: "base",
+                pin: None,
+                red_base_tree: None,
+                on_base: BasePolarity::MustFail,
+                from_tree: "base",
+                tree: "tree",
+                recheck: false,
+                acceptance_paths: &[],
+                decisions,
+                test_ids: &[],
+                required_test_ids: &[],
+                proofs: None,
+            };
+            place.check_key(&job, None, &[])
+        };
+        let words = record("0001-a.md", "scope = [\"**\"]").unwrap();
+        let rule = record("0002-a.md", "scope = [\"**\"]\nforbid_paths = [\"b\"]").unwrap();
+        assert_eq!(key(&[]), key(std::slice::from_ref(&words)));
+        assert_ne!(key(&[]), key(&[words, rule]));
+    }
 }

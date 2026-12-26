@@ -19,6 +19,7 @@ use super::python::PythonFile;
 use super::readiness::Place;
 use super::{line_checks, nonexec};
 use crate::casefold::casefold;
+use crate::decisions::{self, Decision};
 use crate::gitops::{
     Canonical, CanonicalError, Change, EXEC_MODE, FILE_MODE, SYMLINK_MODE, TreeEntry, glob_text,
 };
@@ -41,6 +42,8 @@ pub struct Inspection {
     /// The failures about where a file is, not what is in it, each with that path. They come
     /// first in `failures`.
     pub paths: Vec<(&'static str, String)>,
+    /// The numbers of the decisions the change breaks (§10).
+    pub decisions: BTreeSet<String>,
     /// False for paths that cannot be identified losslessly (PORTING.md §6).
     pub complete: bool,
 }
@@ -57,6 +60,7 @@ pub fn inspect(
     start_tree: &str,
     tree: &str,
     acceptance_paths: &[String],
+    decisions: &[Decision],
     test_ids: &[String],
     full_test: Option<&DoneCriterion>,
     shadow_names: Option<&[String]>,
@@ -71,6 +75,7 @@ pub fn inspect(
         spec,
         (start_tree, tree),
         acceptance_paths,
+        decisions,
         test_ids,
         &collect,
         shadow_names,
@@ -116,7 +121,7 @@ pub fn put_back_protected(
                 path: name.replace(odd, "\u{fffd}").into(),
                 ..change.clone()
             };
-            if !nonexec::check(git, &[named], &any, acceptance, &collect, None)?.is_empty() {
+            if !nonexec::check(git, &[named], &any, acceptance, &[], &collect, None)?.is_empty() {
                 back.insert(Path::new(&change.path));
                 break;
             }
@@ -213,17 +218,19 @@ fn below<'a>(path: &'a str, place: &str) -> Option<&'a str> {
     (casefold(head) == casefold(place)).then(|| rest.trim_start_matches('/'))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan(
     git: &Canonical,
     spec: &CardSpec,
     (start, tree): (&str, &str),
     acceptance: &[String],
+    decisions: &[Decision],
     ids: &[String],
     collect: &PytestCollect,
     shadows: Option<&[String]>,
 ) -> std::result::Result<Inspection, CanonicalError> {
     let changes = git.changes::<&str>(start, tree, &[])?;
-    let paths = nonexec::check(git, &changes, spec, acceptance, collect, shadows)?;
+    let paths = nonexec::check(git, &changes, spec, acceptance, decisions, collect, shadows)?;
     let mut failures: Vec<_> = paths.iter().map(|(code, _)| *code).collect();
     if !nonexec::dependencies(git, &changes)?.is_empty() {
         failures.push("dependency_unmanaged");
@@ -319,9 +326,15 @@ fn scan(
             git, tree, &python, acceptance, ids, collect,
         )?);
     }
+    let broken = paths
+        .iter()
+        .filter(|(code, _)| *code == "decision_path")
+        .filter_map(|(_, path)| decisions::forbidding(decisions, path));
+    let decisions = broken.map(|d| d.number.clone()).collect();
     Ok(Inspection {
         failures,
         paths,
+        decisions,
         complete: lossless,
     })
 }
@@ -390,8 +403,13 @@ impl Inspection {
 
     fn failure(&self) -> Option<Report> {
         let code = self.failures.first()?;
+        let mut reason = format!("non-executing check failed ({code})");
+        if !self.decisions.is_empty() {
+            let numbers: Vec<&str> = self.decisions.iter().map(String::as_str).collect();
+            reason.push_str(&format!(", against decision {}", numbers.join(", ")));
+        }
         Some(Report {
-            result: CheckResult::Fail(format!("non-executing check failed ({code})")),
+            result: CheckResult::Fail(reason),
             stage: "nonexec",
             flaky: 0,
             failures: self.failures.len(),
@@ -450,6 +468,7 @@ impl Checks<'_> {
         trees: (&str, &str),
         acceptance: &[String],
         ids: &[String],
+        decisions: &[Decision],
     ) -> Result<Option<CheckResult>> {
         let found = inspect(
             git,
@@ -457,6 +476,7 @@ impl Checks<'_> {
             trees.0,
             trees.1,
             acceptance,
+            decisions,
             ids,
             self.full_test.as_ref(),
             None,
@@ -541,6 +561,7 @@ impl Checks<'_> {
             spec,
             (job.from_tree, job.tree),
             job.acceptance_paths,
+            job.decisions,
             job.test_ids,
             &collect,
             Some(&place.shadows),
@@ -924,6 +945,32 @@ mod tests {
     }
 
     #[test]
+    fn a_change_a_decision_forbids_fails_and_names_the_decision() {
+        let (_tmp, git) = bare();
+        let start = tree_of(&git, &[("src/old/a.py", "a")]);
+        let tree = tree_of(&git, &[("src/new.py", "b"), ("src/old/a.py", "b")]);
+        let header = "scope = [\"src/**\"]\nforbid_paths = [\"src/old/**\"]";
+        let all = [decisions::record("0007-a.md", header).unwrap()];
+        let said = |kind, all: &[Decision]| {
+            let mut spec = CardSpec::new("card", kind, "Example", "Example");
+            spec.owns_paths.push("src/**".into());
+            let applying = decisions::applying(all, &spec);
+            inspect(&git, &spec, &start, &tree, &[], &applying, &[], None, None)
+                .unwrap()
+                .failure()
+                .map(|r| r.result)
+        };
+        assert_eq!(
+            said(CardKind::Chore, &all),
+            Some(CheckResult::Fail(
+                "non-executing check failed (decision_path), against decision 0007".into()
+            ))
+        );
+        assert_eq!(said(CardKind::Plan, &all), None);
+        assert_eq!(said(CardKind::Chore, &[]), None);
+    }
+
+    #[test]
     fn a_cut_scan_of_any_text_file_fails() {
         use crate::gitops::{CollectOpts, Git, GitOptions, Run};
         let tmp = tempfile::tempdir().unwrap();
@@ -942,7 +989,7 @@ mod tests {
         let mut spec = CardSpec::new("check", CardKind::Build, "Example", "Example");
         spec.owns_paths.push("**".into());
         let failures = |tree: &str| {
-            inspect(&git, &spec, &start, tree, &[], &[], None, None)
+            inspect(&git, &spec, &start, tree, &[], &[], &[], None, None)
                 .unwrap()
                 .failures
         };
@@ -983,7 +1030,7 @@ mod tests {
         let tree = write(&["mktree", "-z"], &entry);
         let mut spec = CardSpec::new("check", CardKind::Chore, "Example", "Example");
         spec.owns_paths.push("**".into());
-        let inspection = inspect(&git, &spec, &start, &tree, &[], &[], None, None).unwrap();
+        let inspection = inspect(&git, &spec, &start, &tree, &[], &[], &[], None, None).unwrap();
         let report = inspection
             .verdict()
             .expect("the checks cannot read the change");

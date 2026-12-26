@@ -72,6 +72,7 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
             &reference.start,
             &case.tree,
             &reference.paths,
+            &[],
             &reference.ids,
             full_test.as_ref(),
             case.shadows.as_deref(),

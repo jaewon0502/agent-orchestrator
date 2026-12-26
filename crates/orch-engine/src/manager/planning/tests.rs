@@ -398,6 +398,58 @@ fn the_first_goal_of_an_existing_repository_is_planned_from_its_code() -> Test {
     Ok(())
 }
 
+/// The design and the cards are told of the decisions in the person's repository, and a card
+/// that one of them leaves nothing to change goes back.
+#[test]
+fn a_plan_is_told_of_the_decisions_and_goes_back_when_a_card_can_only_break_one() -> Test {
+    let room = Room::new(ApprovalMode::Auto)?;
+    let source = existing(&room)?;
+    let dir = source.join("docs/decisions");
+    fs::create_dir_all(&dir)?;
+    let forbids = "scope = [\"src/**\"]\nforbid_paths = [\"src/notes/**\"]";
+    fs::write(
+        dir.join("0001-flat.md"),
+        format!("+++\n{forbids}\n+++\n# Keep it flat\nNo folder for each part.\n"),
+    )?;
+    fs::write(
+        dir.join("0002-store.md"),
+        "+++\nscope = [\"**\"]\norigin = \"commander\"\n+++\n# Try a database\n",
+    )?;
+    git(&source, &["add", "docs"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    let flat = cards().replace("src/notes/", "src/");
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards(), &flat]);
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    settle(&mut resident);
+    room.clock.0.set(30.0);
+    settle(&mut resident);
+    drop(resident);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+
+    let asked = script.asked();
+    assert_eq!(asked.len(), 4);
+    assert!(!asked[0].contains("Keep it flat"));
+    for prompt in &asked[1..] {
+        let (_, decided) = prompt
+            .split_once("from=decisions>>")
+            .ok_or("no decisions")?;
+        let (decided, rest) = decided.split_once("<<end-untrusted").ok_or("no end")?;
+        assert!(decided.contains("0001 Keep it flat (docs/decisions/0001-flat.md)"));
+        assert!(decided.contains("For cards that may change: src/**"));
+        assert!(decided.contains("Forbidden to change: src/notes/**"));
+        assert!(decided.contains("No folder for each part."));
+        assert!(!decided.contains("Try a database"));
+        assert!(rest.contains("from=proposed-decisions>>") && rest.contains("Try a database"));
+    }
+    assert!(
+        asked[3].contains("protected_path at cards.add: ForbiddenByDecision(\"0001\")"),
+        "{}",
+        asked[3]
+    );
+    Ok(())
+}
+
 /// Until the person confirms a design they may still rewrite the commit it was planned from:
 /// planning brings that commit in, but leaves `main` to the preparation.
 #[test]

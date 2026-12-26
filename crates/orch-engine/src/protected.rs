@@ -14,7 +14,7 @@
 //!    [`glob_match`] and [`globs_may_overlap`] are exact for this dialect, so the overlap
 //!    test never says "no" when two cards could write the same file. [`glob_covers`] is
 //!    sound but incomplete: `false` may be a missed case, so callers use it only where
-//!    `false` is the stricter answer.
+//!    `false` is the stricter answer. [`glob_takes_in`] misses fewer cases.
 //!
 //! 2. The protected list. [`is_protected`] answers with a reason key. Protection matching
 //!    is case-insensitive (Python's `casefold`, see [`crate::casefold`]): the default macOS
@@ -225,10 +225,52 @@ pub fn globs_may_overlap(a: &str, b: &str, casefold: bool) -> bool {
 /// mean "not proven", which callers treat as "not covered".
 #[must_use]
 pub fn glob_covers(outer: &str, inner: &str, casefold: bool) -> bool {
+    covers(outer, inner, casefold, |o, n| {
+        o == n
+            || (!o.is_empty() && o.trim_matches('*').is_empty())
+            || (!has_wild(n) && seg_match(n, o))
+    })
+}
+
+/// As [`glob_covers`], but it also compares two segments with wildcards: `src/*.py` takes in
+/// `src/old*.py`. Intake answers as the reference does, which leaves that not proven.
+#[must_use]
+pub fn glob_takes_in(outer: &str, inner: &str, casefold: bool) -> bool {
+    covers(outer, inner, casefold, seg_takes_in)
+}
+
+/// Sound: every name that matches `inner` matches `outer`. A wildcard of `inner` is matched as
+/// a character that only a wildcard of `outer` as wide as it matches.
+fn seg_takes_in(outer: &str, inner: &str) -> bool {
+    let a: Vec<char> = outer.chars().collect();
+    let b: Vec<char> = inner.chars().collect();
+    fn m(a: &[char], b: &[char], i: usize, j: usize, memo: &mut Memo) -> bool {
+        if let Some(v) = memo.get(i, j) {
+            return v;
+        }
+        let res = if i == a.len() {
+            j == b.len()
+        } else if a[i] == '*' {
+            m(a, b, i + 1, j, memo) || (j < b.len() && m(a, b, i, j + 1, memo))
+        } else {
+            j < b.len()
+                && (a[i] == b[j] || (a[i] == '?' && b[j] != '*'))
+                && m(a, b, i + 1, j + 1, memo)
+        };
+        memo.set(i, j, res)
+    }
+    let mut memo = Memo::new(a.len(), b.len());
+    m(&a, &b, 0, 0, &mut memo)
+}
+
+/// Whether the first segment covers the second.
+type SegCovers = fn(&str, &str) -> bool;
+
+fn covers(outer: &str, inner: &str, casefold: bool, seg_ok: SegCovers) -> bool {
     let (outer, inner) = (folded(outer, casefold), folded(inner, casefold));
     let go = segments(&outer);
     let gi = segments(&inner);
-    fn c(go: &[&str], gi: &[&str], i: usize, j: usize, memo: &mut Memo) -> bool {
+    fn c(go: &[&str], gi: &[&str], seg_ok: SegCovers, i: usize, j: usize, memo: &mut Memo) -> bool {
         if let Some(v) = memo.get(i, j) {
             return v;
         }
@@ -237,20 +279,16 @@ pub fn glob_covers(outer: &str, inner: &str, casefold: bool) -> bool {
         } else if i == go.len() {
             false
         } else if go[i] == "**" {
-            c(go, gi, i + 1, j, memo) || c(go, gi, i, j + 1, memo)
+            c(go, gi, seg_ok, i + 1, j, memo) || c(go, gi, seg_ok, i, j + 1, memo)
         } else if gi[j] == "**" {
             false
         } else {
-            let (o, n) = (go[i], gi[j]);
-            let seg_ok = o == n
-                || (!o.is_empty() && o.trim_matches('*').is_empty())
-                || (!has_wild(n) && seg_match(n, o));
-            seg_ok && c(go, gi, i + 1, j + 1, memo)
+            seg_ok(go[i], gi[j]) && c(go, gi, seg_ok, i + 1, j + 1, memo)
         };
         memo.set(i, j, res)
     }
     let mut memo = Memo::new(go.len(), gi.len());
-    c(&go, &gi, 0, 0, &mut memo)
+    c(&go, &gi, seg_ok, 0, 0, &mut memo)
 }
 
 /// Leading segments of `glob` without wildcards, joined (`tests/acc/**` gives `tests/acc`).
