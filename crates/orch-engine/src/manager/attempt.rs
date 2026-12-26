@@ -216,26 +216,7 @@ impl Engine<'_> {
     /// overlapping paths, on a held lineage, or for want of an available route. It writes
     /// nothing, so [`Self::may_claim`] can ask it too.
     fn route(&self, cards: &[Card], card: &Card) -> Result<Option<Route>> {
-        if !self.due(&card.id)
-            || cards.iter().any(|c| {
-                // The state first: most cards are merged, and the glob test is not cheap.
-                matches!(
-                    c.state,
-                    CardState::Running
-                        | CardState::Checking
-                        | CardState::RedCheck
-                        | CardState::Judging
-                        | CardState::Queued
-                        | CardState::Merging
-                ) && (c.lineage_id == card.lineage_id
-                    || c.spec.owns_paths.iter().any(|p| {
-                        card.spec
-                            .owns_paths
-                            .iter()
-                            .any(|q| crate::protected::globs_may_overlap(p, q, true))
-                    }))
-            })
-        {
+        if !self.due(&card.id) || super::stall::in_the_way(card, cards).is_some() {
             return Ok(None);
         }
         let Some(lin) = read::get_lineage(self.conn, &card.lineage_id)? else {

@@ -124,16 +124,22 @@ impl Fixture {
         }
     }
 
+    #[track_caller]
     fn run_to(&mut self, state: &str) {
+        self.run_until(|f| f.state(CARD) == state);
+    }
+
+    #[track_caller]
+    fn run_until(&mut self, done: impl Fn(&Self) -> bool) {
         for _ in 0..16 {
-            if self.state(CARD) == state {
+            if done(self) {
                 return;
             }
             self.engine().tick().unwrap();
             assert!(self.goes_on());
             assert_eq!(self.strikes(), 0);
         }
-        panic!("{} is not {state}", self.state(CARD));
+        panic!("the cards do not move on");
     }
 }
 
@@ -231,6 +237,102 @@ fn work_on_tests_that_were_made_again_starts_over_without_a_strike() {
                 assert_eq!(row.status, "failed");
             }
         }
+    }
+}
+
+/// The queue passes over a build until its test card is pinned, so that card starts although the
+/// build is queued in its lineage. The build merges as it is when its own tests stay the same.
+#[test]
+fn a_queued_build_does_not_keep_its_tests_from_being_made_again() {
+    const QUEUED: &str = "C00003";
+    const OTHER: &str = "tests/test_other.py";
+    for same in [true, false] {
+        let test = |paths: &[&str]| Acceptance {
+            card: SIBLING.into(),
+            paths: paths.iter().map(|&p| p.to_owned()).collect(),
+            test_ids: vec!["test_more".into()],
+        };
+        let mut tests = CardSpec::new("tests", CardKind::Test, "Tests", "Add tests");
+        tests.owns_paths = [STORE, MORE, OTHER].map(str::to_owned).into();
+        let build = |path: &str, tests| {
+            let mut spec = CardSpec::new(path, CardKind::Build, "Notes", "Write the notes");
+            spec.owns_paths.push(path.into());
+            spec.depends_on.push(SIBLING.into());
+            spec.acceptance = Some(tests);
+            spec
+        };
+        let mut f = Fixture::with_cards(&[
+            (SIBLING, tests),
+            (CARD, build("notes.txt", test(&[STORE, MORE]))),
+            (QUEUED, build("other.txt", test(&[OTHER]))),
+        ]);
+        // The other build starts later in a lineage of its own, so both are at work at once.
+        orch_store::write(&mut f.conn, |tx| {
+            work::insert_lineage(tx, "L2", "R1", &["notes.txt".into()], &[], Fixed.now())?;
+            let later = "UPDATE cards SET lineage_id = 'L2', created_at = 1235.0 WHERE id = ?";
+            tx.execute(later, [CARD])?;
+            Ok(())
+        })
+        .unwrap();
+
+        let tree = |base: &str, files: &[(&str, &str)]| {
+            files.iter().fold(base.to_owned(), |tree, (path, text)| {
+                with_file(&f.git, &tree, path, text.as_bytes())
+            })
+        };
+        let (store, more, old) = ((STORE, "store\n"), (MORE, "more\n"), (OTHER, "other\n"));
+        let new = (OTHER, if same { "other\n" } else { "another\n" });
+        let (notes, other) = (("notes.txt", "draft\n"), ("other.txt", "draft\n"));
+        let header = format!("scope = [\"tests/**\"]\nforbid_paths = [\"{STORE}\"]");
+        let decided = with_record(&f.git, &f.base, "0001-store.md", &header);
+        let mut results = vec![
+            tree(&f.base, &[store, more, old]),
+            tree(&f.base, &[old, other]),
+            tree(&f.base, &[store, more, notes]),
+            tree(&decided, &[more, new]),
+        ];
+        let merged = tree(&decided, &[more, new, notes, other]);
+        if same {
+            // The queued build is merged by the time the other one starts again.
+            results.push(merged.clone());
+        } else {
+            results.push(tree(&decided, &[new, other]));
+            results.push(tree(&decided, &[more, notes]));
+        }
+        f.judge.concurrent_main = Some(f.next_commit(&decided));
+        let attempts = results.len();
+        f.worker.results = (results.into_iter())
+            .map(|tree| WorkResult::Succeeded {
+                tree,
+                served_model: None,
+            })
+            .collect();
+        f.checker.results = (0..16).map(|_| CheckResult::Pass).collect();
+        f.judge.results = (0..16).map(|_| pass()).collect();
+
+        // Its first try to merge waits, and the other build tries before it.
+        let backoff = |f: &mut Fixture, not_before| {
+            let retry = work::CardRetry {
+                not_before,
+                ..Default::default()
+            };
+            orch_store::write(&mut f.conn, |tx| {
+                work::save_card_retry(tx, QUEUED, &retry, Fixed.now())
+            })
+            .unwrap();
+        };
+        f.run_until(|f| f.state(QUEUED) == "judging");
+        backoff(&mut f, Fixed.now() + 30.0);
+        f.run_until(|f| {
+            let tried = work::get_merge(&f.conn, "M2").unwrap();
+            tried.is_some_and(|row| row.status == "failed")
+        });
+        let states = [SIBLING, CARD, QUEUED].map(|id| f.state(id));
+        assert_eq!(states, ["ready", "waiting", "queued"]);
+        backoff(&mut f, 0.0);
+        f.run_until(|f| [CARD, QUEUED].iter().all(|id| f.state(id) == "merged"));
+        assert_eq!(f.git.tree_of(MAIN).unwrap(), merged, "{same}");
+        assert_eq!(f.worker.told.len(), attempts, "{same}");
     }
 }
 

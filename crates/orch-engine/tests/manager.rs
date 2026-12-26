@@ -52,7 +52,7 @@ struct Workers {
 
 impl Worker for Workers {
     fn run(&mut self, job: Work<'_>) -> WorkResult {
-        assert!(job.card.id == CARD || job.card.spec.kind == CardKind::Test);
+        assert!(job.card.id == CARD || job.card.spec.kind != CardKind::Chore);
         self.steps
             .push((job.offering.model.clone(), job.effort.unwrap().into()));
         self.seeds.push(job.seed_tree.map(str::to_owned));
