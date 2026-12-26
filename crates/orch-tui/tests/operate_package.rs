@@ -253,3 +253,49 @@ fn a_long_reason_is_read_to_its_end_before_a_yes() {
     is(&r.sent()[0], "D8", "approve");
     assert!(seen.contains("homebrew/core/libomp"), "{seen}");
 }
+
+/// Homebrew can come between the row and the answer. The engine then takes no yes, and the row
+/// comes again with a command that nobody has read yet.
+#[test]
+fn a_yes_that_came_too_late_counts_only_after_the_new_command_was_read() {
+    let mut data = scenario("package_by_hand");
+    let orch = scenario("package_auto_logged");
+    let script = orch["script"].as_array().unwrap();
+    let mut rows = script.iter().map(|s| &s["event"]["item"]);
+    let row = rows.find(|row| row["item_id"] == "package_request:D8");
+    let mut row = row.unwrap().clone();
+    row["version"] = json!(2);
+    row["package"]["reason"]["text"] = json!("why ".repeat(200));
+    let mut late = data["responses"][0].clone();
+    late["response"]["status"] = json!("stale");
+    late["events"] = json!([{"kind": "todo_upsert", "item": row}]);
+    let mut again = late.clone();
+    again["response"]["status"] = json!("accepted");
+    again["events"] = json!([{"kind": "todo_removed", "item_id": "package_request:D8"}]);
+    data["responses"] = json!([late, again]);
+
+    let mut r = on_machine(&data);
+    r.key('y');
+    r.until_still("the answer", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(T::Stale));
+    r.until_shown(LIBOMP);
+    r.key('y');
+    assert_eq!(r.sent().len(), 1, "{}", r.draw());
+
+    r.size = (60, 16);
+    r.settle();
+    r.settle();
+    r.key('y');
+    assert_eq!(r.screen.notice(), Some(T::RowUnread));
+    assert_eq!(r.sent().len(), 1);
+    for _ in 0..12 {
+        if r.sent().len() > 1 || r.screen.busy() {
+            break;
+        }
+        r.settle();
+        r.key('y');
+    }
+    r.idle();
+    assert_eq!(r.sent().len(), 2);
+    assert_eq!(r.sent()[1].expect.item_version, Some(2));
+}
