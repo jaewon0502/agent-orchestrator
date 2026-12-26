@@ -4049,19 +4049,16 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn open_recovers_pending_undo_revert_before_ordinary_merge_recovery() -> Test {
-        let tmp = tempfile::tempdir()?;
-        let (paths, mut db) = startable(tmp.path())?;
-        let git = runtime::registered(&paths, &db, "R1")?;
+    /// M1 (merged) and M2, its revert (`committing`), both on canonical main already.
+    fn left_undo(paths: &StatePaths, db: &mut Connection) -> Test {
+        let git = runtime::registered(paths, db, "R1")?;
         let base_sha = git.rev_parse("refs/heads/main")?;
         commit_main(&git, "undo_target.txt", "before revert\n")?;
         let c1_sha = git.rev_parse("refs/heads/main")?;
         commit_main(&git, "undo_target.txt", "")?;
         let revert_sha = git.rev_parse("refs/heads/main")?;
 
-        // Seed M1 (merged) and M2 (committing revert_of = M1) already present on canonical main.
-        orch_store::write(&mut db, |tx| {
+        orch_store::write(db, |tx| {
             tx.execute(
                 "UPDATE cards SET state = 'merged', updated_at = 95.0 WHERE id = 'C00001'",
                 [],
@@ -4082,6 +4079,14 @@ pub(super) mod tests {
             )?;
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_recovers_pending_undo_revert_before_ordinary_merge_recovery() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        left_undo(&paths, &mut db)?;
 
         let python = PathBuf::from("/usr/bin/python3");
         let mut measure = roomy;
@@ -4097,6 +4102,48 @@ pub(super) mod tests {
         let card = read::get_card(&db, "C00001")?.ok_or("card C00001")?;
         assert_eq!(card.state, "held");
         assert_eq!(card.hold_kind.as_deref(), Some("human_undo"));
+        Ok(())
+    }
+
+    /// Nobody knows then whether main has it, and as a merge of its card it would count as one.
+    #[test]
+    fn an_undo_git_did_not_answer_for_stays_open_and_is_no_merge_of_its_card() -> Test {
+        use crate::phase0::git::testing::leave_unanswered;
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        left_undo(&paths, &mut db)?;
+        // No worker of another card starts; an undo is settled all the same.
+        orch_store::write(&mut db, |tx| {
+            kv_set(tx, "paused", &serde_json::json!({"since": 95.0}), 95.0)
+        })?;
+        let state = |db: &Connection| -> Test<(String, String)> {
+            let sql = "SELECT m.status, c.state FROM merges m JOIN cards c ON c.id = m.card_id \
+                       WHERE m.id = 'M2'";
+            Ok(db.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        };
+        let open = ("committing".to_owned(), "merged".to_owned());
+
+        let mut measure = roomy;
+        leave_unanswered(Some("merge-base --is-ancestor"));
+        let resident = Resident::open(
+            &paths,
+            "R1",
+            Path::new("/usr/bin/python3"),
+            Seats::default(),
+            &mut measure,
+            &At,
+        );
+        let at_start = state(&db)?;
+        let mut resident = resident?;
+        let mut judge = Nothing::default();
+        let waited = resident.step(&mut judge);
+        leave_unanswered(None);
+        assert_eq!(at_start, open);
+        assert_eq!(waited?, Step::Idle);
+        assert_eq!(state(&db)?, open);
+
+        resident.step(&mut judge)?;
+        assert_eq!(state(&db)?, ("merged".to_owned(), "held".to_owned()));
         Ok(())
     }
 
