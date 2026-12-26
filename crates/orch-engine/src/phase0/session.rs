@@ -1687,10 +1687,10 @@ struct ConfirmedBlueprintRow {
 }
 
 fn latest_confirmed_blueprint_row(
-    tx: &Transaction<'_>,
+    conn: &Connection,
     goal_id: &str,
 ) -> Result<Option<ConfirmedBlueprintRow>, StoreError> {
-    let mut stmt = tx.prepare(
+    let mut stmt = conn.prepare(
         "SELECT version, hash, contracts_json FROM blueprints \
          WHERE goal_id = ?1 \
            AND confirmed_at IS NOT NULL \
@@ -1707,6 +1707,19 @@ fn latest_confirmed_blueprint_row(
         })),
         None => Ok(None),
     }
+}
+
+/// The version of the confirmed design that the goal's plan was made from. A plan stored without
+/// it goes by the latest confirmed one, as its launch does.
+pub(crate) fn plan_design_version(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<i64>, StoreError> {
+    let recorded = read::kv_get(conn, &plan_bp_kv_key(goal_id))?;
+    if let Some(version) = recorded.and_then(|r| r["version"].as_i64()) {
+        return Ok(Some(version));
+    }
+    Ok(latest_confirmed_blueprint_row(conn, goal_id)?.map(|bp| bp.version))
 }
 
 /// Resolve `zone_id -> owns_paths` strictly from the goal's confirmed blueprint, rejecting

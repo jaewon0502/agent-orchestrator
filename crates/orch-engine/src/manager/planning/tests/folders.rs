@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 
-use orch_contract::{CONTRACT_VERSION, Check as Checks, SCREENS_SHOW_FOLDERS};
+use orch_contract::{CONTRACT_VERSION, Check as Checks, SCREENS_SHOW_FOLDERS, TOP_FOLDER};
 use serde_json::Value;
 
 use super::*;
@@ -29,13 +29,25 @@ fn check(bp: &mut Blueprint) -> &mut orch_contract::JUnitCheck {
 }
 
 impl Room {
-    /// The next version of the design runs its full test in `web`.
-    fn moves_to_a_folder(&mut self) -> Test {
+    /// The next version of the design, which nobody confirmed, runs its full test in `folder`.
+    fn moves_to(&mut self, folder: &str) -> Test {
         let mut bp = self.goal().blueprint.ok_or("no design")?;
         bp.version += 1;
         bp.hash.clear();
-        check(&mut bp).cwd = "web".into();
+        bp.confirmed = None;
+        check(&mut bp).cwd = folder.into();
         save_blueprint(&mut self.db, &bp).map_err(|e| format!("{e:?}"))?;
+        Ok(())
+    }
+
+    /// Every stored design runs its full test in `web`, as an engine that runs folders would
+    /// have left it.
+    fn stored_in_a_folder(&self) -> Test {
+        self.db.execute(
+            "UPDATE blueprints SET contracts_json =
+                 json_set(contracts_json, '$.verification.checks[1].cwd', 'web')",
+            [],
+        )?;
         Ok(())
     }
 
@@ -106,12 +118,22 @@ fn refused(answer: &Value) {
     assert_eq!(error["message"]["key"], "error.bad_version");
 }
 
+/// A goal in `launching` whose plan is of the design confirmed as version 1.
+fn planned(script: &Script) -> Test<Room> {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    run_until_settled(&room, script);
+    room.confirm();
+    run_until_settled(&room, script);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    Ok(room)
+}
+
 #[test]
 fn a_design_in_folders_is_confirmed_only_by_a_screen_that_shows_the_folders() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
     let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
     run_until_settled(&room, &script);
-    room.moves_to_a_folder()?;
+    room.moves_to("web")?;
     let enter = room.asks(ActionParams::BlueprintConfirm {});
     // It names the very version and hash, and is refused all the same.
     for version in without_folders() {
@@ -175,18 +197,9 @@ fn an_older_screen_confirms_and_starts_a_design_at_the_top_as_before() -> Test {
 
 #[test]
 fn the_plan_of_a_design_in_folders_is_not_started_by_a_screen_without_them() -> Test {
-    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
     let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
-    run_until_settled(&room, &script);
-    room.confirm();
-    run_until_settled(&room, &script);
-    assert_eq!(room.phase(), GoalPhase::Launching);
-    // As an engine that runs folders would have left it.
-    room.db.execute(
-        "UPDATE blueprints SET contracts_json =
-             json_set(contracts_json, '$.verification.checks[1].cwd', 'web')",
-        [],
-    )?;
+    let room = planned(&script)?;
+    room.stored_in_a_folder()?;
     for params in [ActionParams::LaunchNow {}, ActionParams::LaunchSeedOnly {}] {
         let start = room.asks(params);
         for version in without_folders() {
@@ -198,6 +211,64 @@ fn the_plan_of_a_design_in_folders_is_not_started_by_a_screen_without_them() -> 
         let start = room.asks(ActionParams::LaunchNow {});
         let answer = answered(&room, &script, Some(CONTRACT_VERSION), &start)?;
         assert_eq!(answer["result"]["status"], "done", "{answer}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_later_design_at_the_top_does_not_let_the_plan_of_one_in_folders_start() -> Test {
+    for params in [ActionParams::LaunchSeedOnly {}, ActionParams::LaunchNow {}] {
+        let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+        let mut room = planned(&script)?;
+        room.stored_in_a_folder()?;
+        room.moves_to(TOP_FOLDER)?;
+        let start = room.asks(params);
+        for version in without_folders() {
+            refused(&answered(&room, &script, version, &start)?);
+            assert_eq!(room.phase(), GoalPhase::Launching);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_later_design_in_folders_does_not_stop_the_plan_of_one_at_the_top() -> Test {
+    for (params, started) in [
+        (ActionParams::LaunchSeedOnly {}, GoalPhase::SeedOnly),
+        (ActionParams::LaunchNow {}, GoalPhase::Running),
+    ] {
+        let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+        let mut room = planned(&script)?;
+        room.moves_to("web")?;
+        let start = room.asks(params);
+        let answer = answered(&room, &script, Some(OLDER), &start)?;
+        assert_eq!(answer["result"]["status"], "done", "{answer}");
+        assert_eq!(room.phase(), started);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_confirmation_goes_by_the_design_on_the_screen_and_not_by_an_earlier_one() -> Test {
+    for (confirmed, open) in [("web", TOP_FOLDER), (TOP_FOLDER, "web")] {
+        let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+        let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+        run_until_settled(&room, &script);
+        room.moves_to(confirmed)?;
+        room.confirm();
+        room.moves_to(open)?;
+        let goal = room.goal.clone();
+        orch_store::write(&mut room.db, |tx| {
+            v4::set_goal_phase(tx, &goal, "blueprint", 11.0).map(|_| ())
+        })?;
+        let enter = room.asks(ActionParams::BlueprintConfirm {});
+        let answer = answered(&room, &script, Some(OLDER), &enter)?;
+        if open == TOP_FOLDER {
+            assert_eq!(answer["result"]["status"], "done", "{answer}");
+        } else {
+            refused(&answer);
+            assert_eq!(room.phase(), GoalPhase::Blueprint);
+        }
     }
     Ok(())
 }

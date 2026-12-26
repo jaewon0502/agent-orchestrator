@@ -102,8 +102,8 @@ use crate::phase0::proof::{
 };
 use crate::phase0::session::{
     LaunchMode, SessionError, StartSessionRequest, answer_question, cancel_session,
-    finish_questions, launch_goal, open_draft, prepare_back_to_blueprint, prepare_retry,
-    start_prompt, start_session,
+    finish_questions, launch_goal, open_draft, plan_design_version, prepare_back_to_blueprint,
+    prepare_retry, start_prompt, start_session,
 };
 use crate::phase0::{drive, gate};
 use crate::platform::promote::Platform;
@@ -4664,7 +4664,13 @@ pub(crate) fn unseen_design(
     else {
         return Ok(None);
     };
-    let design = gate::design(conn, &goal_id).map_err(|_| internal())?;
+    // A start goes by the design of the plan, which is not the newest one when a later version
+    // waits for its confirmation.
+    let version = match phase {
+        "launching" => plan_design_version(conn, &goal_id).map_err(|_| internal())?,
+        _ => None,
+    };
+    let design = load_blueprint(conn, &goal_id, version).map_err(|_| internal())?;
     let unseen = design.is_some_and(|bp| bp.contracts.in_folders());
     Ok(unseen.then(|| {
         crate::control::rejected(
