@@ -382,6 +382,50 @@ fn what_was_on_main_before_the_card_is_not_its_doing() {
     assert_eq!(baseline(&f), [("app.py".to_owned(), 1)]);
 }
 
+/// The engine asks for `ruff` by another name, so that one of this machine is never found.
+const LINT: &str = "lint-here";
+
+fn under_another_name(f: &Registered) {
+    let changed = f.conn.execute(
+        "UPDATE blueprints SET contracts_json = replace(contracts_json, '[\"ruff\",', ?)",
+        [format!("[\"{LINT}\",")],
+    );
+    assert_eq!(changed.unwrap(), 1);
+    let stored: String = f
+        .conn
+        .query_row("SELECT contracts_json FROM blueprints", [], |r| r.get(0))
+        .unwrap();
+    assert!(stored.contains(LINT), "{stored}");
+}
+
+const NOT_RUN: &str = "The lint check did not run";
+
+#[test]
+fn a_judge_hears_of_the_last_check_and_not_of_one_before_it() {
+    let Some(m) = Machine::new(true) else { return };
+    let mut f = repository(&[("app.py", "x = 1\n")]);
+    design(&mut f, detected());
+    under_another_name(&f);
+    let here = m.dir.path().join(LINT);
+    fs::rename(m.dir.path().join("ruff"), &here).unwrap();
+    let python = m.python();
+    assert_eq!(change(&f, &python, "app.py", "x = 2\n"), Turn::Judging);
+    assert_eq!(report(&f)["ran"], serde_json::json!(["nonexec", "lint"]));
+    // The tool goes, and another policy asks for the check again before the judge starts.
+    fs::remove_file(here).unwrap();
+    apply_policy(&f.conn, "[memory]\nmode='normal'\n", 2);
+    let mut judge = Hears(String::new());
+    assert_eq!(
+        finish(&f, &python, CARD, &mut judge).unwrap(),
+        Turn::Checking
+    );
+    let again = check_local(&f.paths, "R1", CARD, &attempt(&f, CARD), &python);
+    assert_eq!(again.unwrap(), Turn::Judging);
+    let _ = finish(&f, &python, CARD, &mut judge);
+    assert!(judge.0.contains(NOT_RUN), "{}", judge.0);
+    assert!(!judge.0.contains("Guardrail checks passed"), "{}", judge.0);
+}
+
 /// A later goal took in what a person committed, and the older one runs again after an undo.
 #[test]
 fn a_card_of_a_new_project_is_not_blamed_for_what_a_person_brought_to_main() {
