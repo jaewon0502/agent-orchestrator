@@ -3392,6 +3392,25 @@ pub(super) mod tests {
         assert_eq!(out, blocked);
         assert_eq!((canonical_main(&f), landed_branch(&f)), before);
         assert!(pending_undo(&f).is_none());
+        git_ok(&f.source, &["config", "--unset", "remote.origin.promisor"]);
+
+        // Nor is a folder gone that nobody can look into.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let source = f.source.clone();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).unwrap();
+            let out = undo_last(&mut f, NOW + 5.0);
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+            let closed = LandingBlockReason::InvalidRepository("the folder cannot be looked into");
+            assert!(
+                matches!(&out, Ok(UndoLastOutcome::LandingBlocked { reason, .. }) if *reason == closed),
+                "{out:?}"
+            );
+            assert_eq!((canonical_main(&f), landed_branch(&f)), before);
+        }
+        let out = undo_last(&mut f, NOW + 6.0).unwrap();
+        assert!(matches!(out, UndoLastOutcome::Undone { .. }), "{out:?}");
+        assert_eq!(landed_branch(&f), canonical_main(&f));
 
         for whole_folder in [true, false] {
             let mut f = RepoFixture::new();

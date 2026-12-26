@@ -336,7 +336,7 @@ pub(crate) fn inspect_within(
 
     // Refuse broken git metadata at or above `canon` (e.g. a `.git` file pointing to a missing
     // worktree) so Screen 0 never offers `git init` or `here` inside a broken checkout.
-    if has_git_metadata(&canon) {
+    if matches!(has_git_metadata(&canon), Ok(true)) {
         return refused(display);
     }
 
@@ -363,10 +363,25 @@ pub(crate) fn inspect_within(
 }
 
 /// Whether there is a `.git` at or above `canon`, a broken one too.
-fn has_git_metadata(canon: &Path) -> bool {
-    canon
-        .ancestors()
-        .any(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())
+///
+/// # Errors
+/// None was found, but not every place could be looked at: why the first could not.
+fn has_git_metadata(canon: &Path) -> std::io::Result<bool> {
+    let mut unseen = Ok(false);
+    for ancestor in canon.ancestors() {
+        match ancestor.join(".git").symlink_metadata() {
+            Ok(_) => return Ok(true),
+            Err(e) if is_missing(&e) => {}
+            Err(e) => unseen = unseen.and(Err(e)),
+        }
+    }
+    unseen
+}
+
+/// Whether `err` says that nothing is at a path.
+fn is_missing(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(err.kind(), NotFound | NotADirectory)
 }
 
 /// The check Seed makes right before it fetches from the folder at `path`, and landing right
@@ -377,11 +392,12 @@ fn has_git_metadata(canon: &Path) -> bool {
 /// `path` is no longer a directory of this user's outside the orch roots inside a work tree, or
 /// the repository fails [`repository_allowed`].
 pub(crate) fn check_repository(path: &Path, guard: &FolderGuard) -> Result<(), Unfit> {
-    let lost = |err: std::io::Error| match err.kind() {
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+    let lost = |err: std::io::Error| {
+        if is_missing(&err) {
             Unfit::Gone("the folder is not there")
+        } else {
+            Unfit::disk("the folder cannot be reached", &err)
         }
-        _ => Unfit::disk("the folder cannot be reached", &err),
     };
     let canon = path.canonicalize().map_err(lost)?;
     let meta = fs::metadata(&canon).map_err(lost)?;
@@ -395,10 +411,14 @@ pub(crate) fn check_repository(path: &Path, guard: &FolderGuard) -> Result<(), U
         return Err(Unfit::NotAllowed("the folder overlaps a folder of orch"));
     }
     let top = git_toplevel(&canon).map_err(|unfit| match unfit {
-        Unfit::NotAllowed(_) if !has_git_metadata(&canon) => {
-            Unfit::Gone("the folder is no repository any more")
-        }
-        unfit => unfit,
+        // Git says the same of a folder it cannot look into, so its word is no sign that the
+        // repository is gone.
+        Unfit::NotAllowed(_) => match has_git_metadata(&canon) {
+            Ok(true) => unfit,
+            Ok(false) => Unfit::Gone("the folder is no repository any more"),
+            Err(e) => Unfit::disk("the folder cannot be looked into", &e),
+        },
+        _ => unfit,
     })?;
     repository_allowed(&canon, &top, guard)
 }
@@ -2804,6 +2824,7 @@ mod tests {
 
     #[test]
     fn a_refusal_says_what_is_wrong_or_that_there_was_no_answer() {
+        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap();
         let guard = guard_in(tmp.path());
         let repo = tmp.path().join("repo");
@@ -2821,6 +2842,18 @@ mod tests {
         fs::remove_file(repo.join(".git")).unwrap();
         committed_repo(&repo, &[("a.txt", "a\n")]);
         assert_eq!(said(), Ok(()));
+
+        // It is there, and nobody can look into it.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            for mode in [0o000, 0o600] {
+                fs::set_permissions(&repo, fs::Permissions::from_mode(mode)).unwrap();
+                let locked = said();
+                fs::set_permissions(&repo, fs::Permissions::from_mode(0o755)).unwrap();
+                let closed = Unfit::NotAllowed("the folder cannot be looked into");
+                assert_eq!(locked, Err(closed), "{mode:o}");
+            }
+        }
 
         // Whichever git is slow, that is no word against the repository.
         for (words, step) in [
