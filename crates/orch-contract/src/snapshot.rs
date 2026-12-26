@@ -956,6 +956,10 @@ pub struct ModelInfo {
 pub struct RouteSkip {
     pub offering_id: String,
     pub reason: MessageRef,
+    /// The company of the route's model, in `OrchestrationView`: a company whose routes are all
+    /// skipped is in no `ModelInfo` there. Added after the contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
 }
 
 /// DESIGN.md §27.3 `RoleRouteView`.
