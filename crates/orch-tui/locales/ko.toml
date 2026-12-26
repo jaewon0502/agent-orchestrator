@@ -1453,6 +1453,7 @@ ui.operate.models.preset.save_what = "가벼운 모델부터 쓰고, 설정의 �
 ui.operate.models.same_company = "만드는 회사와 판정하는 회사가 같습니다"
 ui.operate.models.pin_let_go = "고른 고정을 쓸 수 없어 풀었습니다"
 ui.operate.models.settings_pin_let_go = "그 회사를 꺼서 설정의 고정이 이 목표에서만 풀립니다"
+ui.operate.models.settings_pins_kept = "설정의 고정 {n}건 유지"
 ui.operate.models.plan = "카드별 모델"
 ui.operate.models.plan_about = "카드마다 지금 시작하면 어떤 모델로 가는지 보여 줍니다."
 ui.operate.models.plan_started = "계획의 카드가 이미 출발했거나 바뀌었습니다."
