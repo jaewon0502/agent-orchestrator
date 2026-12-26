@@ -778,13 +778,48 @@ pub fn register(
     guard: &FolderGuard,
     now: f64,
 ) -> Result<String> {
+    let any = register_if(paths, folder, guard, now, |_| true)?;
+    any.map_err(|_| InstallError::FolderRefused)
+}
+
+/// As [`register`], but only while it works on `shown`, the folder that [`meant`] gave and that
+/// a person said yes to. The inner error is the folder it would work on now; nothing is made or
+/// changed then.
+///
+/// # Errors
+/// As [`register`].
+pub fn register_shown(
+    paths: &StatePaths,
+    folder: &Path,
+    shown: &Path,
+    guard: &FolderGuard,
+    now: f64,
+) -> Result<std::result::Result<String, PathBuf>> {
+    register_if(paths, folder, guard, now, |source| source == shown)
+}
+
+/// Register the folder that `folder` stands for if it is `agreed`, else give it back. It is
+/// looked up once, so that what is agreed is what is registered.
+fn register_if(
+    paths: &StatePaths,
+    folder: &Path,
+    guard: &FolderGuard,
+    now: f64,
+    agreed: impl Fn(&Path) -> bool,
+) -> Result<std::result::Result<String, PathBuf>> {
     let (source, kind, branch) = source_of(folder, guard)?;
     let (_lock, mut conn) = runtime::lock_state(paths)?;
     if let Some(repo) = find(&conn, &source, kind)? {
+        if !agreed(Path::new(&repo.source_path)) {
+            return Ok(Err(repo.source_path.into()));
+        }
         if let (FolderKind::Git, Some(branch)) = (kind, &branch) {
             follow_branch(&mut conn, &repo, branch)?;
         }
-        return Ok(repo.id);
+        return Ok(Ok(repo.id));
+    }
+    if !agreed(&source) {
+        return Ok(Err(source));
     }
     let branch = start_branch(&source, kind, branch)?;
     let source_path = source.to_str().ok_or(InstallError::FolderRefused)?;
@@ -810,7 +845,7 @@ pub fn register(
         work::insert_repo(tx, &row, now)?;
         kv_set(tx, &format!("repo:{id}:integrity"), &baseline, now)
     })?;
-    Ok(id)
+    Ok(Ok(id))
 }
 
 /// Apply the control files of `dir` when none were applied before: on the first screen
@@ -1540,7 +1575,16 @@ mod tests {
         let sub = repo.join("sub");
         let means = |folder| meant(&p.paths, folder, &p.guard).map_err(|e| format!("{e:?}"));
         assert_eq!(means(&sub)?, repo);
-        let id = register(&p.paths, &sub, &p.guard, 100.0).map_err(|e| format!("{e:?}"))?;
+        let shown = |shown: &Path| {
+            let done = register_shown(&p.paths, &sub, shown, &p.guard, 100.0);
+            done.map_err(|e| format!("{e:?}"))
+        };
+        // The person was shown the folder before it was in a repository.
+        assert_eq!(shown(&sub)?, Err(repo.clone()));
+        assert_eq!(rows(&p.paths), 0);
+        let id = shown(&repo)?.map_err(|other| format!("{other:?}"))?;
+        assert_eq!(shown(&repo)?, Ok(id.clone()));
+        assert_eq!(shown(&sub)?, Err(repo.clone()));
         // A folder inside it is the same repository.
         for folder in [&repo, &sub] {
             assert_eq!(means(folder)?, repo);
