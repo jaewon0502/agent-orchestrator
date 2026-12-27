@@ -5,13 +5,14 @@
 #[path = "../src/test_program.rs"]
 mod test_program;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -94,10 +95,8 @@ impl Typed<'_> {
             thread::sleep(Duration::from_millis(20));
         }
         let ended = fs::read_to_string(rc).map_or_else(|_| "no".into(), |c| c.trim().to_owned());
-        let home = self.home;
-        let status = home.command(ORCH).args(["status", "--json"]).output();
-        let status = status.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let log = fs::read_to_string(home.state().join("manager.log"));
+        let status = self.home.status();
+        let log = fs::read_to_string(self.home.state().join("manager.log"));
         format!("ended: {ended}\nstatus: {status:?}\nmanager.log: {log:?}")
     }
 
@@ -124,9 +123,8 @@ impl Typed<'_> {
     /// `kind` is the one thing the manager behind this screen has for the person to decide.
     fn waits_for(&mut self, kind: &str) {
         self.until(kind, |t| {
-            let out = t.home.command(ORCH).args(["status", "--json"]).output();
             let doc: serde_json::Value =
-                serde_json::from_slice(&out.unwrap().stdout).unwrap_or_default();
+                serde_json::from_str(&t.home.status().0).unwrap_or_default();
             let rows = doc["todo"].as_array();
             rows.is_some_and(|rows| rows.len() == 1 && rows[0]["kind"] == kind)
         });
@@ -279,8 +277,47 @@ impl Home {
         cmd
     }
 
-    /// `orch` with `args` at a terminal of its own, out of this test's ancestry: the shell that
-    /// starts it exits, so an agent CLI that runs the tests is not above it (§2.1).
+    /// Run `job` with `words` in a shell of its own, out of this test's ancestry: the shell that
+    /// starts it exits, so an agent CLI that runs the tests is not above it (§2.1). The job
+    /// begins once that shell is gone, and reads what is written here from its descriptor 3.
+    fn apart(mut shell: Command, job: &str, words: &[&OsStr]) -> (Child, ChildStdin) {
+        // SAFETY: setsid is async-signal-safe and touches no memory of this process.
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        // A job of a shell without job control reads nothing unless told to.
+        let mut shell = shell
+            .arg("-c")
+            .arg(format!("exec 3<&0; ( read -r go <&3; {job} ) &"))
+            .args(words)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Held open, the job has no end of input.
+        let mut keys = shell.stdin.take().unwrap();
+        assert!(shell.wait().unwrap().success());
+        keys.write_all(b"\n").unwrap();
+        (shell, keys)
+    }
+
+    /// What `orch status --json` prints, and what it says when it is refused.
+    fn status(&self) -> (String, String) {
+        let mut shell = self.command("/bin/sh");
+        shell.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let job = r#""$0" status --json 3<&-"#;
+        let (shell, _keys) = Self::apart(shell, job, &[ORCH.as_ref()]);
+        // Both stay open until the job ends.
+        let out = shell.wait_with_output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (text(&out.stdout), text(&out.stderr))
+    }
+
+    /// `orch` with `args` at a terminal of its own, out of this test's ancestry.
     fn types_in(&self, folder: &str, args: &[&str]) -> Typed<'_> {
         self.types_at(&self.start(), folder, args)
     }
@@ -318,31 +355,14 @@ impl Home {
         let mut shell = self.command("/bin/sh");
         shell
             .current_dir(self.0.join(folder))
-            .env("ENTRY_PID", out.with_extension("pid"));
-        // SAFETY: setsid is async-signal-safe and touches no memory of this process.
-        unsafe {
-            shell.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        // A job of a shell without job control reads nothing unless told to.
-        let line = r#"exec 3<&0; ( cat <&3 | "$@" >"$0.out" 2>&1; echo $? >"$0.tmp"; mv "$0.tmp" "$0.rc" ) &"#;
-        let mut shell = shell
-            .arg("-c")
-            .arg(line)
-            .arg(&out)
-            .args(&words)
-            .stdin(Stdio::piped())
+            .env("ENTRY_PID", out.with_extension("pid"))
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        // Held open, the terminal has no end of input.
-        let keys = shell.stdin.take().unwrap();
-        assert!(shell.wait().unwrap().success());
+            .stderr(Stdio::null());
+        let job = r#"cat <&3 | "$@" >"$0.out" 2>&1; echo $? >"$0.tmp"; mv "$0.tmp" "$0.rc""#;
+        let words: Vec<&OsStr> = std::iter::once(out.as_os_str())
+            .chain(words.iter().map(OsStr::new))
+            .collect();
+        let (_, keys) = Self::apart(shell, job, &words);
         Typed {
             home: self,
             out,
@@ -653,6 +673,36 @@ fn leaving_after_a_managed_login_says_what_stays() {
     let stays = about("open_left_login", home.state().to_str().unwrap());
     assert!(text.contains(&stays), "{text}");
     assert!(!text.contains(&ko("open_cancelled")), "{text}");
+}
+
+/// An agent CLI above the tests is refused at the human socket (§2.1), so everything a test
+/// asks the manager comes from outside its ancestry. CI has no such CLI, so one is put there.
+#[test]
+fn the_tests_are_answered_below_an_agent_cli_too() {
+    use orch_engine::peercheck::{agent_cli_above, process_table};
+    let below = |line: &str| {
+        let mut agent = Command::new("/bin/sh");
+        agent.arg0("claude").args(["-c", line, "sh"]);
+        agent
+    };
+    let mut agent = below("read -r end; exit 0")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let seen = agent_cli_above(agent.id().into(), &process_table().unwrap(), None);
+    drop(agent.stdin.take());
+    assert!(agent.wait().unwrap().success());
+    assert_eq!(seen.as_deref(), Some("claude"));
+
+    let test = "control_files_that_were_there_first_wait_for_the_person";
+    let out = below("\"$@\"; exit $?")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
 }
 
 /// Control files nobody confirmed yet are shown before they apply, whatever the first-run page
