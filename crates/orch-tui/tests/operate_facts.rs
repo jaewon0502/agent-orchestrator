@@ -267,6 +267,20 @@ fn w_says_whether_more_workers_would_help_once_it_is_known() {
     assert!(!unknown.contains(ko(T::MakeupWidth)), "{unknown}");
 }
 
+/// The width is worked out from the time of the checks, the judging and the merge (§12).
+#[test]
+fn w_names_all_that_has_to_keep_up_with_the_workers() {
+    for text in [T::MakeupWidthRoom, T::MakeupWidthMore, T::MakeupWidthFull] {
+        for word in ["검사", "판정", "병합"] {
+            assert!(ko(text).contains(word), "{word}: {}", ko(text));
+        }
+        let en = text.text(Locale::En);
+        for word in ["checks", "judging", "merging"] {
+            assert!(en.contains(word), "{word}: {en}");
+        }
+    }
+}
+
 /// Too many programs run and every account is used up: another worker could not start either.
 #[test]
 fn w_does_not_advise_more_workers_when_none_can_start() {
