@@ -676,7 +676,8 @@ fn leaving_after_a_managed_login_says_what_stays() {
 }
 
 /// §23.1: a CLI that was taken out is not proposed again, on the page and in the question of a
-/// terminal that cannot draw it, until the person logs in to it with `orch login`.
+/// terminal that cannot draw it, until the person takes it back: when `orch` says that it is left
+/// out, or with `orch login`. The page never shows it as one that will be used.
 #[test]
 fn a_cli_taken_out_on_the_page_stays_out_until_it_is_taken_back() {
     let home = Home::new();
@@ -715,9 +716,13 @@ fn a_cli_taken_out_on_the_page_stays_out_until_it_is_taken_back() {
     assert_eq!(orch.ends().0, 0);
     assert_eq!(left_out(), "codex\n");
 
+    let kept_out = about("open_kept_out", "codex");
     for _ in 0..2 {
         let mut orch = home.types(&[]);
+        orch.shows(&kept_out);
+        orch.types("\r");
         orch.draws("ui.operate.first.no_roles");
+        assert!(!orch.screen().contains("codex"), "{}", orch.screen());
         orch.starts();
         orch.opens();
         orch.quits();
@@ -725,13 +730,27 @@ fn a_cli_taken_out_on_the_page_stays_out_until_it_is_taken_back() {
         assert_eq!(left_out(), "codex\n");
         assert!(!routes.exists());
     }
+    // Claude has no login of orch, so what holds for every CLI is this question.
+    let mut orch = home.types(&[]);
+    orch.shows(&kept_out);
+    orch.types("y\r");
+    orch.draws("ui.operate.badge.judge.single");
+    assert!(orch.screen().contains("codex"));
+    orch.types("q");
+    assert_eq!(orch.ends().0, 1);
+    assert_eq!(left_out(), "");
+    fs::write(home.state().join("left-out-clis"), "codex\n").unwrap();
 
-    // A terminal that cannot draw the page is asked in plain text, and hears why it is not used.
+    // A terminal that cannot draw the page is asked in plain text.
     fs::write(home.0.join("in"), "").unwrap();
     assert_eq!(home.types(&["stop"]).ends().0, 0);
     home.no_manager();
-    let used = || {
+    let used = |answer: Option<&str>| {
         let mut orch = home.types_plain(&[]);
+        if let Some(answer) = answer {
+            orch.shows(&kept_out);
+            orch.types(answer);
+        }
         orch.shows(ko("open_new").lines().next().unwrap());
         orch.types("q\r");
         let (_, text) = orch.ends();
@@ -745,13 +764,21 @@ fn a_cli_taken_out_on_the_page_stays_out_until_it_is_taken_back() {
             .last()
             .unwrap();
         let (told, used) = text.split_once(before).unwrap();
-        let told = told.contains(&about("open_kept_out", "codex"));
-        (told, used.lines().next().unwrap().trim().to_owned())
+        assert_eq!(told.contains(&kept_out), answer.is_some(), "{text}");
+        used.lines().next().unwrap().trim().to_owned()
     };
-    assert_eq!(used(), (true, "claude".to_owned()));
+    assert_eq!(used(Some("\r")), "claude");
     login();
     assert_eq!(left_out(), "");
-    assert_eq!(used(), (false, "claude, codex".to_owned()));
+    assert_eq!(used(None), "claude, codex");
+    fs::write(home.state().join("left-out-clis"), "claude\n").unwrap();
+    let mut orch = home.types_plain(&[]);
+    orch.shows(&about("open_kept_out", "claude"));
+    orch.types("y\r");
+    orch.shows(ko("open_new").lines().next().unwrap());
+    orch.types("q\r");
+    orch.ends();
+    assert_eq!(left_out(), "");
 }
 
 /// What a manager wrote before it died is still there after the next one started, each begins

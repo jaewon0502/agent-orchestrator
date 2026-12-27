@@ -9,7 +9,7 @@ use orch_client::{ClientError, StatusReport, StopOutcome};
 use orch_contract::text::is_terminal_safe;
 use orch_contract::{
     ActionParams, ActionResponse, ActionStatus, DisplayText, EngineState, GoalPhase, Locale,
-    StatusJson, TodoBrief, TodoItem, TodoKind,
+    StatusJson, StopState, TodoBrief, TodoItem, TodoKind,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -109,6 +109,7 @@ messages! {
     ScopeCard = "scope_card",
     ScopeOffering = "scope_offering",
     ScopeVendor = "scope_vendor",
+    ScopeRepo = "scope_repo",
     PhaseIntake = "phase_intake",
     PhaseQuestioning = "phase_questioning",
     PhaseBlueprint = "phase_blueprint",
@@ -127,6 +128,7 @@ messages! {
     TodoResumeAll = "todo_resume_all",
     TodoResumePause = "todo_resume_pause",
     TodoResumeScope = "todo_resume_scope",
+    TodoRepoChanged = "todo_repo_changed",
     TodoUnhold = "todo_unhold",
     TodoPackageRequest = "todo_package_request",
     TodoOneWayReview = "todo_one_way_review",
@@ -691,10 +693,21 @@ fn what_to_do(s: &StatusJson, item: &TodoBrief) -> String {
         | TodoKind::ResumeScope => rest.filter(|rest| *rest != "all"),
         _ => None,
     };
+    // The to-do list has one kind for every partial stop; the stop itself says which it is.
+    let stop = target.or(rest).and_then(|id| {
+        let of = |s: &&StopState| s.targets.iter().any(|t| t == id);
+        Some((s.engine.stops.iter().find(of)?.scope.as_str(), id))
+    });
+    let command = stop.map_or("orch".to_owned(), |(scope, id)| {
+        format!("orch resume --{} {}", plain(scope), plain(id))
+    });
     let phase = target.and_then(|id| s.goals.iter().find(|g| g.goal_id == id));
     let what = match (item.kind, phase.map(|g| g.phase)) {
         (TodoKind::CredentialMissing, _) if named.is_some() => Some(Msg::TodoCliLogin),
         (TodoKind::AgyLogin, _) => Some(Msg::TodoCliLogin),
+        (TodoKind::ResumeScope, _) if stop.is_some_and(|(scope, _)| scope == "repo") => {
+            Some(Msg::TodoRepoChanged)
+        }
         (TodoKind::Phase0Waiting, Some(GoalPhase::Questioning)) => Some(Msg::TodoPhase0Questions),
         // Here nothing but an account is waited for. Elsewhere it may be the person.
         (
@@ -703,7 +716,10 @@ fn what_to_do(s: &StatusJson, item: &TodoBrief) -> String {
         ) => Some(Msg::TodoPhase0NoRoute),
         (kind, _) => word("todo", kind.as_str()),
     };
-    let what = what.map_or_else(|| plain(item.kind.as_str()).to_owned(), |w| say(l, w, &[]));
+    let what = what.map_or_else(
+        || plain(item.kind.as_str()).to_owned(),
+        |w| say(l, w, &[("command", &command)]),
+    );
     match target.or(named) {
         Some(name) => say(
             l,
@@ -1056,6 +1072,37 @@ mod tests {
             let code = plain(kind.as_str());
             assert!(!text.contains(code) && !text.contains(":all"), "{text}");
         }
+        // What is stopped, as the engine names it, and how it goes on.
+        for (scope, target, resume) in [
+            ("all", None, None),
+            ("card", Some("C00012"), Some("orch resume --card C00012")),
+            ("offering", Some("r.a"), Some("orch resume --offering r.a")),
+            (
+                "vendor",
+                Some("google"),
+                Some("orch resume --vendor google"),
+            ),
+            ("repo", Some("R1"), None),
+        ] {
+            let targets: Vec<_> = target.into_iter().collect();
+            let stop = json!({"scope": scope, "targets": targets, "since": 1.0});
+            status.engine.stops = vec![serde_json::from_value(stop).unwrap()];
+            let id = format!("resume_scope:{}", target.unwrap_or("all"));
+            status.todo = vec![item(&id, "resume_scope", None)];
+            for locale in [Locale::Ko, Locale::En] {
+                status.modes.locale = locale;
+                let text = summary(&status, true);
+                let words = word("scope", scope).unwrap_or_else(|| panic!("no words: {scope}"));
+                let words = say(locale, words, &[("target", target.unwrap_or(""))]);
+                let stops = say(locale, Msg::SummaryStops, &[("stops", &words)]);
+                assert!(text.contains(&format!("\n{stops}\n")), "{text}");
+                assert!(text.contains(resume.unwrap_or("")), "{text}");
+                // Only a look at what changed says whether a repository may go on.
+                let changed = text.contains(&say(locale, Msg::TodoRepoChanged, &[]));
+                assert_eq!(changed, scope == "repo", "{text}");
+            }
+        }
+        status.engine.stops.clear();
         // What the first person who tried it saw, and a login that was lost later.
         status.todo = vec![
             item("credential_missing:all", "credential_missing", None),

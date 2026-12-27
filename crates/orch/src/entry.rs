@@ -3,7 +3,7 @@
 //! the running manager, and `orch doctor` checks the machine. What they say comes from
 //! `messages/{ko,en}.toml` through [`light`]. Nothing is made before the person agrees.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead as _, IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _};
@@ -413,7 +413,7 @@ impl Place {
             folder,
             meant,
             logged_in: Cell::new(false),
-            before: RefCell::new(self.left_out()),
+            kept_out: self.still_left_out(&mut ask),
         };
         Some(match first::open(&setup, locale(), places) {
             Ok(Some(started)) => started.map(|notes| {
@@ -448,21 +448,11 @@ impl Place {
         // leave out before; later ones are the person's. Those that wait to be applied are the home's
         // to show.
         let first = applied.is_empty() && !self.has_routes();
-        let left: Vec<_> = self.left_out().into_iter().collect();
-        let mut found = first.then(|| probe.found(&machine.clis).without(&left));
-        let kept_out: Vec<_> = machine
-            .clis
-            .iter()
-            .filter(|c| c.adapter == "available" && c.login != LoginState::Missing)
-            .filter(|c| first && left.contains(&c.harness))
-            .map(|c| c.harness.as_str())
-            .collect();
-        if !kept_out.is_empty() {
-            let file = shown(&self.paths.root.join(LEFT_OUT));
-            let args = [("clis", kept_out.join(", ")), ("file", file)];
-            let args = args.each_ref().map(|(k, v)| (*k, v.as_str()));
-            tell(Msg::OpenKeptOut, &args);
-        }
+        let mut found = first.then(|| {
+            probe
+                .found(&machine.clis)
+                .without(&self.still_left_out(ask))
+        });
         if found.as_ref().is_some_and(|f| f.harnesses().is_empty()) {
             if !machine.clis.iter().any(|c| c.adapter == "available") {
                 return Err(refuse(Msg::OpenNoCli, &[]));
@@ -721,6 +711,21 @@ impl Place {
         }
     }
 
+    /// The CLIs left out before that stay out. The person hears of each, and can take it back:
+    /// nothing else that is shown would say why it is not used.
+    fn still_left_out(&self, ask: &mut dyn FnMut(&str) -> Option<String>) -> Vec<String> {
+        let mut names: Vec<_> = self.left_out().into_iter().collect();
+        names.retain(|name| {
+            let harness = [("harness", light::plain(name))];
+            let back = ask(&say(locale(), Msg::OpenKeptOut, &harness)).as_deref() == Some("y");
+            if back {
+                self.take_back(name);
+            }
+            !back
+        });
+        names
+    }
+
     /// Forget that the person left `harness` out: a new login to it asks again.
     fn take_back(&self, harness: &str) {
         let mut names = self.left_out();
@@ -794,15 +799,8 @@ struct FirstRun<'a> {
     meant: PathBuf,
     /// A CLI's own login was opened in a folder of orch, which stays.
     logged_in: Cell<bool>,
-    /// The CLIs left out before that the person has not touched on this page.
-    before: RefCell<BTreeSet<String>>,
-}
-
-/// The CLIs that a start leaves out: those the page says, and those of `before`. One the page has
-/// said is up to the page from then on, so to leave it out and take it in again takes it back.
-fn all_left_out(before: &mut BTreeSet<String>, page: &[String]) -> Vec<String> {
-    before.retain(|name| !page.contains(name));
-    before.iter().chain(page).cloned().collect()
+    /// The CLIs left out before that stay out. The page has no word for one, so it is not on it.
+    kept_out: Vec<String>,
 }
 
 impl first::Setup for FirstRun<'_> {
@@ -825,14 +823,13 @@ impl first::Setup for FirstRun<'_> {
         let mut report = self
             .probe
             .detect(machine.clone(), folder, true, locale(), false, now);
-        let left_out = all_left_out(&mut self.before.borrow_mut(), left_out);
+        report.clis.retain(|c| !self.kept_out.contains(&c.harness));
+        let left_out = [&self.kept_out, left_out].concat();
         install::propose(&mut report, &found.clone().without(&left_out));
         report
     }
 
     fn login(&self, harness: &str) {
-        // As `orch login` does: who logs in to a CLI wants it.
-        self.before.borrow_mut().remove(harness);
         if let Err(reply) = self.place.login(harness, 1) {
             let _ = reply.emit();
             ask(&say(locale(), Msg::LoginBack, &[]));
@@ -843,7 +840,7 @@ impl first::Setup for FirstRun<'_> {
     }
 
     fn start(&self, (_, found): &Self::Found, left_out: &[String]) -> Self::Done {
-        let left_out = all_left_out(&mut self.before.borrow_mut(), left_out);
+        let left_out = [&self.kept_out, left_out].concat();
         let found = found.clone().without(&left_out);
         let notes = self
             .place
@@ -1447,21 +1444,6 @@ mod tests {
             since: 0.0,
         });
         assert_eq!(left(&s), Left::Nothing);
-    }
-
-    /// A CLI left out before stays out until the person touches it on the page.
-    #[test]
-    fn what_was_left_out_before_is_taken_back_on_the_page_only() {
-        let names = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
-        let mut before: BTreeSet<_> = names(&["agy", "codex"]).into_iter().collect();
-        let mut left_out = |page: &[&str]| all_left_out(&mut before, &names(page));
-        assert_eq!(left_out(&[]), ["agy", "codex"]);
-        assert_eq!(left_out(&["agy"]), ["codex", "agy"]);
-        assert_eq!(left_out(&[]), ["codex"]);
-        // A page that shows them left out from the start says so with its first word.
-        let mut before: BTreeSet<_> = names(&["agy"]).into_iter().collect();
-        assert_eq!(all_left_out(&mut before, &names(&["agy"])), ["agy"]);
-        assert!(all_left_out(&mut before, &[]).is_empty());
     }
 
     /// The person's no is kept, and a CLI the files name is not asked about.
