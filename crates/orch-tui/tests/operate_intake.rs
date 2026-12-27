@@ -513,7 +513,18 @@ fn a_new_playbook_makes_a_version_that_needs_its_own_approval() {
     r.idle();
     let sent = r.sent();
     assert_eq!(sent[1].action(), ActionKind::BlueprintConfirm);
-    assert_eq!(sent[1].expect.blueprint.as_ref().unwrap().version, 3);
+    assert_eq!(sent[1].expect.blueprint.as_ref().unwrap().version, 2);
+    // The planner had not written version 2 again yet. The one it wrote then can be confirmed.
+    assert_eq!(r.screen.notice(), Some(T::Rejected));
+    assert_eq!(r.phase(), GoalPhase::Blueprint);
+    r.take_news();
+    r.settle();
+    r.enter();
+    r.idle();
+    let sent = r.sent();
+    assert_eq!(sent[2].action(), ActionKind::BlueprintConfirm);
+    assert_eq!(sent[2].expect.blueprint.as_ref().unwrap().version, 3);
+    assert_eq!(r.phase(), GoalPhase::Preparing);
 }
 
 /// Files for one test, removed at its end.
