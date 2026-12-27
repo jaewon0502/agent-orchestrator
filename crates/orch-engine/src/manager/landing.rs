@@ -1030,6 +1030,20 @@ pub(super) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool 
 /// # Errors
 /// Nobody knows: git did not answer, or cannot read the history.
 pub(super) fn holds(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, LandingError> {
+    holds_after(dir, ancestor, descendant, None)
+}
+
+/// [`holds`] for an `ancestor` that the commit `before` is known not to hold. Where git needs a
+/// walk to say no, it leaves out the history of `before`, which may be long or damaged.
+///
+/// # Errors
+/// As [`holds`].
+pub(super) fn holds_after(
+    dir: &Path,
+    ancestor: &str,
+    descendant: &str,
+    before: Option<&str>,
+) -> Result<bool, LandingError> {
     let step = "the history cannot be read";
     let args = ["merge-base", "--is-ancestor", ancestor, descendant];
     match ask_git(dir, true, &args, None, step)? {
@@ -1040,8 +1054,16 @@ pub(super) fn holds(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool
     // Git ends with 128 for a commit it lacks too, and no lookup of that commit alone tells it
     // from one in a pack git cannot open. A walk through all of `descendant` that ends well and
     // does not meet it does.
-    let walk = ["rev-list", descendant];
-    let walked = ask_git(dir, true, &walk, None, step)?.map_err(|_| no_answer(step))?;
+    let without = before.map(|before| format!("^{before}"));
+    let mut walked = Err(128);
+    if let Some(without) = &without {
+        walked = ask_git(dir, true, &["rev-list", descendant, without], None, step)?;
+    }
+    // The repository may lack `before` too.
+    if walked.is_err() {
+        walked = ask_git(dir, true, &["rev-list", descendant], None, step)?;
+    }
+    let walked = walked.map_err(|_| no_answer(step))?;
     let met = walked
         .split(|&b| b == b'\n')
         .any(|sha| sha == ancestor.as_bytes());

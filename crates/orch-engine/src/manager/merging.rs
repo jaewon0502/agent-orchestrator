@@ -1098,8 +1098,13 @@ impl Engine<'_> {
             let of = |state: &str| own.iter().filter(|c| c.state == state).count();
             let merged = of("merged");
             // A skipped card is finished too, even when no other is left (§25.6). A goal
-            // without cards is still being planned.
-            if !own.is_empty() && merged + of("cancelled") == own.len() {
+            // without cards is still being planned. While an undo of it is open, a card that
+            // counts as merged may be undone.
+            if !own.is_empty()
+                && merged + of("cancelled") == own.len()
+                && !(orch_store::user_version(self.conn)? >= 4
+                    && undo::has_open_revert_for_goal(self.conn, &goal.id)?)
+            {
                 write(self.conn, |tx| {
                     // `set_goal_state` also moves the phase to `done`, which stays the end of
                     // a goal made without Screen 0. A Screen 0 goal that was `running` stays
