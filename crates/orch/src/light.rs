@@ -8,8 +8,8 @@
 use orch_client::{ClientError, StatusReport, StopOutcome};
 use orch_contract::text::is_terminal_safe;
 use orch_contract::{
-    ActionParams, ActionResponse, ActionStatus, DisplayText, EngineState, Locale, StatusJson,
-    TodoItem,
+    ActionParams, ActionResponse, ActionStatus, DisplayText, EngineState, GoalPhase, Locale,
+    StatusJson, TodoBrief, TodoItem, TodoKind,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -37,7 +37,6 @@ macro_rules! messages {
         pub(crate) enum Msg { $($name,)* }
 
         impl Msg {
-            #[cfg(test)]
             const ALL: &[Msg] = &[$(Msg::$name,)*];
 
             const fn key(self) -> &'static str {
@@ -99,6 +98,72 @@ messages! {
     SummaryGoal = "summary_goal",
     SummaryTodo = "summary_todo",
     SummaryItem = "summary_item",
+    SummaryAbout = "summary_about",
+    StateStarting = "state_starting",
+    StateRunning = "state_running",
+    StatePaused = "state_paused",
+    StateStopped = "state_stopped",
+    StateDegraded = "state_degraded",
+    StateOffline = "state_offline",
+    ScopeAll = "scope_all",
+    ScopeCard = "scope_card",
+    ScopeOffering = "scope_offering",
+    ScopeVendor = "scope_vendor",
+    PhaseIntake = "phase_intake",
+    PhaseQuestioning = "phase_questioning",
+    PhaseBlueprint = "phase_blueprint",
+    PhasePreparing = "phase_preparing",
+    PhasePrepFailed = "phase_prep_failed",
+    PhasePlanning = "phase_planning",
+    PhaseLaunching = "phase_launching",
+    PhaseRunning = "phase_running",
+    PhaseBriefing = "phase_briefing",
+    PhaseLanded = "phase_landed",
+    PhaseDone = "phase_done",
+    PhaseSeedOnly = "phase_seed_only",
+    PhaseCancelled = "phase_cancelled",
+    UrgencyDecideNow = "urgency_decide_now",
+    UrgencyFyi = "urgency_fyi",
+    TodoResumeAll = "todo_resume_all",
+    TodoResumePause = "todo_resume_pause",
+    TodoResumeScope = "todo_resume_scope",
+    TodoUnhold = "todo_unhold",
+    TodoPackageRequest = "todo_package_request",
+    TodoOneWayReview = "todo_one_way_review",
+    TodoProofFailed = "todo_proof_failed",
+    TodoHillclimbDecision = "todo_hillclimb_decision",
+    TodoPhase0Waiting = "todo_phase0_waiting",
+    TodoPhase0Questions = "todo_phase0_questions",
+    TodoPhase0NoRoute = "todo_phase0_no_route",
+    TodoPrepFailed = "todo_prep_failed",
+    TodoPlanFailed = "todo_plan_failed",
+    TodoSe4Approval = "todo_se4_approval",
+    TodoSe4Unknown = "todo_se4_unknown",
+    TodoCredentialMissing = "todo_credential_missing",
+    TodoCliLogin = "todo_cli_login",
+    TodoTokenAge = "todo_token_age",
+    TodoOfferingToken = "todo_offering_token",
+    TodoNoCrossVerifier = "todo_no_cross_verifier",
+    TodoBaselineBlocked = "todo_baseline_blocked",
+    TodoCliStopped = "todo_cli_stopped",
+    TodoControlApply = "todo_control_apply",
+    TodoCommanderMassAction = "todo_commander_mass_action",
+    TodoDecisionConfirm = "todo_decision_confirm",
+    TodoDaemonMissing = "todo_daemon_missing",
+    TodoStateRootInstructions = "todo_state_root_instructions",
+    TodoM1Preview = "todo_m1_preview",
+    TodoLandingPending = "todo_landing_pending",
+    TodoBriefingUnread = "todo_briefing_unread",
+    TodoCliRefused = "todo_cli_refused",
+    TodoCliFollowed = "todo_cli_followed",
+    TodoSkillsConfirm = "todo_skills_confirm",
+    TodoPackageAutoInstalled = "todo_package_auto_installed",
+    TodoModelPlanChanged = "todo_model_plan_changed",
+    TodoLessonSuggest = "todo_lesson_suggest",
+    TodoArenaResult = "todo_arena_result",
+    TodoOfferingOff = "todo_offering_off",
+    TodoLimitsExhausted = "todo_limits_exhausted",
+    TodoPaidCredits = "todo_paid_credits",
     OpenAgentCli = "open_agent_cli",
     OpenUnanswered = "open_unanswered",
     OpenElsewhere = "open_elsewhere",
@@ -115,6 +180,7 @@ messages! {
     OpenNew = "open_new",
     OpenAdd = "open_add",
     OpenFoundMore = "open_found_more",
+    OpenKeptOut = "open_kept_out",
     OpenAdded = "open_added",
     OpenNotAdded = "open_not_added",
     LoginAgy = "login_agy",
@@ -596,9 +662,61 @@ pub(crate) fn plain(s: &str) -> &str {
     if is_plain(s) { s } else { "?" }
 }
 
+/// The words for `name`, a wire name of the contract, among the messages of `group`.
+fn word(group: &str, name: &str) -> Option<Msg> {
+    let own = |msg: &&Msg| {
+        let key = msg.key().strip_prefix(group);
+        key.and_then(|key| key.strip_prefix('_')) == Some(name)
+    };
+    Msg::ALL.iter().find(own).copied()
+}
+
+/// A wire name in the words a person reads.
+fn worded_name(l: Locale, group: &str, name: &str) -> String {
+    word(group, name).map_or_else(|| plain(name).to_owned(), |msg| say(l, msg, &[]))
+}
+
+/// What waits in `item` and what to do about it, after the id or the CLI it is about.
+fn what_to_do(s: &StatusJson, item: &TodoBrief) -> String {
+    let l = s.modes.locale;
+    let target = item.target.as_ref().map(|t| t.id.as_str());
+    // Without a target, the id ends with the CLI, the route or what was stopped.
+    let rest = item.item_id.split_once(':').map(|(_, rest)| rest);
+    let named = match item.kind {
+        TodoKind::CredentialMissing
+        | TodoKind::AgyLogin
+        | TodoKind::CliStopped
+        | TodoKind::OfferingOff
+        | TodoKind::PaidCredits
+        | TodoKind::ResumeScope => rest.filter(|rest| *rest != "all"),
+        _ => None,
+    };
+    let phase = target.and_then(|id| s.goals.iter().find(|g| g.goal_id == id));
+    let what = match (item.kind, phase.map(|g| g.phase)) {
+        (TodoKind::CredentialMissing, _) if named.is_some() => Some(Msg::TodoCliLogin),
+        (TodoKind::AgyLogin, _) => Some(Msg::TodoCliLogin),
+        (TodoKind::Phase0Waiting, Some(GoalPhase::Questioning)) => Some(Msg::TodoPhase0Questions),
+        // Here nothing but an account is waited for. Elsewhere it may be the person.
+        (
+            TodoKind::Phase0Waiting,
+            Some(GoalPhase::Intake | GoalPhase::Planning | GoalPhase::Running),
+        ) => Some(Msg::TodoPhase0NoRoute),
+        (kind, _) => word("todo", kind.as_str()),
+    };
+    let what = what.map_or_else(|| plain(item.kind.as_str()).to_owned(), |w| say(l, w, &[]));
+    match target.or(named) {
+        Some(name) => say(
+            l,
+            Msg::SummaryAbout,
+            &[("name", plain(name)), ("what", &what)],
+        ),
+        None => what,
+    }
+}
+
 /// The human `orch status`: counts, stops and the queue pause, goals and to-do
-/// items, one per line, with the contract's wire names. A pause shows without
-/// its reason (render.py `_pause_text`).
+/// items, one per line, in words. The contract's wire names are for `--json`. A pause shows
+/// without its reason (render.py `_pause_text`).
 fn summary(s: &StatusJson, online: bool) -> String {
     let l = s.modes.locale;
     let c = &s.counters;
@@ -616,7 +734,10 @@ fn summary(s: &StatusJson, online: bool) -> String {
         say(
             l,
             Msg::SummaryManager,
-            &[("answer", &answer), ("state", s.engine.state.as_str())],
+            &[
+                ("answer", &answer),
+                ("state", &worded_name(l, "state", s.engine.state.as_str())),
+            ],
         ),
         say(
             l,
@@ -637,10 +758,10 @@ fn summary(s: &StatusJson, online: bool) -> String {
         .iter()
         .map(|stop| {
             let targets: Vec<&str> = stop.targets.iter().map(|t| plain(t)).collect();
-            if targets.is_empty() {
-                plain(&stop.scope).to_owned()
-            } else {
-                format!("{} {}", plain(&stop.scope), targets.join(" "))
+            let targets = targets.join(" ");
+            match word("scope", &stop.scope) {
+                Some(scope) => say(l, scope, &[("target", &targets)]),
+                None => format!("{} {targets}", plain(&stop.scope)),
             }
         })
         .collect();
@@ -665,7 +786,7 @@ fn summary(s: &StatusJson, online: bool) -> String {
             Msg::SummaryGoal,
             &[
                 ("goal", plain(&g.goal_id)),
-                ("phase", g.phase.as_str()),
+                ("phase", &worded_name(l, "phase", g.phase.as_str())),
                 ("merged", &n(g.cards_merged)),
                 ("total", &n(g.cards_total)),
                 ("held", &n(g.held)),
@@ -682,9 +803,8 @@ fn summary(s: &StatusJson, online: bool) -> String {
             l,
             Msg::SummaryItem,
             &[
-                ("item", plain(&t.item_id)),
-                ("kind", t.kind.as_str()),
-                ("urgency", t.urgency.as_str()),
+                ("urgency", &worded_name(l, "urgency", t.urgency.as_str())),
+                ("what", &what_to_do(s, t)),
             ],
         ));
     }
@@ -694,7 +814,7 @@ fn summary(s: &StatusJson, online: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_contract::CONTRACT_VERSION;
+    use orch_contract::{CONTRACT_VERSION, Urgency};
     use serde_json::json;
 
     fn ko(msg: Msg) -> String {
@@ -830,7 +950,10 @@ mod tests {
             say(
                 Locale::Ko,
                 Msg::SummaryManager,
-                &[("answer", &ko(Msg::SummaryOnline)), ("state", "running")],
+                &[
+                    ("answer", &ko(Msg::SummaryOnline)),
+                    ("state", &ko(Msg::StateRunning)),
+                ],
             ),
             say(
                 Locale::Ko,
@@ -847,7 +970,14 @@ mod tests {
             say(
                 Locale::Ko,
                 Msg::SummaryStops,
-                &[("stops", "all, card C00001 ?")],
+                &[(
+                    "stops",
+                    &format!(
+                        "{}, {}",
+                        ko(Msg::ScopeAll),
+                        say(Locale::Ko, Msg::ScopeCard, &[("target", "C00001 ?")])
+                    ),
+                )],
             ),
             say(Locale::Ko, Msg::SummaryGoals, &[("count", "1")]),
             say(
@@ -855,7 +985,7 @@ mod tests {
                 Msg::SummaryGoal,
                 &[
                     ("goal", "G1"),
-                    ("phase", "running"),
+                    ("phase", &ko(Msg::PhaseRunning)),
                     ("merged", "1"),
                     ("total", "5"),
                     ("held", "3"),
@@ -866,9 +996,15 @@ mod tests {
                 Locale::Ko,
                 Msg::SummaryItem,
                 &[
-                    ("item", "T1"),
-                    ("kind", "unhold"),
-                    ("urgency", "decide_now"),
+                    ("urgency", &ko(Msg::UrgencyDecideNow)),
+                    (
+                        "what",
+                        &say(
+                            Locale::Ko,
+                            Msg::SummaryAbout,
+                            &[("name", "C00001"), ("what", &ko(Msg::TodoUnhold))],
+                        ),
+                    ),
                 ],
             ),
         ];
@@ -888,6 +1024,83 @@ mod tests {
             &[("stops", &ko(Msg::SummaryNoStops))],
         );
         assert!(summary(&empty, true).contains(&format!("\n{none}\n")));
+    }
+
+    /// `orch status --json` gives a program the codes. A person gets words for every one of them,
+    /// and what to do.
+    #[test]
+    fn the_summary_says_everything_in_words() {
+        for phase in GoalPhase::ALL {
+            assert!(word("phase", phase.as_str()).is_some(), "{phase:?}");
+        }
+        for state in EngineState::ALL {
+            assert!(word("state", state.as_str()).is_some(), "{state:?}");
+        }
+        for urgency in Urgency::ALL {
+            assert!(word("urgency", urgency.as_str()).is_some(), "{urgency:?}");
+        }
+
+        let mut status = sample();
+        status.engine.stops.clear();
+        status.goals[0].phase = GoalPhase::Intake;
+        let item = |id: &str, kind: &str, goal: Option<&str>| {
+            let target = goal.map(|id| json!({"kind": "G", "id": id}));
+            serde_json::from_value(json!({
+                "item_id": id, "kind": kind, "urgency": "decide_now", "target": target,
+            }))
+            .unwrap()
+        };
+        for kind in TodoKind::ALL {
+            status.todo = vec![item("x:all", kind.as_str(), None)];
+            let text = summary(&status, true);
+            let code = plain(kind.as_str());
+            assert!(!text.contains(code) && !text.contains(":all"), "{text}");
+        }
+        // What the first person who tried it saw, and a login that was lost later.
+        status.todo = vec![
+            item("credential_missing:all", "credential_missing", None),
+            item("phase0_waiting:G1", "phase0_waiting", Some("G1")),
+            item("credential_missing:codex", "credential_missing", None),
+        ];
+        for locale in [Locale::Ko, Locale::En] {
+            status.modes.locale = locale;
+            let text = summary(&status, true);
+            for code in [
+                "credential_missing",
+                "phase0",
+                "decide_now",
+                "intake",
+                ":all",
+            ] {
+                assert!(!text.contains(code), "{code} in {text}");
+            }
+            // A manager without a route sees no new login, so the person hears what to do.
+            assert!(text.contains(&say(locale, Msg::TodoCredentialMissing, &[])));
+            let about = |name, what| {
+                let what = say(locale, what, &[]);
+                say(
+                    locale,
+                    Msg::SummaryAbout,
+                    &[("name", name), ("what", &what)],
+                )
+            };
+            assert!(
+                text.contains(&about("G1", Msg::TodoPhase0NoRoute)),
+                "{text}"
+            );
+            assert!(text.contains(&about("codex", Msg::TodoCliLogin)), "{text}");
+            // Nothing says yet which of its reasons a design waits for.
+            for (phase, what) in [
+                (GoalPhase::Questioning, Msg::TodoPhase0Questions),
+                (GoalPhase::Blueprint, Msg::TodoPhase0Waiting),
+                (GoalPhase::Running, Msg::TodoPhase0NoRoute),
+            ] {
+                let mut later = status.clone();
+                later.goals[0].phase = phase;
+                let text = summary(&later, true);
+                assert!(text.contains(&about("G1", what)), "{phase:?} {text}");
+            }
+        }
     }
 
     #[test]
@@ -910,7 +1123,7 @@ mod tests {
         let mut both = sample();
         both.engine.stops.truncate(1);
         both.engine.paused_reason = Some("human".into());
-        let stops = format!("all, {}", ko(Msg::SummaryPaused));
+        let stops = format!("{}, {}", ko(Msg::ScopeAll), ko(Msg::SummaryPaused));
         let line = say(Locale::Ko, Msg::SummaryStops, &[("stops", &stops)]);
         assert!(summary(&both, true).contains(&format!("\n{line}\n")));
     }

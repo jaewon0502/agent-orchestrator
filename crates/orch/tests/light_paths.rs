@@ -664,7 +664,7 @@ fn the_human_summary_uses_the_same_answer() {
     let online = ko("summary_online", &[]);
     let first = ko(
         "summary_manager",
-        &[("answer", &online), ("state", "running")],
+        &[("answer", &online), ("state", &ko("state_running", &[]))],
     );
     assert!(text.starts_with(&format!("{first}\n")), "{text}");
     assert!(text.ends_with(&empty_tail()), "{text}");

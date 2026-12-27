@@ -675,6 +675,136 @@ fn leaving_after_a_managed_login_says_what_stays() {
     assert!(!text.contains(&ko("open_cancelled")), "{text}");
 }
 
+/// §23.1: a CLI that was taken out is not proposed again, on the page and in the question of a
+/// terminal that cannot draw it, until the person logs in to it with `orch login`.
+#[test]
+fn a_cli_taken_out_on_the_page_stays_out_until_it_is_taken_back() {
+    let home = Home::new();
+    home.python();
+    home.repository();
+    script(
+        &home.0.join("bin/claude"),
+        "#!/bin/sh\ncase \"$1 $2\" in\n'--version ') echo '2.1.337 (Claude Code)';;\n'auth status') test -e \"$HOME/in\" || { echo '{\"loggedIn\":false}'; exit 1; };;\n*) exit 1;;\nesac\n",
+    );
+    script(
+        &home.0.join("bin/codex"),
+        "#!/bin/sh\ncase \"$*\" in\n--version) echo 'codex-cli 0.175.0';;\n'login status') if test -e \"$CODEX_HOME/in\"; then echo 'Logged in using ChatGPT'; else echo 'Not logged in'; exit 1; fi;;\n'debug models') echo '{\"models\":[{\"slug\":\"codex-test\",\"priority\":1,\"visibility\":\"list\"}]}';;\nlogin) echo TYPE-HERE; read answer; : >\"$CODEX_HOME/in\";;\n*) exit 2;;\nesac\n",
+    );
+    let login = || {
+        let mut orch = home.types(&["login", "codex"]);
+        orch.shows("TYPE-HERE");
+        orch.types("me\r");
+        assert_eq!(orch.ends().0, 0);
+    };
+    let left_out = || fs::read_to_string(home.state().join("left-out-clis")).unwrap_or_default();
+    let routes = home.0.join("config/control/routes.toml");
+    login();
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.badge.judge.single");
+    // The second row of the settings is Codex.
+    for key in ["o", "\u{1b}[B", " "] {
+        orch.types(key);
+        thread::sleep(Duration::from_millis(300));
+    }
+    orch.draws("ui.operate.first.left_out");
+    // One Enter closes the settings, the next one starts.
+    orch.starts();
+    orch.starts();
+    orch.opens();
+    orch.quits();
+    assert_eq!(orch.ends().0, 0);
+    assert_eq!(left_out(), "codex\n");
+
+    for _ in 0..2 {
+        let mut orch = home.types(&[]);
+        orch.draws("ui.operate.first.no_roles");
+        orch.starts();
+        orch.opens();
+        orch.quits();
+        assert_eq!(orch.ends().0, 0);
+        assert_eq!(left_out(), "codex\n");
+        assert!(!routes.exists());
+    }
+
+    // A terminal that cannot draw the page is asked in plain text, and hears why it is not used.
+    fs::write(home.0.join("in"), "").unwrap();
+    assert_eq!(home.types(&["stop"]).ends().0, 0);
+    home.no_manager();
+    let used = || {
+        let mut orch = home.types_plain(&[]);
+        orch.shows(ko("open_new").lines().next().unwrap());
+        orch.types("q\r");
+        let (_, text) = orch.ends();
+        let table: toml::Table = include_str!("../messages/ko.toml").parse().unwrap();
+        let asked = table["open_new"].as_str().unwrap();
+        let before = asked
+            .split_once("{used}")
+            .unwrap()
+            .0
+            .lines()
+            .last()
+            .unwrap();
+        let (told, used) = text.split_once(before).unwrap();
+        let told = told.contains(&about("open_kept_out", "codex"));
+        (told, used.lines().next().unwrap().trim().to_owned())
+    };
+    assert_eq!(used(), (true, "claude".to_owned()));
+    login();
+    assert_eq!(left_out(), "");
+    assert_eq!(used(), (false, "claude, codex".to_owned()));
+}
+
+/// What a manager wrote before it died is still there after the next one started, each begins
+/// with a line that says when, and a long log keeps its end only.
+#[test]
+fn the_log_of_an_earlier_manager_is_kept_within_a_bound() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    let path = home.state().join("manager.log");
+    let log = || fs::read_to_string(&path).unwrap();
+    let starts = |text: &str| {
+        let version = format!(" starts, orch {}", env!("CARGO_PKG_VERSION"));
+        text.lines().filter(|l| l.ends_with(&version)).count()
+    };
+    let stop = || {
+        assert_eq!(home.types(&["stop"]).ends().0, 0);
+        home.no_manager();
+    };
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.starts();
+    orch.opens();
+    orch.quits();
+    assert_eq!(orch.ends().0, 0);
+    assert_eq!(starts(&log()), 1, "{}", log());
+    stop();
+    let again = |wrote: &str| {
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(wrote.as_bytes()).unwrap();
+        let mut orch = home.types(&["resume"]);
+        orch.shows(&ko("open_stopped"));
+        orch.types("\r");
+        orch.opens();
+        orch.quits();
+        assert_eq!(orch.ends().0, 0);
+        stop();
+        log()
+    };
+    let text = again("its last words\n");
+    assert!(text.contains("its last words\n"), "{text}");
+    assert_eq!(starts(&text), 2, "{text}");
+    let text = again(&format!(
+        "{}its very last words\n",
+        "tick\n".repeat(400_000)
+    ));
+    assert!(text.len() < 1 << 20, "{}", text.len());
+    assert!(text.starts_with("tick\n") && text.contains("its very last words\n"));
+    assert_eq!(starts(&text), 1);
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+}
+
 /// An agent CLI above the tests is refused at the human socket (§2.1), so everything a test
 /// asks the manager comes from outside its ancestry. CI has no such CLI, so one is put there.
 #[test]

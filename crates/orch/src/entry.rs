@@ -3,9 +3,10 @@
 //! the running manager, and `orch doctor` checks the machine. What they say comes from
 //! `messages/{ko,en}.toml` through [`light`]. Nothing is made before the person agrees.
 
-use std::cell::Cell;
-use std::fs::OpenOptions;
-use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead as _, IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,7 @@ use orch_tui::maedeup::first::{self, Places};
 use orch_tui::maedeup::{Preferences, operate, terminal};
 
 use crate::light::{self, Msg, Reply, line, locale, say, why};
+use crate::script::clock;
 
 /// How long a manager may take to answer first: it may convert a database and look at the CLIs.
 const START: Duration = Duration::from_secs(90);
@@ -52,6 +54,11 @@ const RETAKE: Duration = Duration::from_secs(1);
 const SERVING: &str = "serving";
 /// The file under the state root that names the CLIs the person left out of the control files.
 const LEFT_OUT: &str = "left-out-clis";
+/// The file under the state root that the managers started at a terminal write their errors to.
+const LOG: &str = "manager.log";
+/// How long that file may be when a manager starts, and how much of its end a longer one keeps.
+const LOG_FULL: u64 = 1 << 20;
+const LOG_KEPT: i64 = 1 << 19;
 
 /// The installation, this folder and where to look for programs.
 pub(crate) struct Place {
@@ -108,6 +115,31 @@ pub(crate) fn request_id() -> Option<String> {
     let mut random = std::fs::File::open("/dev/urandom").ok()?;
     random.read_exact(&mut bytes).ok()?;
     Some(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+/// The log at `path` for one more manager, after what the earlier ones wrote, with a line that says
+/// when this one starts.
+fn log(path: &Path) -> io::Result<File> {
+    let mut log = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if log.metadata()?.len() > LOG_FULL {
+        let mut end = Vec::new();
+        log.seek(SeekFrom::End(-LOG_KEPT))?;
+        log.read_to_end(&mut end)?;
+        // From the first whole line on.
+        let from = end.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);
+        log.set_len(0)?;
+        log.write_all(&end[from..])?;
+    }
+    let at = clock(runtime::WallClock.now());
+    let version = env!("CARGO_PKG_VERSION");
+    writeln!(log, "{at} a manager starts, orch {version}")?;
+    Ok(log)
 }
 
 /// Whether a manager answers at the socket. An error when something is there that does not
@@ -381,6 +413,7 @@ impl Place {
             folder,
             meant,
             logged_in: Cell::new(false),
+            before: RefCell::new(self.left_out()),
         };
         Some(match first::open(&setup, locale(), places) {
             Ok(Some(started)) => started.map(|notes| {
@@ -411,10 +444,25 @@ impl Place {
             return Err(refuse(Msg::OpenNoGit, &[]));
         }
         let applied = install::offerings(&self.paths).unwrap_or_default();
-        // The first control files name every CLI that is logged in; later ones are the person's.
-        // Those that wait to be applied are the home's to show.
+        // The first control files name every CLI that is logged in and that the person did not
+        // leave out before; later ones are the person's. Those that wait to be applied are the home's
+        // to show.
         let first = applied.is_empty() && !self.has_routes();
-        let mut found = first.then(|| probe.found(&machine.clis));
+        let left: Vec<_> = self.left_out().into_iter().collect();
+        let mut found = first.then(|| probe.found(&machine.clis).without(&left));
+        let kept_out: Vec<_> = machine
+            .clis
+            .iter()
+            .filter(|c| c.adapter == "available" && c.login != LoginState::Missing)
+            .filter(|c| first && left.contains(&c.harness))
+            .map(|c| c.harness.as_str())
+            .collect();
+        if !kept_out.is_empty() {
+            let file = shown(&self.paths.root.join(LEFT_OUT));
+            let args = [("clis", kept_out.join(", ")), ("file", file)];
+            let args = args.each_ref().map(|(k, v)| (*k, v.as_str()));
+            tell(Msg::OpenKeptOut, &args);
+        }
         if found.as_ref().is_some_and(|f| f.harnesses().is_empty()) {
             if !machine.clis.iter().any(|c| c.adapter == "available") {
                 return Err(refuse(Msg::OpenNoCli, &[]));
@@ -630,14 +678,17 @@ impl Place {
         clis: &[CliDetect],
         ask: &mut dyn FnMut(&str) -> Option<String>,
     ) {
-        let declined = std::fs::read_to_string(self.paths.root.join(LEFT_OUT)).unwrap_or_default();
-        let new = |cli: &&CliDetect| {
+        let mut declined = self.left_out();
+        let new = |cli: &CliDetect, declined: &BTreeSet<String>| {
             cli.adapter == "available"
                 && cli.login == LoginState::Ok
                 && install::names(&self.control, &cli.harness) == Some(false)
-                && !declined.lines().any(|name| name == cli.harness)
+                && !declined.contains(&cli.harness)
         };
-        for cli in clis.iter().filter(new) {
+        for cli in clis {
+            if !new(cli, &declined) {
+                continue;
+            }
             let harness = [("harness", cli.harness.as_str())];
             if ask(&say(locale(), Msg::OpenFoundMore, &harness)).as_deref() == Some("y") {
                 let found = probe.found(std::slice::from_ref(cli));
@@ -648,32 +699,33 @@ impl Place {
                 };
                 tell(msg, &harness);
             } else {
-                self.leave_out(std::slice::from_ref(&cli.harness));
+                declined.insert(cli.harness.clone());
+                self.keep_left_out(&declined);
             }
         }
     }
 
-    /// Keep that the person left `harnesses` out of the control files.
-    fn leave_out(&self, harnesses: &[String]) {
-        let file = self.paths.root.join(LEFT_OUT);
-        let mut names = std::fs::read_to_string(&file).unwrap_or_default();
-        for harness in harnesses {
-            names.push_str(harness);
-            names.push('\n');
-        }
-        if !harnesses.is_empty() {
+    /// The CLIs the person left out of the control files and did not take back since.
+    fn left_out(&self) -> BTreeSet<String> {
+        let names = std::fs::read_to_string(self.paths.root.join(LEFT_OUT)).unwrap_or_default();
+        let names = names.lines().map(str::trim).filter(|name| !name.is_empty());
+        names.map(str::to_owned).collect()
+    }
+
+    /// Keep that `names` are left out, and no other CLI.
+    fn keep_left_out(&self, names: &BTreeSet<String>) {
+        if *names != self.left_out() {
+            let text: String = names.iter().map(|name| format!("{name}\n")).collect();
             // Not kept, they are asked about again.
-            let _ = std::fs::write(file, names);
+            let _ = std::fs::write(self.paths.root.join(LEFT_OUT), text);
         }
     }
 
     /// Forget that the person left `harness` out: a new login to it asks again.
     fn take_back(&self, harness: &str) {
-        let file = self.paths.root.join(LEFT_OUT);
-        if let Ok(names) = std::fs::read_to_string(&file) {
-            let others = names.lines().filter(|name| *name != harness);
-            let _ = std::fs::write(file, others.map(|n| format!("{n}\n")).collect::<String>());
-        }
+        let mut names = self.left_out();
+        names.remove(harness);
+        self.keep_left_out(&names);
     }
 
     /// Wait for the lock that a start holds until its manager answers.
@@ -694,16 +746,9 @@ impl Place {
     /// Start the manager in a session of its own (§22.3), so that neither `Ctrl+C` nor the end
     /// of this terminal reaches it, and wait until it answers.
     fn spawn(&self, repo: &str, python: &Path) -> Result<(), Reply> {
-        let path = self.paths.root.join("manager.log");
+        let path = self.paths.root.join(LOG);
         let not_started = || refuse(Msg::OpenNotStarted, &[("log", &shown(&path))]);
-        let log = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(|_| not_started())?;
+        let log = log(&path).map_err(|_| not_started())?;
         let mut command = Command::new(std::env::current_exe().map_err(|_| not_started())?);
         command
             .args(["__manager", "--resident-local", repo])
@@ -749,6 +794,15 @@ struct FirstRun<'a> {
     meant: PathBuf,
     /// A CLI's own login was opened in a folder of orch, which stays.
     logged_in: Cell<bool>,
+    /// The CLIs left out before that the person has not touched on this page.
+    before: RefCell<BTreeSet<String>>,
+}
+
+/// The CLIs that a start leaves out: those the page says, and those of `before`. One the page has
+/// said is up to the page from then on, so to leave it out and take it in again takes it back.
+fn all_left_out(before: &mut BTreeSet<String>, page: &[String]) -> Vec<String> {
+    before.retain(|name| !page.contains(name));
+    before.iter().chain(page).cloned().collect()
 }
 
 impl first::Setup for FirstRun<'_> {
@@ -771,11 +825,14 @@ impl first::Setup for FirstRun<'_> {
         let mut report = self
             .probe
             .detect(machine.clone(), folder, true, locale(), false, now);
-        install::propose(&mut report, &found.clone().without(left_out));
+        let left_out = all_left_out(&mut self.before.borrow_mut(), left_out);
+        install::propose(&mut report, &found.clone().without(&left_out));
         report
     }
 
     fn login(&self, harness: &str) {
+        // As `orch login` does: who logs in to a CLI wants it.
+        self.before.borrow_mut().remove(harness);
         if let Err(reply) = self.place.login(harness, 1) {
             let _ = reply.emit();
             ask(&say(locale(), Msg::LoginBack, &[]));
@@ -786,11 +843,12 @@ impl first::Setup for FirstRun<'_> {
     }
 
     fn start(&self, (_, found): &Self::Found, left_out: &[String]) -> Self::Done {
-        let found = found.clone().without(left_out);
+        let left_out = all_left_out(&mut self.before.borrow_mut(), left_out);
+        let found = found.clone().without(&left_out);
         let notes = self
             .place
             .make(&self.probe, &self.meant, Some(&found), false)?;
-        self.place.leave_out(left_out);
+        self.place.keep_left_out(&left_out.into_iter().collect());
         Ok(notes)
     }
 }
@@ -1389,6 +1447,21 @@ mod tests {
             since: 0.0,
         });
         assert_eq!(left(&s), Left::Nothing);
+    }
+
+    /// A CLI left out before stays out until the person touches it on the page.
+    #[test]
+    fn what_was_left_out_before_is_taken_back_on_the_page_only() {
+        let names = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
+        let mut before: BTreeSet<_> = names(&["agy", "codex"]).into_iter().collect();
+        let mut left_out = |page: &[&str]| all_left_out(&mut before, &names(page));
+        assert_eq!(left_out(&[]), ["agy", "codex"]);
+        assert_eq!(left_out(&["agy"]), ["codex", "agy"]);
+        assert_eq!(left_out(&[]), ["codex"]);
+        // A page that shows them left out from the start says so with its first word.
+        let mut before: BTreeSet<_> = names(&["agy"]).into_iter().collect();
+        assert_eq!(all_left_out(&mut before, &names(&["agy"])), ["agy"]);
+        assert!(all_left_out(&mut before, &[]).is_empty());
     }
 
     /// The person's no is kept, and a CLI the files name is not asked about.
