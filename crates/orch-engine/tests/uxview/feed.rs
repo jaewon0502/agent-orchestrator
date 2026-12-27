@@ -734,6 +734,30 @@ fn a_card_with_no_worker_on_it_says_the_step_it_is_in() {
     assert_eq!(shown("merged"), None);
 }
 
+/// The first card on a new main waits for a run of its full test, which can take minutes.
+#[test]
+fn a_ready_card_says_so_while_the_full_test_of_a_new_main_runs() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "ready", None, 50.0);
+    db.card("C00002", "G00001", "waiting", None, 50.0);
+    for id in ["C00001", "C00002"] {
+        spec(&db, id, &CardSpec::new("chore", CardKind::Chore, "t", "g"));
+    }
+    for runs in [true, false] {
+        let mut facts = facts();
+        facts.underway.full_test = runs;
+        let feed = Feed::start(&db.conn, &facts, NOW).unwrap();
+        let said = |n: usize| {
+            let line = feed.snapshot().cards[n].activity.as_ref();
+            line.and_then(|l| Some((l.verb, l.stage.as_ref()?.key)))
+        };
+        let waits = (ActivityVerb::WaitingEnv, MessageKey::StageWaitingEnv);
+        assert_eq!(said(0), runs.then_some(waits));
+        assert_eq!(said(1), None);
+    }
+}
+
 /// §26.2: the result of a check stays on the card until the next event, so that a person sees
 /// why it is worked on again.
 #[test]

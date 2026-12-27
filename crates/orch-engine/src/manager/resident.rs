@@ -2788,7 +2788,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Ok(Readiness::Waits);
         }
         let git = Arc::clone(&self.git);
-        let ((usable, stopped), _, failed) = self.beside(false, |conn, pump| {
+        self.underway.set_full_test(true);
+        let ran = self.beside(false, |conn, pump| {
             aside(Some(pump), conn, || {
                 let usable = runner
                     .run(&git, &input.tree, &input.full, true)
@@ -2798,7 +2799,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                 let stopped = usable.is_none() && runner.interrupted();
                 (usable, stopped)
             })
-        })?;
+        });
+        self.underway.set_full_test(false);
+        let ((usable, stopped), _, failed) = ran?;
         if let Some(error) = failed {
             return Err(error);
         }
