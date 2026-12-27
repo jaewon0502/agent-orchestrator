@@ -26,6 +26,7 @@ use orch_store::{Connection, StoreError, Transaction, read};
 use serde_json::{Map, Value, json};
 
 use crate::events::{self, EmitError, Level};
+use crate::phase0::drive::COUNTDOWN_S;
 
 /// The `kv` key that holds the pause (`{"since": <time>, "reason": ...}`).
 pub const PAUSE_KV_KEY: &str = "paused";
@@ -292,7 +293,8 @@ pub fn stop_for_repository(
 
 /// Accept the repository a [`stop_for_repository`] stopped for as it was last seen: the
 /// next check compares with that, so a change made since stops the queue again. A repository
-/// that could not be read has nothing to accept, and the next check looks at it again.
+/// that could not be read has nothing to accept, and the next check looks at it again. Nor is
+/// a `main` that is gone accepted: the next check stops for it again.
 fn accept_repository(tx: &Transaction<'_>, now: f64) -> Result<(), ControlError> {
     let Some(pause) = repository_stop(tx)? else {
         return Ok(());
@@ -362,6 +364,21 @@ fn wake_stopped(tx: &Transaction<'_>, card: Option<&str>, now: f64) -> Result<bo
     Ok(woke)
 }
 
+/// Give every countdown that still runs its whole time again (§24.3): while the queue stood,
+/// it was not acted on, and a person who resumes must be able to stop it. One that a person
+/// stopped has no deadline and stays so. `updated_at` stays too, as nothing was planned anew.
+fn count_again(tx: &Transaction<'_>, now: f64) -> Result<(), ControlError> {
+    if orch_store::user_version(tx)? < 4 {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE phase0_sessions SET countdown_deadline = ?1 WHERE countdown_deadline IS NOT NULL",
+        [now + COUNTDOWN_S],
+    )
+    .map_err(StoreError::from)?;
+    Ok(())
+}
+
 /// Lift an active stop or queue pause (`ActionParams::Resume`, DESIGN.md §26.4, §27.5).
 ///
 /// - `scope = "all"`, `target = None`: clears any active full stop (`scope = "all"`) and any
@@ -402,6 +419,7 @@ pub fn resume(
                 return Err(ControlError::NotFound);
             }
             if cleared_stops > 0 || cleared_pause {
+                count_again(tx, now)?;
                 let mut payload = Map::new();
                 payload.insert("cleared_stops".to_owned(), json!(cleared_stops));
                 payload.insert("cleared_pause".to_owned(), json!(cleared_pause));
@@ -464,6 +482,7 @@ fn resume_repository(
     }
     accept_repository(tx, now)?;
     store::kv_set(tx, REPOSITORY_STOP_KV_KEY, &Value::Null, now)?;
+    count_again(tx, now)?;
     let payload = Map::from_iter([("target".to_owned(), json!(repo))]);
     events::emit(
         tx,
@@ -541,6 +560,7 @@ pub fn recovery_resume(
         return Ok(RecoveryResumeOutcome::Stale);
     }
     store::kv_set(tx, PAUSE_KV_KEY, &Value::Bool(false), now)?;
+    count_again(tx, now)?;
     let mut payload = Map::new();
     payload.insert(
         "reason".to_owned(),
@@ -1461,6 +1481,109 @@ mod tests {
         })
         .unwrap();
         assert_eq!(again, RecoveryResumeOutcome::Stale);
+    }
+
+    /// A hold does not use up the time a person has to stop a plan or a design (§24.3).
+    #[test]
+    fn a_countdown_begins_again_when_the_queue_goes_on() {
+        type Hold = fn(&Transaction<'_>);
+        type Lift = fn(&Transaction<'_>, f64) -> bool;
+        let lift_all: Lift = |tx, now| resume(tx, "all", None, now).expect("resume").any();
+        let holds: [(&str, Hold, Lift); 5] = [
+            (
+                "pause",
+                |tx| assert!(pause(tx, 10.0).expect("pause")),
+                lift_all,
+            ),
+            (
+                "full stop",
+                |tx| drop(stop(tx, "all", None, 0, 10.0).expect("stop")),
+                lift_all,
+            ),
+            (
+                "lost screen",
+                |tx| assert!(pause_for_lease_loss(tx, 10.0).expect("pause")),
+                |tx, now| lift_lease_loss_pause(tx, now).expect("lift"),
+            ),
+            (
+                "lost screen, by its banner",
+                |tx| assert!(pause_for_lease_loss(tx, 10.0).expect("pause")),
+                |tx, now| {
+                    let goals = ["G1".to_owned()];
+                    let done = recovery_resume(tx, &goals, now).expect("resume");
+                    matches!(done, RecoveryResumeOutcome::Resumed { .. })
+                },
+            ),
+            (
+                "changed repository",
+                |tx| {
+                    let seen = json!({"config": "sha256:new"});
+                    let changes = ["config: changed".to_owned()];
+                    assert!(stop_for_repository(tx, "R1", &changes, Some(&seen), 10.0).unwrap());
+                },
+                |tx, now| {
+                    let done = resume(tx, "repo", Some("R1"), now);
+                    done.expect("resume").any()
+                },
+            ),
+        ];
+        for (name, hold, lift) in holds {
+            // One that ran out in the hold, one with a little left, one a person stopped.
+            for (deadline, after) in [
+                (Some(25.0), Some(70.0)),
+                (Some(55.0), Some(70.0)),
+                (None, None),
+            ] {
+                let (_d, mut conn) = db();
+                seed_goal_and_card(&mut conn);
+                let left = orch_store::write(&mut conn, |tx| {
+                    let row = orch_store::v4::Phase0SessionRow {
+                        goal_id: "G1".into(),
+                        questions: Vec::new(),
+                        attachments: Vec::new(),
+                        folder: json!({"path_display": "~/notes", "kind": "empty"}),
+                        prepare: None,
+                        plan: None,
+                        pins: BTreeMap::new(),
+                        failure: None,
+                        countdown_purpose: Some("launch".into()),
+                        countdown_deadline: deadline,
+                        updated_at: 5.0,
+                    };
+                    orch_store::v4::upsert_phase0_session(tx, &row)?;
+                    hold(tx);
+                    assert!(lift(tx, 50.0), "{name}");
+                    let row = orch_store::v4::get_phase0_session(tx, "G1")?.expect("session");
+                    assert!((row.updated_at - 5.0).abs() < f64::EPSILON, "{name}");
+                    Ok(row.countdown_deadline)
+                })
+                .expect("write");
+                assert_eq!(left, after, "{name}, {deadline:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resume_of_one_card_leaves_the_countdowns() {
+        let (_d, mut conn) = db();
+        seed_goal_and_card(&mut conn);
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO phase0_sessions (goal_id, folder_json, countdown_purpose, \
+                 countdown_deadline, updated_at) VALUES ('G1', '{}', 'launch', 55.0, 5.0)",
+                [],
+            )?;
+            let _ = stop(tx, "card", Some("C00001"), 0, 10.0).expect("stop");
+            assert!(
+                resume(tx, "card", Some("C00001"), 50.0)
+                    .expect("resume")
+                    .any()
+            );
+            let row = orch_store::v4::get_phase0_session(tx, "G1")?.expect("session");
+            assert_eq!(row.countdown_deadline, Some(55.0));
+            Ok(())
+        })
+        .expect("write");
     }
 
     #[test]

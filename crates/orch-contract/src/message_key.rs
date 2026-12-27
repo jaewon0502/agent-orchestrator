@@ -1246,10 +1246,14 @@ pub enum MessageKey {
     PrepareDetailSuiteNoTool,
     #[serde(rename = "prepare.detail.suite_no_lockfile")]
     PrepareDetailSuiteNoLockfile,
+    #[serde(rename = "stage.repair_planning")]
+    StageRepairPlanning,
+    #[serde(rename = "place.blocked.memory_growth")]
+    PlaceBlockedMemoryGrowth,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 615] = [
+    pub const ALL: [MessageKey; 617] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1865,6 +1869,8 @@ impl MessageKey {
         MessageKey::PrepareDetailSuiteLeftOut,
         MessageKey::PrepareDetailSuiteNoTool,
         MessageKey::PrepareDetailSuiteNoLockfile,
+        MessageKey::StageRepairPlanning,
+        MessageKey::PlaceBlockedMemoryGrowth,
     ];
 
     /// The JSON value.
@@ -2545,6 +2551,8 @@ impl MessageKey {
             MessageKey::PrepareDetailSuiteLeftOut => "prepare.detail.suite_left_out",
             MessageKey::PrepareDetailSuiteNoTool => "prepare.detail.suite_no_tool",
             MessageKey::PrepareDetailSuiteNoLockfile => "prepare.detail.suite_no_lockfile",
+            MessageKey::StageRepairPlanning => "stage.repair_planning",
+            MessageKey::PlaceBlockedMemoryGrowth => "place.blocked.memory_growth",
         }
     }
 
@@ -3201,6 +3209,8 @@ impl MessageKey {
             MessageKey::PrepareDetailSuiteLeftOut => &[],
             MessageKey::PrepareDetailSuiteNoTool => &["tool"],
             MessageKey::PrepareDetailSuiteNoLockfile => &[],
+            MessageKey::StageRepairPlanning => &[],
+            MessageKey::PlaceBlockedMemoryGrowth => &[],
         }
     }
 
@@ -3824,6 +3834,8 @@ impl MessageKey {
             MessageKey::PrepareDetailSuiteLeftOut => &["path"],
             MessageKey::PrepareDetailSuiteNoTool => &[],
             MessageKey::PrepareDetailSuiteNoLockfile => &["file"],
+            MessageKey::StageRepairPlanning => &[],
+            MessageKey::PlaceBlockedMemoryGrowth => &[],
         }
     }
 }

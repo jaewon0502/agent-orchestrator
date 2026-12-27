@@ -25,6 +25,7 @@ use super::apply::{self, ApplyFailure};
 use super::{Error, live, runtime};
 use crate::gitops::{Canonical, Git, GitOptions};
 use crate::phase0::folder::{self, FolderGuard};
+use crate::phase0::seed;
 use crate::policy::{edit, init};
 use crate::router::Offering;
 use crate::skills;
@@ -752,7 +753,7 @@ pub(crate) fn follow_branch(
     let started = "SELECT EXISTS (SELECT 1 FROM goals \
                    WHERE repo_id = ?1 AND state = 'active' AND prompt <> '')";
     let settled = folder::has_branch(source, kept)
-        && (folder::has_branch(Path::new(&repo.canonical_path), "main")
+        && (seed::ever_had_main(conn, repo)?
             || conn.query_row(started, [&repo.id], |row| row.get(0))?);
     if settled || kept == seen || !folder::has_branch(source, seen) {
         return Ok(kept.clone());
@@ -1722,6 +1723,30 @@ mod tests {
         git(&repo, &["branch", "-q", "-D", "trunk"]);
         assert_eq!(branch()?.default_branch, "side", "trunk is gone");
         assert_eq!(rows(&p.paths), 1);
+        Ok(())
+    }
+
+    /// A canonical `main` that is gone is no sign that no goal took anything yet (§7.1).
+    #[test]
+    fn a_known_folder_keeps_its_branch_while_the_main_a_goal_made_is_gone() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).map_err(|e| format!("{e:?}"))?;
+        let repo = p.base.join("work");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-q", "-b", "trunk"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let open = || register(&p.paths, &repo, &p.guard, 100.0).map_err(|e| format!("{e:?}"));
+        let id = open()?;
+        {
+            let (_lock, mut conn) = runtime::lock_state(&p.paths)?;
+            let took = [Some("a".repeat(40))];
+            orch_store::write(&mut conn, |tx| seed::remember_main(tx, &id, &took, 1.0))?;
+        }
+        git(&repo, &["checkout", "-q", "-b", "side"]);
+        open()?;
+        let conn = orch_store::open_read_only(p.paths.db())?;
+        let row = work::get_repo(&conn, &id)?.ok_or("no row")?;
+        assert_eq!(row.default_branch, "trunk");
         Ok(())
     }
 

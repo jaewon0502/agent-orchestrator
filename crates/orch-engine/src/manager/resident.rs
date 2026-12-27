@@ -38,12 +38,14 @@ use crate::estimate;
 use crate::gitops::Canonical;
 use crate::hold_actions::LOGIN_REASON;
 use crate::human::handler::{Board, Desk, Ticket, unseen_design};
+use crate::human::late::Doing;
 use crate::human::server::{
     HumanServer, PeerCheck, Refusal, ServerOptions, Stopper, live_peer_check,
 };
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::peercheck::{HumanCheck, PeerLevel};
 use crate::phase0::folder::FolderGuard;
+use crate::phase0::gate;
 use crate::router::Offering;
 use crate::stacks::Tools;
 use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
@@ -321,6 +323,9 @@ pub struct Resident<'a, P> {
     live: Live,
     /// What goes on beside this thread, for the screens.
     underway: Shared,
+    /// Which part of a step this thread is at, for the log: the board's once
+    /// [`Resident::serve_humans`] bound the socket.
+    doing: Arc<Doing>,
     _lock: ManagerLock,
 }
 
@@ -692,6 +697,7 @@ fn reply(
     running: i64,
     now: f64,
 ) {
+    let _part = desk.board().doing().within("an action");
     let stopped = |conn: &Connection| crate::control::has_full_stop(conn).unwrap_or(false);
     let was_stopped = stopped(conn);
     // A stop pressed meanwhile leaves its file after this, or has its ticket waiting.
@@ -835,7 +841,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             unwatched: false,
             undo_landing_retry_after,
             unrecovered: (!intact).then_some(left),
-            look_at: None,
+            look_at: (!intact).then_some(0.0),
             source_guard,
             seen_at: 0.0,
             jobs_seen: None,
@@ -855,6 +861,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             packages: Packages::default(),
             live: Live::default(),
             underway,
+            doing: Arc::default(),
             _lock: lock,
         })
     }
@@ -1007,6 +1014,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         let server = HumanServer::bind(&self.paths.human_socket(), Arc::new(handler), opts)
             .map_err(|_| Error::Invalid("cannot bind the human socket"))?;
+        self.doing = Arc::clone(desk.board().doing());
         let stopper = server.stopper();
         let thread = std::thread::Builder::new()
             .name("orch-human".into())
@@ -1034,6 +1042,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             std::thread::sleep(wait);
             return;
         }
+        self.doing.enter("the wait between two steps");
         let deadline = Instant::now() + wait;
         let running = self.running.len() as i64;
         loop {
@@ -1574,7 +1583,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             && !self.proofs.busy()
             && !self.packages.busy()
             && !self.board().is_some_and(Board::checking)
-            && (crate::control::paused(&self.conn)? || !has_active_goal(&self.conn)?);
+            && (crate::control::paused(&self.conn)? || !self.goals_go_on()?);
         if !quiet {
             self.unwatched_since = None;
             self.unwatched = false;
@@ -1584,6 +1593,23 @@ impl<'a, P: Pool> Resident<'a, P> {
         let since = *self.unwatched_since.get_or_insert(now);
         self.unwatched = now - since >= UNWATCHED_END;
         Ok(())
+    }
+
+    /// Whether a goal is active, or its cards are merged and the manager still has its proofs, a
+    /// repair or its briefing to make. One whose failed proof waits for a person does not go on.
+    fn goals_go_on(&self) -> Result<bool> {
+        if has_active_goal(&self.conn)? {
+            return Ok(true);
+        }
+        if orch_store::user_version(&self.conn)? < 4 {
+            return Ok(false);
+        }
+        for goal in gate::unbriefed_goals(&self.conn, Some(&self.repo))? {
+            if gate::goes_on(&self.conn, &goal)? || gate::unwritten(&self.conn, &goal)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Stop admitting work and finish collecting already issued claims.
@@ -1618,6 +1644,7 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// error refuses further dispatch ([`Self::stopping`]); outstanding claims may still
     /// be drained.
     pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
+        self.doing.enter("the start of a step");
         self.answer_waiting();
         if self.unwatched {
             let _ = self.end_unwatched();
@@ -1628,6 +1655,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.ending = true;
         }
+        self.doing.enter("the end of a step");
         if matches!(result, Ok(Step::Progress)) {
             // Checks of finished cards go on while the queue is paused.
             self.unwatched_since = None;
@@ -1646,7 +1674,9 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.full_stop = false;
             result = Ok(Step::Idle);
         }
+        self.doing.enter("the screens");
         self.publish();
+        self.doing.enter("the notices");
         // A notice that cannot be made is no reason to stop the work.
         let _ = self.tell();
         result
@@ -1676,9 +1706,12 @@ impl<'a, P: Pool> Resident<'a, P> {
         {
             board.end_checks();
         }
+        self.doing.enter("the end of an accepted action");
         let settled = self.settle_action();
+        self.doing.enter("the workers");
         let (mut changed, collect_stopped) = self.look_after(now)?;
         changed |= settled;
+        self.doing.enter("the upkeep of the cards");
         // A drift disable lasts as long as the CLI version it was seen with (§5). Before the
         // stopping path, so that a drift just collected is noted with that version.
         changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
@@ -1691,9 +1724,11 @@ impl<'a, P: Pool> Resident<'a, P> {
         };
         self.note_block(stall::merge_block_key(&self.repo), stopped_queue)?;
         let stopped = stopped? || collect_stopped;
+        self.doing.enter("the background jobs");
         // Before the stopping path: a job that is kept alive would start this manager again.
         changed |= self.check_jobs(now)?;
         if self.stopping() {
+            self.doing.enter("a stop");
             self.planning.cancel();
             self.proofs.cancel();
             self.packages.cancel();
@@ -1717,7 +1752,13 @@ impl<'a, P: Pool> Resident<'a, P> {
                 Step::Draining
             });
         }
-        let repository_changed = crate::control::repository_changed(&self.conn)?;
+        self.doing.enter("the look at the repository");
+        let mut repository_changed = crate::control::repository_changed(&self.conn)?;
+        if !repository_changed && self.look_at.take().is_some() {
+            // A person resumed. What a resume cannot accept, such as a `main` that is gone, stops
+            // the queue again before anything uses the repository.
+            repository_changed = !integrity::intact(&mut self.conn, &self.git, &self.repo, now)?;
+        }
         if !repository_changed
             && orch_store::user_version(&self.conn)? >= 4
             && (!work::get_committing(&self.conn, Some(&self.repo))?.is_empty()
@@ -1749,8 +1790,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         if let Ok(wrote) = self.sync_lease() {
             changed |= wrote;
         }
+        self.doing.enter("the logins");
         changed |= self.logins.step(&mut self.conn, now)?;
         if now >= self.kept_at {
+            self.doing.enter("the kept values and the CLIs");
             self.kept_at = now + LOOK_EVERY;
             changed |= super::tokens::sync(&mut self.conn, &self.paths, now)?;
             changed |= self.follow_clis()?;
@@ -1761,9 +1804,19 @@ impl<'a, P: Pool> Resident<'a, P> {
             // It moves the repository's main at its end.
             self.planning.cancel_preparation();
         }
+        self.doing.enter("the planning");
         changed |= self.plan(!paused)?;
+        self.doing.enter("the proofs");
         changed |= self.prove(!paused)?;
-        changed |= self.install_packages(!paused)?;
+        self.doing.enter("the packages");
+        // The failure of a package change or of one card is reported after the others have had
+        // their turn.
+        let mut failed = None;
+        match self.install_packages(!paused) {
+            Err(error) if recoverable(&error) => failed = Some(error),
+            done => changed |= done?,
+        }
+        self.doing.enter("the look at the repository");
         if repository_changed {
             // Checks, repairs and merges all use the repository: none goes on before a
             // person resumes. Workers that still run are measured and shed as ever.
@@ -1775,7 +1828,6 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
             return Ok(if changed { Step::Progress } else { Step::Idle });
         }
-        self.look_at = None;
         if let Some(left) = &self.unrecovered {
             recover_left(
                 &mut self.conn,
@@ -1797,6 +1849,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             &self.cards,
             self.clock,
         );
+        self.doing.enter("the merges under way");
         engine.refresh_routes()?;
         if !work::get_committing(engine.conn, Some(&self.repo))?.is_empty() {
             changed |= engine.recover_merges()?.0;
@@ -1804,6 +1857,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 return Ok(Step::Idle);
             }
         }
+        self.doing.enter("the goals");
         changed |= engine.settle_goals(!paused, None)?;
         if !paused
             && orch_store::user_version(engine.conn)? >= 4
@@ -1820,6 +1874,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 humans.desk.board().emit_events(events, now);
             }
         }
+        self.doing.enter("the setup");
         // core.py runs the setup phase every tick. The engine is new each
         // tick, so its setup state lives here between ticks.
         engine.setup = std::mem::take(&mut self.setup);
@@ -1829,15 +1884,16 @@ impl<'a, P: Pool> Resident<'a, P> {
         let setup = engine.setup_tick();
         self.setup = std::mem::take(&mut engine.setup);
         changed |= setup?;
+        self.doing.enter("a merge");
         changed |= engine.promote(None)?;
         let cards = in_turn(engine.cards()?);
         self.delays.later.retain(|_, deadline| *deadline > now);
         self.places.keep_waiting(&cards);
+        self.doing.enter("the memory measure");
         self.sample(now)?;
-        // One card's failure is reported after the others have had their turn.
-        let mut failed = None;
         // One review at a time goes on beside the workers, and more of them start meanwhile
         // ([`Beside`]).
+        self.doing.enter("a review");
         let reviewed = self.resume(&cards, judge, paused, &mut failed)?;
         if matches!(reviewed, Reviewed::Progress) {
             return failed.map_or(Ok(Step::Progress), Err);
@@ -1849,6 +1905,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             && !runtime::pending_stop(&self.paths)
             && self.places.gate.may_decide(now)
         {
+            self.doing.enter("the start of workers");
             changed |= self.dispatch(&cards, &mut failed)?;
             // A worker that reported its group at its start is known before the next step.
             self.record_groups()?;
@@ -1887,6 +1944,7 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// The part of a step that does not wait for a check, a judge or the baseline run
     /// ([`Beside`]): the workers are looked after and, when `admit`, the next one starts.
     fn go_on(&mut self, admit: bool, lease: orch_contract::LeaseState) -> Result<()> {
+        let _part = self.doing.within("the workers beside a check");
         if runtime::pending_stop(&self.paths) {
             // What runs beside the workers ends on this request too. The next step records it.
             self.mark_full_stop();
@@ -3177,9 +3235,12 @@ pub(super) mod tests {
     use crate::gitops::{Git, GitOptions, Run};
     use crate::manager::engine::CARD_READS;
     use crate::manager::ports::{Judge, Review, Verdict};
+    use crate::manager::previews::tests::{blueprint, shows};
     use crate::manager::runtime::ENVIRONMENT_CHECKS;
     use crate::manager::{apply, local};
     use crate::mergeq::MAIN_REF;
+    use crate::phase0::blueprint::save_blueprint;
+    use crate::phase0::proof::{CliProofRunRequest, none_ran, store_bundle};
 
     mod slow_checks;
 
@@ -3758,6 +3819,46 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// The step goes on to the cards, where the look at the repository raises its row.
+    #[test]
+    fn a_package_change_that_git_fails_does_not_keep_the_cards_from_their_turn() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        card(&mut db, "C00003", "running", 3.0)?;
+        let asks = read::get_card(&db, "C00003")?.ok_or("card")?;
+        let asks = crate::manager::codec::card_from_row(&asks)?;
+        let asked = crate::manager::worker_status::MissingDependency {
+            ecosystem: orch_contract::Ecosystem::Pypi,
+            name: "pandas".to_owned(),
+            version_spec: None,
+            change: orch_contract::PackageChange::Add,
+            reason: "read_csv".to_owned(),
+        };
+        orch_store::write(&mut db, |tx| {
+            tx.execute_batch(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id,
+                         base_sha, start_tree, started_at, ended_at, outcome)
+                     VALUES ('A00001', 'C00003', 'L1', 'R1', 'o', 'local', 'b', 's', 1, 2,
+                         'blocked');",
+            )?;
+            packages::request(tx, &asks, "A00001", &asked, 2.0)
+        })?;
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        packages::decide(&mut db, "D1", true, 2.0)?;
+        let canonical = paths.root.join("repos/R1.git");
+        fs::rename(canonical.join("objects"), canonical.join("away"))?;
+        let step = resident.step(&mut Nothing::default());
+        assert!(matches!(step, Err(Error::Git(_))), "{step:?}");
+        assert!(crate::control::repository_changed(&db)?);
+        assert!(resident.pool.started.is_empty() && !resident.stopping());
+        Ok(())
+    }
+
     /// Such a stop can last for hours, and what already runs goes on meanwhile.
     #[test]
     fn a_worker_is_still_shed_while_a_changed_repository_stops_the_queue() -> Test {
@@ -3989,6 +4090,65 @@ pub(super) mod tests {
         assert!(hook.is_file());
         assert_eq!(checks(), 2);
         assert_eq!(resident.pool.binds, 0);
+        Ok(())
+    }
+
+    /// A resume accepts no `main` that is gone. Nothing uses the repository then: whether an
+    /// interrupted merge is on `main` can only be told once that is back.
+    #[test]
+    fn a_resume_while_main_is_gone_stops_again_before_a_merge_is_settled() -> Test {
+        for stepped in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let (paths, mut db) = startable(tmp.path())?;
+            let git = runtime::registered(&paths, &db, "R1")?;
+            let old = git.rev_parse(MAIN_REF)?;
+            commit_main(&git, "a.txt", "merged\n")?;
+            let new = git.rev_parse(MAIN_REF)?;
+            orch_store::write(&mut db, |tx| {
+                crate::phase0::seed::remember_main(tx, "R1", &[Some(old.clone())], 1.0)?;
+                tx.execute(
+                    "INSERT INTO merges (id, card_id, repo_id, candidate_sha, expected_old_sha,
+                             status, enqueued_at, updated_at)
+                         VALUES ('M1', 'C00002', 'R1', ?1, ?2, 'committing', 1, 1)",
+                    (&new, &old),
+                )?;
+                tx.execute("UPDATE cards SET state = 'merging' WHERE id = 'C00002'", [])?;
+                Ok(())
+            })?;
+            let status = |db: &Connection| -> Test<String> {
+                Ok(db.query_row("SELECT status FROM merges", [], |r| r.get(0))?)
+            };
+            let resume = |db: &mut Connection| {
+                orch_store::write(db, |tx| {
+                    crate::control::resume(tx, "repo", Some("R1"), 2.0).expect("resume");
+                    Ok(())
+                })
+            };
+            git.delete_ref(MAIN_REF, Some(&new))?;
+
+            let python = PathBuf::from("/usr/bin/python3");
+            let mut measure = roomy;
+            let mut resident =
+                Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+            let mut judge = Nothing::default();
+            if stepped {
+                resident.step(&mut judge)?;
+            }
+            for _ in 0..2 {
+                assert!(crate::control::repository_changed(&db)?);
+                resume(&mut db)?;
+                let step = resident.step(&mut judge);
+                assert_eq!(status(&db)?, "committing", "stepped: {stepped}");
+                step?;
+            }
+            assert!(crate::control::repository_changed(&db)?);
+
+            git.set_ref(MAIN_REF, &new)?;
+            resume(&mut db)?;
+            resident.step(&mut judge)?;
+            assert!(!crate::control::repository_changed(&db)?);
+            assert_eq!(status(&db)?, "merged");
+        }
         Ok(())
     }
 
@@ -4277,6 +4437,52 @@ pub(super) mod tests {
         orch_store::write(&mut db, |tx| {
             tx.execute("UPDATE goals SET state = 'done'", [])?;
             Ok(())
+        })?;
+        assert!(ends(&mut resident, Released)?);
+
+        // Its last proofs run after its last merge. One that failed waits for a person, and the
+        // repair they ask for is the manager's again, as is a briefing it could not write.
+        orch_store::write(&mut db, |tx| {
+            tx.execute_batch(
+                "UPDATE goals SET phase = 'running';
+                 UPDATE cards SET state = 'merged', milestone = 'M1';
+                 INSERT INTO phase0_sessions (goal_id, folder_json, updated_at)
+                     VALUES ('G1', '{}', 1);
+                 INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at,
+                         merged_at)
+                     SELECT 'M' || id, repo_id, id, 'merged', 91, 91, 91 FROM cards;",
+            )?;
+            Ok(())
+        })?;
+        let steps = vec![shows()];
+        save_blueprint(&mut db, &blueprint(steps.clone())?).map_err(|e| format!("{e:?}"))?;
+        assert!(!ends(&mut resident, Released)?);
+        let failed = none_ran(&CliProofRunRequest {
+            bundle_id: "G1-M1-1",
+            goal_id: "G1",
+            card_id: None,
+            milestone: orch_contract::Milestone::M1,
+            sha: "abc",
+            playbook: orch_contract::PlaybookKind::Feature,
+            state_root: &paths.root,
+            work_dir: &paths.root,
+            steps: &steps,
+            setup: &[],
+            mocks: &[],
+            scores: &[],
+            now: 92.0,
+        });
+        store_bundle(&mut db, &failed)?;
+        assert!(ends(&mut resident, Released)?);
+        orch_store::write(&mut db, |tx| gate::request_fix(tx, &failed, 93.0))?;
+        assert!(!ends(&mut resident, Released)?);
+        orch_store::write(&mut db, |tx| {
+            crate::phase0::drive::clear(tx, "G1")?;
+            gate::note_unwritten(tx, "G1", 1, 93.0)
+        })?;
+        assert!(!ends(&mut resident, Released)?);
+        orch_store::write(&mut db, |tx| {
+            orch_store::v4::set_goal_phase(tx, "G1", "briefing", 94.0)
         })?;
         assert!(ends(&mut resident, Released)?);
 
