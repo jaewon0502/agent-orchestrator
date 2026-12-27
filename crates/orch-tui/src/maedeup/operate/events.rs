@@ -133,7 +133,11 @@ pub(super) fn sheet(v: &Side, part: &Part) -> Sheet {
             (Some(first), Some(last)) => {
                 let [first, last] = [first, last].map(|row| ago(l, v.s.at - row.at));
                 let page = (part.before.len() + 1).to_string();
-                let values = [("page", &*page), ("first", &first), ("last", &last)];
+                let when = match first == last {
+                    true => first,
+                    false => format!("{first} ~ {last}"),
+                };
+                let values = [("page", &*page), ("when", &when)];
                 head.push_str(&format!(" · {}", T::EventsPlace.fill(l, &values)));
             }
             _ => {

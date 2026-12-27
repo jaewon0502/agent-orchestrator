@@ -345,15 +345,26 @@ fn the_title_says_which_page_it_is_and_from_when() {
     };
     let place = |page| {
         let (first, last) = (ago(T::TimeHours, "2", "0"), ago(T::TimeMinutes, "0", "15"));
-        ko_with(
-            T::EventsPlace,
-            &[("page", page), ("first", &first), ("last", &last)],
-        )
+        let when = format!("{first} ~ {last}");
+        ko_with(T::EventsPlace, &[("page", page), ("when", &when)])
     };
     let mut r = open_log(two);
     assert!(r.draw().contains(&place("1")), "{}", r.draw());
     r.press(KeyCode::Left);
     r.until_shown(&place("2"));
+
+    // One time is told once.
+    let mut one = log();
+    for row in one["rows"].as_array_mut().unwrap() {
+        row["at"] = json!(now - 900.0);
+    }
+    let when = ago(T::TimeMinutes, "0", "15");
+    let once = ko_with(T::EventsPlace, &[("page", "1"), ("when", &when)]);
+    let shown = open_log(one).draw();
+    assert!(
+        shown.contains(&once) && !shown.contains(&format!("{when} ~")),
+        "{shown}"
+    );
 }
 
 #[test]
