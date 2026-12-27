@@ -131,8 +131,39 @@ fn words_msg(key: MessageKey, matched: &[&str]) -> MessageRef {
     }
 }
 
-/// The Korean signal words, each on a line after the playbook it speaks for.
+/// The Korean signal words, each on a line after the playbook it speaks for. The other lines are
+/// for [`complaints`]: `trouble`, a word for something broken; `thing`, what makes a thing to
+/// build or a rule of that word when it follows; `make`, a wish for something new; and `tests`,
+/// of which a wish for more is no wish for something new.
 const KOREAN_WORDS: &str = include_str!("playbook_words.txt");
+
+fn korean(kind: &str) -> impl Iterator<Item = &'static str> {
+    KOREAN_WORDS
+        .lines()
+        .filter_map(move |line| line.strip_prefix(kind)?.strip_prefix(' '))
+}
+
+/// The Korean words with which a person says in `text` that something is broken. An error page is
+/// a thing to build, though, and one who also asks for something new has not said which of the two
+/// the goal is: no word then, and the plan decides.
+fn complaints(text: &str) -> Vec<&'static str> {
+    let wished = |make: &str| {
+        text.match_indices(make).any(|(at, _)| {
+            let what = text[..at].split_whitespace().next_back().unwrap_or("");
+            !korean("tests").any(|test| what.starts_with(test))
+        })
+    };
+    if korean("make").any(wished) {
+        return Vec::new();
+    }
+    let broken = |word: &&str| {
+        text.match_indices(word).any(|(at, _)| {
+            let after = text[at + word.len()..].trim_start();
+            !korean("thing").any(|thing| after.starts_with(thing))
+        })
+    };
+    korean("trouble").filter(broken).collect()
+}
 
 /// The signal words for `playbook` in a lower case text. An English one stands by itself or
 /// with a common ending, so that `demo` is not found in "democracy"; a Korean one takes any
@@ -147,10 +178,9 @@ fn collect_matches<'a>(text: &str, english: &[&'a str], playbook: PlaybookKind) 
         })
     };
     let english = english.iter().filter(|w| stands(w));
-    let korean = KOREAN_WORDS.lines().filter_map(|line| {
-        let word = line.strip_prefix(playbook.as_str())?.trim_start();
-        text.contains(word).then_some(word)
-    });
+    let korean = korean(playbook.as_str())
+        .filter(|word| text.contains(word))
+        .map(|word| -> &'a str { word });
     english.copied().chain(korean).collect()
 }
 
@@ -208,7 +238,7 @@ pub fn select_playbook(
                 reason: plain_msg(MessageKey::PlaybookSignalFailingTest),
             };
         }
-        let error_words = collect_matches(
+        let mut error_words = collect_matches(
             &lower,
             &[
                 "bugfix",
@@ -222,6 +252,8 @@ pub fn select_playbook(
             ],
             PlaybookKind::Bugfix,
         );
+        // Not in the attachments: a document of what a program has to do speaks of errors too.
+        error_words.extend(complaints(input_text));
         if !error_words.is_empty() {
             return PlaybookSelection {
                 playbook: PlaybookKind::Bugfix,
@@ -1936,6 +1968,48 @@ mod tests {
             assert_eq!(picked, kind, "{text}");
             assert_eq!(words(reason), (key, shown.to_owned()), "{text}");
         }
+
+        // What a person says of something that is broken. The same words also name things to build
+        // and rules of a new program: those say nothing, and neither does a text of both kinds.
+        let trial =
+            "할인 금액이 가끔 1원씩 틀리고, 빈 장바구니에서 오류가 나. 고치고 시험도 넣어줘.";
+        for (text, shown) in [
+            (trial, "오류, 고치고, 틀리고"),
+            ("저장 버튼에 버그가 있어", "버그"),
+            ("버그를 고치고 테스트를 추가해줘", "버그, 고치고"),
+            ("합계가 틀려요. 고쳐 주세요", "고쳐, 틀려"),
+            ("날짜가 잘못 나와", "잘못 나와"),
+            ("새로 만든 화면에서 오류 나요", "오류"),
+            ("버그 신고 페이지가 안 열려. 고쳐줘", "고쳐"),
+            ("알림이 동작하지 않아", "동작하지 않"),
+        ] {
+            let (picked, reason) = pick(text, &[], FolderKind::Git);
+            assert_eq!(picked, PlaybookKind::Bugfix, "{text}");
+            assert_eq!(words(reason), (broken, shown.to_owned()), "{text}");
+        }
+        for text in [
+            "오류 처리 화면을 만들어줘",
+            "오류 처리 화면이 필요해",
+            "버그 추적 앱을 만들어줘",
+            "에러 페이지를 만들어 주세요",
+            "틀린 문제를 다시 보여 주는 앱",
+            "답이 틀리면 다시 묻는 퀴즈",
+            "맞춤법을 고쳐 주는 도구",
+            "글 고쳐 쓰기 기능을 추가해줘",
+            "잘못 보낸 메시지를 취소하는 기능",
+            "잘못된 비밀번호면 안내해 줘",
+            "오류가 나면 알려 주는 봇을 만들어줘",
+            "버그 없이 빠르게 돌게 해줘",
+            "버그를 고치고 새 화면도 만들어줘",
+        ] {
+            let (picked, reason) = pick(text, &[], FolderKind::Git);
+            assert_eq!(picked, PlaybookKind::Feature, "{text}");
+            assert_eq!(reason.key, MessageKey::PlaybookSignalNone, "{text}");
+        }
+        // A document that is attached describes; only the person's own words complain.
+        let rules = ["입력이 틀려도 오류가 나지 않는다"];
+        let (picked, _) = pick("이 문서대로 해줘", &rules, FolderKind::Git);
+        assert_eq!(picked, PlaybookKind::Feature);
 
         // A word inside another word says nothing, and nothing is chosen that has no backend.
         for text in [

@@ -1,8 +1,93 @@
 bugfix 안 돼요
 bugfix 안돼요
 bugfix 깨져
-bugfix 에러
 prototype 해커톤
 prototype 빨리
 prototype 데모
 prototype 일단 돌아가게
+trouble 에러
+trouble 오류
+trouble 버그
+trouble 고쳐
+trouble 고치고
+trouble 고치자
+trouble 틀려
+trouble 틀렸
+trouble 틀리고
+trouble 틀리게
+trouble 틀리네
+trouble 틀리는데
+trouble 틀립니다
+trouble 잘못 나와
+trouble 잘못 나오
+trouble 잘못 계산
+trouble 잘못 표시
+trouble 잘못 보여
+trouble 잘못 보이
+trouble 잘못돼
+trouble 잘못됐
+trouble 잘못되고
+trouble 잘못되어
+trouble 동작하지 않
+trouble 작동하지 않
+trouble 동작이 안
+trouble 작동이 안
+thing 처리
+thing 추적
+thing 기록
+thing 로그
+thing 화면
+thing 페이지
+thing 메시지
+thing 문구
+thing 안내
+thing 알림
+thing 신고
+thing 제보
+thing 리포트
+thing 보고
+thing 관리
+thing 목록
+thing 게시판
+thing 코드
+thing 감지
+thing 수집
+thing 통계
+thing 없
+thing 가 없
+thing 주는
+thing 쓰
+make 만들어줘
+make 만들어 줘
+make 만들어주
+make 만들어 주
+make 만들어달
+make 만들어 달
+make 만들어라
+make 만들어봐
+make 만들어 봐
+make 만들고 싶
+make 만들자
+make 추가해줘
+make 추가해 줘
+make 추가해주
+make 추가해 주
+make 추가해달
+make 추가해 달
+make 추가하고 싶
+make 추가하자
+make 구현해줘
+make 구현해 줘
+make 구현해주
+make 구현해 주
+make 개발해줘
+make 개발해 줘
+make 개발해주
+make 개발해 주
+make 앱이 필요
+make 도구가 필요
+make 기능이 필요
+make 화면이 필요
+tests 테스트
+tests 시험
+tests 검사
