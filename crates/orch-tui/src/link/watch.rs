@@ -5,7 +5,7 @@ use super::{
     LinkError, LivePeek, ProofOpen, Sync, feedback::FeedbackLog,
 };
 use crate::state::StreamId;
-use orch_client::{ClientError, EngineClient, RENEW_EVERY};
+use orch_client::{ClientError, EngineClient, LEASE_LASTS, RENEW_EVERY};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, ConfirmChallenge,
     EngineState, ProofBundle, RawLogPage, RunMode, Snapshot, TodoItem,
@@ -17,7 +17,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-const LOST: Duration = Duration::from_secs(15);
+/// A lease not renewed for this long is lost, by the clock of the wall too ([`Tick::since`]).
+const LOST: Duration = LEASE_LASTS;
 const POLL: Duration = Duration::from_millis(200);
 
 type View = Result<ForegroundFrame, LinkError>;
