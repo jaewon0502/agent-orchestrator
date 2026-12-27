@@ -554,6 +554,32 @@ trait Terminal {
     fn types(&mut self, keys: &str);
 }
 
+/// The key a page names where it says that it could not read its content. A lookup has two
+/// seconds, which a busy machine can use up, and the screen leaves it to the person to ask again.
+fn unread(page: &str) -> Option<&'static str> {
+    const FAILED: [(&str, &str); 4] = [
+        ("ui.operate.run.hold_failed", "\r"),
+        ("ui.operate.run.proof_failed", "\r"),
+        ("ui.operate.finish.failed", "r"),
+        ("ui.operate.finish.diff.failed", "r"),
+    ];
+    let said = FAILED.iter().find(|(text, _)| has(page, text))?;
+    Some(said.1)
+}
+
+/// Have a page that could not read its content read it again. What it says stays until the next
+/// answer is there, and no key may meet that answer by chance.
+fn reads_again(at: &mut impl Terminal, read: Duration, unseen: Duration) {
+    thread::sleep(read);
+    if let Some(key) = unread(&at.page()) {
+        at.types(key);
+        let since = Instant::now();
+        while since.elapsed() < unseen && unread(&at.page()).is_some() {
+            thread::sleep(Duration::from_millis(50).min(read));
+        }
+    }
+}
+
 /// Press a key until the page is `done`; the page it ended on is the error. A key that came while
 /// the page changed, or before the screen reached the manager, is refused with a line that says
 /// so, and a person then presses it again. One that came while the page looked something up is
@@ -564,6 +590,8 @@ trait Terminal {
 /// A person takes `read` before pressing again, and does it only when the page then still says no
 /// or still is as it was: one that moved on meanwhile has taken the key. `unseen` is how long a
 /// page stays as it was before the key counts as lost.
+///
+/// A page that could not read its content first gets the key it names for that.
 fn press_until(
     at: &mut impl Terminal,
     key: &str,
@@ -585,7 +613,13 @@ fn press_until(
     let refused = |page: &str| REFUSED.iter().any(|key| has(page, key));
     let deadline = Instant::now() + wait;
     thread::sleep(read);
-    let mut from = words(&at.page());
+    let mut page = at.page();
+    if unread(&page).is_some() {
+        reads_again(at, read, unseen);
+        thread::sleep(read);
+        page = at.page();
+    }
+    let mut from = words(&page);
     at.types(key);
     let mut since = Instant::now();
     let mut unknown = false;
@@ -596,6 +630,12 @@ fn press_until(
         }
         if Instant::now() >= deadline {
             return Err(page);
+        }
+        if unread(&page).is_some() {
+            reads_again(at, read, unseen);
+            since = Instant::now();
+            from = words(&at.page());
+            continue;
         }
         if unknown != has(&page, "ui.operate.result.no_answer") {
             unknown = !unknown;
@@ -718,6 +758,50 @@ fn an_answer_is_found_by_the_name_of_its_row() {
     assert!(!answers(&format!(" {name} #1"), done));
 }
 
+/// A page that `d` opens and that then says `text`, until the key it names is pressed. It can be
+/// open from the start.
+struct Unread {
+    text: String,
+    open: bool,
+    keys: Vec<String>,
+}
+
+impl Terminal for Unread {
+    fn page(&self) -> String {
+        let pressed = |key| self.keys.iter().any(|k| k == key);
+        if !self.open && !pressed("d") {
+            "a list".to_owned()
+        } else if pressed(unread(&self.text).unwrap()) {
+            END.to_owned()
+        } else {
+            self.text.clone()
+        }
+    }
+
+    fn types(&mut self, keys: &str) {
+        self.keys.push(keys.to_owned());
+    }
+}
+
+#[test]
+fn a_page_that_could_not_read_its_content_gets_the_key_it_names() {
+    let times = (Duration::ZERO, Duration::ZERO, Duration::from_secs(1));
+    for (key, named) in [
+        ("ui.operate.run.hold_failed", "\r"),
+        ("ui.operate.finish.diff.failed", "r"),
+    ] {
+        for (open, keys) in [(false, ["d", named]), (true, [named, "d"])] {
+            let mut at = Unread {
+                text: fixed(&KO, key),
+                open,
+                keys: Vec::new(),
+            };
+            press_until(&mut at, "d", |page| page == END, times).unwrap();
+            assert_eq!(at.keys, keys);
+        }
+    }
+}
+
 impl Terminal for Screen<'_> {
     /// What stands on the screen now.
     fn page(&self) -> String {
@@ -832,6 +916,10 @@ impl Screen<'_> {
             }
             if Instant::now() >= deadline {
                 self.fails(answer, &page);
+            }
+            if unread(&page).is_some() {
+                reads_again(self, READ, UNSEEN);
+                continue;
             }
             let at = marked(&page);
             // The row that opens the folder names the one that ends the work in it.
@@ -971,6 +1059,25 @@ impl Home {
 
     fn unmark(&self, name: &str) {
         fs::remove_file(self.0.join("ran").join(name)).unwrap();
+    }
+
+    /// The next lookup of a change takes longer than the screen waits for it, as on a machine
+    /// that is busy at that moment. Only that lookup reads the names of the files this way.
+    fn looks_up_late(&self) {
+        let git = r#"#!/bin/sh
+PATH=/usr/bin:/bin
+export PATH
+case "$*" in *' --name-status '*) rm '@ROOT@/ran/late' 2>/dev/null && sleep 3;; esac
+exec git "$@"
+"#;
+        self.mark("late");
+        let bin = self.0.join("bin");
+        script(
+            &bin.join("git.new"),
+            &git.replace("@ROOT@", self.0.to_str().unwrap()),
+        );
+        // The manager can call git at any moment, so it is there whole or not at all.
+        fs::rename(bin.join("git.new"), bin.join("git")).unwrap();
     }
 
     /// The last prompt of this kind of call.
@@ -1667,7 +1774,10 @@ fn a_hard_to_undo_change_put_aside_is_fixed_by_hand_and_asked_about_as_it_is_now
     let mut orch = home.running();
     orch.until("the question", |p| has(p, "action.one_way_hold.label"));
     orch.goes("x", "ui.operate.run.hold.one_way");
+    // The first look at why it is held comes too late, and the second one in time.
+    home.looks_up_late();
     orch.goes("d", "action.hold_open_workspace.label");
+    assert!(!home.0.join("ran/late").exists());
     let back = |p: &str| has(p, "ui.operate.edit.folder_closed");
     orch.picks("action.hold_open_workspace.label", back);
     let folder = fs::read_to_string(home.0.join("ran/edited")).unwrap();
@@ -1681,6 +1791,7 @@ fn a_hard_to_undo_change_put_aside_is_fixed_by_hand_and_asked_about_as_it_is_now
     orch.press("\u{1b}[A");
     orch.press("\u{1b}[A");
     orch.until("the question", |p| has(p, "action.one_way_hold.label"));
+    home.looks_up_late();
     let page = orch.goes("d", "DELETE FROM notes");
     assert!(!page.contains("DROP TABLE"), "{page}");
 }
