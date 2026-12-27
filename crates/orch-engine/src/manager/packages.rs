@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::codec::card_from_row;
 use super::engine::{Error, LOCK, Result, event, key, state};
-use super::envcache::{Cache, Change, Failure, Recipe, Written, requirement_names};
+use super::envcache::{Cache, Change, Failure, Recipe, requirement_names};
 use super::holds::{hold, strike};
 use super::integrity;
 use super::ports::Clock;
@@ -72,6 +72,11 @@ fn done_key(id: &str) -> String {
 
 fn done(conn: &Connection, id: &str) -> std::result::Result<Option<Value>, StoreError> {
     Ok(read::kv_get(conn, &done_key(id))?.filter(|done| !done.is_null()))
+}
+
+/// Set while the last request of a card found no place.
+fn no_place_key(card: &Card) -> String {
+    key(card, "no_place")
 }
 
 fn without_place(done: &Value) -> bool {
@@ -315,13 +320,11 @@ struct Task {
     thread: JoinHandle<Option<std::result::Result<Change, Vec<String>>>>,
 }
 
-/// A finished change that is not on `main` yet.
+/// A finished change that is not on `main` yet, or the finding that `from` has no place for it.
 struct Ready {
     row: PackageRequestRow,
     from: String,
-    files: Written,
-    /// See [`Change::Made`].
-    members: Vec<String>,
+    change: Change,
 }
 
 /// The package change in progress, one at a time.
@@ -428,16 +431,12 @@ impl Packages {
             .join()
             .map_err(|_| Error::Invalid("the package thread failed"))?;
         match result {
-            Some(Ok(Change::Made { files, members, .. })) => {
+            Some(Ok(change)) => {
                 self.ready = Some(Ready {
                     row: task.row,
                     from: task.from,
-                    files,
-                    members,
+                    change,
                 });
-            }
-            Some(Ok(Change::NoPlace(members))) => {
-                tell_no_place(conn, &task.row, &members, clock.now())?;
             }
             Some(Err(log)) => {
                 if let Some(card) = waiting(conn, &task.row)? {
@@ -651,17 +650,22 @@ fn names_place(doc: &toml::Table, path: &str) -> bool {
 
 /// Commit the changed files on `main` (§25.5 step 5). False when `main` is busy: try again.
 fn settle(conn: &mut Connection, cx: &Context<'_>, ready: &Ready) -> Result<bool> {
-    let Ready {
-        row,
-        from,
-        files,
-        members,
-    } = ready;
+    let Ready { row, from, change } = ready;
     let Some(card) = waiting(conn, row)? else {
         // Skipped or stopped meanwhile. Nothing needs the package.
         return Ok(true);
     };
     let now = cx.clock.now();
+    let (files, members) = match change {
+        Change::Made { files, members, .. } => (files, members),
+        Change::NoPlace(members) => {
+            // On another main by now, the next look can find one.
+            if cx.git.rev_parse(MAIN_REF)? == *from {
+                tell_no_place(conn, row, &card, members, now)?;
+            }
+            return Ok(true);
+        }
+    };
     if files.is_empty() {
         finish(conn, row, &card, None, &[], members, now)?;
         return Ok(true);
@@ -803,6 +807,9 @@ fn finish(
         if let Some(handoff) = &handoff {
             kv_set(tx, &key(card, "handoff"), handoff, now)?;
         }
+        if read::kv_get(tx, &no_place_key(card))?.is_some() {
+            kv_set(tx, &no_place_key(card), &Value::Null, now)?;
+        }
         go_on(tx, card, now)
     })?;
     Ok(())
@@ -810,18 +817,19 @@ fn finish(
 
 /// None of the `members` of the workspace on `main` is a place for the package. The card goes on
 /// without it, and its worker is told. Nobody else can help: the person would only read the same.
-/// From the second time on it counts as a failure of the card, so that it comes to an end.
+/// From the second time in a row it counts as a failure of the card, so that it comes to an end.
 fn tell_no_place(
     conn: &mut Connection,
     row: &PackageRequestRow,
+    card: &Card,
     members: &[String],
     now: f64,
 ) -> Result<()> {
-    let (Some(card), Some(asked)) = (waiting(conn, row)?, wanted(row)) else {
+    let Some(asked) = wanted(row) else {
         return Ok(());
     };
     let what = described(&asked);
-    let has = if asked.change == PackageChange::Remove {
+    let has = if asked.change == PackageChange::Upgrade {
         " and has it"
     } else {
         ""
@@ -834,13 +842,13 @@ fn tell_no_place(
          crate: one that this card makes is there only after its merge. Go on without the package.",
         members.join(", ")
     );
-    let handoff_key = key(&card, "handoff");
+    let handoff_key = key(card, "handoff");
     let mut handoff = read::kv_get(conn, &handoff_key)?
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     handoff["package_request"] = json!(told);
-    let again = key(&card, "no_place");
-    let repeated = read::kv_get(conn, &again)?.is_some();
+    let again = no_place_key(card);
+    let repeated = read::kv_get(conn, &again)?.is_some_and(|v| !v.is_null());
     let attempt = read::list_attempts_for_card(conn, &card.id)?.pop();
     let goal = read::CardFilter {
         goal_id: Some(&card.goal_id),
@@ -863,11 +871,11 @@ fn tell_no_place(
             now,
         )?;
         if !repeated {
-            return go_on(tx, &card, now);
+            return go_on(tx, card, now);
         }
-        keep_work(tx, &card, now)?;
+        keep_work(tx, card, now)?;
         let attempt = attempt.as_ref().map(|a| a.id.as_str());
-        strike(tx, &card, &cards, &why, attempt, None, now)
+        strike(tx, card, &cards, &why, attempt, None, now)
     })?;
     Ok(())
 }
@@ -881,7 +889,7 @@ mod tests {
     use orch_store::work::NewAttempt;
 
     use super::*;
-    use crate::manager::envcache::tests::workspace;
+    use crate::manager::envcache::{Installer, tests::workspace};
     use crate::manager::previews::tests::{blueprint, shows};
     use crate::manager::resident::tests::{StepClock, Test, card, commit_main, registered};
     use crate::manager::runtime;
@@ -1036,10 +1044,13 @@ mod tests {
             self.packages.ready = Some(Ready {
                 row: self.rows()?.remove(at),
                 from: self.git.rev_parse(MAIN_REF)?,
-                members: Vec::new(),
-                files: files
-                    .map(|(name, text)| ((*name).to_owned(), text.as_bytes().to_vec()))
-                    .collect(),
+                change: Change::Made {
+                    installer: Installer::Pip,
+                    members: Vec::new(),
+                    files: files
+                        .map(|(name, text)| ((*name).to_owned(), text.as_bytes().to_vec()))
+                        .collect(),
+                },
             });
             Ok(())
         }
@@ -1278,15 +1289,40 @@ mod tests {
             for (name, text) in workspace() {
                 room.add_to_main(name, text)?;
             }
-            orch_store::write(&mut room.db, |tx| {
-                let paths = json!(paths).to_string();
+            room.owns(paths)?;
+            Ok(room)
+        }
+
+        fn owns(&mut self, paths: &[&str]) -> Test {
+            let paths = json!(paths).to_string();
+            orch_store::write(&mut self.db, |tx| {
                 tx.execute(
                     "UPDATE cards SET spec = json_set(spec, '$.owns_paths', json(?1))",
                     [paths],
                 )?;
                 Ok(())
             })?;
-            Ok(room)
+            Ok(())
+        }
+
+        /// Main with one more member, `crates/<path>`, that has `packages`.
+        fn add_member(&self, path: &str, packages: &str) -> Test {
+            let name = path.replace('/', "-");
+            let text = format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\n{packages}"
+            );
+            self.add_to_main(&format!("crates/{path}/src/lib.rs"), "")?;
+            self.add_to_main(&format!("crates/{path}/Cargo.toml"), &text)
+        }
+
+        fn strikes(&self) -> Test<usize> {
+            Ok(work::open_strikes(&self.db, "L1")?.len())
+        }
+
+        fn told(&self) -> Test<String> {
+            let handoff = read::kv_get(&self.db, "card:C00002:handoff")?.ok_or("no word")?;
+            Ok(handoff["package_request"].to_string())
         }
 
         /// Ask for `asked`, let the person agree where they have to, and wait for the end.
@@ -1397,6 +1433,129 @@ mod tests {
         assert_eq!(states, ["ready", "ready", "ready", "held"]);
         let hold = read::card_hold(&room.db, "C00002")?.ok_or("no hold")?;
         assert_eq!(hold.kind.as_deref(), Some("strikes"));
+        Ok(())
+    }
+
+    /// `crates/a/child` is a member of its own below the member `crates/a`.
+    #[test]
+    fn a_change_for_a_member_leaves_the_one_around_it_alone() -> Test {
+        let Some(python) = crate::manager::local::test_python::python() else {
+            return Ok(());
+        };
+        for (paths, change, changed) in [
+            ("crates/a/child/src/**", PackageChange::Add, &["child"][..]),
+            ("crates/a/child/src/**", PackageChange::Remove, &["child"]),
+            ("crates/a/**", PackageChange::Remove, &["a", "child"]),
+        ] {
+            let mut room = Room::in_a_workspace(&python, &[paths])?;
+            room.add_to_main(
+                "Cargo.toml",
+                "[workspace]\nresolver = \"2\"\nmembers = [\"crates/a\", \"crates/a/child\", \"crates/b\"]\n",
+            )?;
+            let has = |package: &str| {
+                if change == PackageChange::Add {
+                    ""
+                } else {
+                    package
+                }
+                .to_owned()
+            };
+            room.add_member("a", &has("tiny = \"1\"\n"))?;
+            room.add_member("a/child", &has("tiny = \"1\"\n"))?;
+            let files = ["crates/a/Cargo.toml", "crates/a/child/Cargo.toml"];
+            let before = [room.main_file(files[0])?, room.main_file(files[1])?];
+            assert_eq!(room.gets(&krate("tiny", change))?, "ready", "{paths}");
+            for (at, name) in ["a", "child"].into_iter().enumerate() {
+                let same = room.main_file(files[at])? == before[at];
+                assert_eq!(!same, changed.contains(&name), "{paths} {change:?} {name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn other_versions_of_a_package_are_for_a_member_that_has_it() -> Test {
+        let Some(python) = crate::manager::local::test_python::python() else {
+            return Ok(());
+        };
+        let upgrade = MissingDependency {
+            version_spec: Some("1".to_owned()),
+            ..krate("tiny", PackageChange::Upgrade)
+        };
+        let mut room = Room::in_a_workspace(&python, &["crates/b/**"])?;
+        room.add_member("a", "tiny = \"1.2\"\n")?;
+        let main = room.git.rev_parse(MAIN_REF)?;
+        assert_eq!(room.gets(&upgrade)?, "ready");
+        assert_eq!(room.git.rev_parse(MAIN_REF)?, main);
+        assert!(room.told()?.contains("not done"), "{}", room.told()?);
+
+        let mut room = Room::in_a_workspace(&python, &["crates/**"])?;
+        room.add_member("a", "tiny = \"1.2\"\n")?;
+        orch_store::write(&mut room.db, |tx| {
+            kv_set(tx, "card:C00002:handoff", &json!({"attempt": 1}), 9.0)
+        })?;
+        assert_eq!(room.gets(&upgrade)?, "ready");
+        assert_eq!(room.members_with("tiny = \"1\"")?, ["a"]);
+        // Without versions it is about the lock file of the whole workspace.
+        assert_eq!(room.gets(&krate("tiny", PackageChange::Upgrade))?, "ready");
+        assert!(room.told()?.contains(": done"), "{}", room.told()?);
+        Ok(())
+    }
+
+    /// The manager ended after main moved and before the card was told.
+    #[test]
+    fn a_removal_made_again_after_a_restart_is_done() -> Test {
+        let Some(python) = crate::manager::local::test_python::python() else {
+            return Ok(());
+        };
+        let mut room = Room::in_a_workspace(&python, &["crates/a/**"])?;
+        room.add_member("a", "tiny = \"1\"\n")?;
+        let tiny = krate("tiny", PackageChange::Remove);
+        assert_eq!(room.gets(&tiny)?, "ready");
+        for _ in 0..2 {
+            orch_store::write(&mut room.db, |tx| {
+                kv_set(tx, &done_key("D1"), &Value::Null, 12.0)?;
+                kv_set(tx, "card:C00002:handoff", &json!({"attempt": 1}), 12.0)
+            })?;
+            assert_eq!(room.gets(&tiny)?, "ready");
+            assert!(room.told()?.contains(": done"), "{}", room.told()?);
+            assert_eq!(room.strikes()?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_place_that_comes_up_meanwhile_is_taken_and_ends_the_count() -> Test {
+        let Some(python) = crate::manager::local::test_python::python() else {
+            return Ok(());
+        };
+        let mut room = Room::in_a_workspace(&python, &["crates/new/**"])?;
+        let (tiny, small) = (
+            krate("tiny", PackageChange::Add),
+            krate("small", PackageChange::Add),
+        );
+        // The crate comes to main while the manager looks for a place on the main before it.
+        assert!(room.ask(&tiny)?);
+        decide(&mut room.db, "D1", true, 11.0)?;
+        assert!(room.tick()? && room.packages.busy());
+        room.add_member("new", "")?;
+        let end = Instant::now() + Duration::from_secs(60);
+        while room.state()? == WAITING && Instant::now() < end {
+            room.tick()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let file = |room: &Room| room.main_file("crates/new/Cargo.toml");
+        assert!(file(&room)?.is_some_and(|text| text.contains("tiny")));
+
+        // One without a place, one that found it, and another without: none came in a row.
+        room.owns(&["crates/other/**"])?;
+        assert_eq!(room.gets(&small)?, "ready");
+        room.owns(&["crates/new/**"])?;
+        assert_eq!(room.gets(&small)?, "ready");
+        assert!(file(&room)?.is_some_and(|text| text.contains("small")));
+        room.owns(&["crates/other/**"])?;
+        assert_eq!(room.gets(&krate("tiny", PackageChange::Remove))?, "ready");
+        assert_eq!(room.strikes()?, 0);
         Ok(())
     }
 

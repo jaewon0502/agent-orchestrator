@@ -20,7 +20,7 @@ use super::local::{Problem, TAIL, execute};
 use super::worker_status::MissingDependency;
 use crate::cards::norm_glob;
 use crate::loopback::Stubs;
-use crate::protected::globs_may_overlap;
+use crate::protected::{glob_takes_in, globs_may_overlap};
 use crate::stacks::{Stack, Tools, toolchain_env};
 use crate::state::StatePaths;
 
@@ -708,10 +708,9 @@ pub(super) fn change(
         && commands[0][0] != "update"
         && let Some(all) = workspace(base, folder, stopped)?
     {
-        let places = places(&all, asked, within);
-        if places.is_empty() {
+        let Some(places) = places(&all, asked, within) else {
             return Ok(Change::NoPlace(all.into_iter().map(|m| m.name).collect()));
-        }
+        };
         let each = places.iter().map(|place| place.command(asked));
         commands.splice(..1, each);
         members = places.iter().map(|p| p.member.name.clone()).collect();
@@ -876,19 +875,40 @@ impl Place<'_> {
     }
 }
 
+impl Member {
+    /// Whether the files `path` can be this member's own. Those of a member below its folder are
+    /// not.
+    fn takes(&self, path: &str, all: &[Self]) -> bool {
+        let files = |m: &Self| format!("{}/**", m.folder);
+        let below = format!("{}/", self.folder);
+        let mut inner = all.iter().filter(|m| m.folder.starts_with(&below));
+        globs_may_overlap(path, &files(self), true)
+            && !inner.any(|m| glob_takes_in(&files(m), path, true))
+    }
+}
+
 /// The members with files in the paths `within`. What is there already goes, or gets other
-/// versions, only where it is.
-fn places<'a>(all: &'a [Member], asked: &MissingDependency, within: &[String]) -> Vec<Place<'a>> {
+/// versions, only where it is. `None` when no member is a place for the change; a package that
+/// none of them has any more is no such case.
+fn places<'a>(
+    all: &'a [Member],
+    asked: &MissingDependency,
+    within: &[String],
+) -> Option<Vec<Place<'a>>> {
     let plain = |name: &str| name.replace('_', "-");
-    let inside: Vec<&Member> = all
-        .iter()
-        .filter(|m| {
-            let own = format!("{}/**", m.folder);
-            (within.iter()).any(|path| globs_may_overlap(&norm_glob(path), &own, true))
-        })
+    let within: Vec<String> = within.iter().map(|path| norm_glob(path)).collect();
+    let inside: Vec<&Member> = (all.iter())
+        .filter(|m| within.iter().any(|path| m.takes(path, all)))
         .collect();
+    if inside.is_empty() {
+        return None;
+    }
+    if asked.change == PackageChange::Add {
+        let new = inside.into_iter().map(|member| Place { member, old: None });
+        return Some(new.collect());
+    }
     let mut having = Vec::new();
-    for &member in &inside {
+    for member in inside {
         let named = member.dependencies.iter();
         let named = named.filter(|d| plain(&d.package) == plain(&asked.name));
         having.extend(named.map(|old| Place {
@@ -896,13 +916,7 @@ fn places<'a>(all: &'a [Member], asked: &MissingDependency, within: &[String]) -
             old: Some(old),
         }));
     }
-    match asked.change {
-        PackageChange::Remove => having,
-        PackageChange::Upgrade if !having.is_empty() => having,
-        _ => (inside.into_iter())
-            .map(|member| Place { member, old: None })
-            .collect(),
-    }
+    (asked.change == PackageChange::Remove || !having.is_empty()).then_some(having)
 }
 
 /// The commands that make a change, in order. `uv` and `cargo` keep the versions of the other
