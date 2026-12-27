@@ -807,7 +807,7 @@ fn a_result_is_kept_only_for_the_item_that_asked() {
 #[test]
 fn a_request_that_failed_names_its_goal_unless_its_page_is_open() {
     use LinkError::{
-        Expired, InvalidAction, NoAnswer, NoConfirmation, Offline, ReadOnly, StaleSkills,
+        Expired, InvalidAction, Late, NoAnswer, NoConfirmation, Offline, ReadOnly, StaleSkills,
     };
     for (error, told) in [
         (Expired, T::Expired),
@@ -815,6 +815,7 @@ fn a_request_that_failed_names_its_goal_unless_its_page_is_open() {
         (InvalidAction, T::NotNow),
         (StaleSkills, T::Stale),
         (ReadOnly, T::NoRights),
+        (Late, T::Late),
         (NoAnswer, T::NoAnswer),
         (Offline, T::Unknown),
     ] {

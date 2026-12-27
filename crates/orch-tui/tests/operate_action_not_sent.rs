@@ -1,0 +1,303 @@
+//! An action that could not be handed over is not one whose answer was lost (DESIGN.md §27.12):
+//! the person hears that nothing was sent and may press again. The screen sends nothing by itself.
+#[path = "support/operate.rs"]
+mod rig;
+
+use orch_contract::{ActionKind, Locale};
+use orch_tui::{i18n::ScreenText as T, link::LinkError};
+use rig::*;
+use serde_json::{Value, json};
+use std::sync::atomic::Ordering::SeqCst;
+
+const LANGUAGES: [(&str, Locale); 2] = [("ko", Locale::Ko), ("en", Locale::En)];
+
+fn fate(r: &Rig, fate: u8) {
+    r.wire.fate.store(fate, SeqCst);
+}
+
+/// Several more polls of the feed, in which nothing may be sent.
+fn go_on(r: &mut Rig) {
+    let polls = r.wire.polls.load(SeqCst);
+    r.until("more polls", |r| r.wire.polls.load(SeqCst) > polls + 3);
+}
+
+/// The words without the breaks that a narrow line puts between them.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+fn says(r: &mut Rig, text: T, locale: Locale) {
+    let shown = r.draw();
+    assert!(
+        squash(&shown).contains(&squash(text.text(locale))),
+        "{shown}"
+    );
+}
+
+fn speaking(name: &str, language: &str) -> Value {
+    let mut data = scenario(name);
+    data["snapshot"]["modes"]["locale"] = json!(language);
+    data
+}
+
+#[test]
+fn an_action_that_did_not_go_out_is_called_unsent_and_can_be_pressed_again() {
+    for (language, locale) in LANGUAGES {
+        let mut r = Rig::start(&speaking("s0_three_questions", language), 5.0, OPERATE);
+        fate(&r, UNSENT);
+        r.key('1');
+        r.until("the end of the wait", |r| !r.screen.busy());
+        assert_eq!(r.screen.notice(), Some(T::Late));
+        says(&mut r, T::Late, locale);
+        go_on(&mut r);
+        // The subscription is alive, and nobody pressed anything.
+        assert!(r.screen.connected() && r.none_sent());
+        assert_eq!(r.wire.hellos.load(SeqCst), 1);
+        r.settle();
+        r.key('1');
+        r.until("the second try", |r| !r.screen.busy());
+        go_on(&mut r);
+        assert_eq!(r.kinds(), [ActionKind::Phase0Answer]);
+        assert_ne!(r.screen.notice(), Some(T::Late));
+    }
+}
+
+#[test]
+fn an_action_whose_answer_was_lost_stays_unknown() {
+    for (language, locale) in LANGUAGES {
+        for lost in [DROP, BUSY] {
+            let mut r = Rig::start(&speaking("s0_three_questions", language), 5.0, OPERATE);
+            fate(&r, lost);
+            r.key('1');
+            r.until("the end of the wait", |r| !r.screen.busy());
+            assert_eq!(r.screen.notice(), Some(T::NoAnswer));
+            says(&mut r, T::NoAnswer, locale);
+        }
+    }
+}
+
+#[test]
+fn an_exit_that_did_not_go_out_keeps_its_question_and_its_words() {
+    for (language, locale) in LANGUAGES {
+        for (key, lost) in [('1', UNSENT), ('2', UNSENT), ('3', UNSENT), ('1', DROP)] {
+            let mut data = speaking("exit_foreground_busy", language);
+            data["script"] = json!([]);
+            let mut r = Rig::home(&data);
+            r.key('q');
+            r.settle();
+            fate(&r, lost);
+            r.key(key);
+            r.until("an answer", |r| r.screen.notice().is_some());
+            assert_eq!(r.screen.notice(), Some(T::ExitUnclear), "{key}");
+            says(&mut r, T::ExitUnclear, locale);
+            says(&mut r, T::ExitTitle, locale);
+            assert!(r.screen.left().is_none() && r.none_sent());
+        }
+    }
+}
+
+#[test]
+fn a_full_stop_that_did_not_go_out_is_called_unsent() {
+    for (language, locale) in LANGUAGES {
+        for (lost, text) in [(UNSENT, T::StopUnsent), (DROP, T::StopUnknown)] {
+            let mut r = Rig::start(&speaking("s0_three_questions", language), 5.0, OPERATE);
+            fate(&r, lost);
+            r.key('!');
+            r.until("the word on the stop", |r| {
+                r.screen.notice() != Some(T::StopSent)
+            });
+            assert_eq!(r.screen.notice(), Some(text));
+            says(&mut r, text, locale);
+            go_on(&mut r);
+            assert!(r.screen.connected() && r.none_sent());
+        }
+    }
+}
+
+#[test]
+fn a_confirmation_that_did_not_go_out_closes_its_dialog() {
+    let mut data = scenario("s1_web");
+    let modal = scenario("s3_arena");
+    let asks = |r: &&Value| r["response"]["status"] == "needs_confirm";
+    let mut ask = modal["responses"].as_array().unwrap().iter().find(asks);
+    let mut ask = ask.take().unwrap().clone();
+    ask["match"] = json!({"action": "blueprint_cancel"});
+    ask["response"]["challenge"]["op"] = json!("blueprint_cancel");
+    ask["response"]["challenge"]["op_label"]["key"] = json!("action.blueprint_cancel.label");
+    data["responses"] = json!([ask]);
+    let mut r = Rig::start(&data, 7.0, OPERATE);
+    r.key('c');
+    r.until_shown(ko(T::KeysDialog));
+    r.settle();
+    fate(&r, UNSENT);
+    r.enter();
+    r.until("the end of the wait", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(T::Late));
+    go_on(&mut r);
+    assert!(!r.draw().contains(ko(T::KeysDialog)));
+    assert_eq!(r.kinds(), [ActionKind::BlueprintCancel]);
+}
+
+#[test]
+fn the_text_of_a_goal_that_did_not_go_out_stays_and_goes_out_once() {
+    let mut data = scenario("s0_plain_folder");
+    data["queries"]["folder"]["kind"] = json!("git");
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    r.key('/');
+    for c in "mapapp".chars() {
+        r.key(c);
+    }
+    r.until_shown(ko(T::FolderGit));
+    r.settle();
+    fate(&r, UNSENT);
+    r.enter();
+    r.until("the end of the wait", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(T::Late));
+    assert!(r.none_sent() && r.draw().contains("mapapp"));
+    r.settle();
+    r.enter();
+    r.until("the goal", |r| !r.none_sent());
+    go_on(&mut r);
+    assert_eq!(r.kinds(), [ActionKind::Phase0Start]);
+}
+
+#[test]
+fn a_picture_that_was_not_asked_for_is_called_unsent() {
+    let mut r = Rig::start(&scenario("s5_proof_web"), 35.0, OPERATE);
+    r.screen.set_state_dir("/work/orch-state".into());
+    r.screen.set_viewer(|_| panic!("nothing to show"));
+    r.key('g');
+    r.settle();
+    fate(&r, UNSENT);
+    r.key('o');
+    r.until("the answer", |r| r.screen.notice().is_some());
+    assert_eq!(r.screen.notice(), Some(T::Late));
+    assert!(r.none_sent());
+}
+
+/// What waited behind it was meant for a state that did not come.
+#[test]
+fn an_unsent_action_voids_the_writes_and_the_screen_before_it() {
+    let r = Rig::load("s0_three_questions", 5.0);
+    let watch = r.watch();
+    let request = |id: &str| {
+        let mock = r.mock.lock().unwrap();
+        let session = &mock.state().phase0[0];
+        let params = orch_contract::ActionParams::Phase0Answer {
+            question_id: session.questions[0].question_id.clone(),
+            choice: orch_contract::AnswerChoice::Opt1,
+            free_text: None,
+        };
+        let goal = orch_contract::TargetRef::new(orch_contract::ids::Kind::Goal, &session.goal_id);
+        let expect = orch_contract::Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        };
+        orch_contract::ActionRequest::new(id, params, None, goal.ok(), expect)
+    };
+    r.wire.hold_answer.store(true, SeqCst);
+    let drawn = watch.latest_frame().unwrap();
+    let first = watch.act(request("a")).unwrap();
+    let behind = watch.act(request("b")).unwrap();
+    fate(&r, UNSENT);
+    r.wire.hold_answer.store(false, SeqCst);
+    assert_eq!(first.recv_timeout(LIMIT).unwrap(), Err(LinkError::Late));
+    assert_eq!(behind.recv_timeout(LIMIT).unwrap(), Err(LinkError::Offline));
+    // Only what is drawn after it can be answered.
+    assert!(!drawn.writable() && watch.latest_frame().unwrap().writable());
+    let old = watch.act_from_frame(&drawn, request("c"));
+    assert_eq!(old.err(), Some(LinkError::InvalidAction));
+    assert!(r.sent().is_empty());
+}
+
+/// The real client over a real socket, against a peer that goes away at a chosen moment.
+#[cfg(unix)]
+mod socket {
+    use super::*;
+    use orch_contract::{ActionParams, ActionRequest, CONTRACT_VERSION, Expect};
+    use orch_mock::MockEngine;
+    use orch_tui::link::ForegroundWatch;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::{UnixListener, UnixStream},
+        thread,
+    };
+
+    fn read(peer: &mut BufReader<UnixStream>) -> Value {
+        let mut line = String::new();
+        peer.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn answer(peer: &mut BufReader<UnixStream>, request: &Value, result: Value) {
+        let reply = json!({"v": 1, "id": request["id"], "ok": true, "result": result});
+        writeln!(peer.get_mut(), "{reply}").unwrap();
+    }
+
+    fn greet(listener: &UnixListener) -> BufReader<UnixStream> {
+        let mut peer = BufReader::new(listener.accept().unwrap().0);
+        peer.get_ref().set_read_timeout(Some(LIMIT)).unwrap();
+        let hello = read(&mut peer);
+        let greeting = json!({"protocol": 1, "contract_version": CONTRACT_VERSION,
+            "contract_match": true, "level": "operate", "reason": "test"});
+        answer(&mut peer, &hello, greeting);
+        peer
+    }
+
+    #[test]
+    fn only_an_action_that_was_written_has_an_unknown_result() {
+        for (greets, error) in [(false, LinkError::Late), (true, LinkError::NoAnswer)] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let path = dir.path().join("human");
+            let listener = UnixListener::bind(&path).unwrap();
+            let state = MockEngine::load("settings_default")
+                .unwrap()
+                .scenario_start();
+            let state = json!(state);
+            let engine = thread::spawn(move || {
+                let mut feed = greet(&listener);
+                let query = read(&mut feed);
+                answer(&mut feed, &query, state);
+                let subscribe = read(&mut feed);
+                answer(
+                    &mut feed,
+                    &subscribe,
+                    json!({"subscribed": true, "lease": false}),
+                );
+                let mut acts = 0;
+                if greets {
+                    let mut peer = greet(&listener);
+                    assert_eq!(read(&mut peer)["op"], "ux_act");
+                    acts += 1;
+                } else {
+                    // It closes before a word of greeting, so no request can be written.
+                    drop(listener.accept().unwrap());
+                }
+                (feed, listener, acts)
+            });
+            let watch = ForegroundWatch::connect_beside(&path).unwrap();
+            let expect = Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            };
+            let params = ActionParams::Pause {
+                scope: "all".into(),
+                target: None,
+            };
+            let request = ActionRequest::new("a", params, None, None, expect);
+            let got = watch.act(request).unwrap().recv_timeout(LIMIT).unwrap();
+            assert_eq!(got.err(), Some(error));
+            let (feed, listener, acts) = engine.join().unwrap();
+            assert_eq!(acts, usize::from(greets));
+            // The feed is alive, and nothing came a second time.
+            assert!(watch.latest_frame().unwrap().writable());
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err());
+            drop(feed);
+        }
+    }
+}

@@ -1444,7 +1444,7 @@ impl Operate {
                     self.tell(T::StopDone);
                 }
                 // The link says so only of a request that it never handed over.
-                Ok(Err(LinkError::Offline)) => {
+                Ok(Err(LinkError::Offline | LinkError::Late)) => {
                     self.stop = None;
                     self.tell(T::StopUnsent);
                 }

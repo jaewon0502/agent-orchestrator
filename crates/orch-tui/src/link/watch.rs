@@ -818,8 +818,10 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                     restrict(&self, &mut shown);
                     Ok(update)
                 }) {
+                    let mut acts = false;
                     let (error, closes, deliver) = match turn {
                         Turn::Execute(command) => {
+                            acts = command.is_write() || matches!(command, Command::StopAll(..));
                             let h = self.handle(command, clock);
                             if !h.closes {
                                 restrict(&self, &mut shown);
@@ -834,7 +836,8 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                     };
                     // No final poll or heartbeat on a relinquished subscription. Otherwise
                     // poll even after a command so repeated input cannot starve the lease.
-                    let unanswered = error == Some(LinkError::NoAnswer);
+                    let unanswered = error == Some(LinkError::NoAnswer)
+                        || acts && error == Some(LinkError::Late);
                     let next = if closes {
                         Some(Err(LinkError::Offline))
                     } else if let Some(e) = error
