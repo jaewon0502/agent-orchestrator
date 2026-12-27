@@ -5,7 +5,7 @@ use crate::maedeup::{
     mapping::{duration, notice, plain, playbook, route},
     theme::*,
 };
-use orch_contract::{CommanderState, LeaseState, Locale, RoleRouteView};
+use orch_contract::{CommanderState, LeaseState, Locale, RoleRouteView, StallCode};
 use ratatui::text::Line;
 
 fn fact(title: &str, text: String) -> Line<'static> {
@@ -99,10 +99,14 @@ pub(super) fn sheet(v: &Side) -> Sheet {
     ));
     if let Some(width) = o.effective_width {
         let (now, room) = (s.counters.running, width.floor().max(1.0));
-        let text = if (now as f64) < room {
-            T::MakeupWidthRoom
-        } else {
+        // Few cards can run for other reasons, and then another worker would do nothing.
+        let mut why = s.cards.iter().filter_map(|c| c.stall.as_ref());
+        let text = if now as f64 >= room {
             T::MakeupWidthFull
+        } else if why.any(|w| w.reason == StallCode::WorkerLimit) {
+            T::MakeupWidthMore
+        } else {
+            T::MakeupWidthRoom
         };
         let values = [("now", &*now.to_string()), ("n", &*room.to_string())];
         lines.push(fact(T::MakeupWidth.text(l), text.fill(l, &values)));

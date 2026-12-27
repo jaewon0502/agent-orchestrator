@@ -243,21 +243,40 @@ fn w_names_a_route_and_the_role_for_chores_in_words() {
 
 #[test]
 fn w_says_whether_more_workers_would_help_once_it_is_known() {
-    let shown = |width: serde_json::Value| {
+    let shown = |width: Value, stall: Value| {
         let mut data = still("orch_mixed_models");
         data["snapshot"]["orchestration"]["effective_width"] = width;
+        data["snapshot"]["cards"][5]["stall"] = stall;
         let mut r = Rig::home(&data);
         r.key('w');
         r.settle();
         r.draw()
     };
+    let limit = || json!({"class": "person", "reason": "worker_limit", "blocked_by": null});
     let line = |text: T, n: &str| ko_with(text, &[("now", "3"), ("n", n)]);
-    let room = shown(json!(6.4));
-    assert!(room.contains(&line(T::MakeupWidthRoom, "6")), "{room}");
-    let full = shown(json!(3.9));
+    // Only the number of workers the person set keeps a card from its start.
+    let more = shown(json!(6.4), limit());
+    assert!(more.contains(&line(T::MakeupWidthMore, "6")), "{more}");
+    let full = shown(json!(3.9), limit());
     assert!(full.contains(&line(T::MakeupWidthFull, "3")), "{full}");
-    let unknown = shown(json!(null));
+    // Nothing waits for a worker, so another one would do nothing.
+    let room = shown(json!(6.4), json!(null));
+    assert!(room.contains(&line(T::MakeupWidthRoom, "6")), "{room}");
+    assert!(!room.contains("더 늘리면"), "{room}");
+    let unknown = shown(json!(null), limit());
     assert!(!unknown.contains(ko(T::MakeupWidth)), "{unknown}");
+}
+
+/// Too many programs run and every account is used up: another worker could not start either.
+#[test]
+fn w_does_not_advise_more_workers_when_none_can_start() {
+    let mut r = Rig::home(&still("home_notices"));
+    r.key('w');
+    r.settle();
+    let shown = r.draw();
+    let line = ko_with(T::MakeupWidthRoom, &[("now", "0"), ("n", "6")]);
+    assert!(shown.contains(&line), "{shown}");
+    assert!(!shown.contains("더 늘리면"), "{shown}");
 }
 
 #[test]
