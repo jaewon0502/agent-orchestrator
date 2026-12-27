@@ -445,17 +445,22 @@ impl Place {
         // leave out before; later ones are the person's. Those that wait to be applied are the home's
         // to show.
         let first = applied.is_empty() && !self.has_routes();
+        let mut logged_in = Vec::new();
         let mut found = first.then(|| {
-            probe
-                .found(&machine.clis)
-                .without(&self.still_left_out(ask))
+            let all = probe.found(&machine.clis);
+            logged_in = all.harnesses();
+            all.without(&self.still_left_out(ask))
         });
         if found.as_ref().is_some_and(|f| f.harnesses().is_empty()) {
             if !machine.clis.iter().any(|c| c.adapter == "available") {
                 return Err(refuse(Msg::OpenNoCli, &[]));
             }
             if !self.paths.db().exists() {
-                return Err(refuse(Msg::OpenNoLogin, &[]));
+                let all = logged_in.join(", ");
+                return Err(match all.as_str() {
+                    "" => refuse(Msg::OpenNoLogin, &[]),
+                    all => refuse(Msg::OpenAllLeftOut, &[("harnesses", all)]),
+                });
             }
             // An installation opens without a login too, and its home says so (§23.1).
             found = None;

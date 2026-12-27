@@ -174,6 +174,7 @@ messages! {
     OpenNoBranch = "open_no_branch",
     OpenNoCli = "open_no_cli",
     OpenNoLogin = "open_no_login",
+    OpenAllLeftOut = "open_all_left_out",
     OpenNoGit = "open_no_git",
     OpenNoPython = "open_no_python",
     OpenUpgrade = "open_upgrade",

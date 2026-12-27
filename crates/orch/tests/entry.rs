@@ -783,6 +783,27 @@ fn a_cli_taken_out_on_the_page_stays_out_until_it_is_taken_back() {
     assert_eq!(left_out(), "");
 }
 
+/// A login that the person left out is not told as a missing one, also where nothing but the
+/// note about it is left of the installation.
+#[test]
+fn a_start_with_every_login_left_out_says_so() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    fs::create_dir_all(home.state()).unwrap();
+    fs::write(home.state().join("left-out-clis"), "claude\n").unwrap();
+    let mut orch = home.types_plain(&[]);
+    orch.shows(&about("open_kept_out", "claude"));
+    orch.types("\r");
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1, "{text}");
+    let told = ko("open_all_left_out").replace("{harnesses}", "claude");
+    let first = told.split(". ").next().unwrap();
+    assert!(text.contains(first), "{text}");
+    assert!(!home.state().join("orch.db").exists());
+}
+
 /// What a manager wrote before it died is still there after the next one started, each begins
 /// with a line that says when, and a long log keeps its end only.
 #[test]
