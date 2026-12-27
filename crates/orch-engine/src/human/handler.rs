@@ -4265,7 +4265,9 @@ fn undo_error(
 ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
     match error {
         UndoError::Invalid(_) => Ok((bad_request_response(req), Vec::new())),
-        UndoError::GitFailed(_) => Ok((git_failed_response(req), Vec::new())),
+        UndoError::GitFailed(_) | UndoError::Unsettled => {
+            Ok((git_failed_response(req), Vec::new()))
+        }
         UndoError::Store(_) | UndoError::Io(_) => Err(()),
     }
 }

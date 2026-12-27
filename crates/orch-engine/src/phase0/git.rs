@@ -244,6 +244,22 @@ pub(crate) mod testing {
         before: Option<usize>,
         /// The exit code it ends with, else no answer in time.
         code: Option<i32>,
+        /// It does its work before that.
+        after: bool,
+    }
+
+    /// From now on a git whose arguments contain `words` is killed once it did its work.
+    pub(crate) fn kill_after(words: &'static str) {
+        FAULT.set(Some(Fault {
+            words,
+            before: None,
+            code: Some(-9),
+            after: true,
+        }));
+    }
+
+    pub(crate) fn killed_after(args: &[&str]) -> bool {
+        (FAULT.get()).is_some_and(|f| f.after && args.join(" ").contains(f.words))
     }
 
     /// From now on no git answers this thread in time when its arguments contain `words`, on a
@@ -253,6 +269,7 @@ pub(crate) mod testing {
             words,
             before: None,
             code: None,
+            after: false,
         }));
     }
 
@@ -262,6 +279,7 @@ pub(crate) mod testing {
             words,
             before: Some(before),
             code: None,
+            after: false,
         }));
     }
 
@@ -271,6 +289,7 @@ pub(crate) mod testing {
             words,
             before: None,
             code: Some(code),
+            after: false,
         }));
     }
 
@@ -280,6 +299,7 @@ pub(crate) mod testing {
             words,
             before: Some(before),
             code: Some(code),
+            after: false,
         }));
     }
 
@@ -288,7 +308,7 @@ pub(crate) mod testing {
         let Some(fault) = FAULT.get() else {
             return Ok(None);
         };
-        if !args.join(" ").contains(fault.words) {
+        if fault.after || !args.join(" ").contains(fault.words) {
             return Ok(None);
         }
         match fault.before {

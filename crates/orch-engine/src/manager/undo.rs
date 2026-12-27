@@ -921,6 +921,8 @@ pub struct RecoveredReverts {
     pub finalized_merge_ids: Vec<String>,
     /// Revert merge IDs absent from canonical `main`, marked `failed`.
     pub abandoned_merge_ids: Vec<String>,
+    /// The goals of the finalized ones.
+    pub settled_goals: Vec<String>,
     /// Goal IDs whose previously landed source branch was verified or safely fast-forwarded to the
     /// revert commit and recorded as `reverted` in `landings`.
     pub synced_landing_goals: Vec<String>,
@@ -1024,6 +1026,9 @@ pub enum UndoError {
     Store(StoreError),
     GitFailed(&'static str),
     Io(std::io::Error),
+    /// Nobody knows yet whether canonical `main` has the undo. [`recover_pending_reverts`] finds
+    /// out.
+    Unsettled,
 }
 
 impl From<StoreError> for UndoError {
@@ -1211,14 +1216,19 @@ pub fn recover_pending_reverts(
             None => Ok(false),
         };
         match on_main {
-            Ok(true) => to_finalize.push((merge_id, card_id)),
-            Ok(false) => to_abandon.push(merge_id),
+            Ok(true) => to_finalize.push((merge_id, card_id, goal_id)),
+            Ok(false) => to_abandon.push((merge_id, goal_id)),
             // Nobody knows yet, and a `failed` row of an undo that main has is never read again.
             Err(error) => {
                 unanswered.insert(goal_id, LandingBlockReason::from(error));
             }
         }
     }
+
+    // The rows of one goal are settled together. A card that is held for the undo can be sent back
+    // to work, which opens the goal again.
+    to_finalize.retain(|(_, _, goal)| !unanswered.contains_key(goal));
+    to_abandon.retain(|(_, goal)| !unanswered.contains_key(goal));
 
     enum LandingRecovery {
         NoLanding,
@@ -1319,7 +1329,7 @@ pub fn recover_pending_reverts(
     recovered.blocked_landing_sync_goals.extend(unanswered);
 
     orch_store::write(conn, |tx| {
-        for (merge_id, card_id) in &to_finalize {
+        for (merge_id, card_id, goal_id) in &to_finalize {
             tx.execute(
                 "UPDATE merges SET status = 'merged', merged_at = ?1, updated_at = ?1 \
                  WHERE id = ?2 AND status = 'committing'",
@@ -1327,8 +1337,11 @@ pub fn recover_pending_reverts(
             )?;
             hold_undone(tx, card_id, now)?;
             recovered.finalized_merge_ids.push(merge_id.clone());
+            if !recovered.settled_goals.contains(goal_id) {
+                recovered.settled_goals.push(goal_id.clone());
+            }
         }
-        for merge_id in &to_abandon {
+        for (merge_id, _) in &to_abandon {
             tx.execute(
                 "UPDATE merges SET status = 'failed', updated_at = ?1 \
                  WHERE id = ?2 AND status = 'committing'",
@@ -1686,7 +1699,7 @@ pub(crate) fn apply_undo_last_merge(
     // Apply prepared revert commit to canonical refs/heads/main via atomic CAS.
     match apply_prepared_to_canonical(canonical_repo, &prepared) {
         Ok(Some(true)) => {}
-        Ok(None) => return Err(NOBODY_KNOWS),
+        Ok(None) => return Err(UndoError::Unsettled),
         Ok(Some(false)) => {
             mark_reverts_failed(conn, std::slice::from_ref(&revert_merge_id), now)?;
             if pending.is_some() {
@@ -1946,7 +1959,7 @@ pub(crate) fn apply_undo_goal(
     // Apply prepared revert commit chain to canonical refs/heads/main via atomic CAS.
     match apply_prepared_to_canonical(canonical_repo, &prepared) {
         Ok(Some(true)) => {}
-        Ok(None) => return Err(NOBODY_KNOWS),
+        Ok(None) => return Err(UndoError::Unsettled),
         Ok(Some(false)) => {
             mark_reverts_failed(conn, &revert_merge_ids, now)?;
             let _ = clear_pending_goal_undo(conn, &pending_intent_key);
@@ -2455,6 +2468,8 @@ fn apply_landed_target_revert(
             ],
         )
         .is_none()
+            && landing::ref_commit(&prep.source_canon, &prep.full_ref)?.as_deref()
+                != Some(expected_new_sha)
         {
             return Err(LandingBlockReason::NotFastForward);
         }
@@ -2472,13 +2487,14 @@ fn apply_landed_target_revert(
     )
     .is_none()
     {
-        // A lock left on the ref stops the update too, and that can clear.
+        // A lock left on the ref stops the update too, and that can clear. A signal can end git
+        // after it moved the ref.
         let current = landing::ref_commit(&prep.source_canon, &prep.full_ref)?;
-        return Err(if current.as_deref() == Some(prep.old_sha.as_str()) {
-            LandingBlockReason::GitFailed
-        } else {
-            LandingBlockReason::BranchDiverged
-        });
+        match current.as_deref() {
+            Some(sha) if sha == expected_new_sha => {}
+            Some(sha) if sha == prep.old_sha => return Err(LandingBlockReason::GitFailed),
+            _ => return Err(LandingBlockReason::BranchDiverged),
+        }
     }
 
     if landing::resolve_ref_commit(&prep.source_canon, &prep.full_ref).as_deref()
@@ -2627,10 +2643,6 @@ fn apply_prepared_to_canonical(
         .ok()
         .map(|main| main.as_ref() == Some(&prepared.final_main)))
 }
-
-/// What an undo ends with when [`apply_prepared_to_canonical`] does not know.
-const NOBODY_KNOWS: UndoError =
-    UndoError::GitFailed("nobody knows yet whether canonical main has the undo");
 
 fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
     let target = format!("{rev}^{{commit}}");
@@ -3696,13 +3708,31 @@ pub(super) mod tests {
             f.land_to_branch();
             let out = undo_while(&mut f, whole_goal, || end_with("refs/heads/main", 128));
             leave_unanswered(None);
-            assert!(matches!(out, Err(UndoError::GitFailed(_))), "{out:?}");
+            assert!(matches!(out, Err(UndoError::Unsettled)), "{out:?}");
             assert_eq!(reverts(&f, "committing"), undone);
             assert!(pending_undo(&f).is_some());
             let found = recover_now(&mut f, NOW + 6.0);
             assert_eq!(found.synced_landing_goals, ["G3"]);
             assert_eq!(reverts(&f, "merged"), undone);
             assert_eq!(landed_branch(&f), canonical_main(&f));
+        }
+    }
+
+    #[test]
+    fn an_undo_whose_git_was_killed_after_it_moved_the_landed_branch_is_recorded_once() {
+        for whole_goal in [true, false] {
+            let mut f = RepoFixture::new();
+            f.land_to_branch();
+            let out = undo_while(&mut f, whole_goal, || {
+                crate::phase0::git::testing::kill_after("update-ref --no-deref");
+            });
+            leave_unanswered(None);
+            assert_eq!(out.unwrap(), None);
+            assert_eq!(landed_branch(&f), canonical_main(&f));
+            assert!(pending_undo(&f).is_none());
+            assert_eq!(v4::list_landings(&f.conn, "G3").unwrap().len(), 2);
+            recover_now(&mut f, NOW + 6.0);
+            assert_eq!(v4::list_landings(&f.conn, "G3").unwrap().len(), 2);
         }
     }
 
@@ -3763,7 +3793,10 @@ pub(super) mod tests {
                     assert_eq!(first.blocked_landing_sync_goals, waits, "{about}");
                     assert!(pending_undo(&f).is_some(), "{about}");
                 } else {
-                    assert_eq!(reverts(&f, "committing"), 1, "{about}");
+                    // Not one card of it is held, and so can be sent back to work, before all
+                    // of the undo is known.
+                    assert_eq!(reverts(&f, "committing"), undone, "{about}");
+                    assert_eq!(first.finalized_merge_ids, Vec::<String>::new(), "{about}");
                 }
                 // The key goes with the last row, and until then the goal is not opened again.
                 assert!(pending_undo(&f).is_some(), "{about}");
@@ -3775,6 +3808,8 @@ pub(super) mod tests {
                 assert_eq!(goal_state(&f), end, "{about}");
                 let done = first.finalized_merge_ids.len() + second.finalized_merge_ids.len();
                 assert_eq!(done, undone, "{about}");
+                let settled = [first.settled_goals, second.settled_goals].concat();
+                assert_eq!(settled, ["G3"], "{about}");
                 assert_eq!(reverts(&f, "merged"), undone, "{about}");
                 assert!(pending_undo(&f).is_none(), "{about}");
                 assert_eq!(

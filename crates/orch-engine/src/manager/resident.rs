@@ -1794,7 +1794,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 now,
             )?;
             if let Some(board) = self.board() {
-                board.landings_followed(&self.conn, &recovered.synced_landing_goals, now);
+                let mut goals = recovered.synced_landing_goals.clone();
+                goals.extend(recovered.settled_goals);
+                goals.sort_unstable();
+                goals.dedup();
+                board.landings_followed(&self.conn, &goals, now);
             }
             changed |= !recovered.finalized_merge_ids.is_empty()
                 || !recovered.abandoned_merge_ids.is_empty()

@@ -596,7 +596,9 @@ fn land_main(
                 sha,
             ],
         );
-        if merged.is_none() {
+        // A signal can end git after it moved the branch, so only the branch itself says that it
+        // did not. Without its answer nothing is written elsewhere.
+        if merged.is_none() && ref_commit(source, &full_ref)?.as_deref() != Some(sha) {
             let reason = if existing
                 .as_deref()
                 .is_some_and(|cur| !is_ancestor(source, cur, sha))
@@ -909,6 +911,8 @@ fn ask_git(
         ..Run::default()
     };
     match git.run(&argv, &run) {
+        #[cfg(test)]
+        Ok(_) if crate::phase0::git::testing::killed_after(args) => Ok(Err(-9)),
         Ok(res) => Ok(Ok(res.stdout)),
         Err(e) => Unended::of(&e).map_or(Ok(Err(e.returncode)), |why| Err(unended(why))),
     }
@@ -1969,6 +1973,32 @@ pub(super) mod tests {
             matches!(&landed, Ok(LandingOutcome::Landed { sha: at, .. }) if *at == sha),
             "{landed:?}"
         );
+    }
+
+    #[test]
+    fn a_landing_whose_git_was_killed_after_it_moved_main_lands_nowhere_else() {
+        use crate::phase0::git::testing::{kill_after, leave_unanswered};
+        let repos = Repos::new("main");
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+        kill_after("merge --ff-only");
+        let landed = land(&LandingRequest {
+            goal_id: "G3",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "main",
+            target: LandingTarget::Main,
+            branch: None,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        });
+        leave_unanswered(None);
+        assert!(
+            matches!(&landed, Ok(LandingOutcome::Landed { ref_name, sha: at, .. })
+                if ref_name == "main" && *at == sha),
+            "{landed:?}"
+        );
+        let refs = git(&repos.source, &["for-each-ref", "refs/heads/orch"]);
+        assert_eq!(refs, "");
     }
 
     /// The exit codes of the real git: only the one that means "no" is taken for it.

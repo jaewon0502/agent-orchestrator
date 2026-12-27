@@ -163,6 +163,8 @@ pub(super) enum Refusal {
     /// A lost screen or the end of the manager ended the checks.
     Stopped,
     Git,
+    /// Nobody knows yet whether the undo is done. The manager goes on finding out.
+    Unsettled,
     Internal,
 }
 
@@ -170,6 +172,7 @@ impl From<UndoError> for Refusal {
     fn from(error: UndoError) -> Self {
         match error {
             UndoError::GitFailed(_) => Self::Git,
+            UndoError::Unsettled => Self::Unsettled,
             UndoError::Invalid(_) | UndoError::Store(_) | UndoError::Io(_) => Self::Internal,
         }
     }
@@ -191,6 +194,7 @@ impl Refusal {
             Self::FullStop => message(MessageKey::ChecksFullStop),
             Self::Stopped => message(MessageKey::ChecksStopped),
             Self::Git => message(MessageKey::PrepareDetailGitError),
+            Self::Unsettled => message(MessageKey::UndoRefusedInProgress),
             Self::Internal => message(MessageKey::ErrorInternal),
         }
     }
@@ -208,6 +212,7 @@ impl Refusal {
                 format!("{what} refused: stopped while its checks ran")
             }
             Self::Git => format!("{what} failed: git error"),
+            Self::Unsettled => format!("{what}: nobody knows yet whether canonical main has it"),
             Self::Internal => format!("{what} failed: internal error"),
         }
     }
@@ -221,6 +226,7 @@ impl Refusal {
             Self::FullStop => "full_stop",
             Self::Stopped => "stopped",
             Self::Git => "git_error",
+            Self::Unsettled => "unsettled",
             Self::Internal => "internal",
         }
         .to_owned()
@@ -655,6 +661,10 @@ fn undo_told(
         Err(why) => why,
     };
     log_undo(conn, &goal_id, repo_id, &why.reason("undo"), now);
+    if matches!(why, Refusal::Unsettled) {
+        // `landings_followed` takes this back once it is known.
+        return vec![banner(undo_banner(&goal_id), UNDO, why.message())];
+    }
     vec![
         banner(undo_banner(&goal_id), UNDO, why.message()),
         UxEventBody::Undo {
@@ -785,4 +795,35 @@ fn warn(
     events::emit(tx, kind, Level::Warn, &subjects, &payload, now)
         .map(drop)
         .map_err(|_| StoreError::Invalid("cannot log a refused action"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_undo_nobody_knows_the_end_of_yet_is_told_as_going_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        let mut told = |why: UndoError| {
+            let done = Err(why.into());
+            undo_told(&mut conn, "G1".into(), "R1", "M1".into(), done, None, 1.0)
+        };
+        let keys = |events: &[UxEventBody]| -> Vec<MessageKey> {
+            let banners = events.iter().filter_map(|e| match e {
+                UxEventBody::Banner { banner } => Some(banner.message.key),
+                _ => None,
+            });
+            banners.collect()
+        };
+        let failed = |events: &[UxEventBody]| {
+            events
+                .iter()
+                .any(|e| matches!(e, UxEventBody::Undo { state, .. } if state == "failed"))
+        };
+        let open = told(UndoError::Unsettled);
+        assert_eq!(keys(&open), [MessageKey::UndoRefusedInProgress]);
+        assert!(!failed(&open));
+        assert!(failed(&told(UndoError::GitFailed("x"))));
+    }
 }
