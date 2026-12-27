@@ -1937,8 +1937,11 @@ fn workers_start_and_end_while_a_judge_runs() {
     assert_eq!(row(&f, "C00003").hold_kind.as_deref(), Some("blocked"));
 }
 
-/// A verifier that turns every change down, with one counterexample.
-struct Disproves(VerdictValue);
+/// A verifier that turns every change down, with this counterexample.
+struct Disproves(VerdictValue, &'static str);
+
+const LOST_END: &str = "# promise: Write notes\ndef test_end():\n    \
+                        assert open('notes.txt').read().endswith('end\\n')\n";
 
 impl orch_engine::manager::ports::LiveJudge for Disproves {
     fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
@@ -1947,9 +1950,7 @@ impl orch_engine::manager::ports::LiveJudge for Disproves {
 
     fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
         let finding = json!({"text":"the end is lost","severity":"high","kind":"regression"});
-        let test = "# promise: Write notes\ndef test_end():\n    \
-                    assert open('notes.txt').read().endswith('end\\n')\n";
-        (vec![finding], vec![test.to_owned()])
+        (vec![finding], vec![self.1.to_owned()])
     }
 }
 
@@ -1991,7 +1992,7 @@ fn no_worker_of_the_lineage_starts_before_the_counterexamples_have_run() {
         let f = Registered::with_cards(notes_checked(), sibling);
         super::local_flow::add_to_main(&f, NOTES);
         let pool = Script::default();
-        let mut judge = Disproves(value);
+        let mut judge = Disproves(value, LOST_END);
         let mut measure = available;
         let mut resident =
             Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
@@ -2037,9 +2038,9 @@ fn no_worker_of_the_lineage_starts_before_the_counterexamples_have_run() {
 }
 
 /// The third failure in a row holds the card before its counterexamples run, and the person may
-/// skip it meanwhile. The manager goes on.
+/// skip it meanwhile. That ends them, and the manager goes on.
 #[test]
-fn a_card_skipped_while_its_counterexamples_run_does_not_end_the_manager() {
+fn a_card_skipped_while_its_counterexamples_run_ends_them_and_not_the_manager() {
     let Some(python) = pytest::python() else {
         return;
     };
@@ -2058,7 +2059,8 @@ fn a_card_skipped_while_its_counterexamples_run_does_not_end_the_manager() {
     })
     .unwrap();
     let pool = Script::default();
-    let mut judge = Disproves(VerdictValue::Fail);
+    let slow = "def test_slow():\n    import time\n    time.sleep(20)\n";
+    let mut judge = Disproves(VerdictValue::Fail, slow);
     let mut measure = available;
     let mut resident =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
@@ -2089,7 +2091,7 @@ fn a_card_skipped_while_its_counterexamples_run_does_not_end_the_manager() {
     let verdict = work::latest_verdict_for_card(&f.conn, CARD).unwrap();
     let ran = format!("verdict:{}:repros", verdict.unwrap().id);
     let ran = read::kv_get(&f.conn, &ran).unwrap().unwrap();
-    assert_eq!(ran[0]["shows"], "broke");
+    assert!(ran[0]["shows"].is_null(), "{ran}");
     resident.step(&mut judge).unwrap();
 }
 

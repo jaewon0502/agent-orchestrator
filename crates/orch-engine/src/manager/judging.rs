@@ -779,6 +779,8 @@ impl Engine<'_> {
                 };
                 let mut h = self.handoff(c, a, outcome)?;
                 h.verdict(&value, &findings, &repro_tests);
+                // Until they have run it says so: the manager may end before that.
+                h.counterexamples(&counterexamples);
                 if matches!(next, Next::Fix) {
                     h.must_fix(&findings);
                 }

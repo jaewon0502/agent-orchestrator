@@ -1713,6 +1713,7 @@ fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what
 }
 
 /// The verdict is saved before its counterexamples run, so what ends them changes nothing of it.
+/// The next worker is told which of them have not run.
 #[test]
 fn a_stop_during_the_counterexamples_keeps_the_fail_and_its_strike() {
     let Some(python) = pytest::python() else {
@@ -1722,7 +1723,15 @@ fn a_stop_during_the_counterexamples_keeps_the_fail_and_its_strike() {
     let stop = f.paths.stop_request();
     let stops = format!("open({stop:?}, 'w').close(); import time; time.sleep(60)");
     let mut judge = Disproves {
-        tests: vec![counterexample("", "test_stops", &stops)],
+        tests: vec![
+            counterexample(
+                "# promise: Implement addition",
+                "test_neg",
+                "assert calc.neg(2) < 0",
+            ),
+            counterexample("", "test_stops", &stops),
+            counterexample("", "test_after", "assert False"),
+        ],
         summaries: Vec::new(),
     };
     let build = Action::Change("calc.py", BREAKS_NEG, false);
@@ -1737,6 +1746,13 @@ fn a_stop_during_the_counterexamples_keeps_the_fail_and_its_strike() {
     assert!(stop.exists());
     let left = build_handoff(&f);
     assert_eq!(left["last_verdict"]["verdict"], "FAIL");
-    assert!(left["last_verdict"]["counterexamples"].is_null());
+    let told = left["last_verdict"]["counterexamples"].as_array().unwrap();
+    assert_eq!(told.len(), 2, "{told:?}");
+    for (line, says) in told
+        .iter()
+        .zip(["It proves a defect", "has not run to its end"])
+    {
+        assert!(line.as_str().unwrap().contains(says), "{line}");
+    }
     assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
 }

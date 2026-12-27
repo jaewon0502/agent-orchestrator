@@ -13,7 +13,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_contract::MockBoundary;
@@ -188,6 +189,8 @@ pub struct Local {
     shadows: Vec<String>,
     tools: Tools,
     stop: Option<StatePaths>,
+    /// Set once nobody waits for what the runs say.
+    pub(super) over: Option<Arc<AtomicBool>>,
     source: Option<PathBuf>,
     /// How long one run may take.
     pub(super) timeout: Duration,
@@ -649,6 +652,7 @@ impl Local {
             shadows: vec![],
             tools: Tools::from_env(),
             stop: None,
+            over: None,
             source: None,
             timeout: CHECK_TIMEOUT,
             cache: None,
@@ -699,6 +703,7 @@ impl Local {
     #[must_use]
     pub fn interrupted(&self) -> bool {
         self.stop.as_ref().is_some_and(super::runtime::pending_stop)
+            || (self.over.as_ref()).is_some_and(|over| over.load(Ordering::Relaxed))
     }
 
     #[must_use]
@@ -1179,6 +1184,7 @@ mod tests {
             shadows: Vec::new(),
             tools: Tools::from_env(),
             stop: None,
+            over: None,
             source: None,
             timeout: CHECK_TIMEOUT,
             cache: None,
@@ -1613,6 +1619,7 @@ printf '<testsuites><testsuite name="a.test.js" tests="1" failures="0" errors="0
             shadows: Vec::new(),
             tools: Tools::new(bin.into()),
             stop: None,
+            over: None,
             source: None,
             timeout: CHECK_TIMEOUT,
             cache: None,

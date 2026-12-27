@@ -848,7 +848,7 @@ fn load_verdict(
 
     let id: String = row.get(5)?;
     let counterexamples = repro::load(conn, &id)?;
-    notes.extend(counterexamples.iter().filter_map(|c| c.told()));
+    notes.extend(repro::told(&counterexamples));
     let proved = counterexamples
         .into_iter()
         .filter(|c| c.shows.is_some_and(repro::Shows::proves));

@@ -3,7 +3,8 @@
 //! check, never into a Git tree. What it shows is told, and changes no verdict.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use orch_store::read;
@@ -19,6 +20,7 @@ use super::execution::file;
 use super::handoff;
 use super::line_checks;
 use super::local::{Local, Problem};
+use super::ports::Pump;
 use super::premise::left_key;
 use super::worker_status::clean_text;
 use crate::criteria::{self, DoneCriterion, Expect};
@@ -100,18 +102,19 @@ pub(crate) struct Counterexample {
 }
 
 impl Counterexample {
-    /// For the next worker and for the person. The names and the error are a model's and a
-    /// test's words.
-    pub fn told(&self) -> Option<String> {
+    /// The names and the error are a model's and a test's words.
+    fn told(&self) -> String {
         let names = match self.tests.as_slice() {
             [] => String::new(),
             names => format!(" {}", names.join(", ")),
         };
-        let mut told = format!("Counterexample{names}: {}.", self.shows?.says());
+        let says =
+            (self.shows).map_or("has not run to its end. It proves nothing yet", Shows::says);
+        let mut told = format!("Counterexample{names}: {says}.");
         if !self.error.is_empty() {
             told.push_str(&format!(" {}", self.error));
         }
-        Some(told)
+        told
     }
 
     fn found(&mut self, shows: Shows, tests: Vec<String>, error: &str) {
@@ -119,6 +122,13 @@ impl Counterexample {
         self.tests = tests;
         self.error = clean_text(error).chars().take(ERROR_MAX_CHARS).collect();
     }
+}
+
+/// A line for each, for the next worker and for the person. Those that have not run have one.
+pub(crate) fn told(tests: &[Counterexample]) -> Vec<String> {
+    let mut told: Vec<_> = tests.iter().map(Counterexample::told).collect();
+    told.dedup();
+    told
 }
 
 /// The first of a judge's `repro_tests`, before any of them ran. One with a secret in it is
@@ -341,13 +351,13 @@ impl<'a> Runner<'a> {
     }
 
     /// Run each of `tests` that has not run. All of them together get the time that one run of
-    /// a check gets. `None` after a stop.
+    /// a check gets. A stop leaves the rest as they are.
     fn all(
         &self,
         (from, tree): (&str, &str),
         mut tests: Vec<Counterexample>,
         sources: &str,
-    ) -> Option<Vec<Counterexample>> {
+    ) -> Vec<Counterexample> {
         let share = self.share(tests.len());
         for test in tests.iter_mut().filter(|t| t.shows.is_none()) {
             let by = Instant::now() + share;
@@ -361,7 +371,7 @@ impl<'a> Runner<'a> {
                 Ok((shows, names(&cases), error))
             });
             if self.local.interrupted() {
-                return None;
+                break;
             }
             match result {
                 Ok((shows, names, error)) => {
@@ -376,7 +386,7 @@ impl<'a> Runner<'a> {
                 Err(problem) => test.found(Shows::NotRun, Vec::new(), no_result(problem)),
             }
         }
-        Some(tests)
+        tests
     }
 
     fn share(&self, tests: usize) -> Duration {
@@ -454,8 +464,29 @@ fn no_result(problem: Problem) -> &'static str {
 
 /// `last_verdict.counterexamples` of a handoff.
 pub(super) fn for_worker(tests: &[Counterexample]) -> Value {
-    let told: Vec<_> = tests.iter().filter_map(Counterexample::told).collect();
-    json!(told)
+    json!(told(tests))
+}
+
+/// Ends the runs once the card is gone: a person skipped it, or cancelled its goal.
+struct UntilGone<'a, 'p> {
+    pump: &'a mut (dyn Pump + 'p),
+    card: &'a str,
+    over: &'a AtomicBool,
+}
+
+impl Pump for UntilGone<'_, '_> {
+    fn begin(&mut self, conn: &mut Connection) {
+        self.pump.begin(conn);
+    }
+
+    fn serve(&mut self, conn: &mut Connection, wait: Duration) {
+        self.pump.serve(conn, wait);
+        // What cannot be read now is read again in a moment.
+        let card = read::get_card(conn, self.card).ok().flatten();
+        if card.is_some_and(|c| c.state == "cancelled") {
+            self.over.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What the judge of `card` is given to judge a change by.
@@ -490,8 +521,7 @@ impl<'e> Engine<'e> {
     }
 
     /// Run the counterexamples of `verdict`, which is saved, on the change `trees` that it
-    /// judged, and tell the next worker and the person what they show. A stop leaves them
-    /// untold.
+    /// judged, and tell the next worker and the person what they show.
     pub(super) fn run_counterexamples(
         &mut self,
         c: &Card,
@@ -504,16 +534,18 @@ impl<'e> Engine<'e> {
         let Some(checks) = self.local.filter(|checks| checks.local.is_some()) else {
             return Ok(());
         };
-        if let Some(runner) = Runner::of(checks, self.git, c) {
-            let turn = checks.underway.judge(&c.id);
-            let ran = super::ports::aside(self.pump.as_deref_mut(), self.conn, || {
-                runner.all(trees, tests, sources)
+        if let Some(mut runner) = Runner::of(checks, self.git, c) {
+            let over = Arc::new(AtomicBool::new(false));
+            runner.local.over = Some(Arc::clone(&over));
+            let mut pump = self.pump.as_deref_mut().map(|pump| UntilGone {
+                pump,
+                card: &c.id,
+                over: &over,
             });
+            let pump = pump.as_mut().map(|pump| pump as &mut dyn Pump);
+            let turn = checks.underway.judge(&c.id);
+            tests = super::ports::aside(pump, self.conn, || runner.all(trees, tests, sources));
             drop(turn);
-            let Some(ran) = ran else {
-                return Ok(());
-            };
-            tests = ran;
         } else {
             for test in &mut tests {
                 let why = "The tests of this card do not run with pytest.";
@@ -680,7 +712,6 @@ mod tests {
             test("):\n    assert add(2, 2) == 5"),
         ];
         let ran = runner.all((&main, &change), of_verdict(&files), "Add numbers");
-        let ran = ran.unwrap();
         let shows: Vec<_> = ran.iter().map(|t| t.shows.unwrap()).collect();
         assert_eq!(shows[0], Shows::Broke, "{:?}", ran[0]);
         assert_eq!(shows[1..4], [Shows::NotRun; 3]);
@@ -692,7 +723,7 @@ mod tests {
             (&ran[1], "It did not end within its time"),
             (&ran[2], "The run ended without a report"),
         ] {
-            let told = test.told().unwrap();
+            let told = test.told();
             assert!(
                 told.contains("gave no result") && told.contains(why),
                 "{told}"
@@ -710,7 +741,6 @@ mod tests {
             of_verdict(&[test(hangs), own_idea]),
             "Add numbers",
         );
-        let ran = ran.unwrap();
         assert_eq!(ran[0].shows, Some(Shows::Broke), "{:?}", ran[0]);
         assert_eq!(ran[1].shows, Some(Shows::NotPromised), "{:?}", ran[1]);
         assert_eq!(objects(), before);
