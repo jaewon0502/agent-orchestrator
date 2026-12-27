@@ -2691,6 +2691,34 @@ fn a_call_ended_by_a_stop_that_was_lifted_meanwhile_is_no_failure() -> Test {
     Ok(())
 }
 
+/// §12: while a planning call runs, a worker that ends beside it on its account cannot say what
+/// it moved. The store knows of the call until it is over.
+#[test]
+fn a_planning_call_is_known_of_while_it_runs() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script {
+        waits: true,
+        ..Script::default()
+    };
+    let runs = || read::kv_get(&room.db, "quota:runs:plan");
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    resident.step(&mut Nothing::default())?;
+    assert!(resident.planning_busy());
+    let call = runs()?.ok_or("nobody knows of the call")?;
+    let known: i64 = room.db.query_row(
+        "SELECT count(*) FROM offerings WHERE id = ?1",
+        [call["offering"].as_str()],
+        |r| r.get(0),
+    )?;
+    assert_eq!((known, &call["since"]), (1, &json!(room.clock.now())));
+    script.say(QUESTIONS);
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    assert_eq!(runs()?, None);
+    Ok(())
+}
+
 /// What the designs of these tests start from.
 fn drafted(stacks: Vec<Stack>, datasets: Datasets) -> draft::Base<'static> {
     draft::Base {
