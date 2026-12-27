@@ -144,11 +144,29 @@ pub fn run(args: &[OsString]) -> ExitCode {
         return ExitCode::from(2);
     };
     for (rule, path) in &broken {
-        println!("{rule} {}", scope::shown(path));
+        println!("{}", line(rule, path));
     }
     if broken.is_empty() {
         println!("Every change is where this card may make one.");
         return ExitCode::SUCCESS;
     }
     ExitCode::FAILURE
+}
+
+/// The one line of one violation, whatever is in the name of the file.
+fn line(rule: &str, path: &str) -> String {
+    format!("{rule} {}", scope::shown(path).replace('\n', "\\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line;
+
+    #[test]
+    fn a_name_with_a_line_break_makes_no_second_violation() {
+        for end in ["\n", "\r", "\r\n", "\u{2028}"] {
+            let path = format!("odd{end}protected note.txt");
+            assert_eq!(line("bad_path", &path), "bad_path odd\\nprotected note.txt");
+        }
+    }
 }
