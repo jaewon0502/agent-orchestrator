@@ -513,7 +513,7 @@ fn a_new_playbook_makes_a_version_that_needs_its_own_approval() {
     r.idle();
     let sent = r.sent();
     assert_eq!(sent[1].action(), ActionKind::BlueprintConfirm);
-    assert_eq!(sent[1].expect.blueprint.as_ref().unwrap().version, 2);
+    assert_eq!(sent[1].expect.blueprint.as_ref().unwrap().version, 3);
 }
 
 /// Files for one test, removed at its end.
