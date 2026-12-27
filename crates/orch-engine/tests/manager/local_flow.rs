@@ -1640,12 +1640,12 @@ fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what
         ("test_neg", "passes on main. It proves a defect"),
         (
             "test_sub",
-            "main does not have the code it tests. It proves a defect",
+            "It proves a defect if what it expects is what the words it quotes ask for",
         ),
         ("test_own_idea", "ask for what it tests. It proves nothing"),
         (
             "test_both",
-            "does not pass on main either. It proves nothing",
+            "the change may not do what the words it quotes ask for",
         ),
         ("test_flips", "and not in others. It proves nothing"),
     ]) {
@@ -1702,10 +1702,12 @@ fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what
     assert!(!first.contains("Counterexample"), "{first}");
     for says in [
         "test_neg passes on this change",
-        "test_sub still fails in 3 of 3 runs on this change",
+        "test_sub still fails in 3 of 3 runs on this change. Main did not have the code it \
+         tests, so the test itself may be wrong",
     ] {
         assert!(second.contains(says), "{second}");
     }
+    assert!(!told[3].contains("nothing"), "{}", told[3]);
     // Only what proved a defect is asked again.
     assert!(!second.contains("test_both"), "{second}");
 }

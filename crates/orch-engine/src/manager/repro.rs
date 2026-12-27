@@ -44,11 +44,14 @@ pub(crate) enum Shows {
     Broke,
     /// It fails every time on the change, and main does not have the code it tests.
     NewCode,
-    /// One of these two, but it quotes nothing that asks for what it tests.
+    /// It fails every time on the change, but quotes nothing that asks for what it tests.
     NotPromised,
+    /// It fails every time on the change, and does not pass on main either: what a bug that a
+    /// change was to mend looks like, and a test that is wrong too.
     FailsOnMain,
     Flips,
     Passes,
+    /// No run says whether it passes.
     NotRun,
 }
 
@@ -64,20 +67,22 @@ impl Shows {
             }
             Self::NewCode => {
                 "fails in 3 of 3 runs on this change, and main does not have the code it tests. \
-                 It proves a defect"
+                 It proves a defect if what it expects is what the words it quotes ask for"
             }
             Self::NotPromised => {
                 "fails in 3 of 3 runs on this change, but quotes no words of the goal or the card \
                  that ask for what it tests. It proves nothing"
             }
             Self::FailsOnMain => {
-                "fails on this change, but does not pass on main either. It proves nothing"
+                "fails in 3 of 3 runs on this change and does not pass on main either. So it does \
+                 not show that the change broke something, but the change may not do what the \
+                 words it quotes ask for"
             }
             Self::Flips => {
                 "fails in some of 3 runs on this change and not in others. It proves nothing"
             }
             Self::Passes => "passes on this change. It proves nothing",
-            Self::NotRun => "did not run. It proves nothing",
+            Self::NotRun => "gave no result. It proves nothing",
         }
     }
 }
@@ -248,7 +253,7 @@ fn classify<'a, E>(
     ))
 }
 
-/// Why a file showed nothing, by the first of its runs.
+/// Why no test of a file ran, by the first of its runs.
 fn why_not_run(run: &JunitReport) -> String {
     if let Some((_, module, name)) = run.collection_missing.first() {
         return match name.as_str() {
@@ -360,7 +365,8 @@ impl<'a> Runner<'a> {
             }
             match result {
                 Ok((shows, names, error)) => {
-                    let shows = if shows.proves() && !promised(&test.text, sources) {
+                    let fails = shows.proves() || shows == Shows::FailsOnMain;
+                    let shows = if fails && !promised(&test.text, sources) {
                         Shows::NotPromised
                     } else {
                         shows
@@ -400,13 +406,17 @@ impl Earlier<'_> {
                         run.cases.retain(|c| test.tests.contains(&names(&[c])[0]));
                     }
                     match classify(&runs, || Err(())) {
+                        Err(()) if test.shows == Some(Shows::NewCode) => {
+                            "still fails in 3 of 3 runs on this change. Main did not have the \
+                             code it tests, so the test itself may be wrong"
+                        }
                         Err(()) => "still fails in 3 of 3 runs on this change",
                         Ok((Shows::Flips, _)) => "fails in some of 3 runs on this change",
                         Ok((Shows::Passes, _)) => "passes on this change",
-                        Ok(_) => "did not run on this change",
+                        Ok(_) => "gave no result on this change",
                     }
                 }
-                Err(_) => "did not run on this change",
+                Err(_) => "gave no result on this change",
             };
             let names = test.tests.join(", ");
             told.push_str(&format!(
@@ -432,8 +442,12 @@ fn names(cases: &[&CaseResult]) -> Vec<String> {
 fn no_result(problem: Problem) -> &'static str {
     match problem {
         Problem::Invalid => "The checks refuse its text.",
-        Problem::TimedOut => "It did not end within its time.",
-        Problem::Failed | Problem::Killed(_) => "It gave no result.",
+        Problem::TimedOut => {
+            "It did not end within its time. The test or the code it calls may hang."
+        }
+        Problem::Failed | Problem::Killed(_) => {
+            "The run ended without a report. The code it calls may have ended the process."
+        }
         Problem::Infra | Problem::NoRunner => "The local checks could not run it.",
     }
 }
@@ -631,24 +645,26 @@ mod tests {
         let init = ["init", "--bare", "-q", repo.to_str().unwrap()];
         git.run(&init, &Default::default()).unwrap();
         let git = Canonical::new(git, &repo);
-        let tree = |add: &str| {
+        let tree = |add: &str, waits: &str| {
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir(dir.path().join("tests")).unwrap();
             let fixture = "import pytest\n\n@pytest.fixture\ndef two():\n    return 2\n";
             std::fs::write(dir.path().join("tests/conftest.py"), fixture).unwrap();
-            let code = format!("def add(a, b):\n    return {add}\n");
+            let code = format!(
+                "def add(a, b):\n    return {add}\n\ndef end():\n    while {waits}:\n        pass\n"
+            );
             std::fs::write(dir.path().join("calc.py"), code).unwrap();
             git.collect_tree(dir.path(), &CollectOpts::default())
                 .unwrap()
         };
-        let (main, change) = (tree("a + b"), tree("a - b"));
+        let (main, change) = (tree("a + b", "False"), tree("a - b", "True"));
         let objects = || {
             let all = ["cat-file", "--batch-all-objects", "--batch-check"];
             git.run(&all, Default::default()).unwrap().stdout
         };
         let before = objects();
-        local.timeout = Duration::from_secs(20);
-        let runner = Runner {
+        local.timeout = Duration::from_secs(40);
+        let mut runner = Runner {
             local,
             git: &git,
             folder: "tests/".into(),
@@ -661,17 +677,42 @@ mod tests {
             test("):\n    while True:\n        pass"),
             test("):\n    import os\n    os._exit(3)"),
             "def broken(:\n".to_owned(),
+            test("):\n    assert add(2, 2) == 5"),
         ];
         let ran = runner.all((&main, &change), of_verdict(&files), "Add numbers");
         let ran = ran.unwrap();
         let shows: Vec<_> = ran.iter().map(|t| t.shows.unwrap()).collect();
         assert_eq!(shows[0], Shows::Broke, "{:?}", ran[0]);
-        assert_eq!(shows[1..], [Shows::NotRun; 3]);
+        assert_eq!(shows[1..4], [Shows::NotRun; 3]);
+        assert_eq!(shows[4], Shows::FailsOnMain);
         assert_eq!(ran[0].tests, ["test_it"]);
         assert!(ran[0].error.contains("assert 0 == 4"), "{}", ran[0].error);
-        assert_eq!(ran[1].error, "It did not end within its time.");
-        assert_eq!(ran[2].error, "It gave no result.");
+        // They ran, and what they call may be what is wrong.
+        for (test, why) in [
+            (&ran[1], "It did not end within its time"),
+            (&ran[2], "The run ended without a report"),
+        ] {
+            let told = test.told().unwrap();
+            assert!(
+                told.contains("gave no result") && told.contains(why),
+                "{told}"
+            );
+            assert!(!told.contains("did not run"), "{told}");
+        }
         assert_eq!(ran[3].error, "It could not be loaded.");
+        // A change that hangs is shown by a test that ends by itself.
+        runner.local.timeout = Duration::from_secs(90);
+        let hangs = "):\n    import subprocess, sys\n    end = 'import calc; calc.end()'\n    \
+                     subprocess.run([sys.executable, '-c', end], timeout=3, check=True)";
+        let own_idea = files[4].replace("add numbers", "my own idea");
+        let ran = runner.all(
+            (&main, &change),
+            of_verdict(&[test(hangs), own_idea]),
+            "Add numbers",
+        );
+        let ran = ran.unwrap();
+        assert_eq!(ran[0].shows, Some(Shows::Broke), "{:?}", ran[0]);
+        assert_eq!(ran[1].shows, Some(Shows::NotPromised), "{:?}", ran[1]);
         assert_eq!(objects(), before);
     }
 }
