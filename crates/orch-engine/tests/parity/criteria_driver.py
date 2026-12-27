@@ -24,6 +24,11 @@ from orch.checks import criteria as cr  # noqa: E402
 from orch.checks.junit import CaseResult, CaseStatus, JUnitReport  # noqa: E402
 from orch.model import DoneCriterion, Expect  # noqa: E402
 
+# A planned difference: the reference takes a bracket at the end of any title for the parameters
+# of pytest. In a file of another language it is part of the title.
+reference_strip = cr._strip_params
+cr._strip_params = lambda tid: tid if tid.partition("::")[0].endswith(".ts") else reference_strip(tid)
+
 rng = random.Random(20261212)
 
 # ---------------------------------------------------------------------------

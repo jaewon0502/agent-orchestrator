@@ -11,7 +11,7 @@ use orch_contract::{
 
 use super::*;
 use crate::human::server::PeerContext;
-use crate::manager::undo::tests::smoke_profile;
+use crate::manager::undo::tests::{guarded_profile, smoke_profile};
 use crate::peercheck::{PeerLevel, PeerVerdict};
 
 /// How long a held check waits for its [`Gate`]: past every bound these tests put on an answer.
@@ -1170,5 +1170,168 @@ fn a_checked_merge_goes_back_to_the_queue_for_an_undo() -> Test {
     let files = git.ls_tree(&git.tree_of(MAIN_REF)?)?;
     let names: Vec<_> = files.keys().filter_map(|f| f.to_str()).collect();
     assert_eq!(names, ["t.txt"]);
+    Ok(())
+}
+
+/// Stands in for `ruff`: finds `# F401` in the files at the top where `ruff.toml` asks for it, and
+/// gives no answer where there is a `clash`.
+const RUFF: &str = r#"[ -f clash ] && exit 2
+grep -q F401 ruff.toml || { echo '[]'; exit 0; }
+awk 'BEGIN { printf "[" }
+/# F401/ {
+  printf "%s{\"code\":\"F401\",\"filename\":\"%s\",\"location\":{\"row\":%d}}", n++ ? "," : "", FILENAME, FNR
+}
+END { print "]"; exit (n > 0) }' *.*"#;
+
+/// A commit of `files` on `parent`.
+fn commit(git: &Canonical, files: &[(&str, &str)], parent: Option<&str>) -> Test<String> {
+    let dir = tempfile::tempdir()?;
+    for (name, text) in files {
+        fs::write(dir.path().join(name), text)?;
+    }
+    let tree = git.collect_tree(dir.path(), &crate::gitops::CollectOpts::default())?;
+    Ok(git.commit_for_tree(&tree, parent)?)
+}
+
+/// An undo answers for what it brings back, and not for what a person brought to main before it.
+#[test]
+fn an_undo_is_held_against_main_as_it_was() -> Test {
+    let strict = ("ruff.toml", "select = ['F401']\n");
+    let loose = ("ruff.toml", "select = []\n");
+    let bad = "import os  # F401\n";
+    let theirs = ("theirs.py", bad);
+    let done = ("done.py", "x = 1\n");
+    // What the undone card started from, what it left, and main now.
+    type Files<'a> = Vec<(&'a str, &'a str)>;
+    let cases: Vec<(&str, [Files<'_>; 3], bool)> = vec![
+        (
+            "a finding of a person",
+            [vec![strict], vec![strict, done], vec![strict, done, theirs]],
+            true,
+        ),
+        (
+            "a finding the card had cleaned",
+            [
+                vec![strict, ("old.py", bad)],
+                vec![strict, ("old.py", "")],
+                vec![strict, ("old.py", ""), theirs],
+            ],
+            false,
+        ),
+        (
+            "a file goes back to its place",
+            [
+                vec![strict, ("old.py", bad)],
+                vec![strict, ("new.py", bad)],
+                vec![strict, ("new.py", bad), theirs],
+            ],
+            true,
+        ),
+        (
+            "a setting is strict again",
+            [
+                vec![strict, done],
+                vec![loose, done],
+                vec![loose, done, theirs],
+            ],
+            true,
+        ),
+        (
+            "no answer before and after",
+            [
+                vec![strict],
+                vec![strict, done],
+                vec![strict, done, ("clash", "")],
+            ],
+            false,
+        ),
+        (
+            "no answer after",
+            [
+                vec![strict, ("clash", "")],
+                vec![strict, done],
+                vec![strict, done, theirs],
+            ],
+            false,
+        ),
+    ];
+    for (what, [before, after, now], passes) in cases {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let (git, _) = merged_goal(&paths, &mut db)?;
+        let before = commit(&git, &before, None)?;
+        let after = commit(&git, &after, Some(&before))?;
+        let main = commit(&git, &now, Some(&after))?;
+        git.set_ref(MAIN_REF, &main)?;
+        db.execute(
+            "UPDATE merges SET candidate_sha = ?1, expected_old_sha = ?2 WHERE id = 'M3'",
+            (&after, &before),
+        )?;
+        guarded_profile(&mut db, "ruff", RUFF);
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        serve(&mut resident, Board::new())?;
+        let answer = confirmed(&mut resident, "undo", undo_goal())?;
+        assert_eq!(answer.status, ActionStatus::Accepted, "{what}: {answer:?}");
+        wait_until(&mut resident, |r| {
+            Ok(refusal(r)?.is_some() || undo_rows(&r.conn)?.0 > 0)
+        })?;
+        let refused = recorded(&db)?.filter(|why| !why["reason"].is_null());
+        assert_eq!(undo_rows(&db)?.0 > 0, passes, "{what}: {refused:?}");
+        if !passes {
+            let why = refused.ok_or("no event")?;
+            assert_eq!(why["reason"], "undo refused: check lint-ruff failed");
+            assert_eq!(git.rev_parse(MAIN_REF)?, main);
+        }
+    }
+    Ok(())
+}
+
+/// The same for the fix a person makes by hand.
+#[test]
+fn a_manual_fix_is_not_refused_for_what_was_there_before_it() -> Test {
+    for (text, passes) in [("by hand\n", true), ("import os  # F401\n", false)] {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        let files = [
+            ("ruff.toml", "select = ['F401']\n"),
+            ("theirs.py", "import os  # F401\n"),
+            ("t.txt", "before\n"),
+        ];
+        git.set_ref(MAIN_REF, &commit(&git, &files, None)?)?;
+        db.execute(
+            "UPDATE cards SET spec = json_set(spec, '$.owns_paths', json('[\"t.txt\"]')), \
+             state = 'held', hold_kind = 'blocked', updated_at = 50.0 WHERE id = 'C00002'",
+            [],
+        )?;
+        guarded_profile(&mut db, "ruff", RUFF);
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        serve(&mut resident, Board::new())?;
+        let card_id = || "C00002".to_owned();
+        let open = ActionParams::HoldOpenWorkspace { card_id: card_id() };
+        let opened = act(&mut resident, "open", open)?;
+        let Some(ActionResult::WorkspacePath { path, .. }) = opened.result else {
+            return Err(format!("{opened:?}").into());
+        };
+        fs::write(Path::new(&path).join("t.txt"), text)?;
+        let done = ActionParams::HoldWorkspaceDone {
+            card_id: card_id(),
+            note: None,
+        };
+        let answer = confirmed(&mut resident, "done", done)?;
+        assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+        let state = |r: &Resident<'_, Seats>| -> Test<String> {
+            let card = read::get_card(&r.conn, "C00002")?.ok_or("no card")?;
+            Ok(card.state)
+        };
+        wait_until(&mut resident, |r| {
+            Ok(banner(r, "hold:C00002")?.is_some() || state(r)? != "held")
+        })?;
+        assert_eq!(state(&resident)? != "held", passes, "{text}");
+    }
     Ok(())
 }

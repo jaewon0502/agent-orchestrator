@@ -9,6 +9,7 @@
 pub mod canon;
 pub mod db;
 pub mod error;
+pub mod gates;
 pub mod notices;
 pub mod policy;
 pub mod read;

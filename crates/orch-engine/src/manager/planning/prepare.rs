@@ -3,7 +3,7 @@
 //! screen shows each step as it is done and the manager goes on answering people. The manager's
 //! thread stores what came of it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,20 +12,26 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use orch_contract::{
-    ActionKind, Blueprint, DisplayText, Ecosystem, FolderInfo, FolderKind, MessageKey, MessageRef,
-    MockBoundary, PackageChange, PrepareProgress, PrepareStep, Scalar, StepStatus, TextOrigin,
+    ActionKind, Blueprint, DisplayText, Ecosystem, FolderInfo, FolderKind, GuardrailKind,
+    MessageKey, MessageRef, MockBoundary, PackageChange, PrepareProgress, PrepareStep,
+    RatchetBaseline, RatchetCount, Scalar, StepStatus, TextOrigin,
 };
+use orch_store::gates::{self, Counts};
 use orch_store::work::RepoRow;
 use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
+use serde_json::json;
 
+use super::packages::{self, Settled, Wrote};
 use super::{Context, Goal, draft, refused, stacks};
 use crate::estimate;
+use crate::guardrails;
 use crate::manager::engine::{Error, Result};
 use crate::manager::envcache::{Cache, Failure, Installer, Recipe};
+use crate::manager::gate_weakening::Broken;
 use crate::manager::undo::run_seed_check;
 use crate::manager::worker_status::MissingDependency;
-use crate::manager::{codec, integrity, runtime};
+use crate::manager::{codec, guards, integrity, runtime};
 use crate::phase0::drive;
 use crate::phase0::folder::FolderGuard;
 use crate::phase0::seed::{
@@ -100,6 +106,18 @@ struct Ended {
     result: SeedResult<SeedOutcome>,
     /// What the baseline check printed last.
     log: Vec<String>,
+    guards: Counted,
+    /// The packages it wrote into the manifest.
+    wrote: Vec<Wrote>,
+}
+
+/// What the guardrails of an existing repository find on its main.
+#[derive(Default)]
+struct Counted {
+    /// By tool.
+    counts: BTreeMap<String, Counts>,
+    /// A tool it has set up is not on this machine, or gave no whole answer.
+    absent: bool,
 }
 
 /// What a preparation adds to the packages of the project (§25.3 step 3).
@@ -109,10 +127,20 @@ struct Wanted {
     packages: Vec<MissingDependency>,
     /// The first goal of a repository chooses its test runner.
     first: bool,
+    /// What the preparation before wrote for this goal.
+    wrote: Vec<Wrote>,
+    /// The packages in the designs of other goals.
+    others: Vec<MissingDependency>,
 }
 
 impl Wanted {
-    fn of(stack: Stack, bp: &Blueprint, first: bool) -> Self {
+    fn of(
+        stack: Stack,
+        bp: &Blueprint,
+        first: bool,
+        wrote: Vec<Wrote>,
+        others: Vec<MissingDependency>,
+    ) -> Self {
         let packages = &bp.contracts.environment.packages;
         Self {
             stack,
@@ -122,22 +150,21 @@ impl Wanted {
                 .map(draft::added)
                 .collect(),
             first,
+            wrote,
+            others,
         }
     }
 
-    /// The packages to add to the project in `folder`.
-    fn missing(&self, folder: &Path) -> Vec<MissingDependency> {
-        let mut missing = self.packages.clone();
-        if self.first && self.stack.lacks_runner(folder) {
-            missing.push(MissingDependency {
-                ecosystem: self.stack.ecosystem(),
-                name: self.stack.runner().to_owned(),
-                version_spec: None,
-                change: PackageChange::Add,
-                reason: String::new(),
-            });
-        }
-        missing
+    /// The test runner, when the project in `folder` has none and this goal is to choose it. It
+    /// stays whatever a later design says.
+    fn runner(&self, folder: &Path) -> Option<MissingDependency> {
+        (self.first && self.stack.lacks_runner(folder)).then(|| MissingDependency {
+            ecosystem: self.stack.ecosystem(),
+            name: self.stack.runner().to_owned(),
+            version_spec: None,
+            change: PackageChange::Add,
+            reason: String::new(),
+        })
     }
 }
 
@@ -173,15 +200,26 @@ impl Job {
         };
         let spec = &self.blueprint.contracts.verification;
         let mut log = Vec::new();
+        let mut guards = Counted::default();
+        let mut wrote = Vec::new();
         let result = prepare_seed(
             &request,
             self.now,
-            |dir| self.environment(dir),
+            |dir| {
+                let done = self.environment(dir)?;
+                Ok(done.map(|(files, of)| {
+                    wrote = of;
+                    files
+                }))
+            },
             |dir| {
                 let project = Cache::of(&self.paths).project(dir);
                 project.attach(dir)?;
                 let (passed, printed) = run_seed_check(dir, &project, spec, &self.cancel);
                 log = printed;
+                if passed {
+                    guards = self.guard(dir)?;
+                }
                 Ok(passed)
             },
             |steps| {
@@ -190,13 +228,65 @@ impl Job {
             },
             &mut AskManager(news),
         );
-        Ended { result, log }
+        Ended {
+            result,
+            log,
+            guards,
+            wrote,
+        }
+    }
+
+    /// Run the guardrails on the first tree, checked out in `dir` (§25.3 step 4). That of a new
+    /// project is clean, or its template is wrong. In an existing one they are counted.
+    fn guard(&self, dir: &Path) -> SeedResult<Counted> {
+        let mut counted = Counted::default();
+        let checks = &self.blueprint.contracts.verification.checks;
+        let checks: Vec<_> = guards::of_design(checks).collect();
+        if checks.is_empty() {
+            return Ok(counted);
+        }
+        let ratchet = guardrails::ratcheted(&self.blueprint.guardrails);
+        let absent = |tool: &str| SeedError::EnvironmentFailed {
+            manager: guardrails::tool_name(tool),
+            log: Vec::new(),
+        };
+        let local = runtime::runner(&self.paths, &self.python, None, Vec::new());
+        let local = local.map(|local| local.with_tools(self.tools.clone()));
+        for check in checks {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(SeedError::Stopped);
+            }
+            let found = local
+                .as_ref()
+                .ok()
+                .and_then(|l| l.findings_at(dir, check).ok());
+            match found {
+                Some(found) if ratchet => {
+                    let counts = guards::counted(&check.tool, &found.hits);
+                    counted.counts.insert(check.tool.clone(), counts);
+                    counted.absent |= !found.silent.is_empty() || !found.cut.is_empty();
+                }
+                Some(found) => {
+                    let broken = guards::broken(check, &found.hits);
+                    if let Some(first) = broken.first().filter(|_| check.warn_until.is_none()) {
+                        return Err(SeedError::GuardrailFailed {
+                            kind: check.guardrail_kind,
+                            rule: first.rule.clone(),
+                            log: broken.iter().map(Broken::text).collect(),
+                        });
+                    }
+                }
+                None if ratchet => counted.absent = true,
+                None => return Err(absent(&check.tool)),
+            }
+        }
+        Ok(counted)
     }
 
     /// The packages of the project in `dir`, a checkout of its own, and those the design adds
     /// to them. What is not there yet is installed (§24.2). The dependency files that changed
-    /// come back, or `None` for a project without packages.
-    fn environment(&self, dir: &Path) -> SeedResult<Option<Files>> {
+    /// come back with what is in them for the design, or `None` for a project without packages.
+    fn environment(&self, dir: &Path) -> SeedResult<Option<(Files, Vec<Wrote>)>> {
         let stack = self.wanted.stack;
         let manager = |ecosystem: Ecosystem| {
             Installer::keeps(ecosystem, dir).map_or(stack.runner(), Installer::name)
@@ -207,8 +297,15 @@ impl Job {
             found.retain(|r| r.installer() != Installer::Uv || self.tools.find("uv").is_some());
             found
         };
-        let missing = self.wanted.missing(dir);
-        if missing.is_empty() && recipes().is_empty() {
+        let Wanted {
+            packages,
+            wrote,
+            others,
+            ..
+        } = &self.wanted;
+        let runner = self.wanted.runner(dir);
+        let nothing = packages.is_empty() && wrote.is_empty() && runner.is_none();
+        if nothing && recipes().is_empty() {
             return Ok(None);
         }
         let Ok(local) = runtime::runner(&self.paths, &self.python, None, Vec::new()) else {
@@ -231,12 +328,15 @@ impl Job {
         };
         // A person asked for this preparation.
         Cache::of(&self.paths).forget_failures();
-        let mut files = BTreeMap::new();
-        for asked in missing {
-            let (_, written) = local
-                .change(&asked, dir, &stopped)
-                .map_err(|why| failed(manager(asked.ecosystem), why))?;
-            files.extend(written);
+        let mut change = |asked: &MissingDependency| {
+            let done = local.change(asked, dir, &stopped);
+            done.map(|(_, written)| written)
+                .map_err(|why| failed(manager(asked.ecosystem), why))
+        };
+        let Settled { mut files, wrote } =
+            packages::settle(dir, packages, wrote, others, &mut change)?;
+        if let Some(runner) = runner.filter(|_| stack.lacks_runner(dir)) {
+            files.extend(change(&runner)?);
         }
         for recipe in recipes() {
             // Another language of the project does without: no check needs its packages.
@@ -249,7 +349,7 @@ impl Job {
         if stopped() {
             return Err(SeedError::Stopped);
         }
-        Ok(Some(files.into_iter().collect()))
+        Ok(Some((files.into_iter().collect(), wrote)))
     }
 }
 
@@ -284,7 +384,13 @@ impl Preparation {
             paths: cx.paths.clone(),
             python: cx.python.to_owned(),
             tools: cx.tools.clone(),
-            wanted: Wanted::of(stack, bp, first),
+            wanted: Wanted::of(
+                stack,
+                bp,
+                first,
+                packages::wrote(conn, &s.goal_id)?,
+                packages::of_others(conn, cx.repo, &s.goal_id)?,
+            ),
             repo,
             blueprint: bp.clone(),
             folder: s.folder.clone(),
@@ -372,13 +478,34 @@ impl Preparation {
     fn finish(mut self, conn: &mut Connection, cx: &Context<'_>, now: f64) -> Result<()> {
         self.news(conn, now)?;
         let took = self.began.elapsed().as_secs_f64();
-        let Ended { result, log } = self
+        let Ended {
+            result,
+            log,
+            guards,
+            wrote,
+        } = self
             .thread
             .join()
             .map_err(|_| Error::Invalid("the preparation thread failed"))?;
         let error = match result {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                let known = format!("repo:{}:ratchet", self.repo_id);
+                let mut measured: BTreeSet<String> = read::kv_get(conn, &known)?
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
                 orch_store::write(conn, |tx| {
+                    if !guards.counts.is_empty() {
+                        for (tool, counts) in &guards.counts {
+                            if measured.insert(tool.clone()) {
+                                gates::start_ratchet(tx, &self.repo_id, counts, now)?;
+                            }
+                        }
+                        kv_set(tx, &known, &json!(measured), now)?;
+                    }
+                    if guards.absent || !guards.counts.is_empty() {
+                        let counts = gates::ratchet(tx, &self.repo_id)?;
+                        outcome.profile.verification["ratchet"] = ratchet_of(&counts, now);
+                    }
                     v4::upsert_repo_profile(tx, &outcome.profile)?;
                     let main = Some(outcome.seed_sha.clone());
                     remember_main(tx, &self.repo_id, &[main], now)?;
@@ -387,10 +514,14 @@ impl Preparation {
                         let full = codec::criterion_value(&self.stack.full_test());
                         kv_set(tx, &key, &full, now)?;
                     }
+                    kv_set(tx, &packages::key(&self.goal_id), &json!(wrote), now)?;
                     crate::loopback::keep_mocks(tx, &self.repo_id, &self.mocks, now)
                 })?;
                 estimate::record(conn, PREPARE, None, None, took, now);
-                let progress = finished(outcome.progress);
+                let mut progress = finished(outcome.progress);
+                if guards.absent && progress.skipped_detail.is_none() {
+                    progress.skipped_detail = Some(plain(MessageKey::StageNotRunToolMissing));
+                }
                 session::update_prepare(conn, &self.goal_id, &progress, None, now)
                     .map_err(refused)?;
                 return Ok(());
@@ -487,6 +618,22 @@ fn cause(
                     .collect(),
             ));
         }
+        SeedError::GuardrailFailed { kind, rule, log } => {
+            detail.key = match kind {
+                GuardrailKind::Typecheck => MessageKey::PrepareDetailGuardrailFailedTypecheck,
+                GuardrailKind::ImportBoundary => {
+                    MessageKey::PrepareDetailGuardrailFailedImportBoundary
+                }
+                GuardrailKind::Unused => MessageKey::PrepareDetailGuardrailFailedUnused,
+                _ => MessageKey::PrepareDetailGuardrailFailedLint,
+            };
+            detail
+                .args
+                .insert("rule_id".to_owned(), Scalar::Str(rule.clone()));
+            let found = log.iter().take(LOG_LINES);
+            let found = found.map(|line| DisplayText::new(redact(line), TextOrigin::Engine));
+            return Some((detail, found.collect()));
+        }
         SeedError::EnvironmentFailed { manager, log } => {
             detail.key = MessageKey::PrepareDetailInstallFailed;
             let manager = DisplayText::new(*manager, TextOrigin::Engine);
@@ -536,6 +683,27 @@ fn refuse_unchecked(conn: &mut Connection, goal_id: &str, now: f64) -> Result<()
         .retain(|a| a.action != Some(ActionKind::PrepareFixAuto));
     session::update_prepare(conn, goal_id, &progress, Some(&menu), now).map_err(refused)?;
     Ok(())
+}
+
+fn plain(key: MessageKey) -> MessageRef {
+    MessageRef {
+        key,
+        args: BTreeMap::new(),
+        text_args: BTreeMap::new(),
+    }
+}
+
+/// `VerificationSpec.ratchet` (§27.8): the baseline as it is when the goal starts.
+fn ratchet_of(counts: &Counts, now: f64) -> serde_json::Value {
+    let counts = counts.iter().map(|((rule, path), n)| RatchetCount {
+        rule_id: rule.clone(),
+        path: path.clone(),
+        count: *n,
+    });
+    json!(RatchetBaseline {
+        counts: counts.collect(),
+        updated_at: now,
+    })
 }
 
 /// A seed that was made leaves no step open: what it did not need was skipped.

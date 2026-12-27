@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
+#[path = "guards.rs"]
+mod guards;
 #[path = "local_flow.rs"]
 mod local_flow;
 #[path = "../support/pytest.rs"]
@@ -751,10 +753,11 @@ fn one_named_check_durably_records_the_inputs_without_judging_or_merging() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    // r2places.check_key on the reference card and the empty Git tree.
+    // r2places.check_key on the reference card and the empty Git tree, with version 2 of the
+    // rules: a pass from before the guardrails and the weakened checks counts for nothing.
     assert_eq!(
         key,
-        "ck1:7befe0d181b66956b805a5525f95b7b32caf2047626e0940219134492b67124f"
+        "ck1:f0a2e333d3e414a2695faf328ecdb4929d86c9c117f86b1ca003031a2cc6655e"
     );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&report).unwrap(),

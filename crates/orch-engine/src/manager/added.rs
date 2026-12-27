@@ -15,6 +15,8 @@ pub(super) struct Lines {
     pub text: Vec<String>,
     /// Only available if every retained line has a new-side number.
     pub numbers: Option<Vec<usize>>,
+    /// The old-side numbers of the lines that went.
+    removed: Vec<usize>,
     pub cut: bool,
     chars: usize,
 }
@@ -24,13 +26,56 @@ impl Default for Lines {
         Self {
             text: Vec::new(),
             numbers: Some(Vec::new()),
+            removed: Vec::new(),
             cut: false,
             chars: 0,
         }
     }
 }
 
+/// Which lines of a file a change wrote, and which of the old ones it took away.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Touched {
+    pub added: Vec<usize>,
+    pub removed: Vec<usize>,
+}
+
+impl Touched {
+    /// How many lines that the change left alone stand before the line `now` of the new file.
+    pub fn kept_before(&self, now: usize) -> usize {
+        now - 1 - self.added.partition_point(|n| *n < now)
+    }
+
+    /// The same for the line `was` of the old file.
+    pub fn kept_before_old(&self, was: usize) -> usize {
+        was - 1 - self.removed.partition_point(|n| *n < was)
+    }
+
+    /// The number that the line `now` had in the old file, unless the change wrote it.
+    pub fn before(&self, now: usize) -> Option<usize> {
+        if self.added.binary_search(&now).is_ok() {
+            return None;
+        }
+        let mut was = self.kept_before(now) + 1;
+        for gone in &self.removed {
+            if *gone > was {
+                break;
+            }
+            was += 1;
+        }
+        Some(was)
+    }
+}
+
 impl Lines {
+    /// `None` when the patch does not say it of every line.
+    pub fn touched(&self) -> Option<Touched> {
+        Some(Touched {
+            added: self.numbers.clone().filter(|_| !self.cut)?,
+            removed: self.removed.clone(),
+        })
+    }
+
     fn push(&mut self, raw: &[u8], number: Option<usize>) {
         if self.cut {
             return;
@@ -104,31 +149,37 @@ fn diff_name(raw: &[u8]) -> Option<String> {
     Some(glob_text(OsStr::from_bytes(path.strip_prefix(b"b/")?)).into_owned())
 }
 
-fn new_start(header: &[u8]) -> Option<usize> {
-    static HUNK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@").unwrap());
-    std::str::from_utf8(&HUNK.captures(header)?[1])
-        .ok()?
-        .parse()
-        .ok()
+/// The first line of a hunk in the old file and in the new one.
+fn starts(header: &[u8]) -> Option<(usize, usize)> {
+    static HUNK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^@@ -([0-9]+)(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@").unwrap()
+    });
+    let found = HUNK.captures(header)?;
+    let number = |i: usize| std::str::from_utf8(&found[i]).ok()?.parse().ok();
+    Some((number(1)?, number(2)?))
 }
 
 pub(super) fn parse(diff: &[u8]) -> BTreeMap<String, Lines> {
     let mut out = BTreeMap::new();
     let mut current: Option<&mut Lines> = None;
     let mut in_hunk = false;
-    let mut number = None;
+    let (mut old, mut number) = (None, None);
     for raw in diff.split(|&c| c == b'\n') {
         if raw.starts_with(b"diff --git ") {
             current = None;
             in_hunk = false;
         } else if raw.starts_with(b"@@") {
             in_hunk = true;
-            number = new_start(raw);
+            (old, number) = starts(raw).unzip();
         } else if !in_hunk {
             if let Some(header) = raw.strip_prefix(b"+++ ") {
                 current = diff_name(header).map(|name| out.entry(name).or_default());
             }
+        } else if raw.first() == Some(&b'-') {
+            if let Some((lines, gone)) = current.as_deref_mut().zip(old) {
+                lines.removed.push(gone);
+            }
+            old = old.and_then(|n| n.checked_add(1));
         } else if matches!(raw.first(), Some(b'+' | b' ')) {
             // Once a hunk starts, even "+++ b/..." is content. Neither
             // removed lines nor Git's missing-newline marker advance the count.
@@ -136,6 +187,9 @@ pub(super) fn parse(diff: &[u8]) -> BTreeMap<String, Lines> {
                 && let Some(lines) = current.as_deref_mut()
             {
                 lines.push(&raw[1..], number);
+            }
+            if raw[0] == b' ' {
+                old = old.and_then(|n| n.checked_add(1));
             }
             number = number.and_then(|n| n.checked_add(1));
         }
@@ -157,7 +211,15 @@ mod tests {
         );
         assert_eq!(added["x"].numbers.as_deref(), Some([2, 12, 13].as_slice()));
         assert_eq!(added["x"].text, ["b", "f", "g"]);
+        let touched = added["x"].touched().unwrap();
+        assert_eq!(touched.removed, [11]);
+        // d, f, g: the first was there, and the lines after them moved by two.
+        let before = [1, 3, 11, 12, 13, 14].map(|now| touched.before(now));
+        assert_eq!(before, [Some(1), Some(2), Some(10), None, None, Some(12)]);
+        // What went and what came for it have the same lines before them.
+        assert_eq!(touched.kept_before(12), touched.kept_before_old(11));
         assert_eq!(added["y"].numbers, None);
+        assert!(added["y"].touched().is_none());
         assert_eq!(added["y"].text, ["z", "later"]);
     }
 

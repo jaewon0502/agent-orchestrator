@@ -1349,6 +1349,8 @@ impl Operate {
             T::KeysExit
         } else if self.palette.is_some() {
             T::KeysPalette
+        } else if self.rules.is_some() {
+            T::KeysRules
         } else if self.picking || self.compose.as_ref().is_some_and(|c| c.choosing) {
             T::KeysPick
         } else if let Some(compose) = &self.compose {
@@ -1423,6 +1425,8 @@ impl Operate {
                 let text = format!("{dot} {}  {}", i + 1, name.text(l));
                 lines.push(Line::from(span(text, color)));
             }
+        } else if let Some(id) = &self.rules {
+            lines = self.rule_lines(l, id);
         } else {
             return;
         }
@@ -1431,6 +1435,7 @@ impl Operate {
             (Some(dialog), _) => dialog.keys(),
             (_, Some(leaving)) if leaving.waits() => T::ExitWaits,
             (_, Some(_)) => T::KeysExit,
+            _ if self.rules.is_some() => T::KeysRules,
             _ => T::KeysPick,
         };
         let asked = count(&lines, width) as u16;

@@ -13,8 +13,8 @@ use std::fs;
 use std::path::Path;
 
 use orch_contract::{
-    ArtifactForm, Blueprint, FolderKind, MessageKey, MessageRef, PrepareProgress, PrepareStep,
-    SkeletonKind, StepStatus,
+    ArtifactForm, Blueprint, FolderKind, GuardrailKind, MessageKey, MessageRef, PrepareProgress,
+    PrepareStep, SkeletonKind, StepStatus,
 };
 use orch_store::read::kv_get;
 use orch_store::v4::RepoProfileRow;
@@ -27,6 +27,7 @@ use super::folder::{self, FolderGuard};
 use super::git::{self, Limits, Opts, PLUMBING, WHOLE_REPO};
 use crate::casefold::casefold;
 use crate::diff::valid_relative_path;
+use crate::guardrails;
 use crate::hex;
 use crate::stacks::Stack;
 
@@ -76,6 +77,12 @@ pub enum SeedError {
         log: Vec<String>,
     },
     BaselineFailed,
+    /// A guardrail finds something in the first tree. `log` names it.
+    GuardrailFailed {
+        kind: GuardrailKind,
+        rule: String,
+        log: Vec<String>,
+    },
     GitFailed(&'static str),
     /// The person's repository has commits, but none on this branch: canonical `main` could
     /// only be prepared without what is new there.
@@ -744,6 +751,25 @@ fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), Se
         }
     }
 
+    // 5. The settings of the guardrails that are on (§25.3). Those that an earlier preparation
+    //    wrote for another version of the design go. What a person wrote or changed stays.
+    for path in guardrails::setting_files() {
+        let target = scratch.join(path);
+        if target.symlink_metadata().is_ok_and(|m| m.is_file())
+            && fs::read(&target)
+                .is_ok_and(|data| std::str::from_utf8(&data).is_ok_and(guardrails::is_own))
+        {
+            fs::remove_file(&target)?;
+        }
+    }
+    for (path, text) in guardrails::files(req.blueprint) {
+        let target = scratch.join(path);
+        if !target.exists() {
+            fs::create_dir_all(target.parent().unwrap_or(scratch))?;
+            fs::write(&target, text)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -846,13 +872,8 @@ fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfile
         .map_err(|_| SeedError::Invalid("failed to serialize verification"))?;
     let env = serde_json::to_value(&req.blueprint.contracts.environment)
         .map_err(|_| SeedError::Invalid("failed to serialize env"))?;
-    let guardrail_tools: Vec<serde_json::Value> = req
-        .blueprint
-        .guardrails
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<_, _>>()
-        .map_err(|_| SeedError::Invalid("failed to serialize guardrails"))?;
+    let guardrail_tools = guardrails::tools(&req.blueprint.guardrails);
+    let guardrail_gaps = guardrails::gaps(&req.blueprint.guardrails);
     let mut protected_extra: Vec<String> = vec![".orch/profile.toml".to_owned()];
     for g in &req.blueprint.guardrails {
         for path in &g.config_paths {
@@ -890,7 +911,7 @@ fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfile
         verification,
         env,
         guardrail_tools,
-        guardrail_gaps: Vec::new(),
+        guardrail_gaps,
         protected_extra,
         landing_default: req
             .blueprint
@@ -1273,6 +1294,89 @@ mod tests {
     fn says(dir: &Path, args: &[&str]) -> String {
         let out = run_git(dir, true, PLUMBING, args).unwrap();
         String::from_utf8(out).unwrap().trim().to_owned()
+    }
+
+    /// The person goes back to the design after the first preparation, and confirms another one.
+    #[test]
+    fn a_second_preparation_writes_the_settings_of_the_design_it_has() {
+        use crate::policy::schema::Guardrails;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("project");
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&source).unwrap();
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let mut bp = scenario_blueprint();
+        bp.layers = vec!["ui".to_owned(), "store".to_owned()];
+        bp.skeleton = bp.layers.iter().map(|l| layer(l)).collect();
+        guardrails::set(
+            &mut bp,
+            guardrails::seeded(Stack::Pytest, Guardrails::Strict, true),
+        );
+        assert!(guardrails::switch(&mut bp, "py.ruff.bugbear", false));
+        let mut prepare = |bp: &Blueprint| {
+            let req = SeedRequest {
+                source_kind: FolderKind::Empty,
+                ..git_request(&source, &canonical, bp)
+            };
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        };
+        let text = |name: &str| says(&canonical, &["show", &format!("main:{name}")]);
+        prepare(&bp);
+        assert!(!text("ruff.toml").contains("\"B\""));
+        assert!(text(".importlinter").ends_with("layers =\n    ui\n    store"));
+
+        bp.layers.reverse();
+        for (rule, on) in [("py.ruff.bugbear", true), ("py.mypy.strict", false)] {
+            assert!(guardrails::switch(&mut bp, rule, on));
+        }
+        prepare(&bp);
+        assert!(text("ruff.toml").contains("\"B\""));
+        assert!(text(".importlinter").ends_with("layers =\n    store\n    ui"));
+        // A tool without a rule leaves no settings behind.
+        let files = says(&canonical, &["ls-tree", "-r", "--name-only", "main"]);
+        assert!(!files.contains("mypy.ini"), "{files}");
+        assert!(files.contains("ui/__init__.py"), "{files}");
+        let main = says(&canonical, &["rev-parse", "main"]);
+        prepare(&bp);
+        assert_eq!(says(&canonical, &["rev-parse", "main"]), main);
+
+        // What a person changed or wrote stays, whatever the design says.
+        let work = tmp.path().join("work");
+        let (from, to) = (canonical.to_str().unwrap(), work.to_str().unwrap());
+        says(tmp.path(), &["clone", "-q", from, to]);
+        let ruff = fs::read_to_string(work.join("ruff.toml")).unwrap();
+        fs::write(work.join("ruff.toml"), format!("line-length = 90\n{ruff}")).unwrap();
+        let layers = fs::read_to_string(work.join(".importlinter")).unwrap();
+        fs::write(work.join(".importlinter"), format!("{layers}# mine\n")).unwrap();
+        fs::write(work.join("mypy.ini"), "[mypy]\n").unwrap();
+        says(&work, &["add", "-A"]);
+        let who = ["-c", "user.name=a", "-c", "user.email=a@b.c"];
+        let commit = [&who[..], &["commit", "-q", "-m", "Mine"]].concat();
+        says(&work, &commit);
+        says(&work, &["push", "-q", "origin", "HEAD:main"]);
+        let own = says(&canonical, &["rev-parse", "main"]);
+        orch_store::write(&mut conn, |tx| remember_main(tx, "R1", &[Some(own)], NOW)).unwrap();
+        let before = ["ruff.toml", ".importlinter", "mypy.ini"].map(text);
+        bp.layers.reverse();
+        for (rule, on) in [("py.ruff.bugbear", false), ("py.mypy.strict", true)] {
+            assert!(guardrails::switch(&mut bp, rule, on));
+        }
+        let req = SeedRequest {
+            source_kind: FolderKind::Empty,
+            ..git_request(&source, &canonical, &bp)
+        };
+        prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        assert_eq!(["ruff.toml", ".importlinter", "mypy.ini"].map(text), before);
+    }
+
+    /// The folder of a layer.
+    fn layer(name: &str) -> SkeletonEntry {
+        SkeletonEntry {
+            path: format!("src/{name}"),
+            kind: SkeletonKind::Dir,
+            purpose: DisplayText::new(name, TextOrigin::Engine),
+            layer: Some(name.to_owned()),
+        }
     }
 
     #[test]

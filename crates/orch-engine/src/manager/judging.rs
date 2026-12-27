@@ -3,6 +3,7 @@
 
 use orch_contract::{BasePolarity, PlaybookKind, VerdictValue};
 use orch_harness::event::Problem;
+use orch_store::gates;
 use orch_store::read::{self, AttemptRow};
 use orch_store::work::{self, JudgeProblem, NewVerdict};
 use orch_store::{write, write::kv_set};
@@ -12,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::attempt::goal_inputs;
 use super::codec::enum_text;
 use super::engine::{Engine, Error, LOCK, Result, event, key, state};
+use super::guards;
 use super::holds::{hold, reset_answered, strike};
 use super::line_checks;
 use super::ports::{Review, WorkerFailure};
@@ -75,6 +77,23 @@ fn identity(snapshot: &Value) -> Option<(&str, &str)> {
         snapshot.get("model_vendor")?.as_str()?,
         snapshot.get("model")?.as_str()?,
     ))
+}
+
+/// The items of the rubric that have an id (§27.8 rule 13).
+const RUBRIC_ITEMS: [&str; 4] = [
+    "comment_flood",
+    "symptom_patch",
+    "implementation_test",
+    "feature_map_stale",
+];
+
+/// The rubric's item a finding is about: its text starts with the id, or its kind is one.
+fn rubric_item(finding: &Value) -> Option<&'static str> {
+    let text = finding["text"].as_str().unwrap_or_default().trim_start();
+    let text = text.trim_start_matches('`');
+    RUBRIC_ITEMS
+        .into_iter()
+        .find(|id| finding["kind"] == *id || text.starts_with(id))
 }
 
 /// How much of the code a change adds is comments (§27.8 rule 13): a fact for the judge, never
@@ -355,6 +374,36 @@ impl Engine<'_> {
         Ok(line)
     }
 
+    /// What the checks of the text of this change say besides that it passed (§27.8 rules 14 and
+    /// 15): which guardrails held it, which could not run, and what they only tell. A change that
+    /// was joined with main is checked after its verdict. Until then there is what was found on
+    /// it before, and nothing is said to have passed.
+    fn noted_lines(&self, c: &Card, a: &AttemptRow, t: &Target) -> Result<String> {
+        let newest = |from: &str, tree: &str| -> Result<Option<String>> {
+            self.conn
+                .prepare(
+                    "SELECT report FROM check_results WHERE repo_id=? AND card_id=?
+                     AND attempt_id=? AND from_tree=? AND tree=? AND purpose='attempt'
+                     AND outcome IN ('pass', 'flaky')
+                     ORDER BY checked_at DESC, id DESC LIMIT 1",
+                )
+                .and_then(|mut q| {
+                    q.query_map((&c.repo_id, &c.id, &a.id, from, tree), |row| row.get(0))?
+                        .next()
+                        .transpose()
+                })
+                .map_err(|_| Error::Invalid("cannot read local check evidence"))
+        };
+        if let Some(report) = newest(&t.from, &t.tree)? {
+            return Ok(guards::told(&report));
+        }
+        let before = match (&t.candidate, &a.result_tree) {
+            (Some(_), Some(tree)) => newest(&a.start_tree, tree)?,
+            _ => None,
+        };
+        Ok(before.map_or_else(String::new, |r| guards::told_before(&r)))
+    }
+
     fn review(
         &mut self,
         c: &Card,
@@ -482,8 +531,9 @@ impl Engine<'_> {
             _ => super::proofs::facts(self.conn, self.git, c, &t.tree)?,
         };
         let summary = format!(
-            "{summary}{}{}{shown}",
+            "{summary}{}{}{}{shown}",
             self.proved_line(c, a, t)?,
+            self.noted_lines(c, a, t)?,
             comment_density(&t.diff)
         );
         let summary = summary.as_str();
@@ -798,6 +848,8 @@ impl Engine<'_> {
                 &json!({"model_vendor":o.model_vendor, "model":o.model}),
                 now,
             )?;
+            let named = findings.iter().filter_map(rubric_item).collect();
+            gates::rules_fired(tx, "judge", &c.goal_id, Some(&a.id), &named, now)?;
             let mut payload = json!({"verdict":verdict.verdict,"diversity":verdict.diversity});
             for problem in &v.problems {
                 let problem = JudgeProblem {

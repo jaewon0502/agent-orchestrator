@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::phase0::drive::COUNTDOWN_S;
-use crate::{hex, oneway, playbooks};
+use crate::{guardrails, hex, oneway, playbooks};
 
 /// Errors raised when validating, storing, or mutating a Phase 0 blueprint.
 #[derive(Debug)]
@@ -527,6 +527,7 @@ pub fn set_playbook(
     reason: MessageRef,
     now: f64,
 ) -> Result<UpdateBlueprintOutcome, BlueprintError> {
+    let strength = crate::manager::apply::guardrails(conn, playbook);
     next_version(conn, goal_id, expect, now, |next| {
         next.playbook = playbook;
         next.playbook_reason = reason;
@@ -546,6 +547,7 @@ pub fn set_playbook(
                 .map(|role| (*role, playbooks::polarity(*role)))
                 .collect();
         }
+        guardrails::refit(next, strength);
         Ok(())
     })
 }
@@ -558,8 +560,8 @@ pub(crate) const LIMIT_PRESETS: [(LimitPreset, i64); 3] = [
 ];
 
 /// Set one choice of screen 1 on the latest unconfirmed blueprint
-/// (`ActionParams::BlueprintSet`): where the goal lands, among the places it may, or how much
-/// of the limits stays the person's (§25.2).
+/// (`ActionParams::BlueprintSet`): where the goal lands, among the places it may, how much
+/// of the limits stays the person's, or whether one guardrail of a new project is on (§25.2).
 ///
 /// # Errors
 /// Returns [`BlueprintError`] on another field, a value the design does not offer, schema < 4,
@@ -571,6 +573,20 @@ pub fn set_field(
     (field, value): (&str, &Scalar),
     now: f64,
 ) -> Result<UpdateBlueprintOutcome, BlueprintError> {
+    let rule = field.strip_prefix("guardrails.");
+    if let Some(rule) = rule.and_then(|f| f.strip_suffix(".enabled")) {
+        let Scalar::Bool(on) = value else {
+            return Err(BlueprintError::Invalid("a rule is on or off"));
+        };
+        return next_version(conn, goal_id, expect, now, |next| {
+            if !guardrails::switch(next, rule, *on) {
+                return Err(BlueprintError::Invalid("not a rule of a new project"));
+            }
+            next.field_origins
+                .insert("guardrails".to_owned(), FieldOrigin::Human);
+            Ok(())
+        });
+    }
     let Scalar::Str(value) = value else {
         return Err(BlueprintError::Invalid("the value is not a text"));
     };

@@ -20,8 +20,8 @@ use std::path::Path;
 
 use orch_contract::text::strip_terminal_controls;
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, DisplayText, MessageKey, MessageRef, Scalar,
-    TextOrigin, Violation,
+    ActionParams, ActionRequest, ActionResponse, DisplayText, MessageKey, MessageRef, PlaybookKind,
+    Scalar, TextOrigin, Violation,
 };
 use orch_store::policy::{self as records, Host};
 use orch_store::routes::Offering as OfferingRow;
@@ -113,6 +113,17 @@ pub(crate) fn card_routes(conn: &Connection, kind: &str) -> Option<Vec<Offering>
 #[must_use]
 pub fn applied_policy(conn: &Connection) -> Option<schema::Policy> {
     super::applied::control_of(conn).map(|c| c.policy.clone())
+}
+
+/// How strong the guardrails of a new project are (§23.3 `seed.guardrails`). A prototype gets the
+/// lighter ones by itself.
+pub(crate) fn guardrails(conn: &Connection, playbook: PlaybookKind) -> schema::Guardrails {
+    match applied_policy(conn).map_or(schema::Guardrails::Strict, |p| p.seed.guardrails) {
+        schema::Guardrails::Strict if playbook == PlaybookKind::Prototype => {
+            schema::Guardrails::Light
+        }
+        set => set,
+    }
 }
 
 /// The verify-share target a briefing made now is stored with: the applied policy's
@@ -404,7 +415,8 @@ pub(crate) mod tests {
             ("routes.toml", routes),
             ("aliases.toml", ALIASES),
             ("hosts.toml", hosts),
-            ("policy.toml", ""),
+            // The guardrails of a new project are packages, and these tests install none.
+            ("policy.toml", "[seed]\nguardrails = 'off'\n"),
             ("rubrics/default.md", "x\n"),
         ] {
             fs::write(dir.path().join(name), text).unwrap();

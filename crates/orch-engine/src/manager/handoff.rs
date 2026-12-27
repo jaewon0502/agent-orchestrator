@@ -239,11 +239,13 @@ impl Handoff {
             entry["failures"] = json!(failed.failures);
         }
         let mut commands = Vec::new();
-        // An unknown stage names everything the check was to run.
-        if !matches!(failed.stage, Some("full_test" | "nonexec")) {
+        // An unknown stage names everything the check was to run. One that ends before the tests
+        // ran none of it.
+        let before = failed.stage.is_some_and(super::checker::before_tests);
+        if !before && failed.stage != Some("full_test") {
             commands.extend(self.card_commands.iter().cloned());
         }
-        if !matches!(failed.stage, Some("acceptance" | "red_check" | "nonexec")) {
+        if !before && !matches!(failed.stage, Some("acceptance" | "red_check")) {
             commands.extend(self.full_command.clone());
         }
         let named = if failed.stage == Some("red_check") {

@@ -3199,7 +3199,7 @@ impl Board {
             };
             let of = (card.goal_id, card.repo_id);
             return self
-                .accept_workspace(req, job, of, canonical, checks)
+                .accept_workspace(req, job, of, canonical, start_tree.to_owned(), checks)
                 .map(|answer| Finish::Accepted(Box::new(answer)));
         }
         let outcome = complete_workspace_fix_with_tree(

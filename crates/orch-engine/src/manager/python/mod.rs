@@ -8,6 +8,7 @@ mod encoding;
 pub(super) mod functions;
 mod hits;
 mod index;
+pub(super) mod reading;
 mod source;
 mod tables;
 mod tree;
