@@ -5,7 +5,7 @@ use super::{
     LinkError, LivePeek, ProofOpen, Sync, feedback::FeedbackLog,
 };
 use crate::state::StreamId;
-use orch_client::{ClientError, EngineClient};
+use orch_client::{ClientError, EngineClient, RENEW_EVERY};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, ConfirmChallenge,
     EngineState, ProofBundle, RawLogPage, RunMode, Snapshot, TodoItem,
@@ -17,7 +17,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-const PERIOD: Duration = Duration::from_secs(5);
 const LOST: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(200);
 
@@ -936,7 +935,7 @@ impl Lease {
 
     fn wait(&self, now: Tick) -> Duration {
         if self.held {
-            PERIOD.saturating_sub(now.since(self.last)).min(POLL)
+            RENEW_EVERY.saturating_sub(now.since(self.last)).min(POLL)
         } else {
             POLL
         }
@@ -958,7 +957,7 @@ impl Lease {
                 link.disconnect();
                 return Err(LinkError::Offline);
             }
-            if elapsed >= PERIOD {
+            if elapsed >= RENEW_EVERY {
                 let response = renew(&mut link.client);
                 link.receive(response)?;
                 self.last = now;
@@ -1168,7 +1167,7 @@ mod tests {
             .unwrap();
         let first = watch.query("settings", Value::Null).unwrap();
         rig.entered.recv_timeout(LIMIT).unwrap();
-        millis.store(PERIOD.as_millis() as u64, Ordering::SeqCst);
+        millis.store(RENEW_EVERY.as_millis() as u64, Ordering::SeqCst);
         let reads: Vec<_> = (0..32)
             .map(|_| watch.query("settings", Value::Null).unwrap())
             .collect();
@@ -1534,7 +1533,7 @@ mod tests {
                         calls.set(calls.get() + 1);
                         Ok(())
                     },
-                    || start.after(PERIOD)
+                    || start.after(RENEW_EVERY)
                 ),
                 Ok(Sync::Events(0))
             );
@@ -1544,7 +1543,7 @@ mod tests {
                 lease.step(
                     &mut link,
                     &mut |_| Err(ClientError::Protocol("conflict".into())),
-                    || start.after(PERIOD * 2)
+                    || start.after(RENEW_EVERY * 2)
                 ),
                 Err(LinkError::Protocol)
             );
@@ -1567,7 +1566,7 @@ mod tests {
             link.state = Some(ScreenState::new(s));
             lease
                 .step(&mut link, &mut |_| panic!("unexpected renewal"), || {
-                    start.after(PERIOD)
+                    start.after(RENEW_EVERY)
                 })
                 .unwrap();
             assert!(!lease.held);
@@ -1589,7 +1588,7 @@ mod tests {
             }
             assert_eq!(
                 lease.step(&mut link, &mut |_| panic!("late renewal"), || {
-                    start.after(if disconnected { PERIOD } else { LOST })
+                    start.after(if disconnected { RENEW_EVERY } else { LOST })
                 }),
                 Err(LinkError::Offline)
             );
@@ -1602,7 +1601,7 @@ mod tests {
         let start = Tick::now();
         for now in [
             Tick(start.0, start.1 + LOST),
-            Tick(start.0 + LOST, start.1 - PERIOD),
+            Tick(start.0 + LOST, start.1 - RENEW_EVERY),
         ] {
             let mut link = connected();
             let mut lease = Lease::new(&link, start);
@@ -1625,7 +1624,7 @@ mod tests {
         link.state = Some(ScreenState::new(unattended));
         lease
             .step(&mut link, &mut |_| panic!("unattended"), || {
-                start.after(PERIOD)
+                start.after(RENEW_EVERY)
             })
             .unwrap();
         link.state = Some(ScreenState::new(held));
@@ -1670,7 +1669,7 @@ mod tests {
         let calls = AtomicU32::new(0);
         let clock = move || {
             let n = calls.fetch_add(1, Ordering::SeqCst);
-            start.after(PERIOD * n.div_ceil(2))
+            start.after(RENEW_EVERY * n.div_ceil(2))
         };
         let (ready, events) = mpsc::channel();
         let (resume, wait) = mpsc::channel();
