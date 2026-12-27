@@ -629,6 +629,36 @@ fn look_until(
     }
 }
 
+/// Whether a page said that nobody knows what came of the key of a step. That key is not pressed
+/// again in the step, whatever the page says next.
+struct Unanswered {
+    /// The page still says it of an earlier key.
+    earlier: bool,
+    said: bool,
+}
+
+impl Unanswered {
+    /// `page` is what stood there before the key.
+    fn before(page: &str) -> Self {
+        Self {
+            earlier: Self::on(page),
+            said: false,
+        }
+    }
+
+    fn on(page: &str) -> bool {
+        const UNKNOWN: [&str; 2] = ["ui.operate.result.no_answer", "ui.operate.result.unknown"];
+        UNKNOWN.iter().any(|key| has(page, key))
+    }
+
+    fn sees(&mut self, page: &str) -> bool {
+        let on = Self::on(page);
+        self.earlier &= on;
+        self.said |= on && !self.earlier;
+        self.said
+    }
+}
+
 /// Press a key until the page is `done`; the page it ended on is the error. A key that came while
 /// the page changed, or before the screen reached the manager, is refused with a line that says
 /// so, and a person then presses it again. One that came while the page looked something up is
@@ -670,10 +700,12 @@ fn press_until(
         page = at.page();
     }
     let mut from = words(&page);
+    let mut unanswered = Unanswered::before(&page);
     at.types(key);
     let mut since = Instant::now();
     loop {
         let page = at.page();
+        let lost = unanswered.sees(&page);
         if done(&page) {
             return Ok(page);
         }
@@ -688,11 +720,14 @@ fn press_until(
         }
         let said_no = refused(&page);
         // Whatever takes a key says so on the page, at least that it is being sent.
-        if said_no || (since.elapsed() >= unseen && words(&page) == from) {
+        if !lost && (said_no || (since.elapsed() >= unseen && words(&page) == from)) {
             thread::sleep(read);
             let page = at.page();
             if done(&page) {
                 return Ok(page);
+            }
+            if unanswered.sees(&page) {
+                continue;
             }
             if refused(&page) || words(&page) == from {
                 at.types(key);
@@ -788,11 +823,27 @@ fn a_key_is_pressed_again_only_on_a_page_that_did_not_take_it() {
 
 #[test]
 fn a_key_that_the_engine_never_answered_is_not_pressed_again() {
-    let silent = fixed(&KO, "ui.operate.result.no_answer");
-    let at = Pages::new(&[("a question", 1), (&silent, 1)]);
+    let text = |key| fixed(&KO, key);
+    let silent = text("ui.operate.result.no_answer");
+    let unknown = text("ui.operate.result.unknown");
+    let offline = format!("{}\n{unknown}", text("ui.operate.offline"));
     let times = (Duration::ZERO, Duration::ZERO, Duration::from_millis(50));
-    let page = press_until(&at, "\r", |page| page == END, times).unwrap_err();
-    assert_eq!((page, at.keys.get()), (silent, 1));
+    for (between, last) in [
+        (None, &silent),
+        // Something else stood on the page before it said so.
+        (Some(text("ui.operate.old_again")), &silent),
+        (Some(text("ui.operate.loading")), &silent),
+        (Some(offline), &unknown),
+    ] {
+        let mut pages = vec![("a question", 1)];
+        pages.extend(between.iter().map(|page| (page.as_str(), 1)));
+        pages.push((last, 1));
+        let at = Pages::new(&pages);
+        let page = press_until(&at, "\r", |page| page == END, times);
+        assert_eq!((page, at.keys.get()), (Err(last.clone()), 1), "{between:?}");
+    }
+    // What an earlier key left there is about that key.
+    assert_eq!(pressed(&[(&silent, 9)]), 2);
 }
 
 #[test]
@@ -1007,8 +1058,10 @@ impl Screen<'_> {
     fn picks(&mut self, answer: &str, next: impl Fn(&str) -> bool) -> String {
         let deadline = Instant::now() + WAIT;
         let mut again = 0;
+        let mut unanswered = Unanswered::before(&self.page());
         loop {
             let page = self.page();
+            let lost = unanswered.sees(&page);
             if next(&page) {
                 return page;
             }
@@ -1019,6 +1072,10 @@ impl Screen<'_> {
                 if let Err(page) = reads_again(self, (READ, UNSEEN), &mut again) {
                     self.fails(answer, &page);
                 }
+                continue;
+            }
+            if lost {
+                thread::sleep(Duration::from_millis(50));
                 continue;
             }
             let at = marked(&page);
