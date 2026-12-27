@@ -685,6 +685,32 @@ fn a_lost_action_reply_is_not_replayed_when_the_manager_returns() {
     );
 }
 
+/// The first manager never greets the action, and the second takes it and goes away.
+#[test]
+fn an_action_never_sent_is_told_from_one_whose_answer_is_lost() {
+    let (gave_up, given_up) = std::sync::mpsc::channel();
+    exercise(
+        move |listener| {
+            drop(Peer::hello(listener, "operate", CONTRACT_VERSION));
+            let (silent, _) = listener.accept().unwrap();
+            given_up.recv().unwrap();
+            drop(silent);
+            let mut taken = Peer::hello(listener, "operate", CONTRACT_VERSION);
+            let request = serde_json::to_value(stop()).unwrap();
+            taken.expect("act", "ux_act", request);
+        },
+        |mut c| {
+            c.hello().unwrap();
+            let client: &mut dyn EngineClient = &mut c;
+            let unsent = client.try_act(&stop());
+            gave_up.send(()).unwrap();
+            assert!(matches!(unsent, Err(ClientError::Offline(_))), "{unsent:?}");
+            let lost = client.try_act(&stop());
+            assert!(matches!(lost, Ok(Err(ClientError::Offline(_)))), "{lost:?}");
+        },
+    );
+}
+
 #[test]
 fn rpc_checks_operation_name_duplicate_fields_and_action_identity() {
     exercise(

@@ -134,23 +134,6 @@ impl SocketClient {
         Ok(stream)
     }
 
-    /// As [`EngineClient::act`]. The outer error means that nothing was sent.
-    pub(crate) fn try_act(
-        &self,
-        action: &ActionRequest,
-    ) -> Result<Result<ActionResponse, ClientError>, ClientError> {
-        let hello = self.hello.as_ref().ok_or_else(disconnected)?;
-        // Another major opens the screens read-only (§27.1).
-        if !compatible(hello) {
-            return Err(ClientError::Protocol("action unavailable".into()));
-        }
-        authorize(hello, action)?;
-        let lease = self.subscription.as_ref().and_then(Subscription::leased_at);
-        let (greeted, written) = action_deadlines(Instant::now(), lease, reply_timeout(action));
-        let mut stream = self.rpc(greeted)?;
-        Ok(act(&mut stream, written, hello, action))
-    }
-
     fn start(&mut self, wait: impl Fn(Duration)) -> Result<Snapshot, ClientError> {
         if self.opening.is_none() {
             self.hello()?;
@@ -280,6 +263,22 @@ impl EngineClient for SocketClient {
 
     fn act(&mut self, action: &ActionRequest) -> Result<ActionResponse, ClientError> {
         self.try_act(action)?
+    }
+
+    fn try_act(
+        &mut self,
+        action: &ActionRequest,
+    ) -> Result<Result<ActionResponse, ClientError>, ClientError> {
+        let hello = self.hello.as_ref().ok_or_else(disconnected)?;
+        // Another major opens the screens read-only (§27.1).
+        if !compatible(hello) {
+            return Err(ClientError::Protocol("action unavailable".into()));
+        }
+        authorize(hello, action)?;
+        let lease = self.subscription.as_ref().and_then(Subscription::leased_at);
+        let (greeted, written) = action_deadlines(Instant::now(), lease, reply_timeout(action));
+        let mut stream = self.rpc(greeted)?;
+        Ok(act(&mut stream, written, hello, action))
     }
 
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
