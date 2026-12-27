@@ -798,7 +798,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         orch_store::write(&mut conn, |tx| {
-            super::worker_failure::retry_routes(tx, clock.now())
+            super::worker_failure::retry_routes(tx, clock.now())?;
+            orch_store::quota::manager_started(tx, clock.now())
         })?;
         // A screen may be there before the first step, but nobody saw the time since then.
         crate::phase0::drive::stop_unseen_launches(&mut conn)?;
@@ -999,6 +1000,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         let now = self.clock.now();
         let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
         let mut facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        facts.repo = Some(self.repo.clone());
         if !held_back(&self.conn) {
             facts.restarted_goals = under_way(&self.conn, &self.repo)?;
         }
@@ -3075,6 +3077,8 @@ impl<'a, P: Pool> Resident<'a, P> {
                             .start_attempt(&id, &card.id, None);
                         let stage = crate::uxview::reviewing(&self.conn, &id)?;
                         self.live.start(&card.id, &id, stage, self.clock.now());
+                        self.live
+                            .read_anew(&running.claim.work().offering.limit_owner);
                     }
                     self.running.insert(id, running);
                 }

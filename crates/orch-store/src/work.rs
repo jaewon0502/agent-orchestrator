@@ -924,7 +924,8 @@ pub struct LedgerRow<'a> {
     pub duration_s: Option<f64>,
 }
 
-/// Append a ledger row, which says whether bought credits paid for the call (§12); returns its id.
+/// Append a ledger row, which says whether bought credits paid for the call and how far it moved
+/// the limits of its account (§12); returns its id.
 ///
 /// # Errors
 /// A database failure.
@@ -958,6 +959,9 @@ pub fn ledger_append(
             "UPDATE ledger SET paid = ?1 WHERE id = ?2",
             params![paid, id],
         )?;
+    }
+    if crate::user_version(tx)? >= 6 {
+        crate::quota::record_moved(tx, id)?;
     }
     Ok(id)
 }

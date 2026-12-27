@@ -423,6 +423,10 @@ impl Handoff {
         if self.checked {
             self.logged_failure(tx, now)?;
         }
+        // The ledger row of the run is there by now.
+        if let Some(moved) = orch_store::quota::moved_by_worker(tx, &self.attempt)? {
+            self.data["spent"]["quota_pct"] = moved;
+        }
         let why = py_prefix(&clean_text(reason), 4000).to_owned();
         self.data["last_outcome"]["reason"] = json!(why);
         // Secret masking at the one place a handoff is stored (§6.4). The texts built here

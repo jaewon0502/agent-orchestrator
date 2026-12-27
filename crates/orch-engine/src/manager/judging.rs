@@ -5,7 +5,7 @@ use orch_contract::{BasePolarity, PlaybookKind, VerdictValue};
 use orch_harness::event::Problem;
 use orch_store::read::{self, AttemptRow};
 use orch_store::work::{self, JudgeProblem, NewVerdict};
-use orch_store::{write, write::kv_set};
+use orch_store::{quota, write, write::kv_set};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -544,8 +544,12 @@ impl Engine<'_> {
             fix: delta.as_ref(),
         };
         let turn = self.local.map(|checks| checks.underway.judge(&c.id));
-        let started = std::time::Instant::now();
         let before = crate::control::newest_event(self.conn)?;
+        let now = self.now();
+        write(self.conn, |tx| {
+            quota::began(tx, quota::Aside::Judge, &o.id, now)
+        })?;
+        let started = std::time::Instant::now();
         let (outcome, (findings, repro_tests), spend) =
             if let Some(judge) = self.live_judge.as_deref_mut() {
                 // The model call runs aside while the manager thread answers people.
@@ -562,6 +566,7 @@ impl Engine<'_> {
             };
         let took = started.elapsed().as_secs_f64();
         drop(turn);
+        write(self.conn, |tx| quota::ended(tx, quota::Aside::Judge))?;
         if let Some(limit) = spend.as_ref().and_then(|used| used.past_limit.as_deref()) {
             let all = self.verifiers.iter().chain(self.offerings);
             let now = self.now();
@@ -589,7 +594,7 @@ impl Engine<'_> {
                 if tagged {
                     let _ = orch_store::v4::set_ledger_role_tag(tx, ledger_id, Some("verify"))?;
                 }
-                Ok(())
+                super::end_mark::note_cost(tx, &c.id, now)
             })?;
         }
         // The person gave the goal up meanwhile: its card ends in a later step (§27.5).

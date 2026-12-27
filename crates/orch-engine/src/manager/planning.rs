@@ -30,7 +30,7 @@ use orch_contract::{
     PlaybookKind, ProofBundle, ProofStep, Scalar, TextOrigin, UxEventBody, Violation,
 };
 use orch_store::routes::Unavailable;
-use orch_store::{Connection, read, v4, work};
+use orch_store::{Connection, quota, read, v4, work};
 use serde_json::json;
 
 use super::applied;
@@ -795,6 +795,7 @@ impl Planning {
             cancel: Arc::clone(&cancel),
         };
         let since = crate::control::newest_event(conn)?;
+        call_began(conn, &offering, now)?;
         let Some(mut planner) = self.planner.take() else {
             return Ok(false);
         };
@@ -1117,6 +1118,14 @@ fn goal_playbook(
     Ok((kind, picked.reason, true))
 }
 
+/// Note that a call is about to use the account of `offering`, until [`spent`] ends it.
+fn call_began(conn: &mut Connection, offering: &Offering, now: f64) -> Result<()> {
+    orch_store::write(conn, |tx| {
+        quota::began(tx, quota::Aside::Plan, &offering.id, now)
+    })?;
+    Ok(())
+}
+
 /// Keep what a call used, whether or not anybody wants its answer (§12).
 fn spent(
     conn: &mut Connection,
@@ -1126,6 +1135,7 @@ fn spent(
     elapsed: f64,
     now: f64,
 ) -> Result<()> {
+    orch_store::write(conn, |tx| quota::ended(tx, quota::Aside::Plan))?;
     if let Some(limit) = usage.and_then(|used| used.past_limit.as_deref()) {
         let all = applied::routes(conn, "plan").map_or_else(|_| Vec::new(), |c| c.all);
         super::worker_failure::note_credits(conn, *limit, offering, all.iter(), now)?;

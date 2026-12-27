@@ -5,7 +5,7 @@ pub(crate) mod applied;
 pub mod apply;
 pub(crate) mod attempt;
 pub mod awake;
-mod backpressure;
+pub(crate) mod backpressure;
 mod baseline;
 pub mod blind;
 pub(crate) mod cancel;

@@ -10,11 +10,12 @@ use orch_contract::{
     ActivityVerb, DisplayText, LimitObservation, MessageRef, QuotaSource, UxEventBody,
 };
 use orch_harness::event::{ErrorKind, Event, EventBody, RateLimit, RateStatus};
+pub(crate) use orch_store::quota::READING_HOLDS_S;
 
 use super::ports::{ModelWindow, WorkerFailure};
 use crate::activity::ActivityTracker;
 use crate::policy::control::ControlConfig;
-use crate::quota::AccountSpec;
+use crate::quota::{AccountSpec, SAME_RESET_S};
 use crate::router::Offering;
 use crate::state::epoch_now;
 
@@ -24,11 +25,6 @@ const MAX_WAITING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WAITING: usize = 4096;
 /// How far back the tool calls of a worker count as its recent progress (§17.5).
 const RECENT_S: f64 = 300.0;
-/// A reset time this close to the last one is the same reset, rounded.
-const SAME_RESET_S: f64 = 60.0;
-/// Seconds a stored limit reading says where the account stands. One that has not changed is
-/// stored again after that.
-pub(crate) const READING_HOLDS_S: f64 = 30.0 * 60.0;
 
 /// One line a CLI printed, after the turn's own checks took it, and what it says.
 #[derive(Clone, Debug)]
@@ -250,6 +246,12 @@ pub(super) struct Live {
 }
 
 impl Live {
+    /// The first report of a new run is stored even when it says what the last one did: it tells
+    /// that the run has moved nothing yet (§12).
+    pub(super) fn read_anew(&mut self, account: &str) {
+        self.limits.retain(|(of, _), _| of != account);
+    }
+
     pub(super) fn start(&mut self, card: &str, attempt: &str, stage: Option<MessageRef>, now: f64) {
         self.activity.start_attempt(card, attempt, now);
         self.stages.remove(card);
@@ -519,6 +521,9 @@ mod tests {
         let more = output(12.0, rate(1.2, 901.0));
         assert_eq!(live.limits("a:subscription", &more)[0].used_frac, 1.0);
         let next = output(13.0, rate(1.2, 9000.0));
+        assert_eq!(live.limits("a:subscription", &next).len(), 1);
+        live.read_anew("a:subscription");
+        assert!(live.limits("b:subscription", &same).is_empty());
         assert_eq!(live.limits("a:subscription", &next).len(), 1);
     }
 

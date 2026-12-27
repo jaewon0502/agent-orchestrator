@@ -57,7 +57,7 @@ impl Level {
 }
 
 /// Every event kind of the reference (`events.Kind`), in its order. New kinds are added
-/// here, never made up at a call site.
+/// to [`LATER_KINDS`], never made up at a call site.
 pub const KINDS: &[&str] = &[
     "goal_added",
     "card_added",
@@ -100,6 +100,9 @@ pub const KINDS: &[&str] = &[
     "cred_expiring",
     "permissions",
 ];
+
+/// The kinds the reference does not have.
+pub const LATER_KINDS: &[&str] = &["card_cost"];
 
 /// Subject keys holding a manager id, with the id's kind.
 pub const ID_SUBJECTS: &[(&str, IdKind)] = &[
@@ -261,7 +264,7 @@ pub fn emit(
     payload: &Map<String, Value>,
     now: f64,
 ) -> Result<String, EmitError> {
-    if !KINDS.contains(&kind) {
+    if !KINDS.contains(&kind) && !LATER_KINDS.contains(&kind) {
         return Err(EmitError::UnknownKind(kind.to_string()));
     }
     check_subjects(subjects)?;

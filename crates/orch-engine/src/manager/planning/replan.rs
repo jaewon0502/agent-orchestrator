@@ -18,8 +18,8 @@ use serde_json::json;
 use super::super::engine::{Error, Result};
 use super::super::premise::{self, Wanted};
 use super::{
-    Context, Goal, PLAN_ROUNDS, PlanCall, PlanReply, Planner, Planning, RETRY_S, decided, draft,
-    load, main_base, main_tree, malformed, prompt, reason, spent,
+    Context, Goal, PLAN_ROUNDS, PlanCall, PlanReply, Planner, Planning, RETRY_S, call_began,
+    decided, draft, load, main_base, main_tree, malformed, prompt, reason, spent,
 };
 use crate::cards;
 use crate::gitops::Canonical;
@@ -229,6 +229,7 @@ impl Planning {
             cancel: Arc::clone(&cancel),
         };
         let since = crate::control::newest_event(conn)?;
+        call_began(conn, &offering, now)?;
         let Some(mut planner) = self.planner.take() else {
             return Ok(false);
         };
