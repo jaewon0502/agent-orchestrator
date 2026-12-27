@@ -5,16 +5,20 @@
 //! are written below, so no login, network or paid call is used.
 #![cfg(unix)]
 
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use orch_engine::state::ManagerLock;
 
 const ORCH: &str = env!("CARGO_BIN_EXE_orch");
 const WAIT: Duration = Duration::from_secs(45);
@@ -22,6 +26,10 @@ const WAIT: Duration = Duration::from_secs(45);
 const READ: Duration = Duration::from_millis(1100);
 /// A key that changed nothing on the page for this long was lost.
 const UNSEEN: Duration = Duration::from_secs(5);
+/// How often one step has a page read again that could not read its content. A busy machine
+/// spoils one lookup, seldom two. Each time is told in the output of the run: an engine that
+/// failed every first lookup would else go unseen.
+const AGAIN: usize = 2;
 const COLS: usize = 120;
 const ROWS: usize = 60;
 
@@ -501,7 +509,9 @@ impl Drop for Home {
         if state.is_dir() {
             let _ = fs::write(state.join("stop-request"), "0");
             let deadline = Instant::now() + Duration::from_secs(20);
-            while state.join("sockets/human/orch.sock").exists() && Instant::now() < deadline {
+            // Its socket stays behind when it was killed, its lock does not.
+            let lock = state.join("manager.lock");
+            while !ManagerLock::free(&lock) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(50));
             }
         }
@@ -530,10 +540,134 @@ impl Drop for Screen<'_> {
     }
 }
 
+/// Whether a line of a page is the row of this answer: its key, then its name.
+fn answers(line: &str, answer: &str) -> bool {
+    let row = line.trim_start_matches([' ', '▸']);
+    let name = row.split_once("  ").filter(|(key, _)| key.len() == 1);
+    let starts = |table| name.is_some_and(|(_, name)| name.starts_with(&fixed(table, answer)));
+    starts(&EN) || starts(&KO)
+}
+
+/// The line of a page with the mark of its selected row.
+fn marked(page: &str) -> Option<usize> {
+    page.lines().position(|l| l.starts_with(" ▸"))
+}
+
 /// What a person has before them: a page, and keys to press.
 trait Terminal {
     fn page(&self) -> String;
-    fn types(&mut self, keys: &str);
+    fn types(&self, keys: &str);
+    /// Say in the output of the run what the test had to do twice.
+    fn tells(&self, what: &str);
+}
+
+/// What a page says where it could not read its content, and the key that reads it again. A
+/// lookup has two seconds, which a busy machine can use up, and the screen leaves it to the
+/// person to ask again.
+fn unread(page: &str) -> Option<(&'static str, &'static str)> {
+    const FAILED: [(&str, &str); 7] = [
+        ("ui.operate.run.hold_failed", "\r"),
+        ("ui.operate.run.proof_failed", "\r"),
+        ("ui.operate.finish.failed", "r"),
+        ("ui.operate.finish.diff.failed", "r"),
+        // This one names no key; `r` works as on the others.
+        ("ui.operate.finish.text_failed", "r"),
+        // What stands there is from before, as the new answer came too late.
+        ("ui.operate.old_again", "r"),
+        ("ui.operate.old_enter", "\r"),
+    ];
+    FAILED.into_iter().find(|(text, _)| has(page, text))
+}
+
+/// Have a page that could not read its content read it again, and say so. What it says stays
+/// until the next answer is there, and no key may meet that answer by chance. The page is the
+/// error once this step has had it read `AGAIN` times. `saw` gets every page this looks at.
+fn reads_again(
+    at: &impl Terminal,
+    (read, unseen): (Duration, Duration),
+    again: &mut usize,
+    saw: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    thread::sleep(read);
+    let page = at.page();
+    saw(&page);
+    let Some((text, key)) = unread(&page) else {
+        return Ok(());
+    };
+    if *again == AGAIN {
+        return Err(page);
+    }
+    *again += 1;
+    at.tells(&format!("{text}: read again, {again} of {AGAIN}"));
+    at.types(key);
+    let since = Instant::now();
+    loop {
+        let page = at.page();
+        saw(&page);
+        if since.elapsed() >= unseen || unread(&page).is_none() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50).min(read));
+    }
+}
+
+/// Wait until the page is `done`; the page it ended on is the error. One that could not read its
+/// content is read again.
+fn look_until(
+    at: &impl Terminal,
+    done: impl Fn(&str) -> bool,
+    (read, unseen, wait): (Duration, Duration, Duration),
+) -> Result<String, String> {
+    let deadline = Instant::now() + wait;
+    let mut again = 0;
+    loop {
+        let page = at.page();
+        if done(&page) {
+            return Ok(page);
+        }
+        if Instant::now() >= deadline {
+            return Err(page);
+        }
+        if unread(&page).is_some() {
+            reads_again(at, (read, unseen), &mut again, &mut |_| ())?;
+        }
+        thread::sleep(Duration::from_millis(50).min(read));
+    }
+}
+
+/// Whether a page said that nobody knows what came of the key of a step. That key is not pressed
+/// again in the step, whatever the page says next.
+struct Unanswered {
+    /// The page still says it of an earlier key.
+    earlier: bool,
+    said: bool,
+}
+
+impl Unanswered {
+    /// `page` is what stood there before the key.
+    fn before(page: &str) -> Self {
+        Self {
+            earlier: Self::on(page),
+            said: false,
+        }
+    }
+
+    fn on(page: &str) -> bool {
+        const UNKNOWN: [&str; 3] = [
+            "ui.operate.result.no_answer",
+            "ui.operate.result.unknown",
+            // Something came from the engine since, which can be about anything.
+            "ui.operate.result.new_state",
+        ];
+        UNKNOWN.iter().any(|key| has(page, key))
+    }
+
+    fn sees(&mut self, page: &str) -> bool {
+        let on = Self::on(page);
+        self.earlier &= on;
+        self.said |= on && !self.earlier;
+        self.said
+    }
 }
 
 /// Press a key until the page is `done`; the page it ended on is the error. A key that came while
@@ -545,8 +679,11 @@ trait Terminal {
 /// A person takes `read` before pressing again, and does it only when the page then still says no
 /// or still is as it was: one that moved on meanwhile has taken the key. `unseen` is how long a
 /// page stays as it was before the key counts as lost.
+///
+/// A page that could not read its content first gets the key it names for that. A key that the
+/// engine never answered is not pressed again: nobody knows what came of it, and the page says so.
 fn press_until(
-    at: &mut impl Terminal,
+    at: &impl Terminal,
     key: &str,
     done: impl Fn(&str) -> bool,
     (read, unseen, wait): (Duration, Duration, Duration),
@@ -566,33 +703,55 @@ fn press_until(
     let refused = |page: &str| REFUSED.iter().any(|key| has(page, key));
     let deadline = Instant::now() + wait;
     thread::sleep(read);
-    let mut from = words(&at.page());
+    let mut again = 0;
+    let mut page = at.page();
+    while unread(&page).is_some() {
+        reads_again(at, (read, unseen), &mut again, &mut |_| ())?;
+        thread::sleep(read);
+        page = at.page();
+    }
+    let mut from = words(&page);
+    let mut unanswered = Unanswered::before(&page);
     at.types(key);
     let mut since = Instant::now();
     loop {
         let page = at.page();
+        let lost = unanswered.sees(&page);
         if done(&page) {
             return Ok(page);
         }
         if Instant::now() >= deadline {
             return Err(page);
         }
+        if unread(&page).is_some() {
+            let mut saw = |page: &str| _ = unanswered.sees(page);
+            reads_again(at, (read, unseen), &mut again, &mut saw)?;
+            since = Instant::now();
+            let page = at.page();
+            unanswered.sees(&page);
+            from = words(&page);
+            continue;
+        }
         let said_no = refused(&page);
         // Whatever takes a key says so on the page, at least that it is being sent.
-        if said_no || (since.elapsed() >= unseen && words(&page) == from) {
+        if !lost && (said_no || (since.elapsed() >= unseen && words(&page) == from)) {
             thread::sleep(read);
             let page = at.page();
-            if !done(&page) {
-                if refused(&page) || words(&page) == from {
-                    at.types(key);
-                    since = Instant::now();
-                    from = words(&page);
-                } else if said_no && !has(&page, "ui.operate.sending") {
-                    // The line that said no went, and with it something else on the page. From
-                    // here on this is the page that a lost key leaves as it is.
-                    since = Instant::now();
-                    from = words(&page);
-                }
+            if done(&page) {
+                return Ok(page);
+            }
+            if unanswered.sees(&page) {
+                continue;
+            }
+            if refused(&page) || words(&page) == from {
+                at.types(key);
+                since = Instant::now();
+                from = words(&page);
+            } else if said_no && !has(&page, "ui.operate.sending") {
+                // The line that said no went, and with it something else on the page. From
+                // here on this is the page that a lost key leaves as it is.
+                since = Instant::now();
+                from = words(&page);
             }
         }
         thread::sleep(Duration::from_millis(50).min(read));
@@ -603,16 +762,28 @@ fn press_until(
 /// the keys. The last page stays, or gives way to `END` once a second key came.
 struct Pages {
     pages: Vec<(String, usize)>,
-    looks: std::cell::Cell<usize>,
-    keys: usize,
+    looks: Cell<usize>,
+    keys: Cell<usize>,
 }
 
 const END: &str = "the next question";
+/// No time to read or to wait, and more than enough before a test gives up.
+const AT_ONCE: (Duration, Duration, Duration) = (Duration::ZERO, Duration::ZERO, WAIT);
+
+impl Pages {
+    fn new(pages: &[(&str, usize)]) -> Self {
+        Self {
+            pages: pages.iter().map(|(p, n)| ((*p).to_owned(), *n)).collect(),
+            looks: Cell::new(0),
+            keys: Cell::new(0),
+        }
+    }
+}
 
 impl Terminal for Pages {
     fn page(&self) -> String {
         let mut look = self.looks.replace(self.looks.get() + 1);
-        if self.keys > 1 {
+        if self.keys.get() > 1 {
             return END.to_owned();
         }
         for (page, looks) in &self.pages {
@@ -624,32 +795,31 @@ impl Terminal for Pages {
         self.pages.last().unwrap().0.clone()
     }
 
-    fn types(&mut self, _: &str) {
-        self.keys += 1;
+    fn types(&self, _: &str) {
+        self.keys.set(self.keys.get() + 1);
     }
+
+    fn tells(&self, _: &str) {}
 }
 
 /// How often the key is pressed on these pages before the next question stands there.
 fn pressed(pages: &[(&str, usize)]) -> usize {
-    let mut at = Pages {
-        pages: pages.iter().map(|(p, n)| ((*p).to_owned(), *n)).collect(),
-        looks: std::cell::Cell::new(0),
-        keys: 0,
-    };
+    let at = Pages::new(pages);
     // Every look after the first counts as one that came late.
-    let times = (Duration::ZERO, Duration::ZERO, WAIT);
-    press_until(&mut at, "\r", |page| page == END, times).unwrap();
-    at.keys
+    press_until(&at, "\r", |page| page == END, AT_ONCE).unwrap();
+    at.keys.get()
 }
 
 #[test]
 fn a_key_is_pressed_again_only_on_a_page_that_did_not_take_it() {
-    let text = |key| fixed(include_str!("../../orch-tui/locales/ko.toml"), key);
+    let text = |key| fixed(&KO, key);
     let sending = text("ui.operate.sending");
     let asks = "a question";
     // The page moved on between the look that called the key lost and the next press.
     assert_eq!(pressed(&[(asks, 2), (&sending, 3), (END, 1)]), 1);
     assert_eq!(pressed(&[(asks, 9)]), 2);
+    // That second look finds the page done, and no later one is needed.
+    assert_eq!(pressed(&[(asks, 2), (END, 1), (asks, 9)]), 1);
     // The same after a line that said no.
     let loading = text("ui.operate.loading");
     assert_eq!(
@@ -665,16 +835,159 @@ fn a_key_is_pressed_again_only_on_a_page_that_did_not_take_it() {
     );
 }
 
+#[test]
+fn a_key_that_the_engine_never_answered_is_not_pressed_again() {
+    let text = |key| fixed(&KO, key);
+    let silent = text("ui.operate.result.no_answer");
+    let unknown = text("ui.operate.result.unknown");
+    let offline = format!("{}\n{unknown}", text("ui.operate.offline"));
+    let times = (Duration::ZERO, Duration::ZERO, Duration::from_millis(50));
+    let (old, loading) = (text("ui.operate.old_again"), text("ui.operate.loading"));
+    // The same, once something else came from the engine. It says nothing about the key.
+    let new_state = text("ui.operate.result.new_state");
+    let plain = "a list".to_owned();
+    for (between, last) in [
+        (vec![], &silent),
+        // Something else stood on the page before it said so.
+        (vec![&old], &silent),
+        (vec![&loading], &silent),
+        (vec![&offline], &unknown),
+        (vec![&old], &new_state),
+        // It stood there only while the test looked for something else.
+        (vec![&old, &silent], &plain),
+    ] {
+        let mut pages = vec![("a question", 1)];
+        pages.extend(between.iter().map(|page| (page.as_str(), 1)));
+        pages.push((last, 1));
+        let at = Pages::new(&pages);
+        let page = press_until(&at, "\r", |page| page == END, times);
+        assert_eq!((page, at.keys.get()), (Err(last.clone()), 1), "{between:?}");
+    }
+    // What an earlier key left there is about that key.
+    assert_eq!(pressed(&[(&silent, 9)]), 2);
+}
+
+#[test]
+fn an_answer_is_found_by_the_name_of_its_row() {
+    let done = "action.hold_workspace_done.label";
+    let (open, name) = (
+        fixed(&KO, "action.hold_open_workspace.label"),
+        fixed(&KO, done),
+    );
+    assert!(answers(&format!(" ▸ 6  {name}"), done));
+    assert!(answers(&format!("   6  {}", fixed(&EN, done)), done));
+    // The row above it says what to do afterwards, and a result tells what was asked for.
+    assert!(!answers(&format!(" ▸ 4  {open} · '{name}'"), done));
+    assert!(!answers(&format!(" {name} #1"), done));
+}
+
+/// A page that `d` opens and that then says `text`, until the key for that came `needs` times.
+/// It can be open from the start.
+struct Unread {
+    text: String,
+    open: bool,
+    needs: usize,
+    keys: RefCell<Vec<String>>,
+    /// How often the run said that the page was read again.
+    told: Cell<usize>,
+}
+
+impl Unread {
+    fn new(key: &str, open: bool, needs: usize) -> Self {
+        Self {
+            text: fixed(&KO, key),
+            open,
+            needs,
+            keys: RefCell::default(),
+            told: Cell::default(),
+        }
+    }
+}
+
+impl Terminal for Unread {
+    fn page(&self) -> String {
+        let pressed = |key| self.keys.borrow().iter().filter(|k| *k == key).count();
+        if !self.open && pressed("d") == 0 {
+            "a list".to_owned()
+        } else if pressed(unread(&self.text).unwrap().1) >= self.needs {
+            END.to_owned()
+        } else {
+            self.text.clone()
+        }
+    }
+
+    fn types(&self, keys: &str) {
+        self.keys.borrow_mut().push(keys.to_owned());
+    }
+
+    fn tells(&self, _: &str) {
+        self.told.set(self.told.get() + 1);
+    }
+}
+
+#[test]
+fn a_page_that_could_not_read_its_content_gets_the_key_it_names() {
+    for (key, named) in [
+        ("ui.operate.run.hold_failed", "\r"),
+        ("ui.operate.run.proof_failed", "\r"),
+        ("ui.operate.finish.failed", "r"),
+        ("ui.operate.finish.diff.failed", "r"),
+        ("ui.operate.finish.text_failed", "r"),
+        ("ui.operate.old_again", "r"),
+        ("ui.operate.old_enter", "\r"),
+    ] {
+        for (open, keys) in [(false, ["d", named]), (true, [named, "d"])] {
+            let at = Unread::new(key, open, 1);
+            press_until(&at, "d", |page| page == END, AT_ONCE).unwrap();
+            assert_eq!(*at.keys.borrow(), keys);
+        }
+        // A step that only waits for the page does the same.
+        let at = Unread::new(key, true, 1);
+        look_until(&at, |page| page == END, AT_ONCE).unwrap();
+        assert_eq!(*at.keys.borrow(), [named]);
+    }
+}
+
+#[test]
+fn a_page_that_cannot_read_its_content_a_third_time_ends_the_step() {
+    let key = "ui.operate.finish.failed";
+    let done = |page: &str| page == END;
+    let at = Unread::new(key, false, 2);
+    press_until(&at, "d", done, AT_ONCE).unwrap();
+    assert_eq!(*at.keys.borrow(), ["d", "r", "r"]);
+
+    let at = Unread::new(key, false, 3);
+    let page = press_until(&at, "d", done, AT_ONCE).unwrap_err();
+    assert_eq!(page, fixed(&KO, key));
+    assert_eq!(*at.keys.borrow(), ["d", "r", "r"]);
+
+    for step in [
+        |at: &Unread| press_until(at, "d", |page| page == END, AT_ONCE),
+        |at: &Unread| look_until(at, |page| page == END, AT_ONCE),
+    ] {
+        let at = Unread::new(key, true, 3);
+        assert_eq!(step(&at).unwrap_err(), fixed(&KO, key));
+        assert_eq!(*at.keys.borrow(), ["r", "r"]);
+        assert_eq!(at.told.get(), 2);
+    }
+}
+
 impl Terminal for Screen<'_> {
     /// What stands on the screen now.
     fn page(&self) -> String {
         drawn(&self.bytes())
     }
 
-    fn types(&mut self, keys: &str) {
-        let to = self.keys.as_mut().unwrap();
+    fn types(&self, keys: &str) {
+        let mut to = self.keys.as_ref().unwrap();
         to.write_all(keys.as_bytes()).unwrap();
         to.flush().unwrap();
+    }
+
+    /// `eprintln!` would show it only for a test that fails.
+    fn tells(&self, what: &str) {
+        let test = thread::current();
+        let _ = writeln!(io::stderr(), "{}: {what}", test.name().unwrap_or("?"));
     }
 }
 
@@ -692,16 +1005,9 @@ impl Screen<'_> {
 
     #[track_caller]
     fn until(&self, what: &str, done: impl Fn(&str) -> bool) -> String {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let page = self.page();
-            if done(&page) {
-                return page;
-            }
-            if Instant::now() >= deadline {
-                self.fails(what, &page);
-            }
-            thread::sleep(Duration::from_millis(50));
+        match look_until(self, done, (READ, UNSEEN, WAIT)) {
+            Ok(page) => page,
+            Err(page) => self.fails(what, &page),
         }
     }
 
@@ -744,6 +1050,12 @@ impl Screen<'_> {
         self.presses(key, next, |page| has(page, next))
     }
 
+    /// Start the plan on the screen now, as a person does who does not wait for its countdown.
+    #[track_caller]
+    fn launches(&mut self) {
+        self.goes("\r", "ui.operate.run.cards_now");
+    }
+
     /// Press Enter until the text of `on`, which stands on the page, is gone from it.
     #[track_caller]
     fn enters(&mut self, on: &str) -> String {
@@ -766,19 +1078,31 @@ impl Screen<'_> {
     #[track_caller]
     fn picks(&mut self, answer: &str, next: impl Fn(&str) -> bool) -> String {
         let deadline = Instant::now() + WAIT;
+        let mut again = 0;
+        let mut unanswered = Unanswered::before(&self.page());
         loop {
             let page = self.page();
+            let lost = unanswered.sees(&page);
             if next(&page) {
                 return page;
             }
             if Instant::now() >= deadline {
                 self.fails(answer, &page);
             }
-            let mut lines = page.lines();
-            let at = lines.position(|l| l.starts_with(" ▸"));
-            // The last one: above the answers, the result of an earlier request has the same name.
-            let to = page.lines().enumerate().filter(|(_, l)| has(l, answer));
-            let to = to.last().map(|(i, _)| i);
+            if unread(&page).is_some() {
+                let mut saw = |page: &str| _ = unanswered.sees(page);
+                if let Err(page) = reads_again(self, (READ, UNSEEN), &mut again, &mut saw) {
+                    self.fails(answer, &page);
+                }
+                continue;
+            }
+            if lost {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            let at = marked(&page);
+            // The row that opens the folder names the one that ends the work in it.
+            let to = page.lines().position(|line| answers(line, answer));
             let (Some(at), Some(to)) = (at, to) else {
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -786,17 +1110,43 @@ impl Screen<'_> {
             match at.cmp(&to) {
                 // The mark was back at the top when Enter came: that asks for a hint.
                 _ if has(&page, "ui.operate.ask.hint") => self.press("\u{1b}"),
-                Ordering::Less => self.press("\u{1b}[B"),
-                Ordering::Greater => self.press("\u{1b}[A"),
+                // An arrow works at once: only what decides something waits for the page.
+                Ordering::Less => self.moves("\u{1b}[B", at),
+                Ordering::Greater => self.moves("\u{1b}[A", at),
                 Ordering::Equal => {
                     self.press("\r");
                     let slow = Instant::now() + Duration::from_secs(5);
-                    while Instant::now() < slow && !next(&self.page()) {
+                    while Instant::now() < slow {
+                        let page = self.page();
+                        if unanswered.sees(&page) || next(&page) {
+                            break;
+                        }
                         thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    /// Say that the work in the folder is done, with nothing to add, up to the question whether
+    /// to go on.
+    #[track_caller]
+    fn hands_in(&mut self) {
+        let (note, asks) = ("ui.operate.ask.note", "ui.operate.keys.dialog");
+        let open = |p: &str| has(p, note) || has(p, asks);
+        let page = self.picks("action.hold_workspace_done.label", open);
+        if !has(&page, asks) {
+            self.goes("\r", asks);
+        }
+    }
+
+    /// Press an arrow and look until the mark left line `at`, but not for ever: the page may have
+    /// put it back there.
+    fn moves(&mut self, arrow: &str, at: usize) {
+        self.types(arrow);
+        let slow = Instant::now() + READ;
+        while Instant::now() < slow && marked(&self.page()) == Some(at) {
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -845,9 +1195,20 @@ impl Screen<'_> {
     }
 }
 
+/// The texts of the screen and of `orch` itself. They are parsed once: that takes a debug build
+/// some 10 ms, and a wait looks for several texts each time it looks at the page.
+static EN: LazyLock<toml::Table> =
+    LazyLock::new(|| table(include_str!("../../orch-tui/locales/en.toml")));
+static KO: LazyLock<toml::Table> =
+    LazyLock::new(|| table(include_str!("../../orch-tui/locales/ko.toml")));
+static OWN: LazyLock<toml::Table> = LazyLock::new(|| table(include_str!("../messages/ko.toml")));
+
+fn table(text: &str) -> toml::Table {
+    text.parse().unwrap()
+}
+
 /// The longest part of a text between its placeholders.
-fn fixed(table: &str, key: &str) -> String {
-    let table: toml::Table = table.parse().unwrap();
+fn fixed(table: &toml::Table, key: &str) -> String {
     let mut parts = key.split('.');
     let first = &table[parts.next().unwrap()];
     let text = parts.fold(first, |at, part| &at[part]).as_str().unwrap();
@@ -859,7 +1220,7 @@ fn fixed(table: &str, key: &str) -> String {
 
 /// A message of `orch` itself, which is Korean.
 fn ko(key: &str) -> String {
-    fixed(include_str!("../messages/ko.toml"), key)
+    fixed(&OWN, key)
 }
 
 /// Whether the screen shows the text of `key` in either of its languages. The words are the
@@ -869,8 +1230,8 @@ fn has(page: &str, key: &str) -> bool {
     if !key.contains('.') {
         return page.contains(key);
     }
-    let en = fixed(include_str!("../../orch-tui/locales/en.toml"), key);
-    let ko = fixed(include_str!("../../orch-tui/locales/ko.toml"), key);
+    let en = fixed(&EN, key);
+    let ko = fixed(&KO, key);
     page.contains(&en) || page.contains(&ko)
 }
 
@@ -881,6 +1242,25 @@ impl Home {
 
     fn unmark(&self, name: &str) {
         fs::remove_file(self.0.join("ran").join(name)).unwrap();
+    }
+
+    /// The next lookup of a change takes longer than the screen waits for it, as on a machine
+    /// that is busy at that moment. Only that lookup reads the names of the files this way.
+    fn looks_up_late(&self) {
+        let git = r#"#!/bin/sh
+PATH=/usr/bin:/bin
+export PATH
+case "$*" in *' --name-status '*) rm '@ROOT@/ran/late' 2>/dev/null && sleep 3;; esac
+exec git "$@"
+"#;
+        self.mark("late");
+        let bin = self.0.join("bin");
+        script(
+            &bin.join("git.new"),
+            &git.replace("@ROOT@", self.0.to_str().unwrap()),
+        );
+        // The manager can call git at any moment, so it is there whole or not at all.
+        fs::rename(bin.join("git.new"), bin.join("git")).unwrap();
     }
 
     /// The last prompt of this kind of call.
@@ -936,10 +1316,22 @@ impl Home {
         });
     }
 
+    /// Wait for what this test sees by itself, without `orch status`.
+    #[track_caller]
+    fn sees(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            if Instant::now() >= deadline {
+                panic!("no {what}: {:#}", self.status());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Wait until the CLI was called for this.
     #[track_caller]
     fn called(&self, kind: &str) {
-        self.until(kind, |_| self.calls().iter().any(|c| c == kind));
+        self.sees(kind, || self.calls().iter().any(|c| c == kind));
     }
 
     /// The first screen with its first goal at the blueprint.
@@ -969,15 +1361,22 @@ impl Home {
         orch
     }
 
+    /// The same goal with its plan on the screen, which starts by itself after 20 s (§25.4).
+    fn planned(&self, asked: &str) -> Screen<'_> {
+        let mut orch = self.blueprint(asked);
+        // A second Enter of a nervous hand approves nothing twice.
+        orch.goes("\r\r", "ui.operate.auto_launch");
+        orch
+    }
+
     /// The same goal with its cards running.
     fn running(&self) -> Screen<'_> {
         self.running_a("a notes command")
     }
 
     fn running_a(&self, asked: &str) -> Screen<'_> {
-        let mut orch = self.blueprint(asked);
-        // A second Enter of a nervous hand approves nothing twice.
-        orch.goes("\r\r", "ui.operate.run.cards_now");
+        let mut orch = self.planned(asked);
+        orch.launches();
         orch
     }
 
@@ -1010,7 +1409,9 @@ const CALLS: [&str; 9] = [
 #[test]
 fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     let home = Home::new();
-    let mut orch = home.running();
+    let mut orch = home.planned("a notes command");
+    // Nobody presses a key: the plan starts at the end of its countdown.
+    orch.shows("ui.operate.run.cards_now");
     orch.briefed();
     assert_eq!(home.calls(), CALLS);
     // Every step was timed, for the estimates of the next goal.
@@ -1038,10 +1439,7 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
         assert!(page.contains(proof), "{page}");
     }
     // Three planning calls, three builds and three judgements of the same size (§26.12).
-    let share = fixed(
-        include_str!("../../orch-tui/locales/ko.toml"),
-        "ui.operate.finish.share.actual",
-    );
+    let share = fixed(&KO, "ui.operate.finish.share.actual");
     assert!(page.contains(&format!("{share} 33%")), "{page}");
     orch.press("\u{1b}[B");
     let text = orch.goes("\r", "ui.operate.finish.full_text");
@@ -1211,7 +1609,7 @@ fn a_killed_manager_is_replaced(kind: &str, at: usize) {
     let mut orch = home.orch();
     orch.opens();
     let again = || home.calls().iter().filter(|c| *c == kind).count() == 2;
-    home.until("the step again", |_| again());
+    home.sees("the step again", again);
     // The page of the goal says that it went on by itself.
     orch.goes("g", "ui.operate.run.resumed");
     home.unmark(&held);
@@ -1254,12 +1652,16 @@ fn a_worker_whose_manager_was_killed_ends_by_itself() {
             .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r).ok())
             .find(|r| r["reason"] == reason)
     };
-    let running = report("running").expect("a worker under its own deadline");
+    // Its deadline process says so only once it started the CLI, which may log its call first.
+    home.sees("a worker under its own deadline", || {
+        report("running").is_some()
+    });
+    let running = report("running").unwrap();
     let group: libc::pid_t = running["wrapper_pid"].to_string().parse().unwrap();
     home.kill_manager();
     drop(orch);
-    home.until("the end of the worker", |_| report("parent_gone").is_some());
-    home.until("the end of its group", |_| {
+    home.sees("the end of the worker", || report("parent_gone").is_some());
+    home.sees("the end of its group", || {
         // SAFETY: signal 0 only asks whether the group is there.
         unsafe { libc::kill(-group, 0) != 0 }
     });
@@ -1409,10 +1811,7 @@ fn a_blocked_card_is_held_alone_and_goes_on_once_a_person_says_so() {
     ];
     assert_eq!(others, through);
     let page = orch.goes("\r", "action.hold_retry_hint.label");
-    let lacks = fixed(
-        include_str!("../../orch-tui/locales/ko.toml"),
-        "diagnosis.blocked.missing_env",
-    );
+    let lacks = fixed(&KO, "diagnosis.blocked.missing_env");
     assert!(page.contains(&lacks.replace("{attempt}", "1")), "{page}");
 
     home.unmark("blocks-build");
@@ -1558,14 +1957,16 @@ fn a_hard_to_undo_change_put_aside_is_fixed_by_hand_and_asked_about_as_it_is_now
     let mut orch = home.running();
     orch.until("the question", |p| has(p, "action.one_way_hold.label"));
     orch.goes("x", "ui.operate.run.hold.one_way");
+    // The first look at why it is held comes too late, and the second one in time.
+    home.looks_up_late();
     orch.goes("d", "action.hold_open_workspace.label");
+    assert!(!home.0.join("ran/late").exists());
     let back = |p: &str| has(p, "ui.operate.edit.folder_closed");
     orch.picks("action.hold_open_workspace.label", back);
     let folder = fs::read_to_string(home.0.join("ran/edited")).unwrap();
     let own = "db.execute(\"DELETE FROM notes\")\n";
     fs::write(Path::new(folder.trim()).join("src/notes/add.py"), own).unwrap();
-    let asks = |p: &str| has(p, "ui.operate.keys.dialog");
-    orch.picks("action.hold_workspace_done.label", asks);
+    orch.hands_in();
     orch.enters("ui.operate.keys.dialog");
     home.until("the end of the hold", |s| s["goals"][0]["held"] == 0);
     orch.until("the end of the checks", |p| has(p, "one_way.waiting"));
@@ -1573,6 +1974,7 @@ fn a_hard_to_undo_change_put_aside_is_fixed_by_hand_and_asked_about_as_it_is_now
     orch.press("\u{1b}[A");
     orch.press("\u{1b}[A");
     orch.until("the question", |p| has(p, "action.one_way_hold.label"));
+    home.looks_up_late();
     let page = orch.goes("d", "DELETE FROM notes");
     assert!(!page.contains("DROP TABLE"), "{page}");
 }
@@ -1595,9 +1997,8 @@ fn a_persons_own_fix_that_fails_says_why_and_is_taken_once_it_passes() {
     fs::create_dir_all(folder.join("src/notes")).unwrap();
     fs::write(folder.join("src/notes/add.py"), "whole\n").unwrap();
 
-    let asks = |p: &str| has(p, "ui.operate.keys.dialog");
     home.mark("fails-tests");
-    orch.picks("action.hold_workspace_done.label", asks);
+    orch.hands_in();
     orch.enters("ui.operate.keys.dialog");
     let waits = [
         "ui.operate.keys.dialog",
@@ -1611,7 +2012,7 @@ fn a_persons_own_fix_that_fails_says_why_and_is_taken_once_it_passes() {
 
     home.unmark("fails-tests");
     orch.goes("\r", "action.hold_workspace_done.label");
-    orch.picks("action.hold_workspace_done.label", asks);
+    orch.hands_in();
     orch.enters("ui.operate.keys.dialog");
     home.until("the end of the hold", |s| s["goals"][0]["held"] == 0);
     orch.until("a row without the reason", |p| !p.contains("manual_fix#"));
@@ -1655,10 +2056,7 @@ fn a_design_that_breaks_a_rule_is_made_again_as_the_person_says() {
     let mut orch = home.blueprint("a notes command");
     orch.shows("violation.zones_overlap");
     // The list has this title already, and the refusal repeats it below.
-    let title = fixed(
-        include_str!("../../orch-tui/locales/ko.toml"),
-        "ui.operate.violations",
-    );
+    let title = fixed(&KO, "ui.operate.violations");
     orch.presses("\r", "the refusal", |page| {
         page.matches(&title).count() == 2
     });
@@ -1672,7 +2070,8 @@ fn a_design_that_breaks_a_rule_is_made_again_as_the_person_says() {
         page.contains(" v2 ") && !has(page, "violation.zones_overlap")
     });
     assert!(home.prompt("design").contains("one zone is enough"));
-    orch.goes("\r", "ui.operate.run.cards_now");
+    orch.goes("\r", "ui.operate.auto_launch");
+    orch.launches();
     orch.briefed();
     assert_eq!(home.status()["goals"][0]["cards_merged"], 3);
 }
