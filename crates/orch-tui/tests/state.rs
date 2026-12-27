@@ -47,6 +47,7 @@ fn snapshot(run: &str, seq: i64) -> Snapshot {
                 target: 0.3,
                 actual: None,
             },
+            effective_width: None,
         },
         counters: Counters {
             merged_today: 0,
