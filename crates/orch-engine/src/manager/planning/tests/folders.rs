@@ -104,11 +104,17 @@ fn answered(room: &Room, script: &Script, version: Option<&str>, line: &Value) -
         }
         Ok(answer)
     });
-    while !asked.is_finished() {
-        resident.step(&mut Nothing::default())?;
+    // A plan that starts is worked on in the next step, and the Python of the room runs no test.
+    // On a busy machine that step comes before the screen has read its answer.
+    let mut failed = None;
+    while failed.is_none() && !asked.is_finished() {
+        failed = resident.step(&mut Nothing::default()).err();
     }
-    let answer = asked.join().map_err(|_| "the screen failed")??;
-    Ok(serde_json::from_str(&answer)?)
+    let answer = asked.join().map_err(|_| "the screen failed")?;
+    if let (Err(_), Some(e)) = (&answer, failed) {
+        return Err(e.into());
+    }
+    Ok(serde_json::from_str(&answer?)?)
 }
 
 fn refused(answer: &Value) {

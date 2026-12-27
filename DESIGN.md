@@ -507,6 +507,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
     - 다시 로그인돼 있으면 항목을 지우고, 이 확인이 꺼 둔 agy offering을 저절로 다시 켠다. 사람이 끈 것과 비밀 유출로 꺼진 것은 그대로 둔다.
     - (코드로 강제, 2026-12-24) Claude와 Codex 로그인도 같은 때에 각 CLI의 무료 확인(`claude auth status`, Codex 로그인 확인)으로 보고, 같은 규칙으로 끄고 켠다. 실행은 로그인이 없다고 끝났는데 확인은 있다고 하면 그 offering만 15분 뒤에 다시 켜 본다. 사람이 `cli_recheck`로 확인하면 바로 켠다.
     - 시간 초과, 망 오류, 읽지 못한 출력처럼 로그인 여부를 알 수 없는 실패로는 아무것도 끄지 않는다. 새 문제마다 정보 이벤트를 하나만 남기고, 로그인이 필요한 상태면 15분, 아니면 6시간 뒤 다시 본다.
+    - 적용한 실행 경로가 하나도 없는 동안에는 돌고 있는 관리 프로그램이 로그인을 다시 확인하지 않는다. 로그인이 생겨도 어느 CLI를 쓸지는 사람이 첫 실행 화면에서 정하기 때문이다(§23.1). 그래서 `orch status`가 로그인한 뒤 orch를 다시 열라고 알리고, 다시 열면 그 로그인으로 만들 설정을 보인다. 전에 빼 둔 CLI도 그때 다시 쓰게 할 수 있다.
     - 원격 호스트 로그인 홈의 로그인 확인은 원격 실행이 들어오는 P1c에서 정한다.
   - **agy 로그인 홈 (P1a, 사용자 결정 2026-12-07):** agy 1.5.25는 로그인을 HOME마다 둔다. 2026-12-07 유료 P0에서 새 HOME으로 띄운 실행은 모두 stderr에 'Authentication required. Please visit the URL to log in'과 OAuth 주소를 내고 60초 동안 코드를 기다렸다. 그래서 맥의 agy는 사람의 HOME도, 시도마다 새로 만드는 HOME도 아닌 관리 프로그램 전용 로그인 홈(`~/.local/state/agent-orchestrator/agy-homes/<n>/`, 0700, §19.1)을 HOME으로 쓴다.
     - 홈 수는 `policy.toml`의 `[agy] login_homes`(1~8, P1a-DEFAULT 1, §19.2)다. 사람은 홈마다 한 번 `orch login agy [--home N]`(또는 첫 실행 화면에서 `l`, Python 참조판은 `orch-p0 agy-login`)으로 로그인한다. 이 명령은 할 일을 먼저 보여 주고 그 홈을 HOME으로 agy를 대화형으로 띄운다. 관리 프로그램은 토큰을 읽지 않는다. 상태는 무료 `agy usage`로 `orch login agy --status`가 보여 준다. 홈이 여럿이면 홈마다 한 줄씩 더 보여 준다. 로그인한 뒤의 결과와 종료 코드는 그때 쓴 홈의 것이다. Codex는 `orch login codex [--home N]`이 `codex-homes/<n>/`(0700)를 `CODEX_HOME`으로 `codex login`을 띄운다.
@@ -2081,6 +2082,7 @@ flowchart LR
 - **포그라운드 모드(1단 기본):** `orch`가 관리 프로그램을 새 세션(`setsid`)으로 띄우고, 관리 프로그램은 그 TUI의 **임대(lease)**를 쥔다. 임대는 TUI가 `ux_subscribe{lease=true}` 연결로 5초마다 보내는 `ux_lease` 심장 박동이고 15초 끊기면 잃는다(화면 그리기와 따로 도는 EngineLink 작업이 보내 터미널을 넘긴 동안에도 이어짐, §26.13, §27.6). 임대가 없으면 터미널을 닫은 뒤 몰래 한도를 쓰지 않도록 새 시도를 띄우지 않고(큐 일시정지와 같음, §11.2) 도는 시도는 끝까지 둔다. 다시 열면 사람이 건 정지가 아닌 단순 중단(임대 끊김·재시작)은 자동으로 이어 가고 상단에 1줄로 알린다(`U34`, `U33`). `q` 모달의 "백그라운드로 계속"은 임대를 풀고 관리 프로그램을 무인으로 계속 돌린다(감시 작업은 없다).
 - **무인 상주 모드(2단):** v4와 같다. OS 데몬(launchd 또는 systemd 사용자 유닛)이 관리 프로그램과 감시 작업을 띄우고, 임대 규칙은 꺼진다.
 - `Ctrl+C`는 TUI 프로세스 그룹에만 간다. 관리 프로그램은 다른 세션이라 받지 않는다(§26.7).
+- `orch`가 띄운 관리 프로그램의 오류는 상태 폴더의 `manager.log`에 이어서 쓴다. 하나를 띄울 때마다 그 시각을 먼저 한 줄 적는다. 다음 것을 띄울 때 파일이 1MiB를 넘었으면 뒤쪽 512KiB만 남긴다.
 
 ### 22.4 초경량 CLI 경로
 
@@ -2088,7 +2090,7 @@ flowchart LR
 |---|---|---|
 | `orch stop` | v4 그대로(정지 요청 파일 + 소켓, 화면·모델 없음, §11.2) | 하지 않는다. `orch-client`만 부르고 터미널을 raw 모드로 바꾸지 않는다(0-B 시험, §29) |
 | `orch status --json` | 새 옵션. §27.4의 `StatusJson`을 한 번 출력하고 끝난다. 관리 프로그램이 없으면 읽기 전용 DB로 만든다. 종료 코드: 0 정상, 3 관리 프로그램 없음, 4 DB 없음 | 같음 |
-| `orch status` | v4 그대로(사람용 요약) | 같음 |
+| `orch status` | 사람용 요약. 상태와 단계는 말로 적고, 할 일마다 무엇을 하면 되는지 붙인다. 코드 이름은 `--json`에만 있다 | 같음 |
 | `orch doctor` | 새 명령(`U5`). 연결, 로그인, CLI 판, Docker(대회용 채점을 고를 때만 필요), git, 개인 스킬 폴더를 한 번에 점검하고 고칠 방법을 출력한다 | 같음 |
 | `orch` | 제어 터미널이 있으면 TUI, 없으면 `orch status` 요약(v4와 같음) | TUI일 때만 `orch-tui`를 띄운다 |
 | `orch "문장"` | v4 그대로(입력 칸과 같은 처리 후 끝) | 하지 않는다 |
@@ -2292,7 +2294,7 @@ Claude는 세션 초반 한도 이벤트로 첫 응답에 사용률이 실려 �
 - 목표를 Auto로 바꾸는 덮어쓰기는 확인 모달(무엇이 저절로 일어나는지 목록)과 `Enter`만 받는다. 끝나서 착지만 남은 목표는 Auto로 바꾸지 못한다. 바꾸는 순간 바로 착지하기 때문이다. 저절로 착지하는 기능이 없던 판이 끝낸 목표는 Auto여도 새 판이 저절로 착지하지 않는다. 다른 목표처럼 착지 항목으로 남아 사람이 고른다. 전역 기본값을 Auto로 바꾸는 것은 약화라 §23.3대로 사람 전용 확인을 받는다(§30 X8).
 - **되돌리기 어려운 변경(`U57`, §30 X35):** 엔진이 정해진 규칙으로 표시하고, '중요한 것만 검토'에서는 병합 전에 1키 승인을 받는다(분류와 흐름은 §25.5). 계획에서도 사람의 주의는 이런 선택에만 쓴다(§25.1, §25.2).
 - **전제 재점검(`U54`, §30 X31):** 두 모드 모두 같다. 같은 관문에서 2번 연속 실패하면 3번째 시도는 다른 회사 모델이 전제부터 다시 본다. 기준을 약하게 하는 재계획안은 Auto에서도 사람을 기다린다. 규칙과 `[quality] premise_review_after`(`2` 기본, `0` 끔, §23.3 10번)는 §25.5에 있다.
-- 카운트다운은 엔진이 마감 시각(`deadline_at`)을 들고 있다. 중요한 것만 검토 모드에서 TUI 임대가 끊기면 카운트다운을 멈추고(보는 사람 없이 저절로 출발하지 않음), Auto 모드는 임대가 끊겨도 마감에 출발한다.
+- 카운트다운은 엔진이 마감 시각(`deadline_at`)을 들고 있다. 중요한 것만 검토 모드에서 TUI 임대가 끊기면 카운트다운을 멈추고(보는 사람 없이 저절로 출발하지 않음), Auto 모드는 임대가 끊겨도 마감에 출발한다. 일시정지, 전체 정지, 저장소 정지, 임대 끊김으로 큐가 멈춘 동안에는 마감이 지나도 확정하거나 출발하지 않고, 사람이 재개하면 세던 카운트다운을 20초부터 다시 센다. 재개하자마자 출발해 멈출 틈이 없는 일을 막기 위해서다. 사람이 멈춘 카운트다운은 다시 세지 않는다.
 
 ### 24.4 개인 스킬 전달
 
@@ -4501,7 +4503,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 - **키 이름 규칙:** 어떤 키도 다른 키의 점 앞부분이 될 수 없다(`proof.screenshot`가 있으므로 증거 제목은 `proof.title.screenshot`). 로케일 TOML의 점 키는 표로 풀리기 때문이다. 기존 묶음의 뜻은 그대로다: `playbook.<종류>`·`prepare.<단계>`·`setting.<키>`·`proof.<종류>`는 그 값의 이름이고 문장으로 쓰지 않는다. `setting.<키>`는 확인 모달 제목으로 쓸 때도 인자가 없다.
 - **TUI가 그리는 글은 문구 키가 아니다.** 상단 배지(§26.1), 중단 목표 복구 배너(`Snapshot.recovery`), 플레이북 칩, 패키지 할 일의 생태계(`TodoItem.package.ecosystem`), 'A안·B안' 줄 머리, §26.5 라벨표, "처음이라 대략"은 TUI가 `Snapshot`의 타입 필드로 그리고 로케일 파일의 TUI 키를 쓴다. 그래서 `badge.*`는 `MessageKey`에 없다.
 - 0-B 시험: Mock 시나리오의 모든 `MessageRef`·`PlainMessageRef`가 그 키의 `args()`·`text_args()`와 이름이 같고, 어떤 키도 다른 키의 점 앞부분이 아니다. `args()`에는 경로·주소·선택자·시험 이름, 패키지(`package`), 사람의 브랜치 이름(`branch`) 같은 글 인자 이름이 없다. 동작 `ActionSpec`의 라벨은 `action.<종류>.label`, 질의는 `view.<질의>`(`QUERIES` 하나마다 하나), 복사는 `copy.*`다. 로케일 파일 시험은 §26.5 그대로다.
-- `EngineClient`(trait, 동기식): `hello() -> contract_version`(주 번호 비교는 `same_major`), `snapshot()`, `events(since_seq) -> Vec<UxEvent>`(기다리지 않고 지금까지 온 이벤트), `act(&ActionRequest) -> ActionResponse`, `query(name, args: JSON) -> JSON`(질의마다 답의 타입이 달라 부르는 쪽이 디코드). 오류는 `ClientError`(`Offline`, `Protocol`, `UnknownQuery`)이고, 거절된 액션은 오류가 아니라 `rejected`·`stale` 응답이다. TUI의 EngineLink 작업이 자기 스레드에서 부르므로 비동기 런타임을 쓰지 않는다. trait과 소켓 구현은 `orch-client`, 가짜 구현은 `orch-mock`의 `MockEngine`이다.
+- `EngineClient`(trait, 동기식): `hello() -> contract_version`(주 번호 비교는 `same_major`), `snapshot()`, `events(since_seq) -> Vec<UxEvent>`(기다리지 않고 지금까지 온 이벤트), `act(&ActionRequest) -> ActionResponse`, `try_act(&ActionRequest)`(`act`와 같고, 바깥 오류면 아무것도 보내지 않은 것이고 안쪽 `Offline`이면 보냈지만 답을 잃은 것이다), `query(name, args: JSON) -> JSON`(질의마다 답의 타입이 달라 부르는 쪽이 디코드). 오류는 `ClientError`(`Offline`, `Protocol`, `UnknownQuery`)이고, 거절된 액션은 오류가 아니라 `rejected`·`stale` 응답이다. TUI의 EngineLink 작업이 자기 스레드에서 부르므로 비동기 런타임을 쓰지 않는다. trait과 소켓 구현은 `orch-client`, 가짜 구현은 `orch-mock`의 `MockEngine`이다.
 - **TUI 진입점:** 실행 파일 `orch`가 진짜 `EngineClient`(소켓 구현)를 만들어 `orch-tui`의 진입 함수(`run(client, locale, terminal)`)에 넘긴다. 그래서 `orch-tui`는 엔진 크레이트에 의존하지 않고, 이 방향은 `xtask` 의존 검사가 지킨다(§29).
 
 ### 27.13 Mock 엔진과 화면별 시나리오 (0-B 산출물)

@@ -13,7 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LOST: Duration = Duration::from_secs(15);
+/// A lease lasts this long after its last renewal, and a silent stream counts as lost.
+pub const LEASE_LASTS: Duration = Duration::from_secs(15);
 // Bound both the time spent draining a busy stream per poll and the memory
 // for events held until the next poll while waiting for a lease reply.
 const MAX_EVENTS: usize = 1_000;
@@ -92,8 +93,19 @@ impl Subscription {
         self.last_lease.is_some()
     }
 
+    /// Since when the lease lasts, for a subscription that holds one.
+    pub fn leased_at(&self) -> Option<Instant> {
+        self.last_lease
+    }
+
+    /// Makes the last renewal `by` older.
+    #[cfg(test)]
+    pub fn age_lease(&mut self, by: Duration) {
+        self.last_lease = self.last_lease.and_then(|at| at.checked_sub(by));
+    }
+
     fn check_clock(&self, now: Instant) -> Result<(), ClientError> {
-        let expired = |then| now.saturating_duration_since(then) >= LOST;
+        let expired = |then| now.saturating_duration_since(then) >= LEASE_LASTS;
         if expired(self.last_event)
             || self.last_lease.is_some_and(expired)
             || self
@@ -189,7 +201,6 @@ impl Subscription {
         if since != self.seq {
             return Err(protocol());
         }
-        self.check_clock(Instant::now())?;
         while self.pending.len() < MAX_EVENTS && self.bytes < MAX_BATCH {
             let line = match self.line() {
                 Ok(Some(line)) => line,
@@ -203,6 +214,9 @@ impl Subscription {
                 return Err(protocol());
             }
         }
+        // Only now: an action or a lookup keeps this thread from reading for seconds, and what
+        // came meanwhile is no silence.
+        self.check_clock(Instant::now())?;
         let mut batch = std::mem::take(&mut self.pending);
         self.bytes = 0;
         for (index, event) in batch.iter().enumerate() {
@@ -242,15 +256,15 @@ mod tests {
         let (mut sub, mut peer) = stream();
         let now = sub.last_event;
         assert!(sub.check_clock(now + TIMEOUT).is_ok());
-        sub.last_lease = Some(now + LOST);
+        sub.last_lease = Some(now + LEASE_LASTS);
         assert!(matches!(
-            sub.check_clock(now + LOST),
+            sub.check_clock(now + LEASE_LASTS),
             Err(ClientError::Offline(_))
         ));
         sub.last_lease = Some(now);
-        sub.last_event = now + LOST;
+        sub.last_event = now + LEASE_LASTS;
         assert!(matches!(
-            sub.check_clock(now + LOST),
+            sub.check_clock(now + LEASE_LASTS),
             Err(ClientError::Offline(_))
         ));
         peer.write_all(b"{").unwrap();
@@ -260,6 +274,37 @@ mod tests {
             sub.check_clock(stalled),
             Err(ClientError::Offline(_))
         ));
+    }
+
+    /// An action keeps this thread from reading for seconds. What came meanwhile is no silence.
+    #[test]
+    fn what_waits_unread_is_no_silence() {
+        let long_ago = Instant::now().checked_sub(LEASE_LASTS + TIMEOUT).unwrap();
+        let line = "{\"v\":1,\"stream\":\"ux\",\"event\":{\"at\":1,\"run_id\":\"r\",\"seq\":4,\"body\":{\"kind\":\"heartbeat\"}}}\n";
+        let (mut sub, mut peer) = stream();
+        sub.last_event = long_ago;
+        peer.write_all(line.as_bytes()).unwrap();
+        let read = sub.events(3).map(|(events, _)| events.len());
+        assert_eq!(read, Ok(1));
+
+        // A line of which only the start was read before.
+        let (mut sub, mut peer) = stream();
+        peer.write_all(&line.as_bytes()[..9]).unwrap();
+        assert!(sub.events(3).unwrap().0.is_empty());
+        sub.partial_since = Some(long_ago);
+        peer.write_all(&line.as_bytes()[9..]).unwrap();
+        let read = sub.events(3).map(|(events, _)| events.len());
+        assert_eq!(read, Ok(1));
+
+        // Nothing came: the stream is lost.
+        let (mut sub, _peer) = stream();
+        sub.last_event = long_ago;
+        assert!(matches!(sub.events(3), Err(ClientError::Offline(_))));
+        // What came does not bring back a lease that ran out.
+        let (mut sub, mut peer) = stream();
+        sub.last_lease = Some(long_ago);
+        peer.write_all(line.as_bytes()).unwrap();
+        assert!(matches!(sub.events(3), Err(ClientError::Offline(_))));
     }
 
     #[test]
