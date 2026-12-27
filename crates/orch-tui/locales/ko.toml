@@ -584,7 +584,7 @@ notify.auto_revert = "카드 {card_id}의 변경을 자동으로 되돌렸어요
 notify.agy_login_lost = "agy 로그인 연결이 끊겼어요 · {offering_id}"
 notify.setup_token_expiring = "Claude 로그인 유지용 토큰 만료까지 {days}일 남았어요"
 notify.content_block = "카드 {card_id}의 요청이 내용 때문에 차단됐어요"
-notify.card_cost = "카드 {card_id} · 같은 크기 작업의 열 배가 넘는 토큰을 썼어요"
+notify.card_cost = "카드 {card_id} · 같은 크기 작업이 보통 쓰는 토큰의 열 배를 넘게 썼어요"
 
 lesson.setup.lint = "기존 저장소에 린트 검사 추가"
 lesson.setup.typecheck = "기존 저장소에 타입 검사 추가"
