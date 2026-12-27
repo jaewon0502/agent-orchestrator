@@ -144,11 +144,6 @@ impl StatePaths {
         self.root.join("sockets").join("human").join("orch.sock")
     }
 
-    #[must_use]
-    pub fn worker_socket(&self) -> PathBuf {
-        self.root.join("sockets").join("worker").join("wrk.sock")
-    }
-
     /// The scoring scripts and the holdouts of metrics, which no worker is given (§8.7). The
     /// person puts them there.
     #[must_use]

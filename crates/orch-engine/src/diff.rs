@@ -407,29 +407,6 @@ pub fn diff_stats(repo: &Path, base: &str, head: &str) -> Result<DiffStat, DiffE
     Ok(summarize_numstat(&raw))
 }
 
-/// Summary diff statistics between commit `base` and the current working tree in `repo`.
-///
-/// # Errors
-/// Returns [`DiffError`] if `base` cannot be resolved or git fails.
-pub fn worktree_diff_stats(repo: &Path, base: &str) -> Result<DiffStat, DiffError> {
-    let base_rev = resolve(repo, base)?;
-    let raw = run_git_bytes(
-        repo,
-        "diff --numstat",
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "-M",
-            "--numstat",
-            "-z",
-            &base_rev.full,
-        ],
-    )?;
-    Ok(summarize_numstat(&raw))
-}
-
 struct Resolved {
     full: String,
     short: String,
@@ -1121,17 +1098,6 @@ mod tests {
                 Err(DiffError::InvalidRevision(_))
             ));
         }
-
-        fs::write(repo.join("f.txt"), "one\nchanged\nthree\n").unwrap();
-        let wt = worktree_diff_stats(repo, &base).unwrap();
-        assert_eq!(
-            wt,
-            DiffStat {
-                files_changed: 1,
-                added: 2,
-                removed: 1,
-            }
-        );
     }
 
     #[test]

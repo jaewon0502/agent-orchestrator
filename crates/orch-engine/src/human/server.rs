@@ -32,7 +32,6 @@
 //! change that gives `error.denied` a text argument.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -1408,12 +1407,6 @@ fn subscribe_args(args: &Map<String, Value>) -> Result<(Option<i64>, bool), Wire
         Some(_) => return Err(bad()),
     };
     Ok((since_seq, lease))
-}
-
-/// The socket path as text for messages (lossy).
-#[must_use]
-pub fn display_path(path: &Path) -> std::borrow::Cow<'_, str> {
-    OsStr::to_string_lossy(path.as_os_str())
 }
 
 #[cfg(test)]
