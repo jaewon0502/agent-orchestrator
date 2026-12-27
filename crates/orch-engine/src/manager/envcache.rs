@@ -771,6 +771,9 @@ fn steps(installer: Installer, folder: &Path, asked: &MissingDependency) -> Vec<
             if folder.join("pnpm-workspace.yaml").is_file() {
                 args.push("--workspace-root");
             }
+            if !remove && Stack::of(name).is_some() {
+                args.push("--save-dev");
+            }
             args.push(what);
             vec![args]
         }
@@ -877,7 +880,11 @@ impl Install<'_> {
                     cmd
                 };
                 let mut install = pip();
-                for name in ["requirements.txt", "requirements-dev.txt"] {
+                for name in [
+                    "requirements.txt",
+                    "requirements-dev.txt",
+                    "requirements-test.txt",
+                ] {
                     if self.recipe.files.contains_key(name) {
                         install.args(["-r", name]);
                     }
@@ -1266,6 +1273,11 @@ ln -s ../packages/own node_modules/own
                 "add --config.lockfile-only=true @scope/a@latest",
             ),
             (
+                Installer::Pnpm,
+                asked(Npm, "vitest", "", Add),
+                "add --config.lockfile-only=true --save-dev vitest",
+            ),
+            (
                 Installer::Go,
                 asked(Go, "golang.org/x/text", "v0.20.0", Add),
                 "get golang.org/x/text@v0.20.0",
@@ -1309,11 +1321,15 @@ esac
             &script.replace("ROOT", machine.root.path().to_str().unwrap()),
         );
         machine.write("requirements.txt", "attrs==25.1.0\n");
+        machine.write("requirements-test.txt", "pytest-cov\n");
         let made = machine.get(&python).unwrap();
         let log = fs::read_to_string(machine.root.path().join("python.log")).unwrap();
         let lines: Vec<_> = log.lines().collect();
         assert!(lines[0].starts_with("-m venv "), "{log}");
-        assert!(lines[1].ends_with("-r requirements.txt"), "{log}");
+        assert!(
+            lines[1].ends_with("-r requirements.txt -r requirements-test.txt"),
+            "{log}"
+        );
         assert!(lines[3].ends_with(" pytest"), "{log}");
         assert_eq!(lines.len(), 4);
 
