@@ -12,6 +12,7 @@ use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
@@ -24,6 +25,7 @@ use orch_store::v4::{self, GoalV4Update, Phase0SessionRow};
 use orch_store::work::issue_id;
 use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, Transaction, read};
+use regex::Regex;
 use serde_json::Value;
 
 use crate::clean::strip_controls;
@@ -131,8 +133,78 @@ fn words_msg(key: MessageKey, matched: &[&str]) -> MessageRef {
     }
 }
 
-/// The Korean signal words, each on a line after the playbook it speaks for.
-const KOREAN_WORDS: &str = include_str!("playbook_words.txt");
+/// The Korean signal words and patterns, by the kind of their line in `playbook_words.txt`, which
+/// says what each kind is for.
+struct Korean {
+    words: Vec<(&'static str, &'static str)>,
+    patterns: Vec<(&'static str, Regex)>,
+}
+
+static KOREAN: LazyLock<Korean> = LazyLock::new(|| {
+    let (mut words, mut patterns) = (Vec::new(), Vec::new());
+    let mut parts: Vec<(String, String)> = Vec::new();
+    let lines = include_str!("playbook_words.txt").lines();
+    for line in lines.filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (kind, rest) = line.split_once(' ').expect("a kind and its text");
+        if ["bugfix", "prototype"].contains(&kind) {
+            words.push((kind, rest));
+            continue;
+        }
+        let fill = |text: &str| {
+            let one = |text: String, (name, part): &(String, String)| text.replace(name, part);
+            parts.iter().fold(text.to_owned(), one)
+        };
+        if kind == "part" {
+            let (name, part) = rest.split_once(' ').expect("a name and its pattern");
+            let part = (format!("<{name}>"), format!("(?:{})", fill(part)));
+            parts.push(part);
+        } else {
+            patterns.push((kind, Regex::new(&fill(rest)).expect("a pattern")));
+        }
+    }
+    Korean { words, patterns }
+});
+
+impl Korean {
+    fn patterns(&self, kind: &str) -> impl Iterator<Item = &Regex> {
+        let of = self.patterns.iter().filter(move |(k, _)| *k == kind);
+        of.map(|(_, pattern)| pattern)
+    }
+
+    fn says(&self, kind: &str, text: &str) -> bool {
+        self.patterns(kind).any(|pattern| pattern.is_match(text))
+    }
+}
+
+/// The Korean words with which a person says in `text` that something is broken. What a program
+/// is to do about an error is no complaint, and one who also asks for something new has not said
+/// which of the two the goal is: no word then, and the plan decides.
+fn complaints(text: &str) -> Vec<&str> {
+    let k = &*KOREAN;
+    let new = |at: usize| !k.says("how", &text[..at]) && !k.says("tests", &text[..at]);
+    if k.patterns("make")
+        .any(|make| make.find_iter(text).any(|m| new(m.start())))
+    {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for sentence in text.split(['.', '!', '?', '\n']).map(str::trim) {
+        // Only what comes after the last case, as in "when I save", is told as it is.
+        let ends = k.patterns("case").flat_map(|case| case.find_iter(sentence));
+        let ends = ends.map(|m| m.end());
+        let told = ends.filter(|end| !k.says("wish", &sentence[*end..])).last();
+        let bare = k.patterns("bare").filter(|_| told.is_none());
+        for pattern in k.patterns("said").chain(bare) {
+            for said in pattern.captures_iter(&sentence[told.unwrap_or(0)..]) {
+                let word = said.get(1).map_or("", |m| m.as_str());
+                if !found.contains(&word) {
+                    found.push(word);
+                }
+            }
+        }
+    }
+    found
+}
 
 /// The signal words for `playbook` in a lower case text. An English one stands by itself or
 /// with a common ending, so that `demo` is not found in "democracy"; a Korean one takes any
@@ -147,10 +219,11 @@ fn collect_matches<'a>(text: &str, english: &[&'a str], playbook: PlaybookKind) 
         })
     };
     let english = english.iter().filter(|w| stands(w));
-    let korean = KOREAN_WORDS.lines().filter_map(|line| {
-        let word = line.strip_prefix(playbook.as_str())?.trim_start();
-        text.contains(word).then_some(word)
-    });
+    let korean = KOREAN
+        .words
+        .iter()
+        .filter(|(kind, word)| *kind == playbook.as_str() && text.contains(word))
+        .map(|(_, word)| -> &'a str { word });
     english.copied().chain(korean).collect()
 }
 
@@ -208,7 +281,7 @@ pub fn select_playbook(
                 reason: plain_msg(MessageKey::PlaybookSignalFailingTest),
             };
         }
-        let error_words = collect_matches(
+        let mut error_words = collect_matches(
             &lower,
             &[
                 "bugfix",
@@ -222,6 +295,8 @@ pub fn select_playbook(
             ],
             PlaybookKind::Bugfix,
         );
+        // Not in the attachments: a document of what a program has to do speaks of errors too.
+        error_words.extend(complaints(input_text));
         if !error_words.is_empty() {
             return PlaybookSelection {
                 playbook: PlaybookKind::Bugfix,
@@ -1936,6 +2011,99 @@ mod tests {
             assert_eq!(picked, kind, "{text}");
             assert_eq!(words(reason), (key, shown.to_owned()), "{text}");
         }
+
+        // What a person says of something that is broken, in the words they read as the reason.
+        let trial =
+            "할인 금액이 가끔 1원씩 틀리고, 빈 장바구니에서 오류가 나. 고치고 시험도 넣어줘.";
+        for (text, shown) in [
+            (trial, "오류, 틀리고"),
+            ("저장 버튼에 버그가 있어", "버그"),
+            ("이거 버그인 것 같아요. 확인해 주세요", "버그"),
+            ("합계가 틀려요. 고쳐 주세요", "틀려요"),
+            ("날짜를 바꾸면 합계가 틀리게 나와요", "틀리게 나와요"),
+            ("날짜가 잘못 나와", "잘못 나와"),
+            ("할인이 잘못 적용돼요", "잘못 적용돼요"),
+            ("새로 만든 화면에서 오류 나요", "오류"),
+            ("버그 신고 페이지가 안 열려. 고쳐줘", "안 열려"),
+            ("알림이 동작하지 않아", "동작하지 않아"),
+            // An error page that comes up is no page to build.
+            ("에러 메시지가 나와요", "에러"),
+            ("에러 화면이 떠요", "에러"),
+            ("버튼을 누르면 에러 페이지로 넘어가요", "에러"),
+            ("결제할 때 '오류가 발생했습니다'라고 나와요", "오류"),
+            // What happens in a case, and not the case.
+            ("저장할 때 에러가 나요", "에러"),
+            ("저장 시 에러 발생", "에러"),
+            ("에러가 나면 앱이 멈춰요", "멈춰요"),
+            ("에러가 나요 저장하면", "에러"),
+            ("로그인 에러", "에러"),
+            // How it is to work is no wish for something new, and neither is one more test.
+            ("로그인하면 에러 나요. 제대로 되게 만들어 주세요", "에러"),
+            ("로그인 에러가 나. 에러 안 나게 만들어줘", "에러"),
+            ("오류가 안 나게 만들어줘", "오류"),
+            ("오류가 나지 않도록 해 주세요", "오류"),
+            ("버그를 고치고 테스트를 추가해줘", "버그"),
+            ("버그를 고치고 테스트 코드를 추가해줘", "버그"),
+            ("버그 고치고 단위테스트를 추가해줘", "버그"),
+            // A wish to repair it.
+            ("에러가 뜨는 문제를 해결해줘", "에러"),
+            ("오류 나는 부분 수정해줘", "오류"),
+            ("이 버그 좀 고쳐주면 좋겠어", "버그"),
+            ("오류를 고쳐 주시면 감사하겠습니다", "오류"),
+            ("버그 수정", "버그"),
+        ] {
+            let (picked, reason) = pick(text, &[], FolderKind::Git);
+            assert_eq!(picked, PlaybookKind::Bugfix, "{text}");
+            assert_eq!(words(reason), (broken, shown.to_owned()), "{text}");
+        }
+        // The same words name things to build, say what a program is to do in a case, and stand
+        // beside a wish for something new. None of it says that something is broken.
+        for text in [
+            "오류 처리 화면을 만들어줘",
+            "오류 처리 화면이 필요해",
+            "버그 추적 앱을 만들어줘",
+            "에러 페이지를 만들어 주세요",
+            "버그 신고 버튼을 메뉴에 넣어줘",
+            "버그 목록을 CSV로 내려받게 해줘",
+            "에러 로그를 파일에 남겨줘",
+            "오류나 경고를 보여줘",
+            "디버그 모드를 켜고 끌 수 있게 해줘",
+            "틀린 문제를 다시 보여 주는 앱",
+            "답이 틀리면 다시 묻는 퀴즈",
+            "맞춤법을 고쳐 주는 도구",
+            "맞춤법 오류를 고쳐 주는 도구",
+            "글 고쳐 쓰기 기능을 추가해줘",
+            "잘못 보낸 메시지를 취소하는 기능",
+            "잘못된 비밀번호면 안내해 줘",
+            "오류가 나면 알려 주는 봇을 만들어줘",
+            "버그 없이 빠르게 돌게 해줘",
+            "버그를 고치고 새 화면도 만들어줘",
+            "비밀번호가 틀리면 오류를 보여줘",
+            "비밀번호가 틀렸다고 알려줘",
+            "비밀번호를 틀리게 입력하면 계정을 잠가줘",
+            "답이 틀렸을 때 해설을 보여줘",
+            "로그인 실패 시 오류를 보여줘",
+            "로그인 실패 시 오류",
+            "오류 발생 시 알림을 보내줘",
+            "오류가 나면 관리자에게 메일을 보내줘",
+            "오류가 나도 화면이 멈추지 않게 해줘",
+            "오류가 났는지 매일 확인해서 알려줘",
+            "오류가 있는 줄을 빨갛게 표시해줘",
+            "저장할 때 에러가 나면 다시 시도하게 해줘",
+            "입력이 비어 있으면 \"오류가 발생했습니다\"라고 보여줘",
+            // An edit, as long as nothing says that it was wrong.
+            "버튼 색을 파란색으로 고쳐줘",
+            "README 문구를 고쳐줘",
+            "오류 문구를 고쳐줘",
+        ] {
+            let (picked, reason) = pick(text, &[], FolderKind::Git);
+            assert_eq!(picked, PlaybookKind::Feature, "{text}");
+            assert_eq!(reason.key, MessageKey::PlaybookSignalNone, "{text}");
+        }
+        // A document that is attached describes; only the person's own words complain.
+        let rules = ["입력이 틀려도 오류가 나지 않는다"];
+        let (picked, _) = pick("이 문서대로 해줘", &rules, FolderKind::Git);
+        assert_eq!(picked, PlaybookKind::Feature);
 
         // A word inside another word says nothing, and nothing is chosen that has no backend.
         for text in [

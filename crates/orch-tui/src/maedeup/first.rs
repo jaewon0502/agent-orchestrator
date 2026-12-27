@@ -35,6 +35,11 @@ const MIN: (u16, u16) = (48, 15);
 pub trait Setup {
     type Found: Send + 'static;
     type Done;
+    /// The CLIs the person left out before. The page opens without them and says so, and the
+    /// person can take them back there. One that is not on this computer stays in `left_out`.
+    fn left_out(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// A look at the machine. It takes seconds, so it runs on a thread of its own.
     fn look(&self) -> impl FnOnce() -> Self::Found + Send + 'static;
     /// What was found, with the settings a start makes without the CLIs in `left_out`.
@@ -154,9 +159,10 @@ impl Page {
             PageDown => self.scroll.set(self.scroll.get().saturating_add(5)),
             Char(' ') if self.choosing => {
                 let harness = &selected.filter(|c| usable(c))?.harness;
-                match self.left_out.iter().position(|out| out == harness) {
-                    Some(at) => drop(self.left_out.remove(at)),
-                    None => self.left_out.push(harness.clone()),
+                if self.left_out.contains(harness) {
+                    self.left_out.retain(|out| out != harness);
+                } else {
+                    self.left_out.push(harness.clone());
                 }
                 return Some(Act::Propose);
             }
@@ -390,6 +396,7 @@ pub fn open<S: Setup>(setup: &S, locale: Locale, places: Places) -> io::Result<O
     let mut modes = Modes::enter(false)?;
     let mut terminal = blank(CrosstermBackend::new(io::stdout()))?;
     let mut page = Page::new(locale, places);
+    page.left_out = setup.left_out();
     let mut looking = look(setup);
     let mut found = None;
     let done = loop {
@@ -674,6 +681,11 @@ mod tests {
         assert!(says(&page, T::FirstLeftOut));
         assert_eq!(press(&mut page, KeyCode::Char(' ')), Some(Act::Propose));
         assert!(page.left_out.is_empty());
+        // Named twice by the program that opened the page, it still comes back at once.
+        let first = page.report.as_ref().unwrap().clis[0].harness.clone();
+        page.left_out = vec![first.clone(), first];
+        assert_eq!(press(&mut page, KeyCode::Char(' ')), Some(Act::Propose));
+        assert!(page.left_out.is_empty());
         // Esc closes the settings only, and Enter there starts nothing.
         assert_eq!(press(&mut page, KeyCode::Esc), None);
         press(&mut page, KeyCode::Char('o'));
@@ -702,38 +714,58 @@ mod tests {
         use crate::maedeup::terminal::tests::{
             DONE, FAILED, HIDE, READY, at_a_terminal, end, gone, read_to, signal,
         };
-        use std::{env, io::Write, os::unix::process::ExitStatusExt, process::exit};
+        use std::{cell::RefCell, env, io::Write, os::unix::process::ExitStatusExt, process::exit};
 
         const CHILD: &str = "ORCH_TEST_FIRST";
         const REPORT: &[u8] = b"a report";
+        /// A CLI that was left out and is not on this computer any more.
+        const GONE: &str = "gone";
 
         struct Machine {
             what: String,
             looks: Cell<usize>,
+            /// What each report and the start were asked to leave out.
+            asked: RefCell<Vec<Vec<String>>>,
+        }
+
+        /// The first CLI on the page.
+        fn first() -> String {
+            let report = page("onboard_two_clis", |_| {}).report.unwrap();
+            report.clis[0].harness.clone()
         }
 
         impl Setup for Machine {
             type Found = ();
             type Done = ();
 
+            fn left_out(&self) -> Vec<String> {
+                if self.what == "left_out" {
+                    vec![first(), GONE.into()]
+                } else {
+                    Vec::new()
+                }
+            }
             /// Runs on the thread of the page. The second look answers a key, after a frame.
             fn look(&self) -> impl FnOnce() + Send + 'static {
                 self.looks.set(self.looks.get() + 1);
-                if self.looks.get() == 2 {
+                if self.looks.get() == 2 && self.what != "left_out" {
                     gone();
                     assert!(self.what != "panic", "simulated panic");
                 }
                 || {}
             }
             /// The page has a report when it next asks for a key.
-            fn report(&self, (): &(), _: &[String]) -> DetectReport {
+            fn report(&self, (): &(), left_out: &[String]) -> DetectReport {
+                self.asked.borrow_mut().push(left_out.to_vec());
                 // The terminal may be gone by the second one.
                 let mut out = io::stdout();
                 let _ = out.write_all(REPORT).and_then(|()| out.flush());
                 page("onboard_two_clis", |_| {}).report.unwrap()
             }
             fn login(&self, _: &str) {}
-            fn start(&self, (): &(), _: &[String]) {}
+            fn start(&self, (): &(), left_out: &[String]) {
+                self.asked.borrow_mut().push(left_out.to_vec());
+            }
         }
 
         #[test]
@@ -742,9 +774,21 @@ mod tests {
                 return;
             };
             let places = page("onboard_two_clis", |_| {}).places;
-            let looks = Cell::new(0);
-            let ended = open(&Machine { what, looks }, Locale::Ko, places);
-            exit(if ended.is_ok() { DONE } else { FAILED });
+            let machine = Machine {
+                what,
+                looks: Cell::new(0),
+                asked: RefCell::default(),
+            };
+            let ended = open(&machine, Locale::Ko, places);
+            let mut done = ended.is_ok();
+            if machine.what == "left_out" {
+                let (both, gone) = (vec![first(), GONE.into()], vec![GONE.to_owned()]);
+                // The first report, the one after a new look, the one with the first CLI taken
+                // back, and the start.
+                let asked = machine.asked.into_inner();
+                done &= asked == [both.clone(), both, gone.clone(), gone];
+            }
+            exit(if done { DONE } else { FAILED });
         }
 
         fn start(what: &str) -> (std::process::Child, std::fs::File) {
@@ -753,6 +797,30 @@ mod tests {
             // The frame after the report. The first one may be from before it.
             read_to(&mut terminal, HIDE);
             (child, terminal)
+        }
+
+        /// §23.1: what was left out before is out from the first report on, also after a new
+        /// look, until the person takes it back. A CLI that is not here stays left out.
+        #[test]
+        fn what_was_left_out_before_stays_out_until_it_is_taken_back() {
+            let (mut child, mut terminal) = start("left_out");
+            terminal.write_all(b"r").unwrap();
+            read_to(&mut terminal, REPORT);
+            terminal.write_all(b"o ").unwrap();
+            read_to(&mut terminal, REPORT);
+            // What it draws from here on is read too: a full terminal would hold it up.
+            let mut rest = terminal.try_clone().unwrap();
+            thread::spawn(move || io::copy(&mut rest, &mut io::sink()));
+            // Closes the settings. An Enter that comes too soon after it does nothing.
+            terminal.write_all(b"q").unwrap();
+            for _ in 0..100 {
+                thread::sleep(2 * SETTLE);
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                let _ = terminal.write_all(b"\r");
+            }
+            assert_eq!(end(child).expect("still open").code(), Some(DONE));
         }
 
         #[test]

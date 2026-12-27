@@ -24,6 +24,16 @@ struct Peer(BufReader<UnixStream>);
 
 impl Peer {
     fn hello(listener: &UnixListener, level: &str, version: &str) -> Self {
+        Self::greeting(listener, level, version, || ())
+    }
+
+    /// [`Self::hello`], running `before` between the client's `ux_hello` and its answer.
+    fn greeting(
+        listener: &UnixListener,
+        level: &str,
+        version: &str,
+        before: impl FnOnce(),
+    ) -> Self {
         ready(listener, PollFlags::IN, Instant::now() + TIMEOUT).unwrap();
         let (peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -38,6 +48,7 @@ impl Peer {
         reply["result"]["level"] = json!(level);
         reply["result"]["contract_version"] = json!(version);
         reply["result"]["contract_match"] = json!(version == CONTRACT_VERSION);
+        before();
         p.send(&format!("{reply}\n"));
         p
     }
@@ -169,6 +180,78 @@ fn a_queued_pause_can_answer_after_the_transport_deadline() {
         |mut c| {
             c.hello().unwrap();
             assert_eq!(c.act(&pause).unwrap().status, ActionStatus::Done);
+        },
+    );
+}
+
+/// The engine looks at every process before it reads a hello, which takes seconds on a busy
+/// machine. The person's action waits for that, and a lookup does not.
+#[test]
+fn an_action_outwaits_a_slow_greeting_and_a_lookup_does_not() {
+    let slow = Duration::from_millis(2_500);
+    let (gave_up, given_up) = std::sync::mpsc::channel();
+    exercise(
+        move |listener| {
+            let _opening = Peer::hello(listener, "operate", CONTRACT_VERSION);
+            let mut peer = Peer::greeting(listener, "operate", CONTRACT_VERSION, || {
+                thread::sleep(slow);
+            });
+            peer.expect("act", "ux_act", json!(stop()));
+            peer.send(&ok("act", json!({"request_id":"local-1","status":"done"})));
+            peer.closed();
+            // Not greeted before the client has given up, however slow this machine is.
+            ready(listener, PollFlags::IN, Instant::now() + TIMEOUT).unwrap();
+            let _lookup = listener.accept().unwrap();
+            given_up.recv().unwrap();
+        },
+        |mut c| {
+            c.hello().unwrap();
+            let started = Instant::now();
+            let reply = c.act(&stop());
+            assert_eq!(reply.map(|r| r.status), Ok(ActionStatus::Done));
+            assert!(started.elapsed() >= slow);
+            let started = Instant::now();
+            let reply = c.query("settings", &json!({}));
+            let took = started.elapsed();
+            gave_up.send(()).unwrap();
+            assert!(matches!(reply, Err(ClientError::Offline(_))), "{reply:?}");
+            assert!(took >= TIMEOUT, "{took:?}");
+            assert!(took < 2 * TIMEOUT, "{took:?}");
+        },
+    );
+}
+
+/// A screen renews no lease during an action. After a renewal due and a lookup, the lease has
+/// eight seconds left: the action gives up its greeting early enough to end within them.
+#[test]
+fn an_action_waits_no_longer_for_its_greeting_than_the_lease_allows() {
+    let pause = ActionRequest {
+        action: ActionKind::Pause,
+        params: ActionParams::Pause {
+            scope: "all".into(),
+            target: None,
+        },
+        ..stop()
+    };
+    let (gave_up, given_up) = std::sync::mpsc::channel();
+    exercise(
+        move |listener| {
+            let _sub = Peer::foreground(listener, "");
+            ready(listener, PollFlags::IN, Instant::now() + TIMEOUT).unwrap();
+            let _action = listener.accept().unwrap();
+            given_up.recv().unwrap();
+        },
+        |mut c| {
+            c.snapshot().unwrap();
+            let sub = c.subscription.as_mut().unwrap();
+            sub.age_lease(crate::socket::RENEW_EVERY + TIMEOUT);
+            let started = Instant::now();
+            let reply = c.act(&pause);
+            let took = started.elapsed();
+            gave_up.send(()).unwrap();
+            assert!(matches!(reply, Err(ClientError::Offline(_))), "{reply:?}");
+            assert!(took >= TIMEOUT, "{took:?}");
+            assert!(took < Duration::from_millis(3_500), "{took:?}");
         },
     );
 }
@@ -598,6 +681,32 @@ fn a_lost_action_reply_is_not_replayed_when_the_manager_returns() {
             assert!(matches!(client.act(&pause), Err(ClientError::Offline(_))));
             client.snapshot().unwrap();
             assert!(client.has_lease());
+        },
+    );
+}
+
+/// The first manager never greets the action, and the second takes it and goes away.
+#[test]
+fn an_action_never_sent_is_told_from_one_whose_answer_is_lost() {
+    let (gave_up, given_up) = std::sync::mpsc::channel();
+    exercise(
+        move |listener| {
+            drop(Peer::hello(listener, "operate", CONTRACT_VERSION));
+            let (silent, _) = listener.accept().unwrap();
+            given_up.recv().unwrap();
+            drop(silent);
+            let mut taken = Peer::hello(listener, "operate", CONTRACT_VERSION);
+            let request = serde_json::to_value(stop()).unwrap();
+            taken.expect("act", "ux_act", request);
+        },
+        |mut c| {
+            c.hello().unwrap();
+            let client: &mut dyn EngineClient = &mut c;
+            let unsent = client.try_act(&stop());
+            gave_up.send(()).unwrap();
+            assert!(matches!(unsent, Err(ClientError::Offline(_))), "{unsent:?}");
+            let lost = client.try_act(&stop());
+            assert!(matches!(lost, Ok(Err(ClientError::Offline(_)))), "{lost:?}");
         },
     );
 }
