@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub const MAX_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PasteChip {
     pub bytes: Range<usize>,
     pub lines: usize,
@@ -32,7 +32,14 @@ pub struct Editor {
     top: usize,
     left: usize,
     chips: Vec<PasteChip>,
+    /// What the text was before each of the last changes.
+    past: Vec<(String, usize, Vec<PasteChip>)>,
+    /// Where the word ends that is being typed: more of it is the same change.
+    typed_to: Option<usize>,
 }
+
+/// How many changes can be undone.
+const PAST: usize = 100;
 
 pub(super) fn cell_width(grapheme: &str, column: usize) -> usize {
     if grapheme == "\t" {
@@ -243,6 +250,7 @@ impl Editor {
         }
         self.chips = chips;
         self.text = safe;
+        self.past.clear();
         self.set_cursor(cursor);
         Ok(true)
     }
@@ -277,8 +285,18 @@ impl Editor {
         if text.is_empty() && range.is_empty() {
             return true;
         }
+        let types = range.is_empty() && !chip;
+        let goes_on = types && self.typed_to == Some(range.start);
+        if !goes_on || text.starts_with(char::is_whitespace) {
+            if self.past.len() == PAST {
+                self.past.remove(0);
+            }
+            self.past
+                .push((self.text.clone(), self.cursor, self.chips.clone()));
+        }
         self.text.replace_range(range.clone(), text);
         let end = range.start + text.len();
+        self.typed_to = types.then_some(end);
         // A chip owns the exact UTF-8 bytes pasted, even when a combining mark
         // joins a neighboring glyph. Only an edit inside the chip expands it.
         self.chips.retain_mut(|old| {
@@ -386,6 +404,55 @@ impl Editor {
         true
     }
 
+    /// Where the word before the caret begins, or the one after it ends.
+    fn word(&self, forward: bool) -> usize {
+        let (before, after) = self.text.split_at(self.cursor);
+        if forward {
+            let word = after.trim_start();
+            let end = word.find(char::is_whitespace).unwrap_or(word.len());
+            self.text.len() - word.len() + end
+        } else {
+            let word = before.trim_end();
+            word.char_indices()
+                .rfind(|(_, c)| c.is_whitespace())
+                .map_or(0, |(i, c)| i + c.len_utf8())
+        }
+    }
+
+    /// A key held with Ctrl, or else Alt, as the shells of a terminal have it. False when it is
+    /// none of them.
+    pub fn chord(&mut self, key: KeyCode, ctrl: bool) -> bool {
+        use KeyCode::{Backspace, Char, Left, Right};
+        let at = self.cursor;
+        let (to, deletes) = match (ctrl, key) {
+            (true, Char('a')) => (self.line_start(at), false),
+            (true, Char('e')) => (self.line_end(at), false),
+            (true, Char('u')) => (self.line_start(at), true),
+            (true, Char('k')) => (self.line_end(at), true),
+            (true, Char('w')) | (false, Backspace) => (self.word(false), true),
+            // Option with an arrow comes as Alt+B and Alt+F from the terminal of macOS.
+            (false, Left | Char('b')) => (self.word(false), false),
+            (false, Right | Char('f')) => (self.word(true), false),
+            (true, Char('z')) => {
+                if let Some((text, cursor, chips)) = self.past.pop() {
+                    (self.text, self.cursor, self.chips) = (text, cursor, chips);
+                    (self.preferred_column, self.typed_to) = (None, None);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        self.set_cursor(to);
+        // A paste that is drawn as one chip goes, or stays, as one.
+        self.leave_chip(to > at);
+        if deletes {
+            // Undoing it puts the caret back where it was.
+            let to = std::mem::replace(&mut self.cursor, at);
+            self.replace(at.min(to)..at.max(to), "", false, false);
+        }
+        true
+    }
+
     /// Take the caret out of a paste that is drawn as one chip.
     pub(crate) fn leave_chip(&mut self, forward: bool) {
         let inside = |c: &&PasteChip| c.bytes.start < self.cursor && self.cursor < c.bytes.end;
@@ -441,6 +508,52 @@ impl Editor {
 mod tests {
     use super::*;
     use KeyCode::*;
+
+    #[test]
+    fn the_keys_of_a_terminal_move_and_delete_by_line_and_word() {
+        let mut draft = Editor::default();
+        draft.insert("첫 줄\n로그인 화면의  버그");
+        let mut does = |ctrl: bool, key: KeyCode, text: &str, before: &str| {
+            assert!(draft.chord(key, ctrl), "{key:?}");
+            assert_eq!(draft.text(), text, "{key:?}");
+            assert_eq!(&draft.text()[..draft.cursor()], before, "{key:?}");
+        };
+        let all = "첫 줄\n로그인 화면의  버그";
+        does(true, Char('a'), all, "첫 줄\n");
+        does(false, Right, all, "첫 줄\n로그인");
+        does(false, Char('f'), all, "첫 줄\n로그인 화면의");
+        does(true, Char('e'), all, all);
+        does(false, Left, all, "첫 줄\n로그인 화면의  ");
+        does(false, Char('b'), all, "첫 줄\n로그인 ");
+        does(true, Char('k'), "첫 줄\n로그인 ", "첫 줄\n로그인 ");
+        does(true, Char('w'), "첫 줄\n", "첫 줄\n");
+        does(true, Char('z'), "첫 줄\n로그인 ", "첫 줄\n로그인 ");
+        does(true, Char('z'), all, "첫 줄\n로그인 ");
+        does(true, Char('u'), "첫 줄\n화면의  버그", "첫 줄\n");
+        does(
+            false,
+            Backspace,
+            "\n화면의  버그".replacen('\n', "첫 ", 1).as_str(),
+            "첫 ",
+        );
+        assert!(!draft.chord(Char('x'), true));
+    }
+
+    #[test]
+    fn undo_goes_back_by_words_and_takes_a_paste_as_one() {
+        let mut draft = Editor::default();
+        for c in "make a page".chars() {
+            draft.insert(&c.to_string());
+        }
+        draft.paste("one\ntwo", false);
+        draft.chord(Char('w'), true);
+        assert_eq!((draft.text(), draft.chips().len()), ("make a page", 0));
+        for text in ["make a pageone\ntwo", "make a page", "make a", "make", ""] {
+            draft.chord(Char('z'), true);
+            assert_eq!(draft.text(), text);
+        }
+        assert!(draft.chord(Char('z'), true) && draft.text().is_empty());
+    }
 
     #[test]
     fn committed_scalars_join_and_move_as_one_grapheme() {

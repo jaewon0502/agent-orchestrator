@@ -953,7 +953,6 @@ impl Operate {
             .set_keys(self.row_keys(), self.card_keys(), self.quick_keys());
         self.home.refused = self.enter_refused();
         self.follow_settings();
-        self.follow_alone(now);
         self.keep_canvas(now);
         self.follow_suggestions();
         self.see_rows(now);
@@ -1693,9 +1692,11 @@ impl Operate {
         self.held = false;
         let typing = self.draft.get_mut().is_some() && self.dialog.is_none() && !self.asking();
         let modifiers = key.modifiers - KeyModifiers::SHIFT;
-        let literal = typing && modifiers == KeyModifiers::ALT && key.code == Char('!');
-        // The emergency stop works on every page, over every dialog and while typing (§26.11).
-        if key.code == Char('!') && modifiers.is_empty() {
+        let literal = key.code == Char('!')
+            && typing
+            && (modifiers == KeyModifiers::ALT || modifiers.is_empty() && self.in_a_text());
+        // The emergency stop works on every page, over every dialog and on an empty line (§26.11).
+        if key.code == Char('!') && modifiers.is_empty() && !literal {
             if key.kind == KeyEventKind::Press {
                 self.take_alone();
                 self.stop_all();
@@ -1785,7 +1786,12 @@ impl Operate {
         if self.palette.is_some() {
             return self.palette_key(key, now);
         }
-        if typing && modifiers == KeyModifiers::CONTROL && key.code == Char('e') {
+        let chips = |d: &mut Draft| !d.editor.chips().is_empty();
+        if typing
+            && modifiers == KeyModifiers::CONTROL
+            && key.code == Char('e')
+            && self.draft.get_mut().as_mut().is_some_and(chips)
+        {
             self.edit_paste();
             return false;
         }
@@ -2864,6 +2870,18 @@ impl Operate {
         session.is_some_and(|s| s.phase == Phase::Questioning && !s.questions.is_empty())
     }
 
+    /// Whether the next letter goes on with a text of the person.
+    fn in_a_text(&mut self) -> bool {
+        let elsewhere = self.palette.is_some()
+            || self.leaving.is_some()
+            || self.sent.is_some()
+            || self.picking
+            || self.started.is_some()
+            || self.compose.as_ref().is_some_and(|c| c.choosing);
+        let draft = self.draft.get_mut().as_ref();
+        !elsewhere && draft.is_some_and(|d| !d.editor.text().is_empty())
+    }
+
     fn type_key(&mut self, key: KeyEvent, literal: bool, now: Instant) {
         use KeyCode::{Char, Enter, Esc, Tab};
         if key.code == Esc {
@@ -2888,6 +2906,10 @@ impl Operate {
             _ if newline => one_line || draft.editor.insert("\n"),
             Char(c) if (plain || literal) && paste::printable(c) => {
                 draft.editor.insert(c.encode_utf8(&mut [0; 4]))
+            }
+            code if modifiers == KeyModifiers::CONTROL || modifiers == KeyModifiers::ALT => {
+                draft.editor.chord(code, modifiers == KeyModifiers::CONTROL);
+                true
             }
             Char(_) | Tab => true,
             code if plain => {

@@ -121,7 +121,7 @@ fn the_first_page_fits_every_window_in_both_languages() {
 }
 
 #[test]
-fn a_letter_that_nothing_follows_is_the_key_of_the_home() {
+fn a_letter_alone_is_the_key_of_the_home_with_its_enter() {
     // The same keys on the Korean layout.
     for (key, title) in [
         ('o', T::Settings),
@@ -134,29 +134,22 @@ fn a_letter_that_nothing_follows_is_the_key_of_the_home() {
         ('w', T::KeysMakeup),
         ('t', T::BlockersPage),
     ] {
-        for enter in [false, true] {
-            let mut r = canvas();
-            r.key(key);
-            // At first it is a letter, and the page says what else it can be.
-            let shown = r.draw();
-            assert!(shown.contains(&format!("│ {key}")), "{shown}");
-            assert!(on_canvas(&mut r));
-            if enter {
-                r.enter();
-            } else {
-                waits(&mut r, 900);
-                assert!(on_canvas(&mut r), "{key}: too soon");
-                waits(&mut r, 200);
-            }
-            let shown = squash(&r.draw());
-            assert!(shown.contains(&squash(ko(title))), "{key} {enter}\n{shown}");
-            assert!(r.none_sent());
-            // The line comes back empty.
-            r.press(KeyCode::Esc);
-            r.settle();
-            let shown = r.draw();
-            assert!(shown.contains(ko(T::CanvasExample)), "{key}\n{shown}");
-        }
+        let mut r = canvas();
+        r.key(key);
+        // It is a letter, and the page says what else it can be, for as long as the person thinks.
+        waits(&mut r, 60_000);
+        let shown = r.draw();
+        assert!(shown.contains(&format!("│ {key}")), "{shown}");
+        assert!(on_canvas(&mut r));
+        r.enter();
+        let shown = squash(&r.draw());
+        assert!(shown.contains(&squash(ko(title))), "{key}\n{shown}");
+        assert!(r.none_sent());
+        // The line comes back empty.
+        r.press(KeyCode::Esc);
+        r.settle();
+        let shown = r.draw();
+        assert!(shown.contains(ko(T::CanvasExample)), "{key}\n{shown}");
     }
 }
 
@@ -217,15 +210,25 @@ fn a_key_that_sends_needs_its_enter() {
 }
 
 #[test]
-fn the_full_stop_is_never_a_letter() {
-    for typed in ["", "make a page"] {
-        let mut r = canvas();
-        types(&mut r, typed);
-        r.key('!');
-        assert_eq!(r.screen.notice(), Some(T::StopSent));
-        r.until("the stop", |r| !r.sent().is_empty());
-        assert_eq!(r.kinds(), [ActionKind::Stop]);
-    }
+fn the_full_stop_is_a_letter_only_within_a_text() {
+    let mut r = canvas();
+    r.key('!');
+    assert_eq!(r.screen.notice(), Some(T::StopSent));
+    r.until("the stop", |r| !r.sent().is_empty());
+    assert_eq!(r.kinds(), [ActionKind::Stop]);
+
+    // A terminal of macOS cannot send Alt+! as it is set up.
+    let mut r = canvas();
+    types(&mut r, "if a != b, stop!");
+    assert!(r.draw().contains("if a != b, stop!"));
+    assert!(r.none_sent());
+    // `Ctrl+C` empties the line, and there it stops everything again.
+    let empties = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!r.event(empties));
+    r.key('!');
+    r.until("the stop", |r| !r.sent().is_empty());
+    assert_eq!(r.kinds(), [ActionKind::Stop]);
+
     let mut r = canvas();
     let literal = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::ALT);
     types(&mut r, "go");
@@ -420,8 +423,7 @@ fn whatever_follows_a_lone_letter_ends_its_key() {
     waits(&mut r, 60_000);
     assert!(on_canvas(&mut r) && r.draw().contains(ko(T::CanvasExample)));
     assert!(!r.screen.closed());
-    let stop = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE);
-    for other in [chord('p'), chord('t'), stop] {
+    for other in [chord('p'), chord('t')] {
         let mut r = canvas();
         r.key('o');
         assert!(!r.event(other));

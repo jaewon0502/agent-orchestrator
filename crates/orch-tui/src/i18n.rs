@@ -121,7 +121,6 @@ screen_text! {
     FillFirst = "canvas.fill_first",
     CanvasWaits = "canvas.waits",
     CanvasNotes = "canvas.notes",
-    LoneKey = "canvas.key",
     LoneKeyEnter = "canvas.key_enter",
     KeysCanvas = "keys.canvas",
     KeysCanvasFill = "keys.canvas_fill",

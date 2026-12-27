@@ -2,8 +2,7 @@
 //! sentence at once.
 //!
 //! Nobody asked for this line, so on it a letter can also be meant as a key of the home. While it
-//! is the only one on the line it is both: Enter, or for most a moment without another key, makes
-//! it the key, and typing on makes it a letter. After `/` every letter is text.
+//! is the only one on the line it is both: Enter makes it the key, and typing on makes it a letter. After `/` every letter is text.
 use super::{
     HomePage, Operate, T, commands,
     draw::{count, mode_name, spare},
@@ -30,10 +29,7 @@ use ratatui::{
     text::Line,
     widgets::{Paragraph, Widget, Wrap},
 };
-use std::time::{Duration, Instant};
-
-/// How long a letter stands alone before it is the key.
-const ALONE: Duration = Duration::from_secs(1);
+use std::time::Instant;
 
 /// The first words of the usual goals: their names, and what goes on the line.
 const STARTS: [(T, T); 3] = [
@@ -47,8 +43,8 @@ const STARTS: [(T, T); 3] = [
 pub(super) struct Typing {
     /// It opened by itself. `/` asks for it, and then its letters are only letters.
     pub unasked: bool,
-    /// The key that the only letter on the line can be, and since when it stands there.
-    alone: Option<(char, Instant)>,
+    /// The key that the only letter on the line can be.
+    alone: Option<char>,
     /// The quick start that was put on the line last.
     start: Option<usize>,
 }
@@ -83,13 +79,6 @@ fn meaning(key: char) -> Option<T> {
         ) => Some(commands::name(command)),
         _ => (key == 't').then_some(T::BlockersPage),
     }
-}
-
-/// Whether this key waits for its Enter. A pause asks the engine for something at once, leaving
-/// takes the screen from a person who only thinks about the next letter, and a number can begin a
-/// Korean sentence: its next letters come only once the input method has a whole syllable.
-fn needs_enter(key: char) -> bool {
-    matches!(key, 'p' | 'q') || start(key).is_some()
 }
 
 /// Whether this letter is no key of any home, so that a sentence began with it.
@@ -174,8 +163,7 @@ impl Operate {
 
     /// The key that the only letter on the line can be. Whatever the person does next ends it.
     pub(super) fn take_alone(&mut self) -> Option<char> {
-        let (key, _) = self.compose.as_mut()?.line.alone.take()?;
-        Some(key)
+        self.compose.as_mut()?.line.alone.take()
     }
 
     /// A key on the line, before it is taken as text. `Some` if that is all it does, with
@@ -219,7 +207,7 @@ impl Operate {
                     self.notice = None;
                     return Some(false);
                 }
-                line.alone = meaning(key).map(|_| (key, now));
+                line.alone = meaning(key).map(|_| key);
                 None
             }
             _ => None,
@@ -246,26 +234,10 @@ impl Operate {
         self.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE), now)
     }
 
-    /// The letter that nothing followed.
-    pub(super) fn follow_alone(&mut self, now: Instant) {
-        let line = self.compose.as_mut().map(|c| &mut c.line);
-        let due = |(key, at): &mut (char, Instant)| {
-            !needs_enter(*key) && now.saturating_duration_since(*at) >= ALONE
-        };
-        if let Some((key, _)) = line.and_then(|line| line.alone.take_if(due)) {
-            self.closed |= self.run_alone(key, now);
-        }
-    }
-
     fn alone_hint(&self, l: Locale) -> Option<(String, Color)> {
-        let (key, _) = self.compose.as_ref()?.line.alone?;
-        let text = if needs_enter(key) {
-            T::LoneKeyEnter
-        } else {
-            T::LoneKey
-        };
+        let key = self.compose.as_ref()?.line.alone?;
         let does = meaning(key)?.text(l);
-        let text = text.fill(l, &[("key", &key.to_string()), ("does", does)]);
+        let text = T::LoneKeyEnter.fill(l, &[("key", &key.to_string()), ("does", does)]);
         Some((text, GOLD))
     }
 

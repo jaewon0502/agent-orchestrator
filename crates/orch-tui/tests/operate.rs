@@ -382,11 +382,15 @@ fn without_permission_no_key_sends_an_answer() {
 }
 
 #[test]
-fn the_stop_key_works_while_typing_and_over_a_dialog() {
+fn the_stop_key_works_on_an_empty_line_and_over_a_dialog() {
     let mut r = Rig::load("s0_three_questions", 5.0);
     r.key('4');
     assert!(!r.event(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::ALT)));
-    assert!(r.none_sent());
+    // Within a text it is a letter.
+    r.key('!');
+    assert!(r.draw().contains("!!") && r.none_sent());
+    r.press(KeyCode::Backspace);
+    r.press(KeyCode::Backspace);
     r.key('!');
     r.until("stop", |r| r.kinds() == [ActionKind::Stop]);
 
