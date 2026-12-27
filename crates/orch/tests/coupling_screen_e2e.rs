@@ -581,14 +581,16 @@ fn unread(page: &str) -> Option<(&'static str, &'static str)> {
 
 /// Have a page that could not read its content read it again, and say so. What it says stays
 /// until the next answer is there, and no key may meet that answer by chance. The page is the
-/// error once this step has had it read `AGAIN` times.
+/// error once this step has had it read `AGAIN` times. `saw` gets every page this looks at.
 fn reads_again(
     at: &impl Terminal,
     (read, unseen): (Duration, Duration),
     again: &mut usize,
+    saw: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     thread::sleep(read);
     let page = at.page();
+    saw(&page);
     let Some((text, key)) = unread(&page) else {
         return Ok(());
     };
@@ -599,10 +601,14 @@ fn reads_again(
     at.tells(&format!("{text}: read again, {again} of {AGAIN}"));
     at.types(key);
     let since = Instant::now();
-    while since.elapsed() < unseen && unread(&at.page()).is_some() {
+    loop {
+        let page = at.page();
+        saw(&page);
+        if since.elapsed() >= unseen || unread(&page).is_none() {
+            return Ok(());
+        }
         thread::sleep(Duration::from_millis(50).min(read));
     }
-    Ok(())
 }
 
 /// Wait until the page is `done`; the page it ended on is the error. One that could not read its
@@ -623,7 +629,7 @@ fn look_until(
             return Err(page);
         }
         if unread(&page).is_some() {
-            reads_again(at, (read, unseen), &mut again)?;
+            reads_again(at, (read, unseen), &mut again, &mut |_| ())?;
         }
         thread::sleep(Duration::from_millis(50).min(read));
     }
@@ -647,7 +653,12 @@ impl Unanswered {
     }
 
     fn on(page: &str) -> bool {
-        const UNKNOWN: [&str; 2] = ["ui.operate.result.no_answer", "ui.operate.result.unknown"];
+        const UNKNOWN: [&str; 3] = [
+            "ui.operate.result.no_answer",
+            "ui.operate.result.unknown",
+            // Something came from the engine since, which can be about anything.
+            "ui.operate.result.new_state",
+        ];
         UNKNOWN.iter().any(|key| has(page, key))
     }
 
@@ -695,7 +706,7 @@ fn press_until(
     let mut again = 0;
     let mut page = at.page();
     while unread(&page).is_some() {
-        reads_again(at, (read, unseen), &mut again)?;
+        reads_again(at, (read, unseen), &mut again, &mut |_| ())?;
         thread::sleep(read);
         page = at.page();
     }
@@ -713,9 +724,12 @@ fn press_until(
             return Err(page);
         }
         if unread(&page).is_some() {
-            reads_again(at, (read, unseen), &mut again)?;
+            let mut saw = |page: &str| _ = unanswered.sees(page);
+            reads_again(at, (read, unseen), &mut again, &mut saw)?;
             since = Instant::now();
-            from = words(&at.page());
+            let page = at.page();
+            unanswered.sees(&page);
+            from = words(&page);
             continue;
         }
         let said_no = refused(&page);
@@ -828,12 +842,19 @@ fn a_key_that_the_engine_never_answered_is_not_pressed_again() {
     let unknown = text("ui.operate.result.unknown");
     let offline = format!("{}\n{unknown}", text("ui.operate.offline"));
     let times = (Duration::ZERO, Duration::ZERO, Duration::from_millis(50));
+    let (old, loading) = (text("ui.operate.old_again"), text("ui.operate.loading"));
+    // The same, once something else came from the engine. It says nothing about the key.
+    let new_state = text("ui.operate.result.new_state");
+    let plain = "a list".to_owned();
     for (between, last) in [
-        (None, &silent),
+        (vec![], &silent),
         // Something else stood on the page before it said so.
-        (Some(text("ui.operate.old_again")), &silent),
-        (Some(text("ui.operate.loading")), &silent),
-        (Some(offline), &unknown),
+        (vec![&old], &silent),
+        (vec![&loading], &silent),
+        (vec![&offline], &unknown),
+        (vec![&old], &new_state),
+        // It stood there only while the test looked for something else.
+        (vec![&old, &silent], &plain),
     ] {
         let mut pages = vec![("a question", 1)];
         pages.extend(between.iter().map(|page| (page.as_str(), 1)));
@@ -1069,7 +1090,8 @@ impl Screen<'_> {
                 self.fails(answer, &page);
             }
             if unread(&page).is_some() {
-                if let Err(page) = reads_again(self, (READ, UNSEEN), &mut again) {
+                let mut saw = |page: &str| _ = unanswered.sees(page);
+                if let Err(page) = reads_again(self, (READ, UNSEEN), &mut again, &mut saw) {
                     self.fails(answer, &page);
                 }
                 continue;
@@ -1094,7 +1116,11 @@ impl Screen<'_> {
                 Ordering::Equal => {
                     self.press("\r");
                     let slow = Instant::now() + Duration::from_secs(5);
-                    while Instant::now() < slow && !next(&self.page()) {
+                    while Instant::now() < slow {
+                        let page = self.page();
+                        if unanswered.sees(&page) || next(&page) {
+                            break;
+                        }
                         thread::sleep(Duration::from_millis(50));
                     }
                 }
