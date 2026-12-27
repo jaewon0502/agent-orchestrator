@@ -167,6 +167,7 @@ open_unfinished = "The last manager ended before it finished its work in {folder
 open_not_started = "The manager did not start. Its log: {log}"
 open_resumed = "Going on with the interrupted goals {goals}. Run orch stop to stop them."
 open_still_paused = "Could not go on with the interrupted goals {goals}. Close the screen and open orch again."
+open_resume_unknown = "Asked to go on with the interrupted goals {goals}, but no answer came. Check with orch status whether they go on."
 open_screen = "The screen could not be opened or ended with an error: {why}"
 login_agy = "Opening agy's own login. It is stored only in the folder {home}, which orch keeps for it, and orch does not read it.\nLog in with your browser as agy says. Then type no prompt and close agy with Ctrl+C."
 login_codex = "Starting Codex's own login. It is stored only in the folder {home}, which orch keeps for it, and orch does not read it.\nLog in with your ChatGPT account in the browser."

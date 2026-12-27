@@ -886,13 +886,11 @@ fn hold(root: &Path) -> Option<Held> {
         // Nothing else renews the lease before the watch does, five seconds after it starts.
         link.client_mut().renew_lease().ok()?;
         if let Some(banner) = interrupted(link.snapshot()?) {
-            let resumed = request_id()
-                .and_then(|id| link.resume_interrupted(id, &banner).ok())
-                .is_some_and(|a| a.status == ActionStatus::Done);
-            let msg = if resumed {
-                Msg::OpenResumed
-            } else {
-                Msg::OpenStillPaused
+            let msg = match request_id().map(|id| link.resume_interrupted(id, &banner)) {
+                Some(Ok(a)) if a.status == ActionStatus::Done => Msg::OpenResumed,
+                // It may have been carried out all the same.
+                Some(Err(LinkError::NoAnswer)) => Msg::OpenResumeUnknown,
+                _ => Msg::OpenStillPaused,
             };
             news = Some((msg, banner.goal_ids.join(", ")));
             // If this fails the watch ends at once, and `kept` keeps the news.
@@ -1537,8 +1535,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_resume_starts_and_ends_with_a_fresh_lease() {
+    /// The home of a person whose screen was lost while a goal ran.
+    fn cut_off() -> Snapshot {
         let mut interrupted = picture();
         interrupted.engine.state = EngineState::Paused;
         interrupted.engine.paused_reason = Some("lease_lost".into());
@@ -1548,13 +1546,35 @@ mod tests {
             cards_left: 1,
             cause: "lease_lost".into(),
         });
-        let manager = manager(interrupted, Duration::ZERO, ActionStatus::Done);
+        interrupted
+    }
+
+    #[test]
+    fn a_resume_starts_and_ends_with_a_fresh_lease() {
+        let manager = manager(cut_off(), Duration::ZERO, ActionStatus::Done);
         let seen = Arc::clone(&manager.seen);
         managed(manager, Duration::ZERO, |root| {
             let held = hold(root).expect("the lease");
             assert!(matches!(held.news, Some((Msg::OpenResumed, _))));
             let seen = seen.lock().unwrap().clone();
             assert_eq!(seen, ["renewal", "recovery_resume", "renewal"]);
+        });
+    }
+
+    /// The manager may have gone on with the goals, so this is not told as a failure.
+    #[test]
+    fn a_resume_without_an_answer_is_told_as_unknown_and_not_sent_again() {
+        let manager = manager(cut_off(), Duration::from_millis(5500), ActionStatus::Done);
+        let seen = Arc::clone(&manager.seen);
+        managed(manager, Duration::ZERO, |root| {
+            let held = hold(root).expect("the lease");
+            let told = held.news.map(|(msg, _)| msg);
+            assert_eq!(told, Some(Msg::OpenResumeUnknown));
+            // The manager notes a request as it answers, half a second after nobody waits.
+            thread::sleep(Duration::from_millis(1500));
+            let seen = seen.lock().unwrap().clone();
+            let sent = seen.iter().filter(|s| **s == "recovery_resume").count();
+            assert_eq!(sent, 1, "{seen:?}");
         });
     }
 

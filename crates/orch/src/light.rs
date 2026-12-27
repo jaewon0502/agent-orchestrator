@@ -208,6 +208,7 @@ messages! {
     OpenNotStarted = "open_not_started",
     OpenResumed = "open_resumed",
     OpenStillPaused = "open_still_paused",
+    OpenResumeUnknown = "open_resume_unknown",
     OpenScreen = "open_screen",
     LeaveAsk = "leave_ask",
     LeavePaused = "leave_paused",
