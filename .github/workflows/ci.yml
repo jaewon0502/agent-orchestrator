@@ -9,7 +9,8 @@
 #
 # No required job here is switched by the event name, so no event posts a skipped check
 # under a required name. One step is skipped inside a required job: the frozen Python suite, on
-# a pull request that changes only crates/ files it does not read (xtask/src/python_suite.rs).
+# a pull request that changes only crates/ files it does not read, on macOS also documents
+# (xtask/src/python_suite.rs).
 # The job still runs and reports under its own name. The advisory jobs (docker, lane-guard-stacked) never become required
 # in this file without a c/ PR.
 #
