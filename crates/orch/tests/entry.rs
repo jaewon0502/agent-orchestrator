@@ -719,10 +719,9 @@ fn a_cli_taken_out_on_the_page_stays_out_until_it_is_taken_back() {
     let kept_out = about("open_kept_out", "codex");
     for _ in 0..2 {
         let mut orch = home.types(&[]);
-        orch.shows(&kept_out);
-        orch.types("\r");
-        orch.draws("ui.operate.first.no_roles");
-        assert!(!orch.screen().contains("codex"), "{}", orch.screen());
+        // The page says so by itself, and nothing is asked before it.
+        orch.draws("ui.operate.first.left_out");
+        assert!(orch.screen().contains("codex"), "{}", orch.screen());
         orch.starts();
         orch.opens();
         orch.quits();
@@ -730,16 +729,19 @@ fn a_cli_taken_out_on_the_page_stays_out_until_it_is_taken_back() {
         assert_eq!(left_out(), "codex\n");
         assert!(!routes.exists());
     }
-    // Claude has no login of orch, so what holds for every CLI is this question.
+    // Taken back on the page, it is proposed again. Without a start nothing is kept.
     let mut orch = home.types(&[]);
-    orch.shows(&kept_out);
-    orch.types("y\r");
+    orch.draws("ui.operate.first.left_out");
+    for key in ["o", "\u{1b}[B", " "] {
+        orch.types(key);
+        thread::sleep(Duration::from_millis(300));
+    }
     orch.draws("ui.operate.badge.judge.single");
-    assert!(orch.screen().contains("codex"));
+    orch.types("q");
+    thread::sleep(Duration::from_millis(300));
     orch.types("q");
     assert_eq!(orch.ends().0, 1);
-    assert_eq!(left_out(), "");
-    fs::write(home.state().join("left-out-clis"), "codex\n").unwrap();
+    assert_eq!(left_out(), "codex\n");
 
     // A terminal that cannot draw the page is asked in plain text.
     fs::write(home.0.join("in"), "").unwrap();

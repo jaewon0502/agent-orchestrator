@@ -411,7 +411,6 @@ impl Place {
             folder,
             meant,
             logged_in: Cell::new(false),
-            kept_out: self.still_left_out(&mut ask),
         };
         Some(match first::open(&setup, locale(), places) {
             Ok(Some(started)) => started.map(|notes| {
@@ -709,8 +708,8 @@ impl Place {
         }
     }
 
-    /// The CLIs left out before that stay out. The person hears of each, and can take it back:
-    /// nothing else that is shown would say why it is not used.
+    /// The CLIs left out before that stay out, for a terminal without the page. The person hears
+    /// of each, and can take it back: nothing else that is shown would say why it is not used.
     fn still_left_out(&self, ask: &mut dyn FnMut(&str) -> Option<String>) -> Vec<String> {
         let mut names: Vec<_> = self.left_out().into_iter().collect();
         names.retain(|name| {
@@ -797,13 +796,15 @@ struct FirstRun<'a> {
     meant: PathBuf,
     /// A CLI's own login was opened in a folder of orch, which stays.
     logged_in: Cell<bool>,
-    /// The CLIs left out before that stay out. The page has no word for one, so it is not on it.
-    kept_out: Vec<String>,
 }
 
 impl first::Setup for FirstRun<'_> {
     type Found = (Machine, Found);
     type Done = Result<Vec<Reply>, Reply>;
+
+    fn left_out(&self) -> Vec<String> {
+        self.place.left_out().into_iter().collect()
+    }
 
     fn look(&self) -> impl FnOnce() -> Self::Found + Send + 'static {
         let probe = self.probe.clone();
@@ -821,9 +822,7 @@ impl first::Setup for FirstRun<'_> {
         let mut report = self
             .probe
             .detect(machine.clone(), folder, true, locale(), false, now);
-        report.clis.retain(|c| !self.kept_out.contains(&c.harness));
-        let left_out = [&self.kept_out, left_out].concat();
-        install::propose(&mut report, &found.clone().without(&left_out));
+        install::propose(&mut report, &found.clone().without(left_out));
         report
     }
 
@@ -838,12 +837,12 @@ impl first::Setup for FirstRun<'_> {
     }
 
     fn start(&self, (_, found): &Self::Found, left_out: &[String]) -> Self::Done {
-        let left_out = [&self.kept_out, left_out].concat();
-        let found = found.clone().without(&left_out);
+        let found = found.clone().without(left_out);
         let notes = self
             .place
             .make(&self.probe, &self.meant, Some(&found), false)?;
-        self.place.keep_left_out(&left_out.into_iter().collect());
+        self.place
+            .keep_left_out(&left_out.iter().cloned().collect());
         Ok(notes)
     }
 }
