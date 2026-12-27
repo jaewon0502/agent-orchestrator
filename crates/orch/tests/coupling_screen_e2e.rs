@@ -565,13 +565,16 @@ trait Terminal {
 /// lookup has two seconds, which a busy machine can use up, and the screen leaves it to the
 /// person to ask again.
 fn unread(page: &str) -> Option<(&'static str, &'static str)> {
-    const FAILED: [(&str, &str); 5] = [
+    const FAILED: [(&str, &str); 7] = [
         ("ui.operate.run.hold_failed", "\r"),
         ("ui.operate.run.proof_failed", "\r"),
         ("ui.operate.finish.failed", "r"),
         ("ui.operate.finish.diff.failed", "r"),
         // This one names no key; `r` works as on the others.
         ("ui.operate.finish.text_failed", "r"),
+        // What stands there is from before, as the new answer came too late.
+        ("ui.operate.old_again", "r"),
+        ("ui.operate.old_enter", "\r"),
     ];
     FAILED.into_iter().find(|(text, _)| has(page, text))
 }
