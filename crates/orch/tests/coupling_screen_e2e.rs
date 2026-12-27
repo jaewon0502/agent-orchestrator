@@ -5,10 +5,11 @@
 //! are written below, so no login, network or paid call is used.
 #![cfg(unix)]
 
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,10 @@ const WAIT: Duration = Duration::from_secs(45);
 const READ: Duration = Duration::from_millis(1100);
 /// A key that changed nothing on the page for this long was lost.
 const UNSEEN: Duration = Duration::from_secs(5);
+/// How often one step has a page read again that could not read its content. A busy machine
+/// spoils one lookup, seldom two. Each time is told in the output of the run: an engine that
+/// failed every first lookup would else go unseen.
+const AGAIN: usize = 2;
 const COLS: usize = 120;
 const ROWS: usize = 60;
 
@@ -551,32 +556,73 @@ fn marked(page: &str) -> Option<usize> {
 /// What a person has before them: a page, and keys to press.
 trait Terminal {
     fn page(&self) -> String;
-    fn types(&mut self, keys: &str);
+    fn types(&self, keys: &str);
+    /// Say in the output of the run what the test had to do twice.
+    fn tells(&self, what: &str);
 }
 
-/// The key a page names where it says that it could not read its content. A lookup has two
-/// seconds, which a busy machine can use up, and the screen leaves it to the person to ask again.
-fn unread(page: &str) -> Option<&'static str> {
-    const FAILED: [(&str, &str); 4] = [
+/// What a page says where it could not read its content, and the key that reads it again. A
+/// lookup has two seconds, which a busy machine can use up, and the screen leaves it to the
+/// person to ask again.
+fn unread(page: &str) -> Option<(&'static str, &'static str)> {
+    const FAILED: [(&str, &str); 5] = [
         ("ui.operate.run.hold_failed", "\r"),
         ("ui.operate.run.proof_failed", "\r"),
         ("ui.operate.finish.failed", "r"),
         ("ui.operate.finish.diff.failed", "r"),
+        // This one names no key; `r` works as on the others.
+        ("ui.operate.finish.text_failed", "r"),
     ];
-    let said = FAILED.iter().find(|(text, _)| has(page, text))?;
-    Some(said.1)
+    FAILED.into_iter().find(|(text, _)| has(page, text))
 }
 
-/// Have a page that could not read its content read it again. What it says stays until the next
-/// answer is there, and no key may meet that answer by chance.
-fn reads_again(at: &mut impl Terminal, read: Duration, unseen: Duration) {
+/// Have a page that could not read its content read it again, and say so. What it says stays
+/// until the next answer is there, and no key may meet that answer by chance. The page is the
+/// error once this step has had it read `AGAIN` times.
+fn reads_again(
+    at: &impl Terminal,
+    (read, unseen): (Duration, Duration),
+    again: &mut usize,
+) -> Result<(), String> {
     thread::sleep(read);
-    if let Some(key) = unread(&at.page()) {
-        at.types(key);
-        let since = Instant::now();
-        while since.elapsed() < unseen && unread(&at.page()).is_some() {
-            thread::sleep(Duration::from_millis(50).min(read));
+    let page = at.page();
+    let Some((text, key)) = unread(&page) else {
+        return Ok(());
+    };
+    if *again == AGAIN {
+        return Err(page);
+    }
+    *again += 1;
+    at.tells(&format!("{text}: read again, {again} of {AGAIN}"));
+    at.types(key);
+    let since = Instant::now();
+    while since.elapsed() < unseen && unread(&at.page()).is_some() {
+        thread::sleep(Duration::from_millis(50).min(read));
+    }
+    Ok(())
+}
+
+/// Wait until the page is `done`; the page it ended on is the error. One that could not read its
+/// content is read again.
+fn look_until(
+    at: &impl Terminal,
+    done: impl Fn(&str) -> bool,
+    (read, unseen, wait): (Duration, Duration, Duration),
+) -> Result<String, String> {
+    let deadline = Instant::now() + wait;
+    let mut again = 0;
+    loop {
+        let page = at.page();
+        if done(&page) {
+            return Ok(page);
         }
+        if Instant::now() >= deadline {
+            return Err(page);
+        }
+        if unread(&page).is_some() {
+            reads_again(at, (read, unseen), &mut again)?;
+        }
+        thread::sleep(Duration::from_millis(50).min(read));
     }
 }
 
@@ -584,16 +630,16 @@ fn reads_again(at: &mut impl Terminal, read: Duration, unseen: Duration) {
 /// the page changed, or before the screen reached the manager, is refused with a line that says
 /// so, and a person then presses it again. One that came while the page looked something up is
 /// refused as well, but that line goes with the end of the lookup, at times before it was ever
-/// drawn. The person then sees the page as it was, and presses the key again too. So they do
-/// when the engine was too busy to answer in time and nothing came of the key.
+/// drawn. The person then sees the page as it was, and presses the key again too.
 ///
 /// A person takes `read` before pressing again, and does it only when the page then still says no
 /// or still is as it was: one that moved on meanwhile has taken the key. `unseen` is how long a
 /// page stays as it was before the key counts as lost.
 ///
-/// A page that could not read its content first gets the key it names for that.
+/// A page that could not read its content first gets the key it names for that. A key that the
+/// engine never answered is not pressed again: nobody knows what came of it, and the page says so.
 fn press_until(
-    at: &mut impl Terminal,
+    at: &impl Terminal,
     key: &str,
     done: impl Fn(&str) -> bool,
     (read, unseen, wait): (Duration, Duration, Duration),
@@ -613,16 +659,16 @@ fn press_until(
     let refused = |page: &str| REFUSED.iter().any(|key| has(page, key));
     let deadline = Instant::now() + wait;
     thread::sleep(read);
+    let mut again = 0;
     let mut page = at.page();
-    if unread(&page).is_some() {
-        reads_again(at, read, unseen);
+    while unread(&page).is_some() {
+        reads_again(at, (read, unseen), &mut again)?;
         thread::sleep(read);
         page = at.page();
     }
     let mut from = words(&page);
     at.types(key);
     let mut since = Instant::now();
-    let mut unknown = false;
     loop {
         let page = at.page();
         if done(&page) {
@@ -632,19 +678,10 @@ fn press_until(
             return Err(page);
         }
         if unread(&page).is_some() {
-            reads_again(at, read, unseen);
+            reads_again(at, (read, unseen), &mut again)?;
             since = Instant::now();
             from = words(&at.page());
             continue;
-        }
-        if unknown != has(&page, "ui.operate.result.no_answer") {
-            unknown = !unknown;
-            // The screen does not know whether the engine took the key. If it did, something
-            // else on this page changes too.
-            if unknown {
-                since = Instant::now();
-                from = words(&page);
-            }
         }
         let said_no = refused(&page);
         // Whatever takes a key says so on the page, at least that it is being sent.
@@ -673,16 +710,28 @@ fn press_until(
 /// the keys. The last page stays, or gives way to `END` once a second key came.
 struct Pages {
     pages: Vec<(String, usize)>,
-    looks: std::cell::Cell<usize>,
-    keys: usize,
+    looks: Cell<usize>,
+    keys: Cell<usize>,
 }
 
 const END: &str = "the next question";
+/// No time to read or to wait, and more than enough before a test gives up.
+const AT_ONCE: (Duration, Duration, Duration) = (Duration::ZERO, Duration::ZERO, WAIT);
+
+impl Pages {
+    fn new(pages: &[(&str, usize)]) -> Self {
+        Self {
+            pages: pages.iter().map(|(p, n)| ((*p).to_owned(), *n)).collect(),
+            looks: Cell::new(0),
+            keys: Cell::new(0),
+        }
+    }
+}
 
 impl Terminal for Pages {
     fn page(&self) -> String {
         let mut look = self.looks.replace(self.looks.get() + 1);
-        if self.keys > 1 {
+        if self.keys.get() > 1 {
             return END.to_owned();
         }
         for (page, looks) in &self.pages {
@@ -694,22 +743,19 @@ impl Terminal for Pages {
         self.pages.last().unwrap().0.clone()
     }
 
-    fn types(&mut self, _: &str) {
-        self.keys += 1;
+    fn types(&self, _: &str) {
+        self.keys.set(self.keys.get() + 1);
     }
+
+    fn tells(&self, _: &str) {}
 }
 
 /// How often the key is pressed on these pages before the next question stands there.
 fn pressed(pages: &[(&str, usize)]) -> usize {
-    let mut at = Pages {
-        pages: pages.iter().map(|(p, n)| ((*p).to_owned(), *n)).collect(),
-        looks: std::cell::Cell::new(0),
-        keys: 0,
-    };
+    let at = Pages::new(pages);
     // Every look after the first counts as one that came late.
-    let times = (Duration::ZERO, Duration::ZERO, WAIT);
-    press_until(&mut at, "\r", |page| page == END, times).unwrap();
-    at.keys
+    press_until(&at, "\r", |page| page == END, AT_ONCE).unwrap();
+    at.keys.get()
 }
 
 #[test]
@@ -730,18 +776,20 @@ fn a_key_is_pressed_again_only_on_a_page_that_did_not_take_it() {
     );
     assert_eq!(pressed(&[(asks, 1), (&loading, 9)]), 2);
     assert_eq!(pressed(&[(asks, 1), (&loading, 1), (asks, 9)]), 2);
-    // Nobody knows what became of the key, and nothing else on the page changes; or it does.
-    let silent = text("ui.operate.result.no_answer");
-    assert_eq!(pressed(&[(asks, 1), (&silent, 9)]), 2);
-    assert_eq!(
-        pressed(&[(asks, 1), (&silent, 1), (&sending, 3), (END, 1)]),
-        1
-    );
     // The line went, and the page is another one by now.
     assert_eq!(
         pressed(&[(asks, 1), (&loading, 1), ("a newer question", 9)]),
         2
     );
+}
+
+#[test]
+fn a_key_that_the_engine_never_answered_is_not_pressed_again() {
+    let silent = fixed(&KO, "ui.operate.result.no_answer");
+    let at = Pages::new(&[("a question", 1), (&silent, 1)]);
+    let times = (Duration::ZERO, Duration::ZERO, Duration::from_millis(50));
+    let page = press_until(&at, "\r", |page| page == END, times).unwrap_err();
+    assert_eq!((page, at.keys.get()), (silent, 1));
 }
 
 #[test]
@@ -758,47 +806,92 @@ fn an_answer_is_found_by_the_name_of_its_row() {
     assert!(!answers(&format!(" {name} #1"), done));
 }
 
-/// A page that `d` opens and that then says `text`, until the key it names is pressed. It can be
-/// open from the start.
+/// A page that `d` opens and that then says `text`, until the key for that came `needs` times.
+/// It can be open from the start.
 struct Unread {
     text: String,
     open: bool,
-    keys: Vec<String>,
+    needs: usize,
+    keys: RefCell<Vec<String>>,
+    /// How often the run said that the page was read again.
+    told: Cell<usize>,
+}
+
+impl Unread {
+    fn new(key: &str, open: bool, needs: usize) -> Self {
+        Self {
+            text: fixed(&KO, key),
+            open,
+            needs,
+            keys: RefCell::default(),
+            told: Cell::default(),
+        }
+    }
 }
 
 impl Terminal for Unread {
     fn page(&self) -> String {
-        let pressed = |key| self.keys.iter().any(|k| k == key);
-        if !self.open && !pressed("d") {
+        let pressed = |key| self.keys.borrow().iter().filter(|k| *k == key).count();
+        if !self.open && pressed("d") == 0 {
             "a list".to_owned()
-        } else if pressed(unread(&self.text).unwrap()) {
+        } else if pressed(unread(&self.text).unwrap().1) >= self.needs {
             END.to_owned()
         } else {
             self.text.clone()
         }
     }
 
-    fn types(&mut self, keys: &str) {
-        self.keys.push(keys.to_owned());
+    fn types(&self, keys: &str) {
+        self.keys.borrow_mut().push(keys.to_owned());
+    }
+
+    fn tells(&self, _: &str) {
+        self.told.set(self.told.get() + 1);
     }
 }
 
 #[test]
 fn a_page_that_could_not_read_its_content_gets_the_key_it_names() {
-    let times = (Duration::ZERO, Duration::ZERO, Duration::from_secs(1));
     for (key, named) in [
         ("ui.operate.run.hold_failed", "\r"),
+        ("ui.operate.run.proof_failed", "\r"),
+        ("ui.operate.finish.failed", "r"),
         ("ui.operate.finish.diff.failed", "r"),
+        ("ui.operate.finish.text_failed", "r"),
     ] {
         for (open, keys) in [(false, ["d", named]), (true, [named, "d"])] {
-            let mut at = Unread {
-                text: fixed(&KO, key),
-                open,
-                keys: Vec::new(),
-            };
-            press_until(&mut at, "d", |page| page == END, times).unwrap();
-            assert_eq!(at.keys, keys);
+            let at = Unread::new(key, open, 1);
+            press_until(&at, "d", |page| page == END, AT_ONCE).unwrap();
+            assert_eq!(*at.keys.borrow(), keys);
         }
+        // A step that only waits for the page does the same.
+        let at = Unread::new(key, true, 1);
+        look_until(&at, |page| page == END, AT_ONCE).unwrap();
+        assert_eq!(*at.keys.borrow(), [named]);
+    }
+}
+
+#[test]
+fn a_page_that_cannot_read_its_content_a_third_time_ends_the_step() {
+    let key = "ui.operate.finish.failed";
+    let done = |page: &str| page == END;
+    let at = Unread::new(key, false, 2);
+    press_until(&at, "d", done, AT_ONCE).unwrap();
+    assert_eq!(*at.keys.borrow(), ["d", "r", "r"]);
+
+    let at = Unread::new(key, false, 3);
+    let page = press_until(&at, "d", done, AT_ONCE).unwrap_err();
+    assert_eq!(page, fixed(&KO, key));
+    assert_eq!(*at.keys.borrow(), ["d", "r", "r"]);
+
+    for step in [
+        |at: &Unread| press_until(at, "d", |page| page == END, AT_ONCE),
+        |at: &Unread| look_until(at, |page| page == END, AT_ONCE),
+    ] {
+        let at = Unread::new(key, true, 3);
+        assert_eq!(step(&at).unwrap_err(), fixed(&KO, key));
+        assert_eq!(*at.keys.borrow(), ["r", "r"]);
+        assert_eq!(at.told.get(), 2);
     }
 }
 
@@ -808,10 +901,16 @@ impl Terminal for Screen<'_> {
         drawn(&self.bytes())
     }
 
-    fn types(&mut self, keys: &str) {
-        let to = self.keys.as_mut().unwrap();
+    fn types(&self, keys: &str) {
+        let mut to = self.keys.as_ref().unwrap();
         to.write_all(keys.as_bytes()).unwrap();
         to.flush().unwrap();
+    }
+
+    /// `eprintln!` would show it only for a test that fails.
+    fn tells(&self, what: &str) {
+        let test = thread::current();
+        let _ = writeln!(io::stderr(), "{}: {what}", test.name().unwrap_or("?"));
     }
 }
 
@@ -829,16 +928,9 @@ impl Screen<'_> {
 
     #[track_caller]
     fn until(&self, what: &str, done: impl Fn(&str) -> bool) -> String {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let page = self.page();
-            if done(&page) {
-                return page;
-            }
-            if Instant::now() >= deadline {
-                self.fails(what, &page);
-            }
-            thread::sleep(Duration::from_millis(50));
+        match look_until(self, done, (READ, UNSEEN, WAIT)) {
+            Ok(page) => page,
+            Err(page) => self.fails(what, &page),
         }
     }
 
@@ -909,6 +1001,7 @@ impl Screen<'_> {
     #[track_caller]
     fn picks(&mut self, answer: &str, next: impl Fn(&str) -> bool) -> String {
         let deadline = Instant::now() + WAIT;
+        let mut again = 0;
         loop {
             let page = self.page();
             if next(&page) {
@@ -918,7 +1011,9 @@ impl Screen<'_> {
                 self.fails(answer, &page);
             }
             if unread(&page).is_some() {
-                reads_again(self, READ, UNSEEN);
+                if let Err(page) = reads_again(self, (READ, UNSEEN), &mut again) {
+                    self.fails(answer, &page);
+                }
                 continue;
             }
             let at = marked(&page);
