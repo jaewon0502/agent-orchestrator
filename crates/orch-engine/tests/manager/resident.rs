@@ -7319,7 +7319,8 @@ fn a_judge_can_make_a_card_cost_too_much_and_the_screens_get_the_width() {
     resident.serve_humans(operate()).unwrap();
     let snapshot = ask(&f.paths.human_socket(), SNAPSHOT);
     let width = &snapshot["result"]["orchestration"]["effective_width"];
-    assert_eq!(width, &json!(10.0), "{snapshot}");
+    // Ten minutes of a worker, and a hundred seconds from its end to the merge.
+    assert_eq!(width, &json!(6.0), "{snapshot}");
     resident.step(&mut Spends).unwrap();
     pool.finish(0, pool.run(0, &f, Action::Write));
     resident.step(&mut Spends).unwrap();
