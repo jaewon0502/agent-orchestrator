@@ -861,6 +861,8 @@ fn a_page_that_could_not_read_its_content_gets_the_key_it_names() {
         ("ui.operate.finish.failed", "r"),
         ("ui.operate.finish.diff.failed", "r"),
         ("ui.operate.finish.text_failed", "r"),
+        ("ui.operate.old_again", "r"),
+        ("ui.operate.old_enter", "\r"),
     ] {
         for (open, keys) in [(false, ["d", named]), (true, [named, "d"])] {
             let at = Unread::new(key, open, 1);
