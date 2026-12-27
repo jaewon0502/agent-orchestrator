@@ -1095,8 +1095,8 @@ fn decided(git: &Canonical, tree: Option<&str>, now: f64) -> String {
     prompt::decisions(&records.unwrap_or_default().in_force(now))
 }
 
-/// The playbook of `goal` and the signal it was picked for (§25.1). The signal is not stored, so
-/// it is looked for again in what the pick was made from.
+/// The playbook of `goal` and the signal it was picked for (§25.1). Without the kept guess, the
+/// signal is looked for again in what the pick was made from.
 fn goal_playbook(
     conn: &Connection,
     state_root: &Path,
@@ -1106,6 +1106,9 @@ fn goal_playbook(
         return Ok((bp.playbook, bp.playbook_reason.clone(), bp.playbook_auto));
     }
     let s = &goal.session;
+    if let Some(guess) = &s.playbook_guess {
+        return Ok((guess.playbook, guess.reason.clone(), true));
+    }
     let attached = session::attachment_texts(state_root, s);
     let attached: Vec<&str> = attached.iter().flatten().map(String::as_str).collect();
     let picked = session::select_playbook(&s.input_text.text, &attached, s.folder.kind, false);

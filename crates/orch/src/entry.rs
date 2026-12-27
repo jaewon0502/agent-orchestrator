@@ -4,8 +4,9 @@
 //! `messages/{ko,en}.toml` through [`light`]. Nothing is made before the person agrees.
 
 use std::cell::Cell;
-use std::fs::OpenOptions;
-use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead as _, IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,7 @@ use orch_tui::maedeup::first::{self, Places};
 use orch_tui::maedeup::{Preferences, operate, terminal};
 
 use crate::light::{self, Msg, Reply, line, locale, say, why};
+use crate::script::clock;
 
 /// How long a manager may take to answer first: it may convert a database and look at the CLIs.
 const START: Duration = Duration::from_secs(90);
@@ -50,6 +52,11 @@ const RETAKE: Duration = Duration::from_secs(1);
 const SERVING: &str = "serving";
 /// The file under the state root that names the CLIs the person left out of the control files.
 const LEFT_OUT: &str = "left-out-clis";
+/// The file under the state root that the managers started at a terminal write their errors to.
+const LOG: &str = "manager.log";
+/// How long that file may be when a manager starts, and how much of its end a longer one keeps.
+const LOG_FULL: u64 = 1 << 20;
+const LOG_KEPT: i64 = 1 << 19;
 
 /// The installation, this folder and where to look for programs.
 pub(crate) struct Place {
@@ -106,6 +113,31 @@ pub(crate) fn request_id() -> Option<String> {
     let mut random = std::fs::File::open("/dev/urandom").ok()?;
     random.read_exact(&mut bytes).ok()?;
     Some(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+/// The log at `path` for one more manager, after what the earlier ones wrote, with a line that says
+/// when this one starts.
+fn log(path: &Path) -> io::Result<File> {
+    let mut log = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if log.metadata()?.len() > LOG_FULL {
+        let mut end = Vec::new();
+        log.seek(SeekFrom::End(-LOG_KEPT))?;
+        log.read_to_end(&mut end)?;
+        // From the first whole line on.
+        let from = end.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);
+        log.set_len(0)?;
+        log.write_all(&end[from..])?;
+    }
+    let at = clock(runtime::WallClock.now());
+    let version = env!("CARGO_PKG_VERSION");
+    writeln!(log, "{at} a manager starts, orch {version}")?;
+    Ok(log)
 }
 
 /// Whether a manager answers at the socket. An error when something is there that does not
@@ -345,17 +377,22 @@ impl Place {
         }
     }
 
-    /// The first-run page (§23.1). `None` where it cannot do the work: no route is missing,
-    /// control files are there already, the screen cannot be drawn, or a question about an
-    /// earlier installation comes first.
-    fn first_run(&self) -> Option<Result<(), Reply>> {
-        let new = install::offerings(&self.paths)
+    /// Whether no route was applied and none waits to be, in an installation that is neither
+    /// stopped nor of an earlier program.
+    fn without_routes(&self) -> bool {
+        install::offerings(&self.paths)
             .unwrap_or_default()
             .is_empty()
             && !self.has_routes()
             && matches!(install::needs_upgrade(&self.paths), Ok(false))
-            && matches!(install::fully_stopped(&self.paths), Ok(false));
-        if !new || !first::fits() {
+            && matches!(install::fully_stopped(&self.paths), Ok(false))
+    }
+
+    /// The first-run page (§23.1). `None` where it cannot do the work: no route is missing,
+    /// control files are there already, the screen cannot be drawn, or a question about an
+    /// earlier installation comes first.
+    fn first_run(&self) -> Option<Result<(), Reply>> {
+        if !self.without_routes() || !first::fits() {
             return None;
         }
         let asked = || {
@@ -402,6 +439,7 @@ impl Place {
     fn start(&self, ask: &mut dyn FnMut(&str) -> Option<String>) -> Result<(), Reply> {
         let install = |e: InstallError| failed(self, &e);
         self.folder()?;
+        let running = matches!(answering(&self.paths.root), Ok(true));
         tell(Msg::OpenChecking, &[]);
         let probe = self.probe();
         let machine = probe.look();
@@ -409,16 +447,27 @@ impl Place {
             return Err(refuse(Msg::OpenNoGit, &[]));
         }
         let applied = install::offerings(&self.paths).unwrap_or_default();
-        // The first control files name every CLI that is logged in; later ones are the person's.
-        // Those that wait to be applied are the home's to show.
+        // The first control files name every CLI that is logged in and that the person did not
+        // leave out before; later ones are the person's. Those that wait to be applied are the home's
+        // to show.
         let first = applied.is_empty() && !self.has_routes();
-        let mut found = first.then(|| probe.found(&machine.clis));
+        let mut logged_in = Vec::new();
+        let mut found = first.then(|| {
+            let all = probe.found(&machine.clis);
+            logged_in = all.harnesses();
+            all.without(&self.still_left_out(ask))
+        });
         if found.as_ref().is_some_and(|f| f.harnesses().is_empty()) {
-            if !machine.clis.iter().any(|c| c.adapter == "available") {
+            // The home of a manager that runs opens without a CLI too.
+            if !running && !machine.clis.iter().any(|c| c.adapter == "available") {
                 return Err(refuse(Msg::OpenNoCli, &[]));
             }
             if !self.paths.db().exists() {
-                return Err(refuse(Msg::OpenNoLogin, &[]));
+                let all = logged_in.join(", ");
+                return Err(match all.as_str() {
+                    "" => refuse(Msg::OpenNoLogin, &[]),
+                    all => refuse(Msg::OpenAllLeftOut, &[("harnesses", all)]),
+                });
             }
             // An installation opens without a login too, and its home says so (§23.1).
             found = None;
@@ -464,7 +513,9 @@ impl Place {
         if found.is_none() {
             self.offer(&probe, &machine.clis, ask);
         }
-        tell(Msg::OpenStarting, &[]);
+        if !running {
+            tell(Msg::OpenStarting, &[]);
+        }
         for note in self.make(&probe, &meant, found.as_ref(), stopped)? {
             let _ = note.emit();
         }
@@ -628,14 +679,17 @@ impl Place {
         clis: &[CliDetect],
         ask: &mut dyn FnMut(&str) -> Option<String>,
     ) {
-        let declined = std::fs::read_to_string(self.paths.root.join(LEFT_OUT)).unwrap_or_default();
-        let new = |cli: &&CliDetect| {
+        let mut declined = self.left_out();
+        let new = |cli: &CliDetect, declined: &BTreeSet<String>| {
             cli.adapter == "available"
                 && cli.login == LoginState::Ok
                 && install::names(&self.control, &cli.harness) == Some(false)
-                && !declined.lines().any(|name| name == cli.harness)
+                && !declined.contains(&cli.harness)
         };
-        for cli in clis.iter().filter(new) {
+        for cli in clis {
+            if !new(cli, &declined) {
+                continue;
+            }
             let harness = [("harness", cli.harness.as_str())];
             if ask(&say(locale(), Msg::OpenFoundMore, &harness)).as_deref() == Some("y") {
                 let found = probe.found(std::slice::from_ref(cli));
@@ -646,32 +700,48 @@ impl Place {
                 };
                 tell(msg, &harness);
             } else {
-                self.leave_out(std::slice::from_ref(&cli.harness));
+                declined.insert(cli.harness.clone());
+                self.keep_left_out(&declined);
             }
         }
     }
 
-    /// Keep that the person left `harnesses` out of the control files.
-    fn leave_out(&self, harnesses: &[String]) {
-        let file = self.paths.root.join(LEFT_OUT);
-        let mut names = std::fs::read_to_string(&file).unwrap_or_default();
-        for harness in harnesses {
-            names.push_str(harness);
-            names.push('\n');
-        }
-        if !harnesses.is_empty() {
+    /// The CLIs the person left out of the control files and did not take back since.
+    fn left_out(&self) -> BTreeSet<String> {
+        let names = std::fs::read_to_string(self.paths.root.join(LEFT_OUT)).unwrap_or_default();
+        let names = names.lines().map(str::trim).filter(|name| !name.is_empty());
+        names.map(str::to_owned).collect()
+    }
+
+    /// Keep that `names` are left out, and no other CLI.
+    fn keep_left_out(&self, names: &BTreeSet<String>) {
+        if *names != self.left_out() {
+            let text: String = names.iter().map(|name| format!("{name}\n")).collect();
             // Not kept, they are asked about again.
-            let _ = std::fs::write(file, names);
+            let _ = std::fs::write(self.paths.root.join(LEFT_OUT), text);
         }
+    }
+
+    /// The CLIs left out before that stay out, for a terminal without the page. The person hears
+    /// of each, and can take it back: nothing else that is shown would say why it is not used.
+    fn still_left_out(&self, ask: &mut dyn FnMut(&str) -> Option<String>) -> Vec<String> {
+        let mut names: Vec<_> = self.left_out().into_iter().collect();
+        names.retain(|name| {
+            let harness = [("harness", light::plain(name))];
+            let back = ask(&say(locale(), Msg::OpenKeptOut, &harness)).as_deref() == Some("y");
+            if back {
+                self.take_back(name);
+            }
+            !back
+        });
+        names
     }
 
     /// Forget that the person left `harness` out: a new login to it asks again.
     fn take_back(&self, harness: &str) {
-        let file = self.paths.root.join(LEFT_OUT);
-        if let Ok(names) = std::fs::read_to_string(&file) {
-            let others = names.lines().filter(|name| *name != harness);
-            let _ = std::fs::write(file, others.map(|n| format!("{n}\n")).collect::<String>());
-        }
+        let mut names = self.left_out();
+        names.remove(harness);
+        self.keep_left_out(&names);
     }
 
     /// Wait for the lock that a start holds until its manager answers.
@@ -692,16 +762,9 @@ impl Place {
     /// Start the manager in a session of its own (§22.3), so that neither `Ctrl+C` nor the end
     /// of this terminal reaches it, and wait until it answers.
     fn spawn(&self, repo: &str, python: &Path) -> Result<(), Reply> {
-        let path = self.paths.root.join("manager.log");
+        let path = self.paths.root.join(LOG);
         let not_started = || refuse(Msg::OpenNotStarted, &[("log", &shown(&path))]);
-        let log = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(|_| not_started())?;
+        let log = log(&path).map_err(|_| not_started())?;
         let mut command = Command::new(std::env::current_exe().map_err(|_| not_started())?);
         command
             .args(["__manager", "--resident-local", repo])
@@ -753,6 +816,10 @@ impl first::Setup for FirstRun<'_> {
     type Found = (Machine, Found);
     type Done = Result<Vec<Reply>, Reply>;
 
+    fn left_out(&self) -> Vec<String> {
+        self.place.left_out().into_iter().collect()
+    }
+
     fn look(&self) -> impl FnOnce() -> Self::Found + Send + 'static {
         let probe = self.probe.clone();
         move || {
@@ -788,7 +855,8 @@ impl first::Setup for FirstRun<'_> {
         let notes = self
             .place
             .make(&self.probe, &self.meant, Some(&found), false)?;
-        self.place.leave_out(left_out);
+        self.place
+            .keep_left_out(&left_out.iter().cloned().collect());
         Ok(notes)
     }
 }
@@ -831,13 +899,11 @@ fn hold(root: &Path) -> Option<Held> {
         // Nothing else renews the lease before the watch does, five seconds after it starts.
         link.client_mut().renew_lease().ok()?;
         if let Some(banner) = interrupted(link.snapshot()?) {
-            let resumed = request_id()
-                .and_then(|id| link.resume_interrupted(id, &banner).ok())
-                .is_some_and(|a| a.status == ActionStatus::Done);
-            let msg = if resumed {
-                Msg::OpenResumed
-            } else {
-                Msg::OpenStillPaused
+            let msg = match request_id().map(|id| link.resume_interrupted(id, &banner)) {
+                Some(Ok(a)) if a.status == ActionStatus::Done => Msg::OpenResumed,
+                // It may have been carried out all the same.
+                Some(Err(LinkError::NoAnswer)) => Msg::OpenResumeUnknown,
+                _ => Msg::OpenStillPaused,
             };
             news = Some((msg, banner.goal_ids.join(", ")));
             // If this fails the watch ends at once, and `kept` keeps the news.
@@ -992,9 +1058,9 @@ pub(crate) fn open(place: &Place, mouse: Option<bool>) -> Reply {
             }
             // It may run without a route: the person can have logged in since. Files that wait
             // to be applied are the home's to show.
-            if !place.has_routes()
-                && !under_agent()
-                && let Some(Err(reply)) = place.first_run()
+            if !under_agent()
+                && place.without_routes()
+                && let Err(reply) = (place.first_run()).unwrap_or_else(|| place.start(&mut ask))
             {
                 return reply;
             }
@@ -1482,8 +1548,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_resume_starts_and_ends_with_a_fresh_lease() {
+    /// The home of a person whose screen was lost while a goal ran.
+    fn cut_off() -> Snapshot {
         let mut interrupted = picture();
         interrupted.engine.state = EngineState::Paused;
         interrupted.engine.paused_reason = Some("lease_lost".into());
@@ -1493,13 +1559,35 @@ mod tests {
             cards_left: 1,
             cause: "lease_lost".into(),
         });
-        let manager = manager(interrupted, Duration::ZERO, ActionStatus::Done);
+        interrupted
+    }
+
+    #[test]
+    fn a_resume_starts_and_ends_with_a_fresh_lease() {
+        let manager = manager(cut_off(), Duration::ZERO, ActionStatus::Done);
         let seen = Arc::clone(&manager.seen);
         managed(manager, Duration::ZERO, |root| {
             let held = hold(root).expect("the lease");
             assert!(matches!(held.news, Some((Msg::OpenResumed, _))));
             let seen = seen.lock().unwrap().clone();
             assert_eq!(seen, ["renewal", "recovery_resume", "renewal"]);
+        });
+    }
+
+    /// The manager may have gone on with the goals, so this is not told as a failure.
+    #[test]
+    fn a_resume_without_an_answer_is_told_as_unknown_and_not_sent_again() {
+        let manager = manager(cut_off(), Duration::from_millis(5500), ActionStatus::Done);
+        let seen = Arc::clone(&manager.seen);
+        managed(manager, Duration::ZERO, |root| {
+            let held = hold(root).expect("the lease");
+            let told = held.news.map(|(msg, _)| msg);
+            assert_eq!(told, Some(Msg::OpenResumeUnknown));
+            // The manager notes a request as it answers, half a second after nobody waits.
+            thread::sleep(Duration::from_millis(1500));
+            let seen = seen.lock().unwrap().clone();
+            let sent = seen.iter().filter(|s| **s == "recovery_resume").count();
+            assert_eq!(sent, 1, "{seen:?}");
         });
     }
 
