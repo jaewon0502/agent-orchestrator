@@ -3093,6 +3093,51 @@ fn a_failed_design_is_made_again_or_written_by_the_person() -> Test {
     Ok(())
 }
 
+/// The kind and its reason were picked together, so a goal of an older program, which read other
+/// words in the same text, keeps both.
+#[test]
+fn a_goal_keeps_the_reason_its_kind_was_picked_for() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let mut folder = room.goal().session.folder;
+    folder.kind = orch_contract::FolderKind::Git;
+    let (s, _) = session::start_session(
+        &mut room.db,
+        &room.paths.root,
+        &StartSessionRequest {
+            repo_id: "R1",
+            text: "The page shows an error",
+            attachments: &[],
+            folder,
+            approval_mode: ApprovalMode::ReviewImportant,
+            has_failing_tests: false,
+        },
+        1.0,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let guess = json!({
+        "playbook": "feature",
+        "reason": {"key": "playbook.signal.none", "args": {}, "text_args": {}},
+    });
+    orch_store::write(&mut room.db, |tx| {
+        kv_set(
+            tx,
+            &format!("goal:{}:playbook_guess", s.goal_id),
+            &guess,
+            1.0,
+        )?;
+        tx.execute(
+            "UPDATE goals SET playbook = 'feature' WHERE id = ?1",
+            [&s.goal_id],
+        )?;
+        Ok(())
+    })?;
+    let goal = load(&room.db, &s.goal_id)?.ok_or("no goal")?;
+    let (kind, reason, auto) = goal_playbook(&room.db, &room.paths.root, &goal)?;
+    assert_eq!((kind.as_str(), auto), ("feature", true));
+    assert_eq!(reason.key, MessageKey::PlaybookSignalNone);
+    Ok(())
+}
+
 #[test]
 fn an_attached_trace_makes_a_bug_fix_and_stays_the_reason() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;

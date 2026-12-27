@@ -295,7 +295,7 @@ fn event_row(row: &EventRow) -> String {
 }
 
 /// `at` on this machine's clock.
-fn clock(at: f64) -> String {
+pub(crate) fn clock(at: f64) -> String {
     #[allow(clippy::cast_possible_truncation)]
     let t = at.floor() as libc::time_t;
     // SAFETY: `tm` is a plain C struct that `localtime_r` fills; an all-zero one is valid.
