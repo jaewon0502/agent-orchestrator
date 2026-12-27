@@ -752,7 +752,7 @@ pub(crate) fn follow_branch(
     // A draft without a text was not started.
     let started = "SELECT EXISTS (SELECT 1 FROM goals \
                    WHERE repo_id = ?1 AND state = 'active' AND prompt <> '')";
-    let settled = folder::has_branch(source, kept)
+    let settled = !folder::lacks_branch(source, kept)
         && (seed::ever_had_main(conn, repo)?
             || conn.query_row(started, [&repo.id], |row| row.get(0))?);
     if settled || kept == seen || !folder::has_branch(source, seen) {
@@ -1720,6 +1720,10 @@ mod tests {
         git(&repo, &["push", "-q", &row.canonical_path, "trunk:main"]);
         git(&repo, &["checkout", "-q", "side"]);
         assert_eq!(branch()?.default_branch, "trunk");
+        crate::phase0::git::testing::end_with("refs/heads/trunk^{commit}", 128);
+        let unknown = branch();
+        crate::phase0::git::testing::leave_unanswered(None);
+        assert_eq!(unknown?.default_branch, "trunk", "nobody said it is gone");
         git(&repo, &["branch", "-q", "-D", "trunk"]);
         assert_eq!(branch()?.default_branch, "side", "trunk is gone");
         assert_eq!(rows(&p.paths), 1);

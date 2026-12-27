@@ -535,10 +535,18 @@ fn clone_frozen(scratch: &Path, to: &Path) -> Result<(), SeedError> {
 /// Whether the person's repository has the default branch to fetch. A folder that became a
 /// repository only when a result landed in it as a branch ([`folder::begin_repository`]) has
 /// none yet, and canonical main holds all of it. Any other commit without the branch is
-/// refused: the branch was renamed or removed, and what is new would silently be left out.
+/// refused: the branch was renamed or removed, and what is new would silently be left out. So is
+/// a repository git cannot read, for the same reason.
 fn has_default_branch(req: &SeedRequest<'_>) -> Result<bool, SeedError> {
     if folder::has_branch(req.source_repo, req.default_branch) {
         return Ok(true);
+    }
+    let head = rev_parse_commit(req.source_repo, "HEAD");
+    let args = ["rev-parse", "--verify", "--quiet", "HEAD"];
+    if !folder::lacks_branch(req.source_repo, req.default_branch)
+        || (head.is_none() && git_exit_code(req.source_repo, PLUMBING, &args) != Some(1))
+    {
+        return Err(SeedError::GitFailed("the default branch cannot be read"));
     }
     let main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
     let known = |sha: &str| {
@@ -548,7 +556,7 @@ fn has_default_branch(req: &SeedRequest<'_>) -> Result<bool, SeedError> {
                 Ok(true)
             )
     };
-    if main.is_some() && rev_parse_commit(req.source_repo, "HEAD").is_none_or(|sha| known(&sha)) {
+    if main.is_some() && head.is_none_or(|sha| known(&sha)) {
         return Ok(false);
     }
     Err(SeedError::BranchMissing(req.default_branch.to_owned()))
@@ -981,7 +989,8 @@ fn import_source(
 /// collects none by itself here (`gc.auto=0`), and the next planning call brings them again.
 ///
 /// # Errors
-/// When the folder no longer passes the Screen 0 checks or the branch cannot be fetched.
+/// When the folder no longer passes the Screen 0 checks, the branch cannot be fetched or
+/// canonical `main` cannot be read.
 pub(crate) fn planning_commit(
     canonical: &Path,
     source: &Path,
@@ -993,7 +1002,7 @@ pub(crate) fn planning_commit(
     let tip = rev_parse_commit(source, &format!("refs/heads/{branch}"))
         .and_then(|sha| rev_parse_commit(canonical, &sha))
         .ok_or(missing)?;
-    match rev_parse_commit(canonical, "refs/heads/main") {
+    match canonical_main(canonical)? {
         Some(main) if !is_ancestor(canonical, &main, &tip)? => Ok(main),
         _ => Ok(tip),
     }
@@ -2201,6 +2210,63 @@ mod tests {
         assert_eq!(second.seed_sha, card);
         let main = rev_parse_commit(&canonical, "refs/heads/main");
         assert_eq!(main.as_deref(), Some(card));
+    }
+
+    /// Without an answer about canonical main the goal would be planned without that card.
+    #[test]
+    fn a_goal_is_not_planned_past_a_canonical_main_git_cannot_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = git_request(&source, &canonical, &bp);
+        prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        let planned = || planning_commit(&canonical, &source, "main", &OPEN_GUARD);
+        // The first look is at the person's branch.
+        git::testing::end_one_with("refs/heads/main^{commit}", 1, 128);
+        let unknown = planned();
+        git::testing::leave_unanswered(None);
+        assert!(
+            matches!(unknown, Err(SeedError::GitFailed(_))),
+            "{unknown:?}"
+        );
+        planned().unwrap();
+    }
+
+    #[test]
+    fn a_default_branch_git_cannot_look_up_is_not_taken_for_one_that_is_not_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = git_request(&source, &canonical, &bp);
+        prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        commit_name(&source, "new.md");
+
+        let old_code = |_: &Path| panic!("the old code is prepared");
+        let refs = source.join(".git/packed-refs");
+        fs::write(&refs, "junk\n").unwrap();
+        let refused = prepare_seed(&mut conn, &req, NOW, old_code);
+        assert!(
+            matches!(refused, Err(SeedError::GitFailed(_))),
+            "{refused:?}"
+        );
+        fs::remove_file(&refs).unwrap();
+
+        // Git ends the lookup of the commit with 1 for a ref file it cannot read.
+        let main = source.join(".git/refs/heads/main");
+        let tip = fs::read(&main).unwrap();
+        fs::write(&main, "junk\n").unwrap();
+        let refused = prepare_seed(&mut conn, &req, NOW, old_code);
+        assert!(
+            matches!(refused, Err(SeedError::GitFailed(_))),
+            "{refused:?}"
+        );
+        fs::write(&main, tip).unwrap();
+        let new = |dir: &Path| Ok(dir.join("new.md").exists());
+        prepare_seed(&mut conn, &req, NOW, new).unwrap();
     }
 
     fn retry_under_a_failing_git(case: &str) {

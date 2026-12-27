@@ -975,11 +975,24 @@ pub(crate) fn toplevel(dir: &Path) -> Option<PathBuf> {
     git_toplevel(dir).ok()?.canonicalize().ok()
 }
 
-/// Whether the repository at `dir` has a commit on its branch `branch`.
+/// Whether the repository at `dir` has a commit on its branch `branch`. `false` when git fails
+/// too, which [`lacks_branch`] tells apart.
 pub(crate) fn has_branch(dir: &Path, branch: &str) -> bool {
     let commit = format!("refs/heads/{branch}^{{commit}}");
     let args = ["rev-parse", "--verify", "--quiet", &commit];
     git_lookup(dir, &args).flatten().is_some()
+}
+
+/// Whether git says that the repository at `dir` has no branch `branch`. `false` when git fails,
+/// or cannot read the branch or its commit: for those two `rev-parse` alone says 1 as well.
+pub(crate) fn lacks_branch(dir: &Path, branch: &str) -> bool {
+    let full = format!("refs/heads/{branch}");
+    [
+        ["symbolic-ref", "--quiet", "--", &full],
+        ["rev-parse", "--verify", "--quiet", &full],
+    ]
+    .iter()
+    .all(|args| git_lookup(dir, args) == Some(None))
 }
 
 /// Whether git says that the repository at `dir` holds no commit, on its `HEAD` or on any

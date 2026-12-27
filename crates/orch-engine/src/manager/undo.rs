@@ -859,8 +859,8 @@ pub enum LandingBlockReason {
     SourceRepoMissing,
     /// orch may not write there, and what exactly is wrong.
     InvalidRepository(&'static str),
-    /// `step` got no answer from git or the disk (`why`), so nobody knows whether the target can
-    /// take the undo. A later try may.
+    /// `step` got no answer from git or the disk (`why`), or git ended with an error that is none,
+    /// so nobody knows whether the target can take the undo. A later try may.
     NoAnswer {
         step: &'static str,
         why: &'static str,
@@ -1079,7 +1079,8 @@ enum PrepareResult {
 /// - If a `committing` revert's `candidate_sha` is already reachable from canonical `main`,
 ///   finalize it to `status = 'merged'` and hold its card as `human_undo` without creating any
 ///   duplicate revert commit.
-/// - If git gives no answer to that, leave the row `committing` for the next time.
+/// - If git gives no answer to that, or ends with an error, leave the row `committing` for the
+///   next time.
 /// - Otherwise, mark the `committing` row `status = 'failed'` so undo can be cleanly retried.
 ///
 /// A pending goal undo syncs its landed source target only while the source passes `guard`'s
@@ -1224,6 +1225,10 @@ pub fn recover_pending_reverts(
                         let Some(tip) = landing::ref_commit(src_path, full_ref)? else {
                             return Ok(false);
                         };
+                        // Where the undo found it, so the repository may lack the new commit.
+                        if intent.landing_old_sha.as_ref() == Some(&tip) {
+                            return Ok(false);
+                        }
                         Ok(landing::holds(src_path, &intent.final_main_sha, &tip)?)
                     };
                     let active = ActiveLanding {
@@ -2370,7 +2375,7 @@ fn apply_landed_target_revert(
     {
         return Err(LandingBlockReason::GitFailed);
     }
-    if !landing::is_ancestor(&prep.source_canon, &prep.old_sha, expected_new_sha) {
+    if !landing::holds(&prep.source_canon, &prep.old_sha, expected_new_sha)? {
         return Err(LandingBlockReason::NotFastForward);
     }
 
@@ -2618,7 +2623,9 @@ pub(super) mod tests {
     use super::*;
     use crate::manager::landing::lures::{self, ALL, Folder, Lure};
     use crate::manager::landing::{LandingOutcome, LandingRequest, land};
-    use crate::phase0::git::testing::{leave_one_unanswered, leave_unanswered};
+    use crate::phase0::git::testing::{
+        end_one_with, end_with, leave_one_unanswered, leave_unanswered,
+    };
 
     const NOW: f64 = 1_765_400_000.0;
 
@@ -3450,10 +3457,19 @@ pub(super) mod tests {
         // Not `Some(main)` is no sign that the person moved the branch.
         let has_it: &'static str = Box::leak(format!("{main} {main}").into_boxed_str());
         for words in ["refs/heads/orch/G3^{commit}", has_it] {
-            leave_unanswered(Some(words));
-            let waits = recover_now(&mut f, NOW + 15.0);
-            leave_unanswered(None);
-            assert_eq!(waits.blocked_landing_sync_goals.len(), 1, "{words}");
+            for code in [None, Some(128)] {
+                match code {
+                    None => leave_unanswered(Some(words)),
+                    Some(code) => end_with(words, code),
+                }
+                let waits = recover_now(&mut f, NOW + 15.0);
+                leave_unanswered(None);
+                assert_eq!(
+                    waits.blocked_landing_sync_goals.len(),
+                    1,
+                    "{words} {code:?}"
+                );
+            }
         }
         assert_eq!(recover_now(&mut f, NOW + 25.0).synced_landing_goals, ["G3"]);
         let landings = v4::list_landings(&f.conn, "G3").unwrap();
@@ -3531,34 +3547,192 @@ pub(super) mod tests {
         }
     }
 
+    /// The goal landed on `orch/G3`, and an undo of it whose manager died after canonical main
+    /// moved, before it wrote that down.
+    fn undo_nobody_wrote_down(whole_goal: bool) -> RepoFixture {
+        let mut f = RepoFixture::new();
+        let landed = f.land_to_branch();
+        f.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_hold BEFORE UPDATE ON cards WHEN NEW.state = 'held' \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END",
+            )
+            .unwrap();
+        let died = if whole_goal {
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0).map(drop)
+        } else {
+            undo_last(&mut f, NOW + 5.0).map(drop)
+        };
+        assert!(matches!(died, Err(UndoError::Store(_))), "{died:?}");
+        f.conn.execute_batch("DROP TRIGGER fail_hold").unwrap();
+        assert_ne!(canonical_main(&f), landed);
+        f
+    }
+
+    /// How many undo rows have `status`.
+    fn reverts(f: &RepoFixture, status: &str) -> usize {
+        let sql = "SELECT COUNT(*) FROM merges WHERE revert_of IS NOT NULL AND status = ?1";
+        let count: i64 = f.conn.query_row(sql, [status], |r| r.get(0)).unwrap();
+        usize::try_from(count).unwrap()
+    }
+
+    #[test]
+    fn recovery_does_not_take_a_failed_look_at_the_history_for_a_no() {
+        for (whole_goal, undone) in [(true, 2), (false, 1)] {
+            // First about each undo row, then about the intent of the undo.
+            for before in 0..=undone {
+                let mut f = undo_nobody_wrote_down(whole_goal);
+                let about = format!("whole goal {whole_goal}, look {before}");
+                let main = canonical_main(&f);
+                end_one_with("merge-base --is-ancestor", before, 128);
+                let first = recover_now(&mut f, NOW + 6.0);
+                leave_unanswered(None);
+                assert_eq!(first.abandoned_merge_ids, Vec::<String>::new(), "{about}");
+                assert_eq!(reverts(&f, "failed"), 0, "{about}");
+                if before == undone {
+                    let why = LandingBlockReason::NoAnswer {
+                        step: "the history cannot be read",
+                        why: "git ended with an error",
+                    };
+                    let waits = [("G3".to_owned(), why)];
+                    assert_eq!(first.blocked_landing_sync_goals, waits, "{about}");
+                    assert!(pending_undo(&f).is_some(), "{about}");
+                } else {
+                    assert_eq!(reverts(&f, "committing"), 1, "{about}");
+                }
+
+                let second = recover_now(&mut f, NOW + 7.0);
+                let done = first.finalized_merge_ids.len() + second.finalized_merge_ids.len();
+                assert_eq!(done, undone, "{about}");
+                assert_eq!(reverts(&f, "merged"), undone, "{about}");
+                assert!(pending_undo(&f).is_none(), "{about}");
+                assert_eq!(
+                    (canonical_main(&f), landed_branch(&f)),
+                    (main.clone(), main)
+                );
+                assert_eq!(v4::list_landings(&f.conn, "G3").unwrap().len(), 2);
+                let third = recover_now(&mut f, NOW + 8.0);
+                assert_eq!(third, RecoveredReverts::default(), "{about}");
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_gives_up_an_undo_canonical_main_does_not_have() {
+        for in_canonical in [true, false] {
+            let mut f = undo_nobody_wrote_down(false);
+            let undo = canonical_main(&f);
+            // Main never moved to it, and git has the commit or not.
+            git_ok(&f.canonical, &["update-ref", "refs/heads/main", &f.c2_sha]);
+            if !in_canonical {
+                let object = Path::new("objects").join(&undo[..2]).join(&undo[2..]);
+                fs::remove_file(f.canonical.join(object)).unwrap();
+            }
+            let found = recover_now(&mut f, NOW + 6.0);
+            assert_eq!(found.abandoned_merge_ids.len(), 1, "{in_canonical}");
+            assert_eq!(reverts(&f, "failed"), 1, "{in_canonical}");
+            assert!(pending_undo(&f).is_none(), "{in_canonical}");
+        }
+    }
+
+    #[test]
+    fn an_undo_of_the_last_merge_tells_a_deleted_branch_from_one_git_cannot_look_up() {
+        // Git ends the second with 1 for a ref it cannot read as well.
+        let lookups = [
+            ("symbolic-ref --quiet -- refs/heads/orch/G3", 128),
+            ("refs/heads/orch/G3^{commit}", 128),
+            ("refs/heads/orch/G3^{commit}", 1),
+        ];
+        for (words, code) in lookups {
+            for during_the_checks in [false, true] {
+                let mut f = RepoFixture::new();
+                f.land_to_branch();
+                let about = format!("{words} ends with {code}, late {during_the_checks}");
+                let before = (canonical_main(&f), landed_branch(&f));
+                if !during_the_checks {
+                    end_with(words, code);
+                }
+                let out = undo_last_while(&mut f, move |_| end_with(words, code));
+                leave_unanswered(None);
+                assert!(
+                    matches!(
+                        &out,
+                        UndoLastOutcome::LandingBlocked {
+                            branch,
+                            reason: LandingBlockReason::NoAnswer { .. },
+                        } if branch == "orch/G3"
+                    ),
+                    "{about}: {out:?}"
+                );
+                assert_eq!((canonical_main(&f), landed_branch(&f)), before, "{about}");
+                assert!(pending_undo(&f).is_none(), "{about}");
+                assert_eq!(reverts(&f, "committing") + reverts(&f, "failed"), 0);
+
+                // Deleted for real, it is left alone.
+                git_ok(&f.source, &["branch", "-q", "-D", "orch/G3"]);
+                let out = undo_last(&mut f, NOW + 6.0).unwrap();
+                undone_on_canonical_only(&f, &out);
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_an_undo_waiting_while_git_cannot_look_up_the_landed_branch() {
+        for words in [
+            "refs/heads/orch/G3^{commit}",
+            "symbolic-ref --quiet -- refs/heads/orch/G3",
+            "symbolic-ref --quiet HEAD",
+        ] {
+            let mut f = RepoFixture::new();
+            if words.ends_with("HEAD") {
+                land_to_main(&mut f);
+            } else {
+                f.land_to_branch();
+            }
+            leave_undo_unfetched(&mut f);
+            end_with(words, 128);
+            let waits = recover_now(&mut f, NOW + 15.0);
+            leave_unanswered(None);
+            assert_eq!(waits.blocked_landing_sync_goals.len(), 1, "{words}");
+            assert!(pending_undo(&f).is_some(), "{words}");
+            assert_eq!(recover_now(&mut f, NOW + 25.0).synced_landing_goals, ["G3"]);
+        }
+    }
+
+    /// Undo M2 on canonical main alone: the person's repository could not fetch it.
+    fn leave_undo_unfetched(f: &mut RepoFixture) {
+        let out = undo_last_while(f, |_| end_with("fetch", 128));
+        leave_unanswered(None);
+        assert!(
+            matches!(out, UndoLastOutcome::LandingSyncFailed { .. }),
+            "{out:?}"
+        );
+        assert_eq!(rev_parse_commit(&f.source, &canonical_main(f)), None);
+    }
+
+    #[test]
+    fn recovery_goes_on_in_a_repository_that_lacks_the_commit_of_the_undo() {
+        let mut f = RepoFixture::new();
+        f.land_to_branch();
+        leave_undo_unfetched(&mut f);
+        assert_eq!(recover_now(&mut f, NOW + 15.0).synced_landing_goals, ["G3"]);
+        assert_eq!(landed_branch(&f), canonical_main(&f));
+
+        // Nor does it wait for ever for a branch the person took elsewhere.
+        let mut f = RepoFixture::new();
+        f.land_to_branch();
+        leave_undo_unfetched(&mut f);
+        git_ok(&f.source, &["branch", "-q", "-f", "orch/G3", "main"]);
+        let theirs = landed_branch(&f);
+        assert_eq!(recover_now(&mut f, NOW + 15.0), RecoveredReverts::default());
+        assert_eq!(landed_branch(&f), theirs);
+        assert!(pending_undo(&f).is_none());
+    }
+
     #[test]
     fn recovery_leaves_a_revert_open_until_git_says_whether_main_has_it() {
-        for whole_goal in [true, false] {
-            let mut f = RepoFixture::new();
-            let landed = f.land_to_branch();
-            // The manager dies after canonical main moved, before it writes that down.
-            f.conn
-                .execute_batch(
-                    "CREATE TRIGGER fail_hold BEFORE UPDATE ON cards WHEN NEW.state = 'held' \
-                     BEGIN SELECT RAISE(ABORT, 'injected'); END",
-                )
-                .unwrap();
-            let died = if whole_goal {
-                execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0)
-                    .map(drop)
-            } else {
-                undo_last(&mut f, NOW + 5.0).map(drop)
-            };
-            assert!(matches!(died, Err(UndoError::Store(_))), "{died:?}");
-            f.conn.execute_batch("DROP TRIGGER fail_hold").unwrap();
-            assert_ne!(canonical_main(&f), landed);
-
-            let undone = if whole_goal { 2 } else { 1 };
-            let reverts = |f: &RepoFixture, status: &str| -> i64 {
-                let sql = "SELECT COUNT(*) FROM merges \
-                           WHERE revert_of IS NOT NULL AND status = ?1";
-                f.conn.query_row(sql, [status], |r| r.get(0)).unwrap()
-            };
+        for (whole_goal, undone) in [(true, 2), (false, 1)] {
+            let mut f = undo_nobody_wrote_down(whole_goal);
             leave_unanswered(Some("merge-base --is-ancestor"));
             let waits = recover_now(&mut f, NOW + 6.0);
             leave_unanswered(None);

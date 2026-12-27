@@ -103,9 +103,10 @@ pub(crate) enum Unended {
 }
 
 impl Unended {
-    /// `None` for a non-zero exit of git's own. Git::run and Git::stream note every failure of
-    /// theirs (deadline, spawn, a signal, a read, and here the stdout cap). A negative code
-    /// without a note is a signal too.
+    /// `None` for a non-zero exit of git's own. Whether that is an answer is the caller's to say:
+    /// each command has its own code for "no", and 128 mostly means that it failed. Git::run and
+    /// Git::stream note every failure of theirs (deadline, spawn, a signal, a read, and here the
+    /// stdout cap). A negative code without a note is a signal too.
     pub(crate) fn of(err: &GitError) -> Option<Self> {
         match &err.note {
             Some(GitNote::TimedOut(_)) => Some(Self::TimedOut),
@@ -146,7 +147,9 @@ pub(super) fn outcome(
     opts: Opts<'_>,
 ) -> Result<Result<Vec<u8>, i32>, Unended> {
     #[cfg(test)]
-    testing::answers(args)?;
+    if let Some(code) = testing::exit_of(args)? {
+        return Ok(Err(code));
+    }
     // Git::stream runs git from `/`, so a relative `dir` is taken from the manager's working
     // directory here, as the inherited working directory used to give it.
     let dir = std::path::absolute(dir).map_err(|_| Unended::NotStarted)?;
@@ -230,39 +233,74 @@ pub(crate) mod testing {
 
     thread_local! {
         pub(super) static DEADLINE_CAP: Cell<Option<Duration>> = const { Cell::new(None) };
-        static SILENT: Cell<Option<(&'static str, Option<usize>)>> = const { Cell::new(None) };
+        static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+    }
+
+    /// What happens to the gits of this thread whose arguments contain `words`.
+    #[derive(Clone, Copy)]
+    struct Fault {
+        words: &'static str,
+        /// Only the one after so many others, else each of them.
+        before: Option<usize>,
+        /// The exit code it ends with, else no answer in time.
+        code: Option<i32>,
     }
 
     /// From now on no git answers this thread in time when its arguments contain `words`, on a
     /// person's folder and in a landing alike; with `None` each answers again.
     pub(crate) fn leave_unanswered(words: Option<&'static str>) {
-        SILENT.set(words.map(|words| (words, None)));
+        FAULT.set(words.map(|words| Fault {
+            words,
+            before: None,
+            code: None,
+        }));
     }
 
     /// The same for one git alone, the one after `before` others with `words`.
     pub(crate) fn leave_one_unanswered(words: &'static str, before: usize) {
-        SILENT.set(Some((words, Some(before))));
+        FAULT.set(Some(Fault {
+            words,
+            before: Some(before),
+            code: None,
+        }));
     }
 
-    /// `Err` for a git that [`leave_unanswered`] or [`leave_one_unanswered`] names.
-    pub(crate) fn answers(args: &[&str]) -> Result<(), super::Unended> {
-        let Some((words, before)) = SILENT.get() else {
-            return Ok(());
+    /// As [`leave_unanswered`], for a git that ends at once with exit code `code` instead.
+    pub(crate) fn end_with(words: &'static str, code: i32) {
+        FAULT.set(Some(Fault {
+            words,
+            before: None,
+            code: Some(code),
+        }));
+    }
+
+    /// As [`leave_one_unanswered`], for a git that ends at once with exit code `code` instead.
+    pub(crate) fn end_one_with(words: &'static str, before: usize, code: i32) {
+        FAULT.set(Some(Fault {
+            words,
+            before: Some(before),
+            code: Some(code),
+        }));
+    }
+
+    /// The exit code or the `Err` of a git that one of the four above names, else `None`.
+    pub(crate) fn exit_of(args: &[&str]) -> Result<Option<i32>, super::Unended> {
+        let Some(fault) = FAULT.get() else {
+            return Ok(None);
         };
-        if !args.join(" ").contains(words) {
-            return Ok(());
+        if !args.join(" ").contains(fault.words) {
+            return Ok(None);
         }
-        match before {
-            None => Err(super::Unended::TimedOut),
-            Some(0) => {
-                SILENT.set(None);
-                Err(super::Unended::TimedOut)
-            }
+        match fault.before {
+            Some(0) => FAULT.set(None),
             Some(n) => {
-                SILENT.set(Some((words, Some(n - 1))));
-                Ok(())
+                let before = Some(n - 1);
+                FAULT.set(Some(Fault { before, ..fault }));
+                return Ok(None);
             }
+            None => {}
         }
+        fault.code.map(Some).ok_or(super::Unended::TimedOut)
     }
 
     /// Until dropped, no git command this thread runs gets a deadline past `cap`.
