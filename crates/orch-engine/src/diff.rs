@@ -1164,10 +1164,14 @@ mod tests {
             run_git_bytes(repo, "rev-parse", &["rev-parse", sha]).unwrap();
         }
         let one_each = one_each.elapsed();
-        let named = std::time::Instant::now();
-        name_cards(&db, repo, "G1", &mut view).unwrap();
-        let named = named.elapsed();
-        assert!(named < one_each, "{named:?} is not below {one_each:?}");
+        // One fast call tells the two apart, however slow a loaded runner makes the others.
+        let mut name = || {
+            let named = std::time::Instant::now();
+            name_cards(&db, repo, "G1", &mut view).unwrap();
+            named.elapsed()
+        };
+        let named = (0..20).map(|_| name()).find(|t| *t < one_each / 2);
+        assert!(named.is_some(), "never below half of {one_each:?}");
 
         let of = |path: &str| {
             let file = view.files.iter().find(|f| f.path == path).unwrap();
