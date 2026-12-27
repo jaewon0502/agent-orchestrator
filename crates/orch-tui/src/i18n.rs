@@ -780,6 +780,7 @@ screen_text! {
     MakeupStarted = "makeup.started",
     MakeupWidth = "makeup.width",
     MakeupWidthRoom = "makeup.width_room",
+    MakeupWidthMore = "makeup.width_more",
     MakeupWidthFull = "makeup.width_full",
     MakeupRunning = "makeup.running",
     MakeupPick = "makeup.pick",
