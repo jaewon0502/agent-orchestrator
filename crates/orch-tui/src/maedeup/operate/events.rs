@@ -6,13 +6,14 @@ use super::{
     over::{Move, Page, Side, reload},
     page::{Lines, Look, Step},
     peek::log_lines,
+    search::mark,
     summaries::ago,
 };
 use crate::{
     link::peek::decode_log,
     maedeup::{mapping::plain, theme::*},
 };
-use orch_contract::{EventPage, EventRow, Level, RawLogPage, TextOrigin, ids::Kind};
+use orch_contract::{EventPage, EventRow, Level, Locale, RawLogPage, TextOrigin, ids::Kind};
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -24,6 +25,8 @@ const EVERY: Duration = Duration::from_secs(2);
 pub(super) struct Part {
     /// Only what is about this goal.
     pub goal: Option<String>,
+    /// Only warnings and what is above them.
+    pub warn: bool,
     /// Where each older page ends, the shown one last. Empty: the newest page.
     pub before: Vec<i64>,
 }
@@ -40,6 +43,9 @@ pub(super) fn look(part: &Part) -> Look {
     let mut args = json!({});
     if let Some(goal) = &part.goal {
         args["goal_id"] = json!(goal);
+    }
+    if part.warn {
+        args["level"] = json!("warn");
     }
     if let Some(before) = part.before.last() {
         args["before"] = json!(before);
@@ -94,6 +100,17 @@ fn name(kind: &str) -> Option<T> {
     })
 }
 
+/// What happened, and the facts of it.
+fn words(l: Locale, row: &EventRow) -> [String; 2] {
+    let kind = name(&row.kind).map_or_else(|| plain(&row.kind), |name| name.text(l).into());
+    // The engine's own words are the rule here, so only others are marked.
+    let text = match row.text.origin {
+        TextOrigin::Engine => plain(&row.text.text),
+        _ => labelled(l, &row.text),
+    };
+    [kind, text]
+}
+
 fn color(level: Level) -> Color {
     match level {
         Level::High => RED,
@@ -112,26 +129,30 @@ pub(super) fn sheet(v: &Side, part: &Part) -> Sheet {
     let page = read(v);
     match &page {
         None => lines.push(v.pending(T::EventsFailed)),
-        Some(page) if page.rows.is_empty() => {
-            lines.push(Line::from(span(T::EventsNone.text(l), MUTED)));
-        }
-        Some(_) => {}
+        Some(page) => match (page.rows.first(), page.rows.last()) {
+            (Some(first), Some(last)) => {
+                let [first, last] = [first, last].map(|row| ago(l, v.s.at - row.at));
+                let page = (part.before.len() + 1).to_string();
+                let values = [("page", &*page), ("first", &first), ("last", &last)];
+                head.push_str(&format!(" · {}", T::EventsPlace.fill(l, &values)));
+            }
+            _ => {
+                let none = [T::EventsNone, T::EventsNoWarn][usize::from(part.warn)];
+                lines.push(Line::from(span(none.text(l), MUTED)));
+            }
+        },
     }
     for (n, row) in page.iter().flat_map(|page| &page.rows).enumerate() {
         let picked = n == v.row;
-        let kind = name(&row.kind).map_or_else(|| plain(&row.kind), |name| name.text(l).into());
-        // The engine's own words are the rule here, so only others are marked.
-        let text = match row.text.origin {
-            TextOrigin::Engine => plain(&row.text.text),
-            _ => labelled(l, &row.text),
-        };
+        let [kind, text] = words(l, row);
         let first = lines.len();
-        lines.push(Line::from(vec![
+        let mut spans = vec![
             span(if picked { "▸ " } else { "  " }, WHITE),
             span(format!("{}  ", ago(l, v.s.at - row.at)), MUTED),
-            span(format!("{kind}  "), color(row.level)),
-            span(text, if picked { WHITE } else { TEXT }),
-        ]));
+        ];
+        spans.extend(mark(v.find, format!("{kind}  "), color(row.level)));
+        spans.extend(mark(v.find, text, if picked { WHITE } else { TEXT }));
+        lines.push(Line::from(spans));
         if picked {
             if let Some(attempt) = attempt(row) {
                 let open = T::EventLog.fill(l, &[("attempt", &plain(attempt))]);
@@ -145,9 +166,13 @@ pub(super) fn sheet(v: &Side, part: &Part) -> Sheet {
     } else {
         T::EventsOlder
     };
+    let mut about = about.text(l).to_owned();
+    if part.warn {
+        about = format!("{} {about}", T::EventsWarn.text(l));
+    }
     Sheet {
         head,
-        about: about.text(l).into(),
+        about,
         note: None,
         keys: T::KeysEvents,
         lines,
@@ -164,12 +189,16 @@ pub(super) fn key(v: &Side, part: &Part, code: KeyCode) -> Move {
             None => return Move::Step(Step::Nothing),
         },
         KeyCode::Right if turned.before.pop().is_some() => {}
-        KeyCode::Enter if !v.row_shown => return Move::Step(Step::ShowRow),
-        KeyCode::Enter => {
+        KeyCode::Char('f') => (turned.warn, turned.before) = (!part.warn, Vec::new()),
+        KeyCode::Enter | KeyCode::Char('c') if !v.row_shown => return Move::Step(Step::ShowRow),
+        KeyCode::Enter | KeyCode::Char('c') => {
             let row = page.and_then(|page| page.rows.into_iter().nth(v.row));
-            return match row.as_ref().and_then(attempt) {
-                Some(attempt) => Move::Open(log_of(attempt)),
-                None => Move::Step(Step::Nothing),
+            return match row.as_ref().map(|row| (row, attempt(row))) {
+                Some((row, _)) if code != KeyCode::Enter => {
+                    Move::Step(Step::Copy(words(v.l, row).join("  ")))
+                }
+                Some((_, Some(attempt))) => Move::Open(log_of(attempt)),
+                _ => Move::Step(Step::Nothing),
             };
         }
         _ => return reload(v, code),
@@ -207,7 +236,7 @@ pub(super) fn log_sheet(v: &Side, ended: &Ended) -> Sheet {
             let [page, pages] = [log.page + 1, log.pages].map(|n| n.to_string());
             let values = [("attempt", &*head), ("page", &page), ("pages", &pages)];
             head = T::LogTitle.fill(l, &values);
-            log_lines(log, &mut lines);
+            log_lines(v, log, &mut lines);
         }
         None => lines.push(v.pending(T::EventLogGone)),
     }
@@ -227,6 +256,7 @@ pub(super) fn log_key(v: &Side, ended: &Ended, code: KeyCode) -> Move {
     let by = match code {
         KeyCode::Left => -1,
         KeyCode::Right => 1,
+        KeyCode::Char('c') => return Move::Step(Step::Copy(ended.attempt.clone())),
         _ => return reload(v, code),
     };
     match log(v, ended).map(|log| (log.page + by, log.pages)) {
@@ -242,16 +272,17 @@ impl Operate {
     /// Whether the page shows the newest events with the last one selected, or none yet.
     pub(super) fn at_last_event(&self) -> bool {
         let newest = |page: &Page| matches!(page, Page::Events(part) if part.before.is_empty());
-        self.over.last().is_some_and(|over| newest(&over.page))
+        !self.at_match()
+            && self.over.last().is_some_and(|over| newest(&over.page))
             && (self.over_rows()).is_some_and(|rows| self.row >= rows.len().saturating_sub(1))
     }
 
     /// Go to the newest event.
     pub(super) fn last_event(&mut self, now: Instant) {
         if let Some(Page::Events(part)) = self.over.last().map(|over| &over.page) {
-            let goal = part.goal.clone();
-            let before = Vec::new();
-            self.turn_over(Page::Events(Part { goal, before }), now);
+            let mut part = part.clone();
+            part.before.clear();
+            self.turn_over(Page::Events(part), now);
         }
     }
 

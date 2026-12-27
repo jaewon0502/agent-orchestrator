@@ -4,10 +4,13 @@ mod rig;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use orch_contract::Locale;
-use orch_tui::i18n::ScreenText as T;
+use orch_tui::{i18n::ScreenText as T, interaction::terminal::CopyRoute};
 use rig::*;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 fn row(n: i64, kind: &str, targets: &Value, text: &str) -> Value {
     json!({"n": n, "at": 1_765_400_000.0 + n as f64, "kind": kind, "level": "info",
@@ -30,6 +33,13 @@ fn page_of_log(page: i64, line: &str) -> Value {
 
 fn answer(r: &Rig, name: &str, value: Value) {
     r.wire.answers.lock().unwrap().insert(name.into(), value);
+}
+
+/// A log of one page.
+fn short_log(line: &str) -> Value {
+    let mut log = page_of_log(0, line);
+    log["pages"] = json!(1);
+    log
 }
 
 fn picked(r: &mut Rig) -> String {
@@ -269,6 +279,207 @@ fn the_log_fits_the_small_windows_in_both_languages() {
             assert!(shown.contains(T::StopKey.text(locale)), "{shown}");
             assert!(shown.contains(T::EventsTitle.text(locale)), "{shown}");
             assert!(picked(&mut r).contains("merge.done"));
+        }
+    }
+}
+
+/// The log with every key of its own, before anything is pressed there.
+fn open_log(log: Value) -> Rig {
+    let mut r = events(log);
+    r.key('e');
+    r.until_shown(ko(T::EventsNewest));
+    r.settle();
+    r
+}
+
+fn find(r: &mut Rig, text: &str) {
+    r.key('/');
+    text.chars().for_each(|c| r.key(c));
+    r.enter();
+    r.settle();
+}
+
+fn found(at: &str, all: &str) -> String {
+    ko_with(T::FindAt, &[("at", at), ("all", all)])
+}
+
+#[test]
+fn f_shows_only_warnings_and_then_all_again() {
+    let mut r = open_log(log());
+    let level = |r: &Rig| r.wire.args.lock().unwrap()["events"]["level"].clone();
+    assert_eq!(level(&r), Value::Null);
+    let mut warn = row(4, "held", &json!([]), "no key");
+    warn["level"] = json!("warn");
+    answer(&r, "events", json!({"rows": [warn], "before": null}));
+    r.key('ㄹ');
+    r.until_shown("no key");
+    assert_eq!(level(&r), json!("warn"));
+    assert!(r.draw().contains(ko(T::EventsWarn)), "{}", r.draw());
+
+    // The newest page of the same rows, not of all.
+    answer(&r, "events", json!({"rows": [], "before": null}));
+    r.press(KeyCode::End);
+    r.until_shown(ko(T::EventsNoWarn));
+    assert_eq!(level(&r), json!("warn"));
+
+    answer(&r, "events", log());
+    r.key('f');
+    r.until_shown("exit 1");
+    assert_eq!(level(&r), Value::Null);
+    assert!(!r.draw().contains(ko(T::EventsWarn)), "{}", r.draw());
+}
+
+#[test]
+fn the_title_says_which_page_it_is_and_from_when() {
+    let now = scenario("home_card_stages")["snapshot"]["at"]
+        .as_f64()
+        .unwrap();
+    let mut two = log();
+    two["rows"][0]["at"] = json!(now - 7200.0);
+    two["rows"][1]["at"] = json!(now - 900.0);
+    let ago = |text, h, m| {
+        ko_with(
+            T::TimeAgo,
+            &[("time", &ko_with(text, &[("h", h), ("m", m)]))],
+        )
+    };
+    let place = |page| {
+        let (first, last) = (ago(T::TimeHours, "2", "0"), ago(T::TimeMinutes, "0", "15"));
+        ko_with(
+            T::EventsPlace,
+            &[("page", page), ("first", &first), ("last", &last)],
+        )
+    };
+    let mut r = open_log(two);
+    assert!(r.draw().contains(&place("1")), "{}", r.draw());
+    r.press(KeyCode::Left);
+    r.until_shown(&place("2"));
+}
+
+#[test]
+fn slash_finds_a_text_in_the_loaded_rows_and_n_goes_on() {
+    let mut four = log();
+    let rows = four["rows"].as_array_mut().unwrap();
+    rows.insert(0, row(5, "merged", &json!([]), "first Merge"));
+    rows.push(row(9, "merged", &json!([]), "second merge"));
+    let mut r = open_log(four);
+    r.press(KeyCode::Up);
+    assert!(picked(&mut r).contains("exit 1"));
+    find(&mut r, "mERGE");
+    assert!(picked(&mut r).contains("first Merge"), "{}", r.draw());
+    let shown = r.draw();
+    // Rows before this page were not read.
+    for text in [&*found("1", "2"), ko(T::FindPart), ko(T::KeysFound)] {
+        assert!(shown.contains(text), "no {text}:\n{shown}");
+    }
+    for (key, text, at) in [
+        ('n', "second merge", "2"),
+        ('ㅜ', "first Merge", "1"),
+        ('N', "second merge", "2"),
+        ('N', "first Merge", "1"),
+    ] {
+        r.key(key);
+        assert!(picked(&mut r).contains(text), "{key}:\n{}", r.draw());
+        assert!(r.draw().contains(&found(at, "2")), "{key}:\n{}", r.draw());
+    }
+    // Esc ends the search first and closes the page after that.
+    r.press(KeyCode::Esc);
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::EventsTitle)) && !shown.contains(&found("1", "2")));
+    find(&mut r, "nowhere");
+    assert!(r.draw().contains(&found("0", "0")), "{}", r.draw());
+    r.press(KeyCode::Esc);
+    r.press(KeyCode::Esc);
+    assert!(!r.draw().contains(ko(T::EventsNewest)), "{}", r.draw());
+}
+
+#[test]
+fn a_search_can_be_for_an_exclamation_mark_and_esc_closes_its_line_first() {
+    let mut all = log();
+    all["rows"][0]["text"]["text"] = json!("it said panic!");
+    all["before"] = Value::Null;
+    let mut r = open_log(all);
+    find(&mut r, "panic!");
+    assert!(picked(&mut r).contains("it said panic!"), "{}", r.draw());
+    let shown = r.draw();
+    assert!(
+        shown.contains(&found("1", "1")) && !shown.contains(ko(T::FindPart)),
+        "{shown}"
+    );
+    r.key('/');
+    r.key('x');
+    assert!(r.draw().contains(ko(T::KeysFind)), "{}", r.draw());
+    r.press(KeyCode::Esc);
+    assert!(r.draw().contains(&found("1", "1")), "{}", r.draw());
+    assert!(r.none_sent());
+}
+
+#[test]
+fn a_found_row_stays_selected_when_new_ones_come() {
+    let mut r = open_log(log());
+    find(&mut r, "exit");
+    let mut more = log();
+    let next = row(9, "merged", &json!([]), "3f2a1c9");
+    more["rows"].as_array_mut().unwrap().push(next);
+    answer(&r, "events", more);
+    r.now += Duration::from_secs(3);
+    r.until_shown("3f2a1c9");
+    assert!(picked(&mut r).contains("exit 1"), "{}", r.draw());
+}
+
+#[test]
+fn c_copies_the_selected_row_or_the_attempt_of_a_log() {
+    let mut r = open_log(log());
+    answer(&r, "raw_log", short_log("the test failed"));
+    let copied = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&copied);
+    r.screen.set_copier(move |text| {
+        sink.lock().unwrap().push(text.to_owned());
+        CopyRoute::Osc52
+    });
+    r.press(KeyCode::Up);
+    r.key('c');
+    assert_eq!(r.screen.notice(), Some(T::Copied));
+    r.press(KeyCode::Down);
+    r.settle();
+    r.enter();
+    r.until_shown("the test failed");
+    r.settle();
+    r.key('ㅊ');
+    let row = format!("{}  C00013: judging", ko(T::EventCardState));
+    assert_eq!(*copied.lock().unwrap(), [row, "A12".to_owned()]);
+}
+
+/// A key that a narrow window cannot name is one that nobody finds.
+#[test]
+fn every_key_of_the_logs_is_named_in_the_small_windows() {
+    let bare = |text: &str| -> String { text.split_whitespace().collect() };
+    for (language, locale) in [("ko", Locale::Ko), ("en", Locale::En)] {
+        for size in [(80, 24), (48, 15)] {
+            let mut data = scenario("home_card_stages");
+            data["snapshot"]["modes"]["locale"] = json!(language);
+            let mut r = Rig::home(&data);
+            answer(&r, "events", log());
+            answer(&r, "raw_log", short_log("the test failed"));
+            r.size = size;
+            r.key('e');
+            r.until_shown("exit 1");
+            r.settle();
+            let named = |r: &mut Rig, keys: T| {
+                let shown = r.draw();
+                assert!(bare(&shown).contains(&bare(keys.text(locale))), "{shown}");
+            };
+            named(&mut r, T::KeysEvents);
+            r.key('/');
+            named(&mut r, T::KeysFind);
+            "exit".chars().for_each(|c| r.key(c));
+            r.enter();
+            named(&mut r, T::KeysFound);
+            r.press(KeyCode::Esc);
+            r.settle();
+            r.enter();
+            r.until_shown("the test failed");
+            named(&mut r, T::KeysLog);
         }
     }
 }

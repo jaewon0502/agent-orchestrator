@@ -875,7 +875,7 @@ impl Operate {
             return warning;
         }
         let asks = self.asking() || self.dialog.is_some() || self.leaving.is_some();
-        let how = if self.looking() || asks || self.palette.is_some() {
+        let how = if self.looking() || asks || self.palette.is_some() || self.finding() {
             T::Old
         } else if self.draft.borrow().is_some() {
             T::OldEnter
@@ -1189,7 +1189,7 @@ impl Operate {
             if self.follow.get() {
                 offset = end;
             }
-            self.follow.set(offset == end);
+            self.follow.set(offset == end && !self.at_match());
         }
         let height = usize::from(body.height);
         let rows = |(first, last): (usize, usize)| {
@@ -1359,6 +1359,8 @@ impl Operate {
                 (false, false) => T::KeysGoal,
                 (false, true) => T::KeysGoalFill,
             }
+        } else if self.finding() {
+            T::KeysFind
         } else if self.draft.borrow().is_some() {
             T::KeysText
         } else {
@@ -1469,6 +1471,7 @@ impl Operate {
             Purpose::Answer { .. } => T::AskAnswer,
             Purpose::Page { title, .. } => title,
             Purpose::Goal => T::AskGoal,
+            Purpose::Search => T::AskFind,
             _ => T::AskRevise,
         };
         let folded = Folded::new(l, &draft.editor);

@@ -28,6 +28,7 @@ mod page;
 mod peek;
 mod picture;
 mod running;
+mod search;
 mod settings;
 mod skills;
 mod stop;
@@ -110,6 +111,8 @@ enum Purpose {
     Goal,
     Blueprint,
     Plan,
+    /// What to look for on the open page of a log.
+    Search,
     /// Text a page module asked for, about exactly this content.
     Page {
         id: String,
@@ -127,7 +130,7 @@ impl Purpose {
     fn one_line(&self) -> bool {
         matches!(
             self,
-            Self::Answer { .. } | Self::Page { one_line: true, .. }
+            Self::Answer { .. } | Self::Search | Self::Page { one_line: true, .. }
         )
     }
 }
@@ -1372,6 +1375,9 @@ impl Operate {
             if draft.purpose == Purpose::Goal {
                 return self.compose.is_some();
             }
+            if draft.purpose == Purpose::Search {
+                return self.over.last().is_some_and(|over| over.page.searched());
+            }
             if let Purpose::Page { about, .. } = &draft.purpose {
                 return self.goal.as_ref() == Some(&draft.goal)
                     && match about {
@@ -1396,7 +1402,7 @@ impl Operate {
                                 && (s.blueprint.is_some() || self.design_failed(s))
                         }
                         Purpose::Plan => matches!(s.phase, Phase::Planning | Phase::Launching),
-                        Purpose::Goal | Purpose::Page { .. } => false,
+                        Purpose::Goal | Purpose::Search | Purpose::Page { .. } => false,
                     }
             })
         });
@@ -1873,6 +1879,10 @@ impl Operate {
             return false;
         }
         match code {
+            Esc if self
+                .over
+                .last_mut()
+                .is_some_and(|o| o.search.take().is_some()) => {}
             Esc if !self.over.is_empty() => self.close_over(now),
             BackTab if !self.over.is_empty() => {}
             End if self
@@ -2929,6 +2939,9 @@ impl Operate {
     }
 
     fn submit(&mut self, now: Instant) {
+        if self.finding() {
+            return self.start_search();
+        }
         if !self.ready(now) {
             // If this Enter found the line closed, it was the one that ends the text.
             if self.draft.get_mut().is_none() {
@@ -2975,6 +2988,7 @@ impl Operate {
                 free_text: Some(text),
             },
             Purpose::Goal => return self.start_goal(now),
+            Purpose::Search => return,
             Purpose::Blueprint => P::BlueprintRevise { text },
             Purpose::Plan => P::LaunchRevise { text },
         };

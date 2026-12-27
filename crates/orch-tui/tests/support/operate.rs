@@ -67,6 +67,8 @@ pub struct Wire {
     pub slow: Mutex<Option<&'static str>>,
     /// Every lookup that reached the engine.
     pub lookups: Mutex<Vec<String>>,
+    /// The arguments that each of them had last.
+    pub args: Mutex<BTreeMap<String, Value>>,
 }
 
 pub struct Client {
@@ -143,6 +145,9 @@ impl EngineClient for Client {
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
         let mut mock = self.mock()?;
         self.wire.lookups.lock().unwrap().push(name.into());
+        let mut asked = self.wire.args.lock().unwrap();
+        asked.insert(name.into(), args.clone());
+        drop(asked);
         if *self.wire.slow.lock().unwrap() == Some(name) {
             return Err(ClientError::Offline("timed out".into()));
         }

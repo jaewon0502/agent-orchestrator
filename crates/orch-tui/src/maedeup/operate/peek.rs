@@ -5,6 +5,7 @@ use super::{
     draw::{Sheet, labelled},
     over::{Move, Page, Side},
     page::{Lines, Look, Step},
+    search::mark,
 };
 use crate::{
     link::{ForegroundWatch, LinkError, LivePeek},
@@ -107,6 +108,14 @@ impl Watched {
         let pages = self.view().map_or(0, |view| view.raw_pages);
         let shown = self.log.as_ref().and_then(|log| log.shown.as_ref());
         shown.map_or(pages, |page| page.pages.max(pages))
+    }
+
+    /// Whether the open one of the two pages shows only a part of its record.
+    pub fn part(&self) -> bool {
+        match self.log {
+            Some(_) => self.log_pages() > 1,
+            None => self.entries.first().is_some_and(|e| e.index > 0),
+        }
     }
 
     fn turn(&mut self, watch: &ForegroundWatch, s: &Snapshot, follow: bool, now: Instant) {
@@ -248,7 +257,8 @@ fn age(l: Locale, seconds: f64) -> String {
     duration(l, seconds)
 }
 
-fn entry(l: Locale, now: f64, e: &PeekEntry) -> Line<'static> {
+fn entry(v: &Side, e: &PeekEntry) -> Line<'static> {
+    let l = v.l;
     let label = match (e.kind.as_str(), &e.name) {
         ("tool_use", Some(name)) => plain(name),
         ("tool_use", None) => T::PeekTool.text(l).into(),
@@ -261,18 +271,17 @@ fn entry(l: Locale, now: f64, e: &PeekEntry) -> Line<'static> {
         ("compaction", _) => T::DoCompact.text(l).into(),
         (kind, _) => plain(kind),
     };
-    let when = T::TimeAgo.fill(l, &[("time", &age(l, now - e.at))]);
-    let (mark, color) = if e.is_error {
-        ("✗", RED)
+    let when = T::TimeAgo.fill(l, &[("time", &age(l, v.s.at - e.at))]);
+    let (sign, name, color) = if e.is_error {
+        ("✗ ", RED, RED)
     } else {
-        (" ", TEXT)
+        ("  ", WHITE, TEXT)
     };
-    Line::from(vec![
-        span(format!("{mark} "), RED),
-        span(format!("{label} "), if e.is_error { RED } else { WHITE }),
-        span(labelled(l, &e.summary), color),
-        span(format!("  {when}"), MUTED),
-    ])
+    let mut spans = vec![span(sign, RED)];
+    spans.extend(mark(v.find, format!("{label} "), name));
+    spans.extend(mark(v.find, labelled(l, &e.summary), color));
+    spans.push(span(format!("  {when}"), MUTED));
+    Line::from(spans)
 }
 
 /// The question that the two options of an arena card settle. It is in the blueprint.
@@ -320,7 +329,7 @@ pub(super) fn sheet(v: &Side, attempt: &str) -> Option<Sheet> {
     let info = watched.view().and_then(|view| view.model.as_ref());
     let info = info.or(row.and_then(|c| c.model.as_ref()));
     let mut lines = Lines::new();
-    lines.extend(watched.entries.iter().map(|e| entry(l, v.s.at, e)));
+    lines.extend(watched.entries.iter().map(|e| entry(v, e)));
     // An attempt that ended is not read again, also when its last reading failed.
     if watched.ended {
         lines.push(Line::from(span(T::PeekEnded.text(l), GOLD)));
@@ -341,11 +350,11 @@ pub(super) fn sheet(v: &Side, attempt: &str) -> Option<Sheet> {
     })
 }
 
-pub(super) fn log_lines(page: &RawLogPage, out: &mut Lines) {
+pub(super) fn log_lines(v: &Side, page: &RawLogPage, out: &mut Lines) {
     for text in &page.lines {
         let more = if text.truncated { "…" } else { "" };
         let text = plain(&text.text.replace('\t', "    "));
-        out.push(Line::from(span(format!("{text}{more}"), TEXT)));
+        out.push(Line::from(mark(v.find, format!("{text}{more}"), TEXT)));
     }
 }
 
@@ -364,7 +373,7 @@ pub(super) fn log_sheet(v: &Side) -> Option<Sheet> {
     let mut lines = Lines::new();
     let shown = log.shown.as_ref().filter(|p| p.page == log.page);
     if let Some(page) = shown {
-        log_lines(page, &mut lines);
+        log_lines(v, page, &mut lines);
     }
     if watched.ended && (log.failed || shown.is_none()) {
         // The link refuses the log of an attempt that no card has, so no later reading helps.
@@ -396,15 +405,17 @@ pub(super) fn key(v: &Side, attempt: &str, code: KeyCode) -> Move {
     });
     match (code, peer) {
         (KeyCode::Char('r'), _) => Move::Open(Page::Log),
+        (KeyCode::Char('c'), _) => Move::Step(Step::Copy(attempt.into())),
         (KeyCode::Tab, Some(page)) => Move::Turn(page),
         _ => Move::Step(Step::Nothing),
     }
 }
 
-pub(super) fn log_key(code: KeyCode) -> Move {
-    match code {
-        KeyCode::Left => Move::LogPage(-1),
-        KeyCode::Right => Move::LogPage(1),
+pub(super) fn log_key(v: &Side, code: KeyCode) -> Move {
+    match (code, v.peek) {
+        (KeyCode::Left, _) => Move::LogPage(-1),
+        (KeyCode::Right, _) => Move::LogPage(1),
+        (KeyCode::Char('c'), Some(w)) => Move::Step(Step::Copy(w.attempt.clone())),
         _ => Move::Step(Step::Nothing),
     }
 }
@@ -469,6 +480,9 @@ impl Operate {
                 log.newest = page + 1 >= pages;
                 log.failed = false;
                 self.follow.set(true);
+                if let Some(search) = self.over.last_mut().and_then(|o| o.search.as_mut()) {
+                    search.at = None;
+                }
             }
         }
     }

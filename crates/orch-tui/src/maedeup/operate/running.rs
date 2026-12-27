@@ -721,7 +721,7 @@ fn key(v: &View, code: KeyCode) -> Step {
 fn log_of_goal(v: &View) -> Step {
     Step::Over(Page::Events(Part {
         goal: Some(v.goal.goal_id.clone()),
-        before: Vec::new(),
+        ..Part::default()
     }))
 }
 

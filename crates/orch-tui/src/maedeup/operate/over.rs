@@ -1,11 +1,13 @@
 //! Pages over the home that belong to no single goal (DESIGN.md §26). Each reads the newest
 //! frame and at most one lookup, and returns to what was below it.
 use super::{
-    Content, Operate, SETTLE, T, control, doctor,
+    Content, Operate, Purpose, SETTLE, T, control, doctor,
     draw::Sheet,
     events, makeup,
     page::{Found, Look, Step},
-    peek, settings, skills, stop, summaries,
+    peek,
+    search::Search,
+    settings, skills, stop, summaries,
 };
 use crate::{
     link::ForegroundFrame,
@@ -51,6 +53,7 @@ pub(super) struct Over {
     name: Option<String>,
     scroll: u16,
     follow: bool,
+    pub search: Option<Search>,
 }
 
 /// What such a page is drawn from.
@@ -66,6 +69,8 @@ pub(super) struct Side<'a> {
     /// Whether the last drawing had the selected row in it.
     pub row_shown: bool,
     pub peek: Option<&'a peek::Watched>,
+    /// What the person looks for on the page.
+    pub find: Option<&'a str>,
 }
 
 impl<'a> Side<'a> {
@@ -117,6 +122,25 @@ pub(super) fn reload(v: &Side, code: KeyCode) -> Move {
 }
 
 impl Page {
+    /// Whether `/` looks for a text here.
+    pub fn searched(&self) -> bool {
+        matches!(
+            self,
+            Self::Peek(..) | Self::Log | Self::Events(_) | Self::Ended(_)
+        )
+    }
+
+    /// Whether the record goes on outside of what is loaded.
+    fn part(&self, v: &Side) -> bool {
+        let says = |key: &str| v.json().map_or(&Value::Null, |found| &found[key]);
+        match self {
+            Self::Peek(..) | Self::Log => v.peek.is_some_and(|w| w.part()),
+            Self::Events(part) => !part.before.is_empty() || !says("before").is_null(),
+            Self::Ended(_) => says("pages").as_i64() > Some(1),
+            _ => false,
+        }
+    }
+
     fn look(&self, s: &Snapshot) -> Option<Look> {
         match self {
             Self::Summaries | Self::Summary(_) => summaries::look(self),
@@ -180,7 +204,7 @@ impl Page {
             Self::Skills(left_out) => skills::key(v, left_out, code),
             Self::Doctor => reload(v, code),
             Self::Peek(_, attempt) => peek::key(v, attempt, code),
-            Self::Log => peek::log_key(code),
+            Self::Log => peek::log_key(v, code),
             Self::Events(part) => events::key(v, part, code),
             Self::Ended(ended) => events::log_key(v, ended, code),
             Self::Stop => stop::key(v, code),
@@ -201,6 +225,9 @@ impl Operate {
             writable: self.frame.as_ref().is_some_and(ForegroundFrame::writable),
             row_shown: self.row_shown.get(),
             peek: self.peek.as_ref(),
+            find: (self.over.last())
+                .and_then(|over| over.search.as_ref())
+                .map(|search| &*search.text),
         }
     }
 
@@ -219,8 +246,12 @@ impl Operate {
     }
 
     pub(super) fn over_sheet(&self) -> Option<Sheet> {
-        let over = self.over.last()?;
-        over.page.sheet(&self.side(self.snapshot()?))
+        let (over, v) = (self.over.last()?, self.side(self.snapshot()?));
+        let mut sheet = over.page.sheet(&v)?;
+        if let Some(search) = &over.search {
+            search.show(v.l, over.page.part(&v), &mut sheet);
+        }
+        Some(sheet)
     }
 
     pub(super) fn open_over(&mut self, page: Page, now: Instant) {
@@ -236,6 +267,7 @@ impl Operate {
             name: self.row_name(),
             scroll: self.scroll.get(),
             follow: self.follow.get(),
+            search: None,
         });
         self.start_watching(now);
         self.row = row;
@@ -263,7 +295,12 @@ impl Operate {
 
     /// Show this page in the place of the open one. Esc leads back to the same row below.
     pub(super) fn turn_over(&mut self, page: Page, now: Instant) {
-        let Some(old) = self.over.pop() else { return };
+        let Some(mut old) = self.over.pop() else {
+            return;
+        };
+        if let Some(search) = &mut old.search {
+            search.at = None;
+        }
         self.stop_watching(&old.page);
         self.open_over(page.clone(), now);
         if let Some(new) = self.over.last_mut() {
@@ -293,6 +330,13 @@ impl Operate {
         let (Some(over), Some(s)) = (self.over.last(), self.snapshot()) else {
             return;
         };
+        match code {
+            KeyCode::Char('/') if over.page.searched() => {
+                return self.open_line(String::new(), Purpose::Search);
+            }
+            KeyCode::Char('n' | 'N') if over.search.is_some() => return self.go_to_match(code),
+            _ => {}
+        }
         match over.page.key(&self.side(s), code) {
             Move::Step(step) => self.run_step(step, now),
             Move::Open(page) => self.open_over(page, now),

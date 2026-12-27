@@ -4,7 +4,8 @@
 mod rig;
 
 use crossterm::event::KeyCode;
-use orch_tui::i18n::ScreenText as T;
+use orch_tui::{i18n::ScreenText as T, interaction::terminal::CopyRoute};
+use ratatui::{Terminal, backend::TestBackend, style::Color};
 use rig::*;
 use serde_json::{Value, json};
 use std::{sync::atomic::Ordering::SeqCst, time::Duration};
@@ -527,4 +528,104 @@ fn a_warning_of_a_limit_and_a_compaction_are_named_in_words() {
     let shown = r.draw();
     assert!(shown.contains(ko(T::DoCompact)), "{shown}");
     assert!(!shown.contains("rate_limit"), "{shown}");
+}
+
+/// The text of the match that the person is at: it alone is dark on gold.
+fn at_match(r: &Rig) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(r.size.0, r.size.1)).unwrap();
+    let done = terminal.draw(|f| f.render_widget(&r.screen, f.area()));
+    let buffer = done.unwrap().buffer;
+    let row = |y| {
+        let cells = (0..r.size.0).map(|x| &buffer[(x, y)]);
+        let marked = cells.filter(|c| c.bg == Color::from_u32(0xffd75f));
+        marked.map(|c| c.symbol()).collect::<String>()
+    };
+    // The first row has the badge of the access.
+    let rows = (1..r.size.1).map(row);
+    rows.filter(|row| !row.is_empty()).collect()
+}
+
+fn find(r: &mut Rig, text: &str) {
+    r.settle();
+    r.key('/');
+    text.chars().for_each(|c| r.key(c));
+    r.enter();
+    r.draw();
+}
+
+fn found(at: &str, all: &str) -> String {
+    ko_with(T::FindAt, &[("at", at), ("all", all)])
+}
+
+#[test]
+fn a_search_goes_through_the_loaded_page_of_the_log_and_holds_it_there() {
+    let mut r = on_card(&scenario("peek_testing"), "C00012");
+    r.size = (100, 16);
+    log_page(&r, 2, 3, 60);
+    r.enter();
+    r.until_shown("npx vitest run");
+    r.key('r');
+    r.until_shown("line-2-59");
+    // 5 and 50 to 59.
+    find(&mut r, "LINE-2-5");
+    let shown = r.draw();
+    for text in ["line-2-5 ", &*found("1", "11"), ko(T::FindPart)] {
+        assert!(shown.contains(text), "no {text}:\n{shown}");
+    }
+    assert_eq!(at_match(&r), ["line-2-5"]);
+    r.key('N');
+    let shown = r.draw();
+    assert!(
+        shown.contains("line-2-59") && shown.contains(&found("11", "11")),
+        "{shown}"
+    );
+    // The page has reached its end and grows, but the person looks at what was found.
+    log_page(&r, 2, 3, 90);
+    until(&mut r, start(T::PeekFresh));
+    assert_eq!(at_match(&r), ["line-2-5"]);
+    assert!(r.draw().contains("line-2-59"), "{}", r.draw());
+    // The same search goes on in the page before.
+    log_page(&r, 1, 3, 60);
+    r.press(KeyCode::Left);
+    until(&mut r, "line-1-59");
+    assert!(r.draw().contains(&found("0", "0")), "{}", r.draw());
+    r.press(KeyCode::Esc);
+    let shown = r.draw();
+    assert!(
+        shown.contains("line-1-59") && !shown.contains(&found("0", "0")),
+        "{shown}"
+    );
+    assert!(r.none_sent());
+}
+
+#[test]
+fn a_search_finds_what_the_attempt_did_and_c_copies_its_id() {
+    let mut r = on_card(&scenario("peek_testing"), "C00012");
+    r.size = (100, 16);
+    let copied = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&copied);
+    r.screen.set_copier(move |text| {
+        sink.lock().unwrap().push(text.to_owned());
+        CopyRoute::Osc52
+    });
+    r.enter();
+    r.until_shown("npx vitest run");
+    r.settle();
+    r.key('ㅊ');
+    find(&mut r, "places");
+    let shown = r.draw();
+    // All that the attempt did is on the page.
+    assert!(
+        shown.contains(&found("1", "6")) && !shown.contains(ko(T::FindPart)),
+        "{shown}"
+    );
+    assert_eq!(at_match(&r), ["places"]);
+    r.key('n');
+    assert!(r.draw().contains(&found("2", "6")), "{}", r.draw());
+    r.press(KeyCode::Esc);
+    r.key('r');
+    r.until_shown("AssertionError");
+    r.settle();
+    r.key('c');
+    assert_eq!(*copied.lock().unwrap(), ["A31", "A31"]);
 }
