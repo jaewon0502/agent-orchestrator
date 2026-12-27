@@ -47,9 +47,10 @@ use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
 use super::envcache::{Cache, Project};
-use super::{landing, local};
+use super::landing::{self, rev_parse_commit, run_git, run_git_with};
+use super::local;
 use crate::criteria::{self, DoneCriterion};
-use crate::gitops::{CommitIdentity, TRANSPORT_ENV};
+use crate::gitops::CommitIdentity;
 use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
 use crate::loopback::Stubs;
 use crate::phase0::folder::{self, FolderGuard};
@@ -2304,7 +2305,7 @@ fn apply_landed_target_revert(
     let Some(canonical_str) = canonical_repo.to_str() else {
         return Err(LandingBlockReason::InvalidRepository);
     };
-    if landing::run_git(
+    if run_git(
         &prep.source_canon,
         false,
         &["fetch", "--no-tags", "--", canonical_str, "refs/heads/main"],
@@ -2320,7 +2321,7 @@ fn apply_landed_target_revert(
     if prep.checked_out_main {
         checkout_allowed(&prep.source_canon, guard)?;
         let clear_merge_opts = format!("branch.{}.mergeOptions=", prep.branch);
-        if landing::run_git(
+        if run_git(
             &prep.source_canon,
             false,
             &[
@@ -2343,7 +2344,7 @@ fn apply_landed_target_revert(
         {
             return Err(LandingBlockReason::NotFastForward);
         }
-    } else if landing::run_git(
+    } else if run_git(
         &prep.source_canon,
         false,
         &[
@@ -2430,18 +2431,12 @@ fn prepare_revert_commits(
         .last()
         .and_then(|oldest| rev_parse_tree(&scratch, &format!("{}^", oldest.commit_sha)));
 
+    let who = who.env(None);
+    let env: Vec<_> = who.iter().map(|(key, value)| (*key, &**value)).collect();
     let mut steps = Vec::with_capacity(targets.len());
     for target in targets {
-        let ok = build_git_cmd(
-            &scratch,
-            false,
-            &["revert", "--no-edit", &target.commit_sha],
-        )
-        .envs(who.env(None))
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-        if !ok {
+        let revert = ["revert", "--no-edit", &target.commit_sha];
+        if run_git_with(&scratch, false, &revert, None, &env).is_none() {
             return Ok(PrepareResult::Conflict {
                 merge_id: target.merge_id.clone(),
                 card_id: target.card_id.clone(),
@@ -2504,13 +2499,6 @@ fn apply_prepared_to_canonical(
     .is_some())
 }
 
-fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
-    let target = format!("{rev}^{{commit}}");
-    let out = run_git(dir, true, &["rev-parse", "--verify", "--quiet", &target])?;
-    let sha = String::from_utf8(out).ok()?.trim().to_owned();
-    is_hex_sha(&sha).then_some(sha)
-}
-
 fn rev_parse_tree(dir: &Path, rev: &str) -> Option<String> {
     let target = format!("{rev}^{{tree}}");
     let out = run_git(dir, true, &["rev-parse", "--verify", "--quiet", &target])?;
@@ -2522,35 +2510,6 @@ fn is_hex_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// `git -C <dir>` for the scratch tree and canonical only: repositories the manager made, whose
-/// config names no program. Git in the person's source goes through [`landing::run_git`].
-fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
-    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let mut cmd = Command::new("git");
-    cmd.env_clear()
-        .env("PATH", path_env)
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .envs(TRANSPORT_ENV.iter().copied());
-    if read_only {
-        cmd.env("GIT_OPTIONAL_LOCKS", "0");
-    }
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    cmd
-}
-
-fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
-    let out = build_git_cmd(dir, read_only, args).output().ok()?;
-    out.status.success().then_some(out.stdout)
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use std::fs;
@@ -2559,22 +2518,10 @@ pub(super) mod tests {
     use orch_contract::LandingTarget;
 
     use super::*;
-    use crate::manager::landing::lures::{self, ALL, Folder, Lure};
+    use crate::manager::landing::lures::{self, ALL, Folder, Lure, git as git_ok};
     use crate::manager::landing::{LandingOutcome, LandingRequest, land};
 
     const NOW: f64 = 1_765_400_000.0;
-
-    fn git_ok(dir: &Path, args: &[&str]) -> String {
-        let out = build_git_cmd(dir, false, args)
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@local")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@local")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    }
 
     struct RepoFixture {
         _tmp: tempfile::TempDir,
@@ -5254,26 +5201,5 @@ EOF\n\
                 .run(wt.path(), RevertCheckScope::TreeChanged)
                 .unwrap()
         );
-    }
-
-    #[test]
-    fn a_canonical_config_cannot_make_a_read_run_a_program() {
-        use crate::gitops::lure::{Lure, bare};
-        let read = [
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "refs/remotes/origin/HEAD^{commit}",
-        ];
-        for lure in Lure::ALL {
-            let l = bare(lure);
-            l.check_site(
-                || {
-                    let head = rev_parse_commit(&l.repo, "refs/remotes/origin/HEAD");
-                    assert_eq!(head, None, "{lure:?}");
-                },
-                || build_git_cmd(&l.repo, true, &read),
-            );
-        }
     }
 }

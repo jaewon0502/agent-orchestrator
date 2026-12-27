@@ -267,7 +267,7 @@ fn rev_list_stdin(dir: &Path, args: &[&str], revs: &[String]) -> Option<Vec<u8>>
         .chain(args.iter().copied())
         .chain(["--stdin"])
         .collect();
-    run_git_input(dir, true, &args, Some(input.as_bytes()))
+    run_git_with(dir, true, &args, Some(input.as_bytes()), &[])
 }
 
 /// The listed commits of `shas` that exist in `dir`, in one read-only git rev-list.
@@ -808,21 +808,23 @@ const SOURCE_CONFIG: &[&str] = &["core.alternateRefsCommand="];
 /// it exits 0; `None` when the hooks cannot be listed or turned off, or git cannot be found or
 /// started, is older than gitops accepts, exits non-zero or runs past its deadline.
 pub(super) fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
-    run_git_input(dir, read_only, args, None)
+    run_git_with(dir, read_only, args, None, &[])
 }
 
-/// [`run_git`] with `input` on git's stdin.
-fn run_git_input(
+/// [`run_git`] with `input` on git's stdin and `env` over its environment.
+pub(super) fn run_git_with(
     dir: &Path,
     read_only: bool,
     args: &[&str],
     input: Option<&[u8]>,
+    env: &[(&str, &str)],
 ) -> Option<Vec<u8>> {
     let (git, argv, config) = landing_git(dir, read_only, args)?;
     let config: Vec<&str> = config.iter().map(String::as_str).collect();
     let run = Run {
         config: &config,
         input,
+        env,
         ..Run::default()
     };
     git.run(&argv, &run).ok().map(|res| res.stdout)
@@ -873,7 +875,7 @@ pub(super) fn is_work_tree(dir: &Path) -> bool {
         .is_some_and(|out| String::from_utf8_lossy(&out).trim() == "true")
 }
 
-fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
+pub(super) fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
     let target = format!("{rev}^{{commit}}");
     let out = run_git(dir, true, &["rev-parse", "--verify", "--quiet", &target])?;
     let sha = String::from_utf8(out).ok()?.trim().to_owned();
