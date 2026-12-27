@@ -288,6 +288,10 @@ fn each_card_says_its_state_its_reason_and_who_acts() {
 
 /// The line of one card in `state` whose activity has this stage.
 fn staged(locale: &str, state: &str, stage: &Value) -> String {
+    let verb = match state {
+        "ready" => "waiting_env",
+        _ => "checking",
+    };
     let mut data = scenario("home_running");
     let mut id = None;
     mutate(&mut data["snapshot"], &mut |map| {
@@ -299,7 +303,7 @@ fn staged(locale: &str, state: &str, stage: &Value) -> String {
             map.insert("state".into(), json!(state));
             map.insert(
                 "activity".into(),
-                json!({"at": 1.0, "verb": "checking", "object": null, "stage": stage,
+                json!({"at": 1.0, "verb": verb, "object": null, "stage": stage,
                     "idle_s": 0, "tool_calls": 0}),
             );
         }
@@ -325,6 +329,18 @@ fn a_stage_that_says_the_state_again_is_shown_once() {
             assert_eq!(shown, staged(tag, state, &Value::Null));
         }
     }
+}
+
+/// The first card on a new main waits for its full test. That is the reason, so none is missing.
+#[test]
+fn a_ready_card_that_something_is_prepared_for_misses_no_reason() {
+    let stage = json!({"key": "stage.waiting_env", "args": {}});
+    let shown = staged("ko", "ready", &stage);
+    let none = T::NotGiven.text(Locale::Ko);
+    assert!(
+        shown.contains("실행 환경 준비 대기 중") && !shown.contains(none),
+        "{shown}"
+    );
 }
 
 #[test]

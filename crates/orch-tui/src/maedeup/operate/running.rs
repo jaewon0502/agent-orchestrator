@@ -1273,9 +1273,11 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
         } else {
             stall(s, card)
         };
+        // What the engine makes ready for it first is its reason, and the stage below says it.
+        let prepared = (card.activity.as_ref()).is_some_and(|a| a.verb == ActivityVerb::WaitingEnv);
         if let Some(stall) = stall {
             text.push_str(&format!(" · {}: {}", T::Why.text(l), stall.text(l)));
-        } else if let Some(why) = why {
+        } else if let Some(why) = why.filter(|_| known || !prepared) {
             text.push_str(&format!(" · {}: {}", T::Why.text(l), why.text(l)));
             if why == T::HeldStrikes
                 && let Some(hold) = &card.hold
