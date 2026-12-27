@@ -2,7 +2,7 @@
 //! repository, made once and then read by the checks and the workers. An approved change of
 //! the packages is a new lock file, and so a new environment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -895,19 +895,25 @@ impl Member {
 
 /// What `path` can still mean once it came into `folder`, both by their parts.
 fn left_in(path: &[&str], folder: &[&str]) -> Vec<String> {
-    let Some((next, rest)) = folder.split_first() else {
-        return vec![path.join("/")];
-    };
-    match path.split_first() {
-        None => Vec::new(),
-        Some((&"**", after)) => {
-            let mut left = left_in(after, folder);
-            left.extend(left_in(path, rest));
-            left
+    // The places in `path` where it can be, each once.
+    let mut at = BTreeSet::from([0]);
+    for name in folder {
+        let mut next = BTreeSet::new();
+        while let Some(i) = at.pop_first() {
+            match path.get(i) {
+                Some(&"**") => {
+                    next.insert(i);
+                    at.insert(i + 1);
+                }
+                Some(part) if glob_match(name, part, true) => {
+                    next.insert(i + 1);
+                }
+                _ => {}
+            }
         }
-        Some((part, after)) if glob_match(next, part, true) => left_in(after, rest),
-        Some(_) => Vec::new(),
+        at = next;
     }
+    at.into_iter().map(|i| path[i..].join("/")).collect()
 }
 
 /// The members with files in the paths `within`. What is there already goes, or gets other
@@ -1649,6 +1655,25 @@ esac
         assert_eq!(out.exit, 0, "{said}");
         assert!(said.contains("project/src/own/__init__.py"), "{said}");
         assert_ne!(run(machine.root.path().to_owned()).exit, 0);
+    }
+
+    #[test]
+    fn what_is_left_of_a_path_in_a_folder_is_told_once_each() {
+        let left = |path: &str, folder: &str| {
+            let (path, folder): (Vec<_>, Vec<_>) =
+                (path.split('/').collect(), folder.split('/').collect());
+            left_in(&path, &folder)
+        };
+        assert_eq!(left("crates/a*/child/src/**", "crates/a"), ["child/src/**"]);
+        assert_eq!(left("crates/**/src", "crates/a"), ["**/src"]);
+        assert_eq!(
+            left("crates/**/**/src", "crates/a"),
+            ["**/**/src", "**/src"]
+        );
+        assert_eq!(left("crates/b/**", "crates/a"), [""; 0]);
+        // Each place in the path at most once, however many ways lead there.
+        let (path, folder) = (["**/a"; 6].join("/"), ["a"; 10].join("/"));
+        assert!(left(&path, &folder).len() <= 12);
     }
 
     #[test]
