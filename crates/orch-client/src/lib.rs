@@ -19,7 +19,10 @@ pub mod process;
 #[cfg(unix)]
 mod socket;
 #[cfg(unix)]
-pub use socket::{SocketAccess, SocketClient, read_snapshot};
+pub use socket::{
+    ACTION_GREETING, ACTION_LIMIT, LEASE_LASTS, RENEW_EVERY, SocketAccess, SocketClient,
+    read_snapshot,
+};
 
 use std::fmt;
 
