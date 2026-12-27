@@ -19,7 +19,10 @@ pub mod process;
 #[cfg(unix)]
 mod socket;
 #[cfg(unix)]
-pub use socket::{SocketAccess, SocketClient, read_snapshot};
+pub use socket::{
+    ACTION_GREETING, ACTION_LIMIT, LEASE_LASTS, RENEW_EVERY, SocketAccess, SocketClient,
+    read_snapshot,
+};
 
 use std::fmt;
 
@@ -91,6 +94,17 @@ pub trait EngineClient {
 
     /// `ux_act`: one action request (§27.5).
     fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError>;
+
+    /// [`act`](Self::act) that tells an action that was never sent from one whose answer is
+    /// missing. The outer error means that nothing was sent, so it is safe to ask the person
+    /// again. After an inner `Offline` the engine may have carried the action out. A client that
+    /// cannot tell them apart takes every error for the second.
+    fn try_act(
+        &mut self,
+        request: &ActionRequest,
+    ) -> Result<Result<ActionResponse, ClientError>, ClientError> {
+        Ok(self.act(request))
+    }
 
     /// `ux_query`: a read-only query by name with its arguments (§27.5, `QUERIES`). The answer
     /// is the JSON of the query's type (`PeekView`, `Briefing`, ...), decoded by the caller.

@@ -332,7 +332,9 @@ impl Home {
         let plain = self.0.join("plain");
         script(
             &plain,
-            &format!("#!/bin/sh\necho $$ > \"$ENTRY_PID\"\nTERM=dumb exec '{ORCH}' \"$@\"\n"),
+            &format!(
+                "#!/bin/sh\necho $$ > \"$ENTRY_PID\"\nstty rows 30 cols 120\nTERM=dumb exec '{ORCH}' \"$@\"\n"
+            ),
         );
         plain
     }
@@ -540,6 +542,55 @@ fn a_login_starts_from_the_page_and_a_home_without_one_says_so() {
     );
 }
 
+/// A manager that runs without a route is set up from plain text too, where the page cannot be
+/// drawn (§23.1), and goes on running.
+#[test]
+fn a_login_made_beside_a_running_manager_is_taken_without_the_page() {
+    let home = Home::new();
+    home.python();
+    home.repository();
+    script(
+        &home.0.join("bin/claude"),
+        "#!/bin/sh\ncase \"$1 $2\" in\n'--version ') echo '2.1.337 (Claude Code)';;\n'auth status') test -e \"$HOME/in\" || { echo '{\"loggedIn\":false}'; exit 1; };;\n*) exit 1;;\nesac\n",
+    );
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.no_roles");
+    orch.starts();
+    orch.opens();
+    orch.quits();
+    assert_eq!(orch.ends().0, 0);
+    let lock = || fs::read_to_string(home.state().join("manager.lock")).unwrap();
+    let (manager, routes) = (lock(), home.0.join("config/control/routes.toml"));
+    let question = ko("open_new").lines().next().unwrap().to_owned();
+
+    fs::write(home.0.join("in"), "").unwrap();
+    let mut orch = home.types_plain(&[]);
+    orch.shows(&question);
+    orch.types("q\r");
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&ko("open_cancelled")), "{text}");
+    assert!(!routes.exists());
+
+    let mut orch = home.types_plain(&[]);
+    orch.shows(&question);
+    orch.types("\r");
+    orch.until("the routes", |_| routes.exists());
+    // It waits to be confirmed, as a change of the settings does, and is not asked about again.
+    orch.waits_for("control_apply");
+    orch.opens();
+    orch.quits();
+    let (_, text) = orch.ends();
+    assert!(!text.contains(&ko("open_starting")), "{text}");
+    let written = fs::read_to_string(&routes).unwrap();
+    let mut orch = home.types_plain(&[]);
+    orch.opens();
+    orch.quits();
+    assert!(!orch.ends().1.contains(&question));
+    assert_eq!(fs::read_to_string(&routes).unwrap(), written);
+    assert_eq!(lock(), manager, "the same manager");
+}
+
 /// §6.3: `orch login` runs the CLI's own login in the managed folder, which only its owner can
 /// open, and says whether it is logged in. A CLI the settings do not name yet is offered.
 #[test]
@@ -673,6 +724,186 @@ fn leaving_after_a_managed_login_says_what_stays() {
     let stays = about("open_left_login", home.state().to_str().unwrap());
     assert!(text.contains(&stays), "{text}");
     assert!(!text.contains(&ko("open_cancelled")), "{text}");
+}
+
+/// §23.1: a CLI that was taken out is not proposed again, on the page and in the question of a
+/// terminal that cannot draw it, until the person takes it back: when `orch` says that it is left
+/// out, or with `orch login`. The page never shows it as one that will be used.
+#[test]
+fn a_cli_taken_out_on_the_page_stays_out_until_it_is_taken_back() {
+    let home = Home::new();
+    home.python();
+    home.repository();
+    script(
+        &home.0.join("bin/claude"),
+        "#!/bin/sh\ncase \"$1 $2\" in\n'--version ') echo '2.1.337 (Claude Code)';;\n'auth status') test -e \"$HOME/in\" || { echo '{\"loggedIn\":false}'; exit 1; };;\n*) exit 1;;\nesac\n",
+    );
+    script(
+        &home.0.join("bin/codex"),
+        "#!/bin/sh\ncase \"$*\" in\n--version) echo 'codex-cli 0.175.0';;\n'login status') if test -e \"$CODEX_HOME/in\"; then echo 'Logged in using ChatGPT'; else echo 'Not logged in'; exit 1; fi;;\n'debug models') echo '{\"models\":[{\"slug\":\"codex-test\",\"priority\":1,\"visibility\":\"list\"}]}';;\nlogin) echo TYPE-HERE; read answer; : >\"$CODEX_HOME/in\";;\n*) exit 2;;\nesac\n",
+    );
+    let login = || {
+        let mut orch = home.types(&["login", "codex"]);
+        orch.shows("TYPE-HERE");
+        orch.types("me\r");
+        assert_eq!(orch.ends().0, 0);
+    };
+    let left_out = || fs::read_to_string(home.state().join("left-out-clis")).unwrap_or_default();
+    let routes = home.0.join("config/control/routes.toml");
+    login();
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.badge.judge.single");
+    // The second row of the settings is Codex.
+    for key in ["o", "\u{1b}[B", " "] {
+        orch.types(key);
+        thread::sleep(Duration::from_millis(300));
+    }
+    orch.draws("ui.operate.first.left_out");
+    // One Enter closes the settings, the next one starts.
+    orch.starts();
+    orch.starts();
+    orch.opens();
+    orch.quits();
+    assert_eq!(orch.ends().0, 0);
+    assert_eq!(left_out(), "codex\n");
+
+    let kept_out = about("open_kept_out", "codex");
+    for _ in 0..2 {
+        let mut orch = home.types(&[]);
+        // The page says so by itself, and nothing is asked before it.
+        orch.draws("ui.operate.first.left_out");
+        assert!(orch.screen().contains("codex"), "{}", orch.screen());
+        orch.starts();
+        orch.opens();
+        orch.quits();
+        assert_eq!(orch.ends().0, 0);
+        assert_eq!(left_out(), "codex\n");
+        assert!(!routes.exists());
+    }
+    // Taken back on the page, it is proposed again. Without a start nothing is kept.
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.left_out");
+    for key in ["o", "\u{1b}[B", " "] {
+        orch.types(key);
+        thread::sleep(Duration::from_millis(300));
+    }
+    orch.draws("ui.operate.badge.judge.single");
+    orch.types("q");
+    thread::sleep(Duration::from_millis(300));
+    orch.types("q");
+    assert_eq!(orch.ends().0, 1);
+    assert_eq!(left_out(), "codex\n");
+
+    // A terminal that cannot draw the page is asked in plain text.
+    fs::write(home.0.join("in"), "").unwrap();
+    assert_eq!(home.types(&["stop"]).ends().0, 0);
+    home.no_manager();
+    let used = |answer: Option<&str>| {
+        let mut orch = home.types_plain(&[]);
+        if let Some(answer) = answer {
+            orch.shows(&kept_out);
+            orch.types(answer);
+        }
+        orch.shows(ko("open_new").lines().next().unwrap());
+        orch.types("q\r");
+        let (_, text) = orch.ends();
+        let table: toml::Table = include_str!("../messages/ko.toml").parse().unwrap();
+        let asked = table["open_new"].as_str().unwrap();
+        let before = asked
+            .split_once("{used}")
+            .unwrap()
+            .0
+            .lines()
+            .last()
+            .unwrap();
+        let (told, used) = text.split_once(before).unwrap();
+        assert_eq!(told.contains(&kept_out), answer.is_some(), "{text}");
+        used.lines().next().unwrap().trim().to_owned()
+    };
+    assert_eq!(used(Some("\r")), "claude");
+    login();
+    assert_eq!(left_out(), "");
+    assert_eq!(used(None), "claude, codex");
+    fs::write(home.state().join("left-out-clis"), "claude\n").unwrap();
+    let mut orch = home.types_plain(&[]);
+    orch.shows(&about("open_kept_out", "claude"));
+    orch.types("y\r");
+    orch.shows(ko("open_new").lines().next().unwrap());
+    orch.types("q\r");
+    orch.ends();
+    assert_eq!(left_out(), "");
+}
+
+/// A login that the person left out is not told as a missing one, also where nothing but the
+/// note about it is left of the installation.
+#[test]
+fn a_start_with_every_login_left_out_says_so() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    fs::create_dir_all(home.state()).unwrap();
+    fs::write(home.state().join("left-out-clis"), "claude\n").unwrap();
+    let mut orch = home.types_plain(&[]);
+    orch.shows(&about("open_kept_out", "claude"));
+    orch.types("\r");
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1, "{text}");
+    let told = ko("open_all_left_out").replace("{harnesses}", "claude");
+    let first = told.split(". ").next().unwrap();
+    assert!(text.contains(first), "{text}");
+    assert!(!home.state().join("orch.db").exists());
+}
+
+/// What a manager wrote before it died is still there after the next one started, each begins
+/// with a line that says when, and a long log keeps its end only.
+#[test]
+fn the_log_of_an_earlier_manager_is_kept_within_a_bound() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    let path = home.state().join("manager.log");
+    let log = || fs::read_to_string(&path).unwrap();
+    let starts = |text: &str| {
+        let version = format!(" starts, orch {}", env!("CARGO_PKG_VERSION"));
+        text.lines().filter(|l| l.ends_with(&version)).count()
+    };
+    let stop = || {
+        assert_eq!(home.types(&["stop"]).ends().0, 0);
+        home.no_manager();
+    };
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.starts();
+    orch.opens();
+    orch.quits();
+    assert_eq!(orch.ends().0, 0);
+    assert_eq!(starts(&log()), 1, "{}", log());
+    stop();
+    let again = |wrote: &str| {
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(wrote.as_bytes()).unwrap();
+        let mut orch = home.types(&["resume"]);
+        orch.shows(&ko("open_stopped"));
+        orch.types("\r");
+        orch.opens();
+        orch.quits();
+        assert_eq!(orch.ends().0, 0);
+        stop();
+        log()
+    };
+    let text = again("its last words\n");
+    assert!(text.contains("its last words\n"), "{text}");
+    assert_eq!(starts(&text), 2, "{text}");
+    let text = again(&format!(
+        "{}its very last words\n",
+        "tick\n".repeat(400_000)
+    ));
+    assert!(text.len() < 1 << 20, "{}", text.len());
+    assert!(text.starts_with("tick\n") && text.contains("its very last words\n"));
+    assert_eq!(starts(&text), 1);
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
 }
 
 /// An agent CLI above the tests is refused at the human socket (§2.1), so everything a test
