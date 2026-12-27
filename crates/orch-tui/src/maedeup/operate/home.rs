@@ -1,7 +1,7 @@
 //! The keys of the home: what the selected row of `todo` offers (DESIGN.md §26.4, §26.11).
 use super::{
-    Content, NO_ROW, Operate, SETTLE, T, events::Part, find, finish, over::Page, page::Step, peek,
-    running, stop,
+    Content, NO_ROW, Operate, P, SETTLE, T, events::Part, find, finish, over::Page, page::Step,
+    peek, running, stop,
 };
 use crate::link::ForegroundFrame;
 use crate::maedeup::{Page as HomePage, Source, mapping::decide_order};
@@ -182,6 +182,13 @@ impl Operate {
             }),
             _ => (key == "enter").then_some(Act::Read),
         }
+    }
+
+    /// Whether Enter on this row of the home asks the engine to resume. A stop can hold up more
+    /// than a running goal, so none has to be there for it (§26.4).
+    pub(super) fn resumes(&self, s: &Snapshot, row: &TodoItem) -> bool {
+        matches!(self.act_of(s, row, "enter"), Some(Act::Run(Step::Send(request)))
+            if matches!(request.params, P::Resume { .. }))
     }
 
     /// The keys of the home itself (§26.11). No row of `todo` has one of these letters.

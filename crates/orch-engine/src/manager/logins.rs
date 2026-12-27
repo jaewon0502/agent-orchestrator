@@ -1,6 +1,8 @@
 //! The logins of the routes (§6.3). Each CLI's free check runs beside the manager: at start,
 //! when a route is turned on, after a run that needed a login, and from time to time. A login
 //! that is missing switches off every route of the CLI; once it is back they come on again.
+//! Without any route nothing is checked: the person chooses the first ones when they open orch
+//! (§23.1), and `orch status` tells them to.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -345,6 +347,17 @@ mod tests {
             run(&mut logins, &mut conn, 11.0 + EVERY_S + MISSING_EVERY_S),
             ["agy", "claude"]
         );
+    }
+
+    /// The first routes are the person's to choose, so without one a login changes nothing.
+    #[test]
+    fn without_a_route_no_login_is_asked_for() {
+        let mut conn = db();
+        conn.execute("DELETE FROM offerings", []).unwrap();
+        let mut logins = Logins::new(std::sync::Arc::new(|_: &str| LoginState::Ok));
+        assert!(!logins.step(&mut conn, 10.0).unwrap());
+        assert!(!logins.step(&mut conn, 10.0 + EVERY_S).unwrap());
+        assert!(logins.running.is_none());
     }
 
     /// A person logged in and asked while an older check still ran: its answer is out of date.

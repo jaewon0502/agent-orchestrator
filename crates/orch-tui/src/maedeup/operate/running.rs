@@ -5,7 +5,7 @@
 //! and fields alone, never from the text beside them.
 use super::{
     P, T,
-    draw::{block, label, labelled, one_way},
+    draw::{all_stopped, block, label, labelled, one_way},
     events::{self, Part},
     evidence,
     finish::choice as numbered,
@@ -1212,6 +1212,8 @@ fn engine(v: &View, out: &mut Lines) {
     let state = match engine.state {
         EngineState::Running => None,
         EngineState::Starting => Some(T::EngineStarting),
+        // The line above the page and the scope below say it. The engine calls it a pause.
+        EngineState::Paused if all_stopped(v.snapshot) => None,
         EngineState::Paused => Some(T::EnginePaused),
         EngineState::Stopped => Some(T::EngineStopped),
         EngineState::Degraded => Some(T::EngineDegraded),

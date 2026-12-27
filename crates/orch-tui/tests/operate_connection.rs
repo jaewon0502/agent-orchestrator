@@ -93,7 +93,7 @@ fn an_engine_that_a_full_stop_ended_is_called_stopped() {
     r.key('!');
     r.until("the stop", |r| r.screen.notice() == Some(T::StopDone));
     assert!(stops_all(&r));
-    r.until_shown(ko(T::Paused));
+    r.until_shown(ko(T::Stopped));
     lose(&mut r);
     assert_eq!(away(&mut r), Some(T::StoppedAway));
     // It is a state, not a guess about the next connection.

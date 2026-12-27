@@ -715,6 +715,108 @@ fn an_answer_slower_than_two_seconds_still_reaches_the_client() {
     assert!(!install.socket().exists());
 }
 
+/// The limits of the two sides of the human socket, which do not see each other's (see
+/// docs/RUST_ARCHITECTURE.md §5). This does not compile once one is raised past another.
+const _: () = {
+    use orch_client::{ACTION_GREETING, ACTION_LIMIT, LEASE_LASTS};
+    use orch_engine::human::handler::{HUMAN_WAIT, LEASE_TTL};
+    use orch_engine::peercheck::PEER_PS_LIMIT;
+
+    // A `ps` out of time leaves the engine a second to say so to the client of an action.
+    assert!(PEER_PS_LIMIT.as_millis() + 1000 <= ACTION_GREETING.as_millis());
+    // The client outwaits the manager, which may start on the action at the last moment.
+    assert!(ACTION_GREETING.as_millis() + HUMAN_WAIT.as_millis() < ACTION_LIMIT.as_millis());
+    // The client ends an action before the lease that its screen cannot renew meanwhile.
+    assert!(LEASE_LASTS.as_millis() == LEASE_TTL.as_millis());
+};
+
+/// The engine looks at every process before it reads what a connection sends (DESIGN.md §2.1).
+/// On a busy machine that takes seconds, and the person's action must outlast it: an action
+/// given up meanwhile shows as "nobody knows what became of it", though it never arrived.
+#[test]
+fn an_action_outlasts_a_slow_peer_check_and_arrives_once() {
+    use orch_client::{EngineClient, SocketClient};
+    use orch_contract::{ActionKind, ActionResponse, ActionStatus};
+    use orch_engine::human::handler::Desk;
+    use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions};
+    use orch_engine::peercheck::{PeerLevel, PeerVerdict};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let slow = Duration::from_millis(2500);
+    let id = RandomState::new().hash_one(());
+    let root = Path::new("/tmp").join(format!("orch-sl-{id:016x}"));
+    private_dir(&root);
+    let install = Install(root.canonicalize().unwrap());
+    let (handler, desk) = Desk::pair(install.0.join("stop-request"), || 1_765_400_000.0);
+    let checked = AtomicUsize::new(0);
+    let server = HumanServer::bind(
+        &install.socket(),
+        Arc::new(handler),
+        ServerOptions::new(Arc::new(move |_: &std::os::unix::net::UnixStream| {
+            // The first connection is the screen's hello, the second one the action's.
+            if checked.fetch_add(1, Ordering::SeqCst) == 1 {
+                thread::sleep(slow);
+            }
+            PeerContext::new(
+                None,
+                PeerVerdict {
+                    level: PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })),
+    )
+    .unwrap();
+    let stopper = server.stopper();
+    let serving = thread::spawn(move || server.serve());
+    let over = Arc::new(AtomicBool::new(false));
+    let ended = Arc::clone(&over);
+    let manager = thread::spawn(move || {
+        let mut tickets = 0;
+        loop {
+            // Read before the look: what came before the end is still counted.
+            let last = ended.load(Ordering::SeqCst);
+            match desk.next(Duration::from_millis(20)) {
+                Some(ticket) => {
+                    tickets += 1;
+                    ticket.answer(|req| {
+                        Ok(ActionResponse {
+                            request_id: req.request_id.clone(),
+                            status: ActionStatus::Done,
+                            receipt: None,
+                            error: None,
+                            challenge: None,
+                            effects: Vec::new(),
+                            result: None,
+                        })
+                    });
+                }
+                None if last => return tickets,
+                None => {}
+            }
+        }
+    });
+
+    let mut client = SocketClient::new(install.socket());
+    client.hello().unwrap();
+    let started = Instant::now();
+    let reply = client.act(&action(ActionKind::Pause, "r-pause"));
+    let took = started.elapsed();
+    // The connection threads have ended once the server has, so no ticket comes after.
+    thread::sleep(slow.saturating_sub(took));
+    stopper.stop();
+    serving.join().unwrap().unwrap();
+    over.store(true, Ordering::SeqCst);
+    let tickets = manager.join().unwrap();
+    assert_eq!(
+        (reply.map(|r| r.status), tickets),
+        (Ok(ActionStatus::Done), 1)
+    );
+    assert!(took >= slow, "{took:?}");
+}
+
 #[test]
 fn a_resident_manager_backs_up_and_upgrades_a_version_3_database_once() {
     let install = Install::new();
