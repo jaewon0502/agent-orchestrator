@@ -1738,18 +1738,36 @@ fn s1_playbook_auto_picks_bugfix_from_a_stack_trace_and_k_switches_it() {
         },
     );
     assert_eq!(mock.act(&k).unwrap().status, ActionStatus::Done);
-    // Version 2 turns the milestones round at once, and the planner writes version 3 (§25.2).
-    let bp2 = blueprint_of(&mock);
+    // Version 2 has only the new roles. Nobody confirms it: the planner still writes the rest (§25.2).
+    let turned = blueprint_of(&mock);
     assert_eq!(
-        (bp2.version, bp2.playbook, bp2.playbook_auto),
-        (3, PlaybookKind::Feature, false)
+        (turned.version, turned.playbook, turned.playbook_auto),
+        (2, PlaybookKind::Feature, false)
     );
+    assert!(mock.state().phase0[0].running.is_some());
+    assert_eq!(turned.summary, bp.summary);
+    let early = mock.act(&confirm_request("early", &turned)).unwrap();
+    assert_eq!(early.status, ActionStatus::Rejected);
+    assert_eq!(early.error.unwrap().code, "conflict");
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Blueprint);
+    // Version 3 is the planner's: other sections, and proofs for the milestones.
+    let bp3 = blueprint_of(&mock);
+    assert_eq!((bp3.version, bp3.playbook), (3, PlaybookKind::Feature));
+    assert!(mock.state().phase0[0].running.is_none());
+    assert_ne!(bp3.summary, bp.summary);
+    let proofs = &bp3.contracts.verification.proofs;
+    let planned = bp3.contracts.work.milestones.iter().flat_map(|m| &m.proofs);
+    assert!(!proofs.is_empty());
+    assert!(planned.eq(proofs.iter().map(|p| &p.proof_id)));
     assert_eq!(mock.state().goals[0].playbook, PlaybookKind::Feature);
     // `k` makes it the person's choice (§25.1).
     assert_eq!(
-        bp2.playbook_reason.key,
+        bp3.playbook_reason.key,
         MessageKey::PlaybookSignalPersonChose
     );
+    let r = mock.act(&confirm_request("c", &bp3)).unwrap();
+    assert_eq!(r.status, ActionStatus::Accepted);
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
     all_used(&mock);
 }
 

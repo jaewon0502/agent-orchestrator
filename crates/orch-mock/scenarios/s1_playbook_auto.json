@@ -1,5 +1,5 @@
 {
-  "about": "Screen 1 playbook line: a pasted stack trace makes the parser pick bugfix automatically, with the reason; k switches to feature, which makes version 2 with playbook_auto false and the roles of the new milestones, and then version 3, which the planner wrote again for it (DESIGN.md §25.1 signals, §25.2 k, U53).",
+  "about": "Screen 1 playbook line: a pasted stack trace makes the parser pick bugfix automatically, with the reason; k switches to feature, which makes version 2 at once with playbook_auto false and only the roles of the new milestones, while the planner writes the rest again (`running`). Enter on version 2 is refused with conflict; then version 3 comes with the planner's sections, milestones and proofs, and Enter confirms it (DESIGN.md §25.1 signals, §25.2 k, §27.5, U53).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -691,7 +691,26 @@
             "preview_ready": false,
             "briefing_id": null
           }
-        },
+        }
+      ]
+    },
+    {
+      "match": {
+        "action": "blueprint_confirm"
+      },
+      "response": {
+        "request_id": "",
+        "status": "rejected",
+        "error": {
+          "code": "conflict",
+          "message": {
+            "key": "error.conflict",
+            "args": {},
+            "text_args": {}
+          }
+        }
+      },
+      "events": [
         {
           "kind": "phase0_update",
           "session": {
@@ -779,7 +798,78 @@
                   "network": "none",
                   "gpu": "none",
                   "metric_scoring": "local",
-                  "proofs": [],
+                  "proofs": [
+                    {
+                      "proof_id": "m1-cli-1",
+                      "kind": "cli_transcript",
+                      "path": "success",
+                      "area": null,
+                      "command": {
+                        "argv": [
+                          "uv",
+                          "run",
+                          "python",
+                          "-m",
+                          "app.import_csv",
+                          "samples/prices.csv"
+                        ],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 60,
+                        "display": "uv run python -m app.import_csv samples/prices.csv"
+                      },
+                      "route": null,
+                      "ui": [],
+                      "stdin": null,
+                      "transitions": [],
+                      "expect": {
+                        "http": [],
+                        "dom": [],
+                        "exit_code": 0,
+                        "stdout_contains": [
+                          "3"
+                        ],
+                        "metric_check": null,
+                        "limits": null
+                      },
+                      "required": true
+                    },
+                    {
+                      "proof_id": "m3-cli-1",
+                      "kind": "cli_transcript",
+                      "path": "success",
+                      "area": null,
+                      "command": {
+                        "argv": [
+                          "uv",
+                          "run",
+                          "python",
+                          "-m",
+                          "app.import_csv",
+                          "samples/no_price.csv"
+                        ],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 60,
+                        "display": "uv run python -m app.import_csv samples/no_price.csv"
+                      },
+                      "route": null,
+                      "ui": [],
+                      "stdin": null,
+                      "transitions": [],
+                      "expect": {
+                        "http": [],
+                        "dom": [],
+                        "exit_code": 0,
+                        "stdout_contains": [
+                          "2"
+                        ],
+                        "metric_check": null,
+                        "limits": null
+                      },
+                      "required": true
+                    }
+                  ],
                   "red_on_base": {
                     "demo": "must_fail"
                   },
@@ -827,20 +917,22 @@
                       "milestone": "M1",
                       "role": "demo",
                       "goal": {
-                        "text": "M1 demo",
+                        "text": "가격이 있는 CSV를 가져온다",
                         "origin": "model",
                         "tainted": true,
                         "truncated": false
                       },
                       "done_when": [],
-                      "proofs": [],
+                      "proofs": [
+                        "m1-cli-1"
+                      ],
                       "hillclimb": null
                     },
                     {
                       "milestone": "M2",
                       "role": "extend",
                       "goal": {
-                        "text": "M2 extend",
+                        "text": "price 열이 없는 CSV도 빈 값으로 가져온다",
                         "origin": "model",
                         "tainted": true,
                         "truncated": false
@@ -853,13 +945,15 @@
                       "milestone": "M3",
                       "role": "accept_sweep",
                       "goal": {
-                        "text": "M3 accept_sweep",
+                        "text": "두 CSV를 명령으로 끝까지 가져온다",
                         "origin": "model",
                         "tainted": true,
                         "truncated": false
                       },
                       "done_when": [],
-                      "proofs": [],
+                      "proofs": [
+                        "m3-cli-1"
+                      ],
                       "hillclimb": null
                     }
                   ],
@@ -922,6 +1016,332 @@
             "countdown_deadline": null,
             "failure": null
           }
+        }
+      ]
+    },
+    {
+      "match": {
+        "action": "blueprint_confirm"
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G1",
+            "phase": "preparing",
+            "input_text": {
+              "text": "CSV 가져오기가 이렇게 깨져요\nTraceback (most recent call last):\n  File \"app/import_csv.py\", line 42\nKeyError: 'price'",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "git",
+              "default_branch": "main",
+              "dirty_files": 0,
+              "manifests": [
+                "pyproject.toml"
+              ],
+              "languages": [
+                "python"
+              ]
+            },
+            "approval_mode": "review_important",
+            "questions": [],
+            "blueprint": {
+              "goal_id": "G1",
+              "version": 3,
+              "hash": "sha256:g1-v3",
+              "form": "cli",
+              "form_label": null,
+              "summary": {
+                "headline": {
+                  "text": "가져오기 KeyError 고치기",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "sections": [
+                  {
+                    "title": {
+                      "text": "사용 예시",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "import 명령",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              "contracts": {
+                "verification": {
+                  "spec_version": 1,
+                  "hash": "vs-g1-3",
+                  "seed_check": "seed_smoke",
+                  "checks": [
+                    {
+                      "kind": "junit",
+                      "check_id": "unit",
+                      "runner": "pytest",
+                      "argv": [
+                        "uv",
+                        "run",
+                        "pytest",
+                        "-q"
+                      ],
+                      "scope": "smoke",
+                      "expect": {
+                        "tests_min": 1,
+                        "failed": 0,
+                        "skipped": 0
+                      }
+                    }
+                  ],
+                  "m1_checks": [
+                    "unit"
+                  ],
+                  "full_test": [],
+                  "network": "none",
+                  "gpu": "none",
+                  "metric_scoring": "local",
+                  "proofs": [
+                    {
+                      "proof_id": "m1-cli-1",
+                      "kind": "cli_transcript",
+                      "path": "success",
+                      "area": null,
+                      "command": {
+                        "argv": [
+                          "uv",
+                          "run",
+                          "python",
+                          "-m",
+                          "app.import_csv",
+                          "samples/prices.csv"
+                        ],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 60,
+                        "display": "uv run python -m app.import_csv samples/prices.csv"
+                      },
+                      "route": null,
+                      "ui": [],
+                      "stdin": null,
+                      "transitions": [],
+                      "expect": {
+                        "http": [],
+                        "dom": [],
+                        "exit_code": 0,
+                        "stdout_contains": [
+                          "3"
+                        ],
+                        "metric_check": null,
+                        "limits": null
+                      },
+                      "required": true
+                    },
+                    {
+                      "proof_id": "m3-cli-1",
+                      "kind": "cli_transcript",
+                      "path": "success",
+                      "area": null,
+                      "command": {
+                        "argv": [
+                          "uv",
+                          "run",
+                          "python",
+                          "-m",
+                          "app.import_csv",
+                          "samples/no_price.csv"
+                        ],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 60,
+                        "display": "uv run python -m app.import_csv samples/no_price.csv"
+                      },
+                      "route": null,
+                      "ui": [],
+                      "stdin": null,
+                      "transitions": [],
+                      "expect": {
+                        "http": [],
+                        "dom": [],
+                        "exit_code": 0,
+                        "stdout_contains": [
+                          "2"
+                        ],
+                        "metric_check": null,
+                        "limits": null
+                      },
+                      "required": true
+                    }
+                  ],
+                  "red_on_base": {
+                    "demo": "must_fail"
+                  },
+                  "feature_map_checks": {
+                    "areas": [],
+                    "format_blocking": true,
+                    "max_bytes": 65536,
+                    "stale_to_judge": true
+                  },
+                  "ratchet": null
+                },
+                "environment": {
+                  "env_id": "env-g1",
+                  "hash": "env-g1-3",
+                  "toolchains": [
+                    {
+                      "lang": "python",
+                      "manager": "uv",
+                      "version": "3.12"
+                    }
+                  ],
+                  "packages": [],
+                  "lockfiles": [],
+                  "external_api_mocks": [],
+                  "env_policy": {
+                    "allow": [],
+                    "deny_patterns": [],
+                    "passthrough": []
+                  },
+                  "network": {
+                    "checks": "none",
+                    "install_registries": []
+                  },
+                  "gpu": {
+                    "cuda": false,
+                    "mps": false
+                  },
+                  "local_env": null,
+                  "metric_docker": null
+                },
+                "work": {
+                  "zones": [],
+                  "milestones": [
+                    {
+                      "milestone": "M1",
+                      "role": "demo",
+                      "goal": {
+                        "text": "가격이 있는 CSV를 가져온다",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [
+                        "m1-cli-1"
+                      ],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M2",
+                      "role": "extend",
+                      "goal": {
+                        "text": "price 열이 없는 CSV도 빈 값으로 가져온다",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M3",
+                      "role": "accept_sweep",
+                      "goal": {
+                        "text": "두 CSV를 명령으로 끝까지 가져온다",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [
+                        "m3-cli-1"
+                      ],
+                      "hillclimb": null
+                    }
+                  ],
+                  "landing": {
+                    "target": "branch",
+                    "available": [
+                      "branch"
+                    ],
+                    "branch": "orch/G1",
+                    "remote": null,
+                    "auto_apply": false
+                  },
+                  "limits": {
+                    "preset": "reserve_20",
+                    "human_reserve_pct": 20,
+                    "time_box_min": null,
+                    "allow_api_fallback": false
+                  }
+                }
+              },
+              "skeleton": [],
+              "approval_mode": "review_important",
+              "playbook": "feature",
+              "playbook_reason": {
+                "key": "playbook.signal.person_chose",
+                "args": {},
+                "text_args": {}
+              },
+              "playbook_auto": false,
+              "arena": null,
+              "guardrails": [],
+              "layers": [],
+              "states": [],
+              "transitions": [],
+              "origin": "model",
+              "made_by": null,
+              "created_at": 1765400006.0,
+              "confirmed": {
+                "at": 1765400030.0,
+                "by": "human"
+              },
+              "violations": [],
+              "field_origins": {
+                "form": "ai_decided",
+                "playbook": "human",
+                "contracts.verification.checks": "ai_auto",
+                "contracts.work.landing.target": "ai_auto"
+              },
+              "eta": {
+                "stage": "blueprint",
+                "elapsed_s": 0,
+                "min_s": null,
+                "max_s": null,
+                "tier": "medium",
+                "provisional": true,
+                "overrun_reason": null,
+                "from_history": false
+              },
+              "applied_skills": []
+            },
+            "prepare": null,
+            "plan": null,
+            "countdown_deadline": null,
+            "failure": null
+          }
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G1",
+          "phase": "preparing",
+          "prev": "blueprint"
         }
       ]
     }
