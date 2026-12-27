@@ -128,6 +128,8 @@ messages! {
     TodoResumeAll = "todo_resume_all",
     TodoResumePause = "todo_resume_pause",
     TodoResumeScope = "todo_resume_scope",
+    TodoOfflinePause = "todo_offline_pause",
+    TodoOfflineScope = "todo_offline_scope",
     TodoRepoChanged = "todo_repo_changed",
     TodoUnhold = "todo_unhold",
     TodoPackageRequest = "todo_package_request",
@@ -680,12 +682,26 @@ fn worded_name(l: Locale, group: &str, name: &str) -> String {
     word(group, name).map_or_else(|| plain(name).to_owned(), |msg| say(l, msg, &[]))
 }
 
+/// The stop that `item` is about, read without a manager: its row has the number of the stop,
+/// which nothing else tells. The rows come in the order of the stops.
+fn stop_of<'a>(s: &'a StatusJson, item: &TodoBrief) -> Option<&'a StopState> {
+    let mut rows =
+        (s.todo.iter()).filter(|t| t.kind == TodoKind::ResumeScope && t.target.is_none());
+    let at = rows.position(|t| t.item_id == item.item_id)?;
+    let stops = s.engine.stops.iter();
+    stops
+        .filter(|stop| !matches!(stop.scope.as_str(), "all" | "repo"))
+        .nth(at)
+}
+
 /// What waits in `item` and what to do about it, after the id or the CLI it is about.
-fn what_to_do(s: &StatusJson, item: &TodoBrief) -> String {
+fn what_to_do(s: &StatusJson, item: &TodoBrief, online: bool) -> String {
     let l = s.modes.locale;
     let target = item.target.as_ref().map(|t| t.id.as_str());
     // Without a target, the id ends with the CLI, the route or what was stopped.
     let rest = item.item_id.split_once(':').map(|(_, rest)| rest);
+    let numbered = (!online).then(|| stop_of(s, item)).flatten();
+    let rest = numbered.map_or(rest, |stop| stop.targets.first().map(String::as_str));
     let named = match item.kind {
         TodoKind::CredentialMissing
         | TodoKind::AgyLogin
@@ -710,6 +726,9 @@ fn what_to_do(s: &StatusJson, item: &TodoBrief) -> String {
         (TodoKind::ResumeScope, _) if stop.is_some_and(|(scope, _)| scope == "repo") => {
             Some(Msg::TodoRepoChanged)
         }
+        // `orch resume` of anything but a full stop is for a manager that runs.
+        (TodoKind::ResumeScope, _) if !online => Some(Msg::TodoOfflineScope),
+        (TodoKind::ResumePause, _) if !online => Some(Msg::TodoOfflinePause),
         (TodoKind::Phase0Waiting, Some(GoalPhase::Questioning)) => Some(Msg::TodoPhase0Questions),
         // Here nothing but an account is waited for. Elsewhere it may be the person.
         (
@@ -822,7 +841,7 @@ fn summary(s: &StatusJson, online: bool) -> String {
             Msg::SummaryItem,
             &[
                 ("urgency", &worded_name(l, "urgency", t.urgency.as_str())),
-                ("what", &what_to_do(s, t)),
+                ("what", &what_to_do(s, t, online)),
             ],
         ));
     }
@@ -1102,6 +1121,54 @@ mod tests {
                 // Only a look at what changed says whether a repository may go on.
                 let changed = text.contains(&say(locale, Msg::TodoRepoChanged, &[]));
                 assert_eq!(changed, scope == "repo", "{text}");
+            }
+        }
+        // Without a manager the rows name the number of a stop, and `orch resume` has nobody to
+        // send to. A full stop is lifted by a start all the same.
+        let stops = [
+            ("all", None),
+            ("card", Some("C00001")),
+            ("vendor", Some("google")),
+            ("offering", Some("r.a")),
+            ("repo", Some("R1")),
+        ];
+        let stops = stops.map(|(scope, target)| {
+            let targets: Vec<_> = target.into_iter().collect();
+            json!({"scope": scope, "targets": targets, "since": 1.0})
+        });
+        status.engine.stops = serde_json::from_value(json!(stops)).unwrap();
+        let repo = json!({"kind": "R", "id": "R1"});
+        let mut changed: TodoBrief = item("resume_scope:R1", "resume_scope", None);
+        changed.target = Some(serde_json::from_value(repo).unwrap());
+        status.todo = vec![
+            item("resume_all:1", "resume_all", None),
+            item("resume_scope:2", "resume_scope", None),
+            item("resume_scope:3", "resume_scope", None),
+            item("resume_scope:7", "resume_scope", None),
+            changed,
+            item("resume_pause:all", "resume_pause", None),
+        ];
+        for locale in [Locale::Ko, Locale::En] {
+            status.modes.locale = locale;
+            let text = summary(&status, false);
+            for (name, command) in [
+                ("C00001", "orch resume --card C00001"),
+                ("google", "orch resume --vendor google"),
+                ("r.a", "orch resume --offering r.a"),
+            ] {
+                let what = say(locale, Msg::TodoOfflineScope, &[("command", command)]);
+                let about = [("name", name), ("what", what.as_str())];
+                assert!(
+                    text.contains(&say(locale, Msg::SummaryAbout, &about)),
+                    "{text}"
+                );
+            }
+            for told in [
+                Msg::TodoResumeAll,
+                Msg::TodoRepoChanged,
+                Msg::TodoOfflinePause,
+            ] {
+                assert!(text.contains(&say(locale, told, &[])), "{told:?} {text}");
             }
         }
         status.engine.stops.clear();

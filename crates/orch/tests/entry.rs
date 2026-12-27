@@ -332,7 +332,9 @@ impl Home {
         let plain = self.0.join("plain");
         script(
             &plain,
-            &format!("#!/bin/sh\necho $$ > \"$ENTRY_PID\"\nTERM=dumb exec '{ORCH}' \"$@\"\n"),
+            &format!(
+                "#!/bin/sh\necho $$ > \"$ENTRY_PID\"\nstty rows 30 cols 120\nTERM=dumb exec '{ORCH}' \"$@\"\n"
+            ),
         );
         plain
     }
@@ -538,6 +540,55 @@ fn a_login_starts_from_the_page_and_a_home_without_one_says_so() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A manager that runs without a route is set up from plain text too, where the page cannot be
+/// drawn (§23.1), and goes on running.
+#[test]
+fn a_login_made_beside_a_running_manager_is_taken_without_the_page() {
+    let home = Home::new();
+    home.python();
+    home.repository();
+    script(
+        &home.0.join("bin/claude"),
+        "#!/bin/sh\ncase \"$1 $2\" in\n'--version ') echo '2.1.337 (Claude Code)';;\n'auth status') test -e \"$HOME/in\" || { echo '{\"loggedIn\":false}'; exit 1; };;\n*) exit 1;;\nesac\n",
+    );
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.no_roles");
+    orch.starts();
+    orch.opens();
+    orch.quits();
+    assert_eq!(orch.ends().0, 0);
+    let lock = || fs::read_to_string(home.state().join("manager.lock")).unwrap();
+    let (manager, routes) = (lock(), home.0.join("config/control/routes.toml"));
+    let question = ko("open_new").lines().next().unwrap().to_owned();
+
+    fs::write(home.0.join("in"), "").unwrap();
+    let mut orch = home.types_plain(&[]);
+    orch.shows(&question);
+    orch.types("q\r");
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&ko("open_cancelled")), "{text}");
+    assert!(!routes.exists());
+
+    let mut orch = home.types_plain(&[]);
+    orch.shows(&question);
+    orch.types("\r");
+    orch.until("the routes", |_| routes.exists());
+    // It waits to be confirmed, as a change of the settings does, and is not asked about again.
+    orch.waits_for("control_apply");
+    orch.opens();
+    orch.quits();
+    let (_, text) = orch.ends();
+    assert!(!text.contains(&ko("open_starting")), "{text}");
+    let written = fs::read_to_string(&routes).unwrap();
+    let mut orch = home.types_plain(&[]);
+    orch.opens();
+    orch.quits();
+    assert!(!orch.ends().1.contains(&question));
+    assert_eq!(fs::read_to_string(&routes).unwrap(), written);
+    assert_eq!(lock(), manager, "the same manager");
 }
 
 /// §6.3: `orch login` runs the CLI's own login in the managed folder, which only its owner can

@@ -377,17 +377,22 @@ impl Place {
         }
     }
 
-    /// The first-run page (§23.1). `None` where it cannot do the work: no route is missing,
-    /// control files are there already, the screen cannot be drawn, or a question about an
-    /// earlier installation comes first.
-    fn first_run(&self) -> Option<Result<(), Reply>> {
-        let new = install::offerings(&self.paths)
+    /// Whether no route was applied and none waits to be, in an installation that is neither
+    /// stopped nor of an earlier program.
+    fn without_routes(&self) -> bool {
+        install::offerings(&self.paths)
             .unwrap_or_default()
             .is_empty()
             && !self.has_routes()
             && matches!(install::needs_upgrade(&self.paths), Ok(false))
-            && matches!(install::fully_stopped(&self.paths), Ok(false));
-        if !new || !first::fits() {
+            && matches!(install::fully_stopped(&self.paths), Ok(false))
+    }
+
+    /// The first-run page (§23.1). `None` where it cannot do the work: no route is missing,
+    /// control files are there already, the screen cannot be drawn, or a question about an
+    /// earlier installation comes first.
+    fn first_run(&self) -> Option<Result<(), Reply>> {
+        if !self.without_routes() || !first::fits() {
             return None;
         }
         let asked = || {
@@ -434,6 +439,7 @@ impl Place {
     fn start(&self, ask: &mut dyn FnMut(&str) -> Option<String>) -> Result<(), Reply> {
         let install = |e: InstallError| failed(self, &e);
         self.folder()?;
+        let running = matches!(answering(&self.paths.root), Ok(true));
         tell(Msg::OpenChecking, &[]);
         let probe = self.probe();
         let machine = probe.look();
@@ -452,7 +458,8 @@ impl Place {
             all.without(&self.still_left_out(ask))
         });
         if found.as_ref().is_some_and(|f| f.harnesses().is_empty()) {
-            if !machine.clis.iter().any(|c| c.adapter == "available") {
+            // The home of a manager that runs opens without a CLI too.
+            if !running && !machine.clis.iter().any(|c| c.adapter == "available") {
                 return Err(refuse(Msg::OpenNoCli, &[]));
             }
             if !self.paths.db().exists() {
@@ -506,7 +513,9 @@ impl Place {
         if found.is_none() {
             self.offer(&probe, &machine.clis, ask);
         }
-        tell(Msg::OpenStarting, &[]);
+        if !running {
+            tell(Msg::OpenStarting, &[]);
+        }
         for note in self.make(&probe, &meant, found.as_ref(), stopped)? {
             let _ = note.emit();
         }
@@ -1049,9 +1058,9 @@ pub(crate) fn open(place: &Place, mouse: Option<bool>) -> Reply {
             }
             // It may run without a route: the person can have logged in since. Files that wait
             // to be applied are the home's to show.
-            if !place.has_routes()
-                && !under_agent()
-                && let Some(Err(reply)) = place.first_run()
+            if !under_agent()
+                && place.without_routes()
+                && let Err(reply) = (place.first_run()).unwrap_or_else(|| place.start(&mut ask))
             {
                 return reply;
             }
