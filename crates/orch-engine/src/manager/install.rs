@@ -1730,6 +1730,38 @@ mod tests {
         Ok(())
     }
 
+    /// The person renamed the branch, left an alias, and renamed it once more.
+    #[test]
+    fn a_known_folder_does_not_keep_an_alias_of_a_branch_that_is_gone() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).map_err(|e| format!("{e:?}"))?;
+        let repo = p.base.join("work");
+        fs::create_dir(&repo)?;
+        let branch = || -> std::result::Result<RepoRow, Box<dyn std::error::Error>> {
+            let id = register(&p.paths, &repo, &p.guard, 100.0).map_err(|e| format!("{e:?}"))?;
+            let conn = orch_store::open_read_only(p.paths.db())?;
+            Ok(work::get_repo(&conn, &id)?.ok_or("no row")?)
+        };
+        git(&repo, &["init", "-q", "-b", "master"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let row = branch()?;
+        git(&repo, &["push", "-q", &row.canonical_path, "master:main"]);
+        git(&repo, &["branch", "-m", "master", "main"]);
+        let alias = ["symbolic-ref", "refs/heads/master", "refs/heads/main"];
+        git(&repo, &alias);
+        assert_eq!(branch()?.default_branch, "master", "the alias is good");
+        // What the alias leads to is there, and git cannot read it.
+        let main = repo.join(".git/refs/heads/main");
+        let sound = fs::read(&main)?;
+        git(&repo, &["checkout", "-q", "-b", "trunk"]);
+        fs::write(&main, "junk\n")?;
+        assert_eq!(branch()?.default_branch, "master", "nobody said it is gone");
+        fs::write(&main, sound)?;
+        git(&repo, &["branch", "-q", "-D", "main"]);
+        assert_eq!(branch()?.default_branch, "trunk", "the alias leads nowhere");
+        Ok(())
+    }
+
     /// A canonical `main` that is gone is no sign that no goal took anything yet (§7.1).
     #[test]
     fn a_known_folder_keeps_its_branch_while_the_main_a_goal_made_is_gone() -> Test {

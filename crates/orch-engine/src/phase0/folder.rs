@@ -911,6 +911,9 @@ fn git_default_branch(dir: &Path) -> Option<String> {
         if git_lookup(dir, &["rev-parse", "--verify", "--quiet", &commit])?.is_some() {
             return Some(branch.to_owned());
         }
+        if !lacks_branch(dir, branch) {
+            return None;
+        }
     }
     if let Some(head) = git_lookup(dir, &["symbolic-ref", "--quiet", "HEAD"])?
         && let Some(branch) = head.strip_prefix("refs/heads/")
@@ -984,15 +987,18 @@ pub(crate) fn has_branch(dir: &Path, branch: &str) -> bool {
 }
 
 /// Whether git says that the repository at `dir` has no branch `branch`. `false` when git fails,
-/// or cannot read the branch or its commit: for those two `rev-parse` alone says 1 as well.
+/// or cannot read the branch or its commit: for those two `rev-parse` alone says 1 as well. An
+/// alias (a symbolic ref) of a branch that is not there is none either.
 pub(crate) fn lacks_branch(dir: &Path, branch: &str) -> bool {
-    let full = format!("refs/heads/{branch}");
-    [
-        ["symbolic-ref", "--quiet", "--", &full],
-        ["rev-parse", "--verify", "--quiet", &full],
-    ]
-    .iter()
-    .all(|args| git_lookup(dir, args) == Some(None))
+    let leads_to = |name: &str| git_lookup(dir, &["symbolic-ref", "--quiet", "--", name]);
+    let mut full = format!("refs/heads/{branch}");
+    match leads_to(&full) {
+        // Git followed the alias to its end, which has to be looked at itself.
+        Some(Some(end)) if leads_to(&end) == Some(None) => full = end,
+        Some(None) => {}
+        _ => return false,
+    }
+    git_lookup(dir, &["rev-parse", "--verify", "--quiet", &full]) == Some(None)
 }
 
 /// Whether git says that the repository at `dir` holds no commit, on its `HEAD` or on any
@@ -1851,7 +1857,29 @@ mod tests {
         }
     }
 
-    /// The test above in a child process whose PATH starts with a fake git.
+    /// Git gives the exit code of a branch that is not there for it as well.
+    #[test]
+    fn a_branch_git_cannot_read_leaves_the_default_branch_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("proj");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let origin_head = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"];
+        run_git(&repo, &["symbolic-ref", origin_head[0], origin_head[1]]);
+        run_git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let found = || inspect(repo.to_str().unwrap(), &guard).default_branch;
+        assert_eq!(found().as_deref(), Some("main"));
+        let main = repo.join(".git/refs/heads/main");
+        fs::write(&main, "junk\n").unwrap();
+        assert_eq!(found(), None);
+        fs::remove_file(&main).unwrap();
+        assert_eq!(found().as_deref(), Some("topic"));
+    }
+
+    /// The test before that in a child process whose PATH starts with a fake git.
     #[test]
     fn child_default_branch_under_a_failing_git() {
         let Some((fake, case)) = git::testing::child_case() else {
