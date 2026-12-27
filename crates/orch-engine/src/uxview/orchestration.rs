@@ -216,6 +216,8 @@ pub(super) fn build_orchestration_view(
         roles,
         workers_by_model,
         verify_share: VerifyShare { target, actual },
+        // Nothing works it out yet, and a screen leaves out a width that is not known.
+        effective_width: None,
     })
 }
 
