@@ -489,8 +489,8 @@ fn cause(
         }
         SeedError::EnvironmentFailed { manager, log } => {
             detail.key = MessageKey::PrepareDetailInstallFailed;
-            let manager = DisplayText::new(*manager, TextOrigin::Engine);
-            detail.text_args.insert("manager".to_owned(), manager);
+            let manager = Scalar::Str((*manager).to_owned());
+            detail.args.insert("manager".to_owned(), manager);
             let external = |line: &String| DisplayText::new(line.as_str(), TextOrigin::External);
             return Some((detail, log.iter().map(external).collect()));
         }
@@ -546,4 +546,37 @@ fn finished(mut progress: PrepareProgress) -> PrepareProgress {
         }
     }
     progress
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A screen shows the name of the key where the two differ.
+    #[test]
+    fn why_a_preparation_failed_has_the_arguments_of_its_sentence() {
+        let errors = [
+            SeedError::BaselineFailed,
+            SeedError::EnvironmentFailed {
+                manager: "cargo",
+                log: vec!["error: no such crate".to_owned()],
+            },
+            SeedError::InvalidSkeletonPath("../x".to_owned()),
+            SeedError::SameNameOnDisk(vec!["A".to_owned(), "a".to_owned()]),
+            SeedError::Invalid("x"),
+            SeedError::GitFailed("x"),
+            SeedError::BranchMissing("gone".to_owned()),
+            SeedError::Io(std::io::Error::other("x")),
+        ];
+        for error in errors {
+            let (detail, _) = cause(&error, "test_tool", &[]).expect("a reason");
+            let args: Vec<_> = detail.args.keys().map(String::as_str).collect();
+            let texts: Vec<_> = detail.text_args.keys().map(String::as_str).collect();
+            assert_eq!(
+                (args.as_slice(), texts.as_slice()),
+                (detail.key.args(), detail.key.text_args()),
+                "{error:?}"
+            );
+        }
+    }
 }
