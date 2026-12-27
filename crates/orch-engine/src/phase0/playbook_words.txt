@@ -1,3 +1,7 @@
+# The Korean signal words of `select_playbook` (DESIGN.md §25.1).
+#
+# `bugfix` and `prototype`: a word that speaks for the playbook wherever it stands, in the text
+# and in the attachments.
 bugfix 안 돼요
 bugfix 안돼요
 bugfix 깨져
@@ -5,89 +9,49 @@ prototype 해커톤
 prototype 빨리
 prototype 데모
 prototype 일단 돌아가게
-trouble 에러
-trouble 오류
-trouble 버그
-trouble 고쳐
-trouble 고치고
-trouble 고치자
-trouble 틀려
-trouble 틀렸
-trouble 틀리고
-trouble 틀리게
-trouble 틀리네
-trouble 틀리는데
-trouble 틀립니다
-trouble 잘못 나와
-trouble 잘못 나오
-trouble 잘못 계산
-trouble 잘못 표시
-trouble 잘못 보여
-trouble 잘못 보이
-trouble 잘못돼
-trouble 잘못됐
-trouble 잘못되고
-trouble 잘못되어
-trouble 동작하지 않
-trouble 작동하지 않
-trouble 동작이 안
-trouble 작동이 안
-thing 처리
-thing 추적
-thing 기록
-thing 로그
-thing 화면
-thing 페이지
-thing 메시지
-thing 문구
-thing 안내
-thing 알림
-thing 신고
-thing 제보
-thing 리포트
-thing 보고
-thing 관리
-thing 목록
-thing 게시판
-thing 코드
-thing 감지
-thing 수집
-thing 통계
-thing 없
-thing 가 없
-thing 주는
-thing 쓰
-make 만들어줘
-make 만들어 줘
-make 만들어주
-make 만들어 주
-make 만들어달
-make 만들어 달
-make 만들어라
-make 만들어봐
-make 만들어 봐
-make 만들고 싶
-make 만들자
-make 추가해줘
-make 추가해 줘
-make 추가해주
-make 추가해 주
-make 추가해달
-make 추가해 달
-make 추가하고 싶
-make 추가하자
-make 구현해줘
-make 구현해 줘
-make 구현해주
-make 구현해 주
-make 개발해줘
-make 개발해 줘
-make 개발해주
-make 개발해 주
-make 앱이 필요
-make 도구가 필요
-make 기능이 필요
-make 화면이 필요
-tests 테스트
-tests 시험
-tests 검사
+#
+# The rest are patterns for `complaints`, which reads the person's own text. `<name>` stands for
+# the `part` of that name above it.
+#
+# `case`: the end of a clause that says when something holds. What such a clause names did not
+# happen, unless the text ends with it.
+case (?:[^화장측\s]면|때|때는|때마다|때도|(?:^|\s)시|(?:^|\s)시에|경우|경우에|경우에는|(?:아|어|려|나|와|해|돼|떠|져|여)도),?\s+
+# `wish`: what follows such an end though it is the wish itself, as in "I would like it if".
+wish ^(?:좋|감사|고맙|돼|됩|될|되)
+#
+# `make`: a wish for something new. `how` and `tests`: what comes before it when it is none: the
+# way something is to work, or one more test.
+make (?:만들어|추가해|구현해|개발해)\s*(?:줘|주|달|라|봐)|(?:만들고|추가하고|구현하고|개발하고) 싶|(?:만들|추가하|구현하|개발하)자|(?:앱|도구|기능|화면|페이지|프로그램|사이트)[이가]? 필요
+how (?:게|도록|대로)\s*$
+tests (?:테스트|시험|검사)\s*(?:들|코드|케이스|파일)*\s*(?:를|을|도|만)?(?:\s+(?:하나|좀|더|같이|함께))*\s*$
+#
+part name (?:^|[^디])(에러|오류|버그)
+part shown (?:\s*(?:메시지|메세지|화면|페이지|창|코드|로그|팝업|문구|알림))?
+part often (?:\s+(?:계속|자꾸|가끔|가끔씩|자주|종종|또|막|많이|아직|아직도|여전히|좀|하나|갑자기|바로))*
+part end (?:[\s.,!~?;:)…ㅠㅜㅋㅎ]|$)
+# Something that happens now or did, as a person tells it.
+part now (?:(?:나와|떠|생겨|발생해|발생돼|나타나)(?:요|서)?|나(?:요|서)|있어(?:요|서)?|보여(?:요|서)|(?:납|나옵|뜹|생깁|발생합|발생됩|나타납|보입|있습|났습|나왔습|떴습|생겼습|발생했습|나타났습|있었습)니다|(?:난|나온|뜬|생긴|발생한|나타난|있|났|나왔|떴|생겼|발생했|나타났|있었)다|(?:났|나왔|떴|생겼|발생했|나타났|있었)(?:어|어요|네|네요|음|는데|는데요|어서|고)|(?:나|나오|뜨|생기|발생하|나타나|보이|있)(?:고|네|네요|는데|는데요|거든요|더라|더라고요|던데|고요|구요|잖아|잖아요|죠)|(?:나|뜨|생기)지요?\s*$|많(?:아요?|습니다|다|네요?|고|은데)|남|나옴|뜸|생김|있음|발생함|(?:나는|나오는|있는|뜨는|생기는|발생하는|난|생긴|있던)\s*(?:(?:것|거|건)\s*같\S*|듯\S*))<end>
+part happens (?:<now>|나<end>)
+part is (?:인\s*(?:것|거)\s*같\S*|인\s*듯\S*|예요|이에요|입니다|인데|네요|같아요?|같은데\S*|같습니다|\s*때문에)<end>
+part please \s*(?:줘|주세|주시|주라|주고|주면|줬으면|줄래|줄 수|달라|봐|야)\S*|서|라|요
+part fixed (?:(?:고쳐|수정해|잡아|해결해|없애|손봐)(?:<please>|\s*$)|(?:고치|수정하|해결하|잡|없애)(?:고|자|기)|(?:수정|해결)(?:\s*(?:부탁|좀|바람)\S*)?\s*$|좀\s*봐\s*줘)
+#
+# `said`: something is broken. The first group is what the person reads as the reason.
+said <name><shown>(?:가|이|도|만|들이|들도)(?:\s+(?:[^\s안없]\S*|[안없]\S+)){0,3}?\s*<happens>
+# Joined to the name, the shortest of these is an "or".
+said <name><shown><often>\s*<now>
+said <name><shown><often>(?:\s+나<end>|나\s*$)
+said <name>\s*<is>
+said <name>\s*(?:이|가)?<often>\s*발생\s*$
+said <name><shown>(?:가|이|도|만)?<often>\s*(?:안\s*(?:나|나오|뜨|생기|발생하)|(?:나|나오|뜨|생기|발생하)지\s*않)(?:게|도록)
+said <name>(?:들)?(?:을|를|도|만|부터)?(?:\s+(?:좀|모두|다|전부|빨리|먼저|꼭|하나|하나만))*\s*<fixed>
+said <name>(?:가|이)?\s*(?:나는|나오는|있는|뜨는|생기는|발생하는)\s*(?:\S+\s+){1,2}?<fixed>
+said <name>\s*(?:페이지|화면)(?:으로|로)\s*(?:넘어가(?:요|네요?|고|는데요?)|넘어갑니다|넘어간다)<end>
+said <name>\s*원인(?:을|이)?\s*(?:찾아|알려|뭐|모르|확인해)
+said (틀려요?|틀렸(?:어|어요|습니다|다|네|네요|음|는데)|틀립니다|틀린다|틀리(?:고|네|네요|는데|는데요)|틀리게 (?:나|계산|표시|보|찍|뜨|저장)[^\s.,!?]*|틀린 (?:것|거) 같[^\s.,!?]*)<end>
+said (잘못\s*(?:(?:나와|보여|떠|돼)(?:요|서)?|(?:나옵|보입|뜹|됩)니다|(?:나오|보이|뜨|되)(?:고|네|네요|는데|는데요)|됐(?:어|어요|습니다|다|네|네요|음|는데)|된 (?:것|거) 같[^\s.,!?]*|[가-힣]{1,4}(?:돼요?|됩니다|된다|되고|되네요?|되는데요?|됐(?:어|어요|습니다|다|는데)|해요?|합니다|한다|하네요?)))<end>
+said ((?:동작|작동)(?:이|을|은)?\s*(?:하지\s*(?:않아요?|않습니다|않는다|않네요?|않는데요?|않고|않음)|안\s*(?:돼요?|됩니다|된다|되고|되네요?|되는데요?|됨|해요?|합니다|한다|하네요?)|못\s*해요?))<end>
+said (?:앱|프로그램|화면|서버|창)(?:이|가)<often>\s*((?:꺼져|멈춰|죽어)(?:요|서)?|(?:꺼집|멈춥|죽습)니다|(?:꺼진|멈춘|죽는)다|(?:꺼지|멈추|죽)(?:고|네|네요|는데|는데요))<end>
+said (안\s*열(?:려요?|립니다|린다|리고|리네요?|리는데요?|림|렸어요?))<end>
+# The name alone, at the end of a text that says no case before.
+bare \S\s+(에러|오류|버그)\s*$
