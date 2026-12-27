@@ -260,10 +260,11 @@ mod tests {
         let stopped = || false;
         // Each review outlasts the watcher's first check, so it is parked when
         // the review ends. An unwoken watcher holds every call for a whole
-        // poll, so the fastest of five calls tells the two apart even when a
-        // loaded runner slows some of them.
+        // poll, so one fast call tells the two apart however slow a loaded
+        // runner makes the others.
+        let enough = STOP_POLL * 3 / 4;
         let mut fastest = Duration::MAX;
-        for _ in 0..5 {
+        for _ in 0..50 {
             let review = || {
                 std::thread::sleep(Duration::from_millis(20));
                 7
@@ -271,8 +272,11 @@ mod tests {
             let start = Instant::now();
             assert_eq!(while_watching(Some(&stopped), &group, review), 7);
             fastest = fastest.min(start.elapsed());
+            if fastest < enough {
+                break;
+            }
         }
-        assert!(fastest < STOP_POLL * 3 / 4, "fastest call took {fastest:?}");
+        assert!(fastest < enough, "fastest call took {fastest:?}");
         assert!(!group.stop_requested());
         assert_eq!(while_watching(None, &group, || 8), 8);
     }
