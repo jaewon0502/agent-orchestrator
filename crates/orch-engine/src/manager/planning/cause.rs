@@ -13,7 +13,7 @@ use orch_store::Connection;
 use orch_store::read::{self, CardRow};
 
 use super::super::engine::{Error, Result};
-use super::{Context, PlanCall, PlanReply, Planner, Planning, draft, prompt, spent};
+use super::{Context, PlanCall, PlanReply, Planner, Planning, call_began, draft, prompt, spent};
 use crate::cause_ask;
 use crate::control::message;
 use crate::router::Offering;
@@ -116,6 +116,7 @@ impl Planning {
         };
         let since = crate::control::newest_event(conn)?;
         let asked = card.clone();
+        call_began(conn, &offering, cx.clock.now())?;
         let Some(mut planner) = self.planner.take() else {
             return Ok(false);
         };

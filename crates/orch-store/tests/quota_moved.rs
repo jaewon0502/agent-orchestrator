@@ -1,6 +1,7 @@
 //! How far a call moved the limits of its account (§12, `ledger.quota_pct`): only what the CLI's
 //! own reports before and after it say.
 
+use orch_store::quota::{Aside, began, ended, manager_started};
 use orch_store::work::{LedgerRow, Usage, ledger_append};
 use orch_store::{Connection, migrate, v4, write};
 use serde_json::{Value, json};
@@ -171,4 +172,36 @@ fn calls_that_ran_beside_each_other_stay_empty() {
     a.said(229.0, 0.6);
     let id = a.ran("a1", 200.0, 230.0);
     assert_eq!(a.moved(id), None);
+}
+
+/// A judge or a planning call has no attempt, and its row comes only with its end.
+#[test]
+fn a_call_that_still_runs_leaves_what_ends_beside_it_empty() {
+    for which in [Aside::Judge, Aside::Plan] {
+        // On another account, on this one, over by then, and cut off with its manager.
+        for (offering, over, restarted, known) in [
+            ("b1", false, false, true),
+            ("a2", false, false, false),
+            ("a2", true, false, true),
+            ("a2", false, true, true),
+        ] {
+            let mut a = Account::new();
+            write(&mut a.0, |tx| {
+                began(tx, which, offering, 90.0)?;
+                if over {
+                    ended(tx, which)?;
+                }
+                if restarted {
+                    manager_started(tx, 95.0)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            a.said(119.0, 0.4);
+            a.ran("a1", 100.0, 120.0);
+            a.said(159.0, 0.5);
+            let id = a.ran("a1", 130.0, 160.0);
+            assert_eq!(a.moved(id).is_some(), known, "{which:?} {offering}");
+        }
+    }
 }

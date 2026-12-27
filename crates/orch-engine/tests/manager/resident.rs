@@ -47,6 +47,8 @@ struct Script {
     start_group: Cell<Option<i64>>,
     /// Set by any thread: the newest worker ends, blocked.
     end_newest: Arc<AtomicBool>,
+    /// How it ends instead.
+    newest_ends: RefCell<Option<WorkResult>>,
 }
 
 impl Pool for &Script {
@@ -86,7 +88,8 @@ impl Pool for &Script {
 
     fn try_join(&mut self) -> Option<Completion> {
         if self.end_newest.swap(false, Ordering::SeqCst) {
-            self.finish(self.starts.borrow().len() - 1, blocked());
+            let end = self.newest_ends.take().unwrap_or_else(blocked);
+            self.finish(self.starts.borrow().len() - 1, end);
         }
         if let Some(happens) = self.on_join.take() {
             happens();
@@ -7288,6 +7291,88 @@ fn a_run_records_what_it_moved_and_a_card_that_costs_too_much_is_told_once() {
     let moved = run(&mut resident, 3, 0.43);
     assert_eq!(moved, (Some(still.to_string()), still));
     assert_eq!(costly(&f.conn), [CARD]);
+}
+
+/// §12: a judge that still runs uses the account too, so what a worker that ends beside it moved
+/// is not known, and the handoff of that worker does not say otherwise.
+#[test]
+fn a_worker_that_ends_beside_a_judge_of_its_account_does_not_say_what_it_moved() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    // The judge of the second one is on the account of the workers.
+    let critic = r#"{ harness="claude", route="claude_plan", model="critic" }"#;
+    let other = r#"{ harness="codex", route="codex_chatgpt", model="other", effort="high" }"#;
+    for (judge, known) in [(critic, true), (other, false)] {
+        let f = competing_cards();
+        let routes = DEFAULT_ROUTES.replace(critic, judge);
+        apply_files_with_routes(&f.conn, &routes, "", 2, true);
+        f.conn
+            .execute_batch(&format!(
+                "UPDATE cards SET state = 'cancelled'
+                 WHERE id IN ('{SIBLING}', 'C00004', 'C00005');"
+            ))
+            .unwrap();
+        let clock = Shared::default();
+        let mut measure = || {
+            Some(Point::Mac(MacPoint {
+                ts: clock.now(),
+                ..roomy_mac()
+            }))
+        };
+        let pool = Script::default();
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+        resident.step(&mut Judges::default()).unwrap();
+        // What Codex says at the end of a worker of how much of the account is used.
+        let says = |used: f64| {
+            let mut conn = Connection::open(f.paths.db()).unwrap();
+            orch_store::write(&mut conn, |tx| {
+                let (account, window) = ("openai:subscription", "five_hour");
+                let (at, resets) = (clock.now(), Some(Fixed.now() + 9000.));
+                let source = "passive";
+                orch_store::v4::record_quota_observation(
+                    tx, account, window, used, resets, at, source,
+                )
+            })
+            .unwrap();
+        };
+        clock.0.fetch_add(60, Ordering::SeqCst);
+        says(0.4);
+        pool.finish(0, pool.run(0, &f, Action::Write));
+        let facts = Facts {
+            usage: Some(Usage {
+                output: 100,
+                ..Usage::default()
+            }),
+            ..Facts::default()
+        };
+        let failed = WorkResult::Failed("worker task failed".into());
+        let end = WorkResult::Observed(Box::new(failed), Box::new(facts));
+        pool.newest_ends.replace(Some(end));
+        let (db, end) = (f.paths.db(), Arc::clone(&pool.end_newest));
+        let mut judge = During(|| {
+            written(&db, THIRD_RUNS);
+            clock.0.fetch_add(60, Ordering::SeqCst);
+            says(0.5);
+            end.store(true, Ordering::SeqCst);
+            written(
+                &db,
+                "SELECT count(*) FROM cards WHERE id='C00003' AND state!='running'",
+            );
+        });
+        assert_eq!(judged(&f, &mut resident, &mut judge), "PASS");
+        let sql = "SELECT l.quota_pct FROM ledger l JOIN attempts a ON a.id = l.attempt_id \
+                   WHERE a.card_id = 'C00003'";
+        let moved: Option<String> = f.conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        let told = json!({"five_hour": 10.0});
+        assert_eq!(moved, known.then(|| told.to_string()));
+        let handoff = read::kv_get(&f.conn, "card:C00003:handoff")
+            .unwrap()
+            .unwrap();
+        let told = if known { told } else { json!({}) };
+        assert_eq!(handoff["spent"]["quota_pct"], told);
+    }
 }
 
 /// §12: what the judges of a card use is part of its cost, and the screens get how many workers

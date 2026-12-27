@@ -20,6 +20,47 @@ pub const READING_HOLDS_S: f64 = 30.0 * 60.0;
 /// `kv` key of when the manager last started.
 const STARTED: &str = "quota:manager_started";
 
+/// A call that no attempt stands for: one of each kind at most runs at a time.
+#[derive(Clone, Copy, Debug)]
+pub enum Aside {
+    Judge,
+    Plan,
+}
+
+impl Aside {
+    /// `kv` key of the call that runs now.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Judge => "quota:runs:judge",
+            Self::Plan => "quota:runs:plan",
+        }
+    }
+}
+
+/// The call `which` starts at `now` on `offering`. Until [`ended`] says otherwise it uses the
+/// account, and its ledger row comes only then.
+///
+/// # Errors
+/// A database failure.
+pub fn began(
+    tx: &Transaction<'_>,
+    which: Aside,
+    offering: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    let call = json!({"offering": offering, "since": now});
+    write::kv_set(tx, which.key(), &call, now)
+}
+
+/// The call `which` is over, however it went.
+///
+/// # Errors
+/// A database failure.
+pub fn ended(tx: &Transaction<'_>, which: Aside) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM kv WHERE key = ?1", [which.key()])?;
+    Ok(())
+}
+
 /// The start and the end of another call on the account, where they are known.
 type Span = (Option<f64>, Option<f64>);
 
@@ -29,6 +70,9 @@ type Span = (Option<f64>, Option<f64>);
 /// # Errors
 /// A database failure.
 pub fn manager_started(tx: &Transaction<'_>, now: f64) -> Result<(), StoreError> {
+    for which in [Aside::Judge, Aside::Plan] {
+        ended(tx, which)?;
+    }
     write::kv_set(tx, STARTED, &json!(now), now)
 }
 
@@ -106,9 +150,16 @@ fn others(conn: &Connection, id: i64, account: &str, since: f64) -> Result<Vec<S
          WHERE o.limit_owner = ?1 AND l.id <> ?2 AND l.ts > ?3 \
          UNION ALL \
          SELECT a.started_at, NULL FROM attempts a JOIN offerings o ON o.id = a.offering_id \
-         WHERE o.limit_owner = ?1 AND a.ended_at IS NULL",
+         WHERE o.limit_owner = ?1 AND a.ended_at IS NULL \
+         UNION ALL \
+         SELECT json_extract(k.value, '$.since'), NULL FROM kv k \
+         JOIN offerings o ON o.id = json_extract(k.value, '$.offering') \
+         WHERE o.limit_owner = ?1 AND k.key IN (?4, ?5)",
     )?;
-    let rows = stmt.query_map(params![account, id, since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (judge, plan) = (Aside::Judge.key(), Aside::Plan.key());
+    let rows = stmt.query_map(params![account, id, since, judge, plan], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
