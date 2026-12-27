@@ -656,13 +656,18 @@ fn settle(conn: &mut Connection, cx: &Context<'_>, ready: &Ready) -> Result<bool
         return Ok(true);
     };
     let now = cx.clock.now();
+    let nothing = match change {
+        Change::Made { files, .. } => files.is_empty(),
+        Change::NoPlace(_) => true,
+    };
+    if nothing && cx.git.rev_parse(MAIN_REF)? != *from {
+        // On another main by now, the next look can find something to do.
+        return Ok(true);
+    }
     let (files, members) = match change {
         Change::Made { files, members, .. } => (files, members),
         Change::NoPlace(members) => {
-            // On another main by now, the next look can find one.
-            if cx.git.rev_parse(MAIN_REF)? == *from {
-                tell_no_place(conn, row, &card, members, now)?;
-            }
+            tell_no_place(conn, row, &card, members, now)?;
             return Ok(true);
         }
     };
@@ -1445,6 +1450,13 @@ mod tests {
         for (paths, change, changed) in [
             ("crates/a/child/src/**", PackageChange::Add, &["child"][..]),
             ("crates/a/child/src/**", PackageChange::Remove, &["child"]),
+            // What the pattern can mean below `crates/a` is the child's alone.
+            ("crates/a*/child/src/**", PackageChange::Remove, &["child"]),
+            (
+                "crates/**/child/src/**",
+                PackageChange::Remove,
+                &["a", "child"],
+            ),
             ("crates/a/**", PackageChange::Remove, &["a", "child"]),
         ] {
             let mut room = Room::in_a_workspace(&python, &[paths])?;
@@ -1521,6 +1533,22 @@ mod tests {
             assert!(room.told()?.contains(": done"), "{}", room.told()?);
             assert_eq!(room.strikes()?, 0);
         }
+
+        // Another change brings it back while the manager finds nothing to remove.
+        orch_store::write(&mut room.db, |tx| {
+            kv_set(tx, &done_key("D1"), &Value::Null, 13.0)
+        })?;
+        assert!(room.ask(&tiny)?);
+        assert!(room.tick()? && room.packages.busy());
+        room.add_member("a", "tiny = \"1\"\n")?;
+        let main = Some(room.git.rev_parse(MAIN_REF)?);
+        orch_store::write(&mut room.db, |tx| remember_main(tx, "R1", &[main], 13.0))?;
+        let end = Instant::now() + Duration::from_secs(60);
+        while room.state()? == WAITING && Instant::now() < end {
+            room.tick()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(room.members_with("tiny")?, [""; 0]);
         Ok(())
     }
 

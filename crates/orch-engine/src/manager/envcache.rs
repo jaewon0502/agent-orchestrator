@@ -20,7 +20,7 @@ use super::local::{Problem, TAIL, execute};
 use super::worker_status::MissingDependency;
 use crate::cards::norm_glob;
 use crate::loopback::Stubs;
-use crate::protected::{glob_takes_in, globs_may_overlap};
+use crate::protected::{glob_match, glob_takes_in};
 use crate::stacks::{Stack, Tools, toolchain_env};
 use crate::state::StatePaths;
 
@@ -879,11 +879,34 @@ impl Member {
     /// Whether the files `path` can be this member's own. Those of a member below its folder are
     /// not.
     fn takes(&self, path: &str, all: &[Self]) -> bool {
-        let files = |m: &Self| format!("{}/**", m.folder);
         let below = format!("{}/", self.folder);
-        let mut inner = all.iter().filter(|m| m.folder.starts_with(&below));
-        globs_may_overlap(path, &files(self), true)
-            && !inner.any(|m| glob_takes_in(&files(m), path, true))
+        let inner: Vec<String> = (all.iter())
+            .filter(|m| m.folder.starts_with(&below))
+            .map(|m| format!("{}/**", m.folder))
+            .collect();
+        let (path, folder): (Vec<_>, Vec<_>) =
+            (path.split('/').collect(), self.folder.split('/').collect());
+        (left_in(&path, &folder).iter()).any(|left| {
+            let own = format!("{below}{left}");
+            !inner.iter().any(|files| glob_takes_in(files, &own, true))
+        })
+    }
+}
+
+/// What `path` can still mean once it came into `folder`, both by their parts.
+fn left_in(path: &[&str], folder: &[&str]) -> Vec<String> {
+    let Some((next, rest)) = folder.split_first() else {
+        return vec![path.join("/")];
+    };
+    match path.split_first() {
+        None => Vec::new(),
+        Some((&"**", after)) => {
+            let mut left = left_in(after, folder);
+            left.extend(left_in(path, rest));
+            left
+        }
+        Some((part, after)) if glob_match(next, part, true) => left_in(after, rest),
+        Some(_) => Vec::new(),
     }
 }
 
