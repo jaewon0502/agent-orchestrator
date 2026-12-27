@@ -280,7 +280,7 @@ impl<A: Adapter> CliWorker<A> {
                 .git
                 .lock(DEFAULT_LOCK_TIMEOUT)
                 .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
-            let seed = seed::prepare(&job);
+            let seed = seed::prepare(&job).map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
             job.git
                 .materialize(&seed.0, workdir, "main", Some(&hide))
                 .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
