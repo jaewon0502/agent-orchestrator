@@ -104,6 +104,10 @@ jobs:
       # installs the toolchain rust-toolchain.toml pins; if an image ever drops rustup, this
       # fails instead of skipping. cargo test includes the merge-queue model.
       - name: Rust workspace tests (cargo test)
+        env:
+          # The longest of them wait for a child process or a screen more than they compute, so
+          # more of them run at once than the runner has cores (3 on macOS, 4 on Linux).
+          RUST_TEST_THREADS: "6"
         run: |
           command -v rustup >/dev/null || { echo "::error::rustup not found on this runner: the Rust workspace needs it"; exit 1; }
           rustup toolchain install
