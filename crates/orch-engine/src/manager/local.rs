@@ -191,6 +191,8 @@ pub struct Local {
     stop: Option<StatePaths>,
     /// Set once nobody waits for what the runs say.
     pub(super) over: Option<Arc<AtomicBool>>,
+    /// When the runs have to be over, with the copy and the packages that each needs first.
+    pub(super) by: Option<Instant>,
     source: Option<PathBuf>,
     /// How long one run may take.
     pub(super) timeout: Duration,
@@ -653,6 +655,7 @@ impl Local {
             tools: Tools::from_env(),
             stop: None,
             over: None,
+            by: None,
             source: None,
             timeout: CHECK_TIMEOUT,
             cache: None,
@@ -704,6 +707,10 @@ impl Local {
     pub fn interrupted(&self) -> bool {
         self.stop.as_ref().is_some_and(super::runtime::pending_stop)
             || (self.over.as_ref()).is_some_and(|over| over.load(Ordering::Relaxed))
+    }
+
+    fn late(&self) -> bool {
+        self.by.is_some_and(|by| by <= Instant::now())
     }
 
     #[must_use]
@@ -760,6 +767,9 @@ impl Local {
         if !cards::criterion_problems(criterion, CardKind::Chore).is_empty() {
             return Err(Problem::Invalid);
         }
+        if self.late() {
+            return Err(Problem::Infra);
+        }
         let dir = CopyDir::new()?;
         dir.export(git, tree)?;
         if let Some((path, text)) = extra {
@@ -810,7 +820,12 @@ impl Local {
             fs::write(site.join("sitecustomize.py"), paths + FROM_COPY)?;
             cmd.env("PYTHONPATH", &site);
         }
-        let run = self.execute(cmd, self.timeout, TAIL).and_then(|output| {
+        if self.late() {
+            return Err(Problem::Infra);
+        }
+        let left = |by: Instant| by.saturating_duration_since(Instant::now());
+        let timeout = self.by.map_or(self.timeout, left);
+        let run = self.execute(cmd, timeout, TAIL).and_then(|output| {
             if site.join("outside").exists() {
                 return Err(Problem::Infra);
             }
@@ -837,7 +852,8 @@ impl Local {
         if recipe.installer() == Installer::Uv {
             self.tools.find("uv")?;
         }
-        Some(self.install(&recipe, work, &|| self.interrupted()))
+        let stopped = || self.interrupted() || self.late();
+        Some(self.install(&recipe, work, &stopped))
     }
 
     /// Make the environment of `recipe`, read from `folder`, when there is none.
@@ -1185,6 +1201,7 @@ mod tests {
             tools: Tools::from_env(),
             stop: None,
             over: None,
+            by: None,
             source: None,
             timeout: CHECK_TIMEOUT,
             cache: None,
@@ -1620,6 +1637,7 @@ printf '<testsuites><testsuite name="a.test.js" tests="1" failures="0" errors="0
             tools: Tools::new(bin.into()),
             stop: None,
             over: None,
+            by: None,
             source: None,
             timeout: CHECK_TIMEOUT,
             cache: None,

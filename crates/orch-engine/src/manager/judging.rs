@@ -472,6 +472,8 @@ impl Engine<'_> {
             if !self.may_start_worker(&c.id, peak, peak)?
                 || self.interrupted()
                 || crate::control::paused(self.conn)?
+                // The person gave the goal up while the checks ran.
+                || super::cancel::cancelled(self.conn, &c.goal_id)?
             {
                 return Ok(false);
             }

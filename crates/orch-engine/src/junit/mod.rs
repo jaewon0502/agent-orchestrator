@@ -46,6 +46,7 @@ use regex::bytes::Regex as BytesRegex;
 use crate::pystr::{
     decimal_number, py_decimal, py_digit, py_lines, py_rstrip, py_split, py_strip, py_word,
 };
+use crate::redact::redact;
 use xml::Node;
 
 /// Largest JUnit file accepted. The R2 `/out` tmpfs is larger, so the cap here is what
@@ -422,7 +423,8 @@ fn message(el: Option<Node<'_>>) -> String {
         .get("message")
         .filter(|m| !m.is_empty())
         .unwrap_or(el.text());
-    clean(Some(raw), MESSAGE_CHARS, true)
+    // Masked before it is cut: what is left of a secret then may not look like one.
+    clean(Some(&redact(raw)), MESSAGE_CHARS, true)
 }
 
 /// The normalized case and whether it is a collection (load) error.

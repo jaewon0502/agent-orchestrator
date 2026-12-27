@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::cancel::cancelled;
 use super::checker::Checks;
-use super::engine::{Engine, Error, Result, key, test_ids};
+use super::engine::{Engine, Error, Result, key, required_ids};
 use super::execution::file;
 use super::handoff;
 use super::line_checks;
@@ -97,6 +98,8 @@ pub(crate) struct Counterexample {
     pub shows: Option<Shows>,
     /// The names of the tests in it that this is about.
     pub tests: Vec<String>,
+    /// How many more there are than `tests` names.
+    pub left_out: usize,
     /// How the first of them failed, or why none ran.
     error: String,
 }
@@ -117,9 +120,10 @@ impl Counterexample {
         told
     }
 
-    fn found(&mut self, shows: Shows, tests: Vec<String>, error: &str) {
+    fn found(&mut self, shows: Shows, (tests, left_out): (Vec<String>, usize), error: &str) {
         self.shows = Some(shows);
         self.tests = tests;
+        self.left_out = left_out;
         self.error = clean_text(error).chars().take(ERROR_MAX_CHARS).collect();
     }
 }
@@ -139,11 +143,16 @@ pub(super) fn of_verdict(tests: &[String]) -> Vec<Counterexample> {
         let mut test = Counterexample {
             shows: None,
             tests: Vec::new(),
+            left_out: 0,
             error: String::new(),
             text: masked,
         };
         if test.text != *text {
-            test.found(Shows::NotRun, Vec::new(), "It holds secret-shaped text.");
+            test.found(
+                Shows::NotRun,
+                Default::default(),
+                "It holds secret-shaped text.",
+            );
         }
         test
     };
@@ -179,8 +188,8 @@ fn verdicts(conn: &Connection, card: &str) -> std::result::Result<Vec<String>, S
     Ok(ids.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Whether `text` quotes at least two words in a row of `sources`, what the judge was given to
-/// judge the change by.
+/// Whether `text` quotes at least two whole words in a row of `sources`, what the judge was
+/// given to judge the change by.
 fn promised(text: &str, sources: &str) -> bool {
     let words = |text: &str| {
         let text = clean_text(text).to_lowercase();
@@ -190,7 +199,10 @@ fn promised(text: &str, sources: &str) -> bool {
     text.lines()
         .filter_map(|line| line.trim().strip_prefix(PROMISE))
         .map(|quote| words(quote.trim().trim_matches(['"', '\''])))
-        .any(|quote| quote.contains(' ') && sources.contains(&quote))
+        .any(|quote| {
+            let whole = format!(r"(?:^|\W){}(?:\W|$)", regex::escape(&quote));
+            quote.contains(' ') && Regex::new(&whole).is_ok_and(|r| r.is_match(&sources))
+        })
 }
 
 /// The code that a failure says is not there.
@@ -229,8 +241,13 @@ fn classify<'a, E>(
         if !at_times.is_empty() {
             return Ok((Shows::Flips, first(at_times)));
         }
-        let passed = runs[0].cases.iter();
-        let passed: Vec<_> = passed.filter(|c| c.status == CaseStatus::Passed).collect();
+        let ends: Vec<_> = runs.iter().map(JunitReport::by_id).collect();
+        let passes = |c: &&CaseResult| {
+            let mut ends = ends.iter().map(|run| run.get(c.id.as_str()));
+            ends.all(|end| end.is_some_and(|c| c.status == CaseStatus::Passed))
+        };
+        let first = runs.first().into_iter().flat_map(|run| &run.cases);
+        let passed: Vec<_> = first.filter(passes).collect();
         let shows = if passed.is_empty() {
             Shows::NotRun
         } else {
@@ -263,18 +280,18 @@ fn classify<'a, E>(
     ))
 }
 
-/// Why no test of a file ran, by the first of its runs.
-fn why_not_run(run: &JunitReport) -> String {
-    if let Some((_, module, name)) = run.collection_missing.first() {
+/// Why a file gave no result, by the first of its runs that says so.
+fn why_not_run(runs: &[JunitReport]) -> String {
+    if let Some((_, module, name)) = runs.iter().find_map(|r| r.collection_missing.first()) {
         return match name.as_str() {
             "" => format!("It needs {module}, which is not here."),
             name => format!("It needs {name} of {module}, which is not here."),
         };
     }
-    let case = run.cases.iter().find(|c| !c.message.is_empty());
-    match case {
+    let mut cases = runs.iter().flat_map(|r| &r.cases);
+    match cases.find(|c| !c.message.is_empty()) {
         Some(case) => case.message.clone(),
-        None if run.collection_errors.is_empty() => "It holds no test.".into(),
+        None if runs.iter().all(|r| r.collection_errors.is_empty()) => "It holds no test.".into(),
         None => "It could not be loaded.".into(),
     }
 }
@@ -289,19 +306,23 @@ struct Runner<'a> {
 
 impl<'a> Runner<'a> {
     /// `None` for a card whose tests pytest does not run.
-    fn of(checks: &Checks<'_>, git: &'a Canonical, card: &Card) -> Option<Self> {
+    fn of(checks: &Checks<'_>, git: &'a Canonical, card: &Card, cards: &[Card]) -> Option<Self> {
         let commands = card.spec.done_criteria.iter().chain(&checks.full_test);
         commands
             .into_iter()
             .find(|c| Stack::of(&c.runner) == Some(Stack::Pytest))?;
-        let folder = test_ids(card)
-            .first()
-            .and_then(|id| file(id).rsplit_once('/'));
+        let ids = required_ids(card, cards);
+        let folder = ids.first().and_then(|id| file(id).rsplit_once('/'));
         Some(Self {
             local: checks.local.clone()?,
             git,
             folder: folder.map_or_else(String::new, |(folder, _)| format!("{folder}/")),
         })
+    }
+
+    /// What ends its runs once it is set.
+    fn over(&mut self) -> Arc<AtomicBool> {
+        Arc::clone(self.local.over.insert(Default::default()))
     }
 
     fn run(
@@ -322,7 +343,7 @@ impl<'a> Runner<'a> {
             },
         };
         let mut local = self.local.clone();
-        local.timeout = by.saturating_duration_since(Instant::now());
+        local.by = Some(by);
         let run = local.run_with(self.git, tree, &alone, false, Some((&path, text)))?;
         Ok(run.report)
     }
@@ -358,14 +379,14 @@ impl<'a> Runner<'a> {
         mut tests: Vec<Counterexample>,
         sources: &str,
     ) -> Vec<Counterexample> {
-        let share = self.share(tests.len());
+        let next = self.shares(tests.len());
         for test in tests.iter_mut().filter(|t| t.shows.is_none()) {
-            let by = Instant::now() + share;
+            let by = next();
             let runs = self.on_change(tree, &test.text, by);
             let result = runs.and_then(|runs| {
                 let (shows, cases) = classify(&runs, || self.run(from, &test.text, by))?;
                 let error = match shows {
-                    Shows::NotRun => why_not_run(&runs[0]),
+                    Shows::NotRun => why_not_run(&runs),
                     _ => cases[0].message.clone(),
                 };
                 Ok((shows, names(&cases), error))
@@ -383,14 +404,22 @@ impl<'a> Runner<'a> {
                     };
                     test.found(shows, names, &error);
                 }
-                Err(problem) => test.found(Shows::NotRun, Vec::new(), no_result(problem)),
+                Err(problem) => {
+                    test.found(Shows::NotRun, Default::default(), no_result(problem));
+                }
             }
         }
         tests
     }
 
-    fn share(&self, tests: usize) -> Duration {
-        self.local.timeout / u32::try_from(tests.max(1)).unwrap_or(u32::MAX)
+    /// When the next of `tests` files has to be over, with all that its runs need before they
+    /// start: after its share of the time that all of them have, and with that time at the
+    /// latest.
+    fn shares(&self, tests: usize) -> impl Fn() -> Instant {
+        let all = self.local.timeout;
+        let share = all / u32::try_from(tests.max(1)).unwrap_or(u32::MAX);
+        let end = Instant::now() + all;
+        move || end.min(Instant::now() + share)
     }
 }
 
@@ -401,52 +430,67 @@ pub(super) struct Earlier<'a> {
 }
 
 impl Earlier<'_> {
-    /// What each says of the change `tree`, a line of its check summary for the judge. No
-    /// verdict rests on it: the test may be about something this change no longer has.
-    pub fn on(&self, tree: &str) -> String {
-        let share = self.runner.share(self.tests.len());
+    /// What each of their tests says of the change `tree`, in lines of its check summary for the
+    /// judge. No verdict rests on it: the test may be about something this change no longer has.
+    /// A stop leaves out the rest.
+    fn on(&self, tree: &str) -> String {
+        let next = self.runner.shares(self.tests.len());
         let mut told = String::new();
         for test in &self.tests {
-            let runs = self
-                .runner
-                .on_change(tree, &test.text, Instant::now() + share);
-            let says = match runs {
-                Ok(mut runs) => {
-                    for run in &mut runs {
-                        run.cases.retain(|c| test.tests.contains(&names(&[c])[0]));
-                    }
-                    match classify(&runs, || Err(())) {
-                        Err(()) if test.shows == Some(Shows::NewCode) => {
-                            "still fails in 3 of 3 runs on this change. Main did not have the \
-                             code it tests, so the test itself may be wrong"
-                        }
-                        Err(()) => "still fails in 3 of 3 runs on this change",
-                        Ok((Shows::Flips, _)) => "fails in some of 3 runs on this change",
-                        Ok((Shows::Passes, _)) => "passes on this change",
-                        Ok(_) => "gave no result on this change",
-                    }
-                }
-                Err(_) => "gave no result on this change",
-            };
-            let names = test.tests.join(", ");
-            told.push_str(&format!(
-                "\n- Counterexample of an earlier review: {names} {says}."
-            ));
+            let runs = self.runner.on_change(tree, &test.text, next());
+            if self.runner.local.interrupted() {
+                break;
+            }
+            for (says, names) in again(test, &runs.unwrap_or_default()) {
+                let names = names.join(", ");
+                told.push_str(&format!(
+                    "\n- Counterexample of an earlier review: {names} {says}."
+                ));
+            }
         }
         told
     }
 }
 
-/// The names of the first of these tests, without their file and parameters.
-fn names(cases: &[&CaseResult]) -> Vec<String> {
+/// What `runs` on a later change say of the tests that `test` names, those of which they say the
+/// same together.
+fn again<'a>(test: &'a Counterexample, runs: &[JunitReport]) -> Vec<(&'static str, Vec<&'a str>)> {
+    let mut told: Vec<(_, Vec<_>)> = Vec::new();
+    for name in &test.tests {
+        let mut own = runs.to_vec();
+        for run in &mut own {
+            run.cases.retain(|c| names(&[c]).0[0] == *name);
+        }
+        let says = match classify(&own, || Err(())) {
+            Err(()) if test.shows == Some(Shows::NewCode) => {
+                "still fails in 3 of 3 runs on this change. Main did not have the code it tests, \
+                 so the test itself may be wrong"
+            }
+            Err(()) => "still fails in 3 of 3 runs on this change",
+            Ok((Shows::Flips, _)) => "fails in some of 3 runs on this change",
+            Ok((Shows::Passes, _)) => "passes on this change",
+            Ok(_) => "gave no result on this change",
+        };
+        match told.iter_mut().find(|(said, _)| *said == says) {
+            Some((_, names)) => names.push(name.as_str()),
+            None => told.push((says, vec![name])),
+        }
+    }
+    told
+}
+
+/// The names of the first of these tests, without their file and parameters, and how many more
+/// there are.
+fn names(cases: &[&CaseResult]) -> (Vec<String>, usize) {
     let mut names: Vec<_> = cases
         .iter()
         .map(|c| criteria::strip_params(&c.id))
         .map(|id| id.split_once("::").map_or(id, |(_, name)| name).to_owned())
         .collect();
     names.dedup();
+    let left_out = names.len().saturating_sub(handoff::NAMES_MAX);
     names.truncate(handoff::NAMES_MAX);
-    handoff::names(&names)
+    (handoff::names(&names), left_out)
 }
 
 fn no_result(problem: Problem) -> &'static str {
@@ -483,7 +527,11 @@ impl Pump for UntilGone<'_, '_> {
         self.pump.serve(conn, wait);
         // What cannot be read now is read again in a moment.
         let card = read::get_card(conn, self.card).ok().flatten();
-        if card.is_some_and(|c| c.state == "cancelled") {
+        // A card that is checked stays as it is until the step after (§27.5).
+        let gone = |c: read::CardRow| {
+            c.state == "cancelled" || cancelled(conn, &c.goal_id).unwrap_or_default()
+        };
+        if card.is_some_and(gone) {
             self.over.store(true, Ordering::Relaxed);
         }
     }
@@ -500,6 +548,7 @@ impl<'e> Engine<'e> {
     pub(super) fn earlier_counterexamples(
         &self,
         c: &Card,
+        cards: &[Card],
         checks: &Checks<'_>,
     ) -> Result<Option<Earlier<'e>>> {
         let mut tests = Vec::new();
@@ -516,8 +565,26 @@ impl<'e> Engine<'e> {
         tests.reverse();
         tests.retain(|t| promised(&t.text, &asked) && seen.insert(t.text.clone()));
         tests.truncate(MAX);
-        let runner = Runner::of(checks, self.git, c).filter(|_| !tests.is_empty());
+        let runner = Runner::of(checks, self.git, c, cards).filter(|_| !tests.is_empty());
         Ok(runner.map(|runner| Earlier { runner, tests }))
+    }
+
+    /// See [`Earlier::on`].
+    pub(super) fn run_again(&mut self, c: &Card, mut earlier: Earlier<'e>, tree: &str) -> String {
+        let over = earlier.runner.over();
+        self.until_gone(&c.id, &over, || earlier.on(tree))
+    }
+
+    /// Do `work` aside, and set `over` once the card is gone.
+    fn until_gone<T: Send>(
+        &mut self,
+        card: &str,
+        over: &AtomicBool,
+        work: impl FnOnce() -> T + Send,
+    ) -> T {
+        let mut pump = (self.pump.as_deref_mut()).map(|pump| UntilGone { pump, card, over });
+        let pump = pump.as_mut().map(|pump| pump as &mut dyn Pump);
+        super::ports::aside(pump, self.conn, work)
     }
 
     /// Run the counterexamples of `verdict`, which is saved, on the change `trees` that it
@@ -534,22 +601,15 @@ impl<'e> Engine<'e> {
         let Some(checks) = self.local.filter(|checks| checks.local.is_some()) else {
             return Ok(());
         };
-        if let Some(mut runner) = Runner::of(checks, self.git, c) {
-            let over = Arc::new(AtomicBool::new(false));
-            runner.local.over = Some(Arc::clone(&over));
-            let mut pump = self.pump.as_deref_mut().map(|pump| UntilGone {
-                pump,
-                card: &c.id,
-                over: &over,
-            });
-            let pump = pump.as_mut().map(|pump| pump as &mut dyn Pump);
+        if let Some(mut runner) = Runner::of(checks, self.git, c, &self.cards()?) {
+            let over = runner.over();
             let turn = checks.underway.judge(&c.id);
-            tests = super::ports::aside(pump, self.conn, || runner.all(trees, tests, sources));
+            tests = self.until_gone(&c.id, &over, || runner.all(trees, tests, sources));
             drop(turn);
         } else {
             for test in &mut tests {
                 let why = "The tests of this card do not run with pytest.";
-                test.found(Shows::NotRun, Vec::new(), why);
+                test.found(Shows::NotRun, Default::default(), why);
             }
         }
         let now = self.now();
@@ -628,13 +688,15 @@ mod tests {
             (["passes"; 3], "passes", Shows::Passes),
             (["skips"; 3], "passes", Shows::NotRun),
             (["setup"; 3], "passes", Shows::NotRun),
+            // One pass is no pass on this change.
+            (["passes", "skips", "setup"], "passes", Shows::NotRun),
             ([&load(no_name); 3], "passes", Shows::NotRun),
             (["[XPASS(strict)] it"; 3], "passes", Shows::NotRun),
         ] {
             let reports = runs.map(ran);
             let (found, cases) = classify(&reports, || Ok::<_, Problem>(ran(main))).unwrap();
             assert_eq!(found, shows, "{runs:?} and {main} on main");
-            assert_eq!(shows != Shows::NotRun, names(&cases) == ["test_it"]);
+            assert_eq!(shows != Shows::NotRun, names(&cases).0 == ["test_it"]);
         }
     }
 
@@ -647,11 +709,33 @@ mod tests {
             // Not in the text, too short to say anything, and no quote.
             ("# promise: numbers may be complex", false),
             ("# promise: numbers", false),
+            // Two words, but cut out of others.
+            ("# promise: d up", false),
+            ("# promise: negative number", false),
             ("# promise:", false),
             ("# negative numbers count too", false),
         ] {
             let text = format!("import calc\n{line}\n");
             assert_eq!(promised(&text, asked), valid, "{line}");
+        }
+    }
+
+    /// §6.4: a secret that is cut no longer looks like one, so it is masked first.
+    #[test]
+    fn a_failure_message_is_masked_before_it_is_cut() {
+        let part = "a1B2c3D4e5".repeat(30);
+        let token = format!("eyJ{part}.eyJ{part}.{part}");
+        let message = format!("{} {token}", "x".repeat(ERROR_MAX_CHARS - 50));
+        let runs = [&message; RUNS].map(|m| ran(m));
+        let (_, cases) = classify(&runs, || Ok::<_, Problem>(ran("passes"))).unwrap();
+        let mut kept = of_verdict(&["import calc\n".to_owned()]).remove(0);
+        kept.found(Shows::Broke, names(&cases), &cases[0].message);
+        for text in [
+            kept.told(),
+            json!(kept).to_string(),
+            cases[0].message.clone(),
+        ] {
+            assert!(text.contains("xxx") && !text.contains("eyJ"), "{text}");
         }
     }
 
@@ -666,17 +750,78 @@ mod tests {
     }
 
     #[test]
+    fn the_tests_a_file_has_too_many_of_to_name_are_counted() {
+        let all: Vec<_> = (0..handoff::NAMES_MAX + 2)
+            .map(|n| CaseResult {
+                id: format!("test_a.py::test_{n}"),
+                ..ran("assert 1 == 2").cases.remove(0)
+            })
+            .collect();
+        let mut kept = of_verdict(&["import calc\n".to_owned()]).remove(0);
+        kept.found(Shows::Broke, names(&all.iter().collect::<Vec<_>>()), "");
+        assert_eq!(kept.tests.len(), handoff::NAMES_MAX);
+        assert_eq!(json!(kept)["left_out"], 2);
+    }
+
+    fn repository(at: &std::path::Path) -> Canonical {
+        let repo = at.join("repo.git");
+        let git = Git::new(&at.join("gitconfig"), GitOptions::default()).unwrap();
+        let init = ["init", "--bare", "-q", repo.to_str().unwrap()];
+        git.run(&init, &Default::default()).unwrap();
+        Canonical::new(git, &repo)
+    }
+
+    /// All files together have the time of one check, and what a run needs before it starts
+    /// takes from it. Here that is slow: an installation is ended, and no test starts after it.
+    #[test]
+    fn a_preparation_that_takes_all_the_time_leaves_none_for_the_next_run() {
+        let Some(here) = super::super::local::test_local() else {
+            return;
+        };
+        for (slow, seconds) in [("--version", 3), ("sync", 60)] {
+            let temp = tempfile::tempdir().unwrap();
+            let started = temp.path().join("started");
+            let uv = format!(
+                "#!/bin/sh\n[ \"$1\" = {slow} ] && /bin/sleep {seconds}\n\
+                 [ \"$1\" = --version ] && {{ echo uv 1; exit; }}\n\
+                 echo uv >> {started:?}\nexit 1\n"
+            );
+            crate::test_program::install(&temp.path().join("uv"), &uv);
+            let git = repository(temp.path());
+            let project = tempfile::tempdir().unwrap();
+            std::fs::write(project.path().join("uv.lock"), "").unwrap();
+            let tree = git.collect_tree(project.path(), &CollectOpts::default());
+            let tree = tree.unwrap();
+            let tools = crate::stacks::Tools::new(temp.path().into());
+            let state = crate::state::StatePaths::new(temp.path().join("state"));
+            let mut local = here.clone().with_tools(tools).with_stop(&state);
+            local.timeout = Duration::from_secs(2);
+            let runner = Runner {
+                local,
+                git: &git,
+                folder: String::new(),
+            };
+            let test =
+                |n: u32| format!("def test_{n}():\n    open({started:?}, 'a').write('{n}')\n");
+            let before = Instant::now();
+            let ran = runner.all((&tree, &tree), of_verdict(&[test(1), test(2)]), "");
+            assert!(before.elapsed() < Duration::from_secs(30), "{slow}");
+            assert_eq!(std::fs::read_to_string(&started).unwrap_or_default(), "");
+            assert!(
+                ran.iter().all(|t| t.shows == Some(Shows::NotRun)),
+                "{ran:?}"
+            );
+        }
+    }
+
+    #[test]
     fn real_files_run_beside_the_tests_of_the_card_and_leave_nothing_in_git() {
         let Some(here) = super::super::local::test_local() else {
             return;
         };
         let mut local = here.clone();
         let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo.git");
-        let git = Git::new(&temp.path().join("gitconfig"), GitOptions::default()).unwrap();
-        let init = ["init", "--bare", "-q", repo.to_str().unwrap()];
-        git.run(&init, &Default::default()).unwrap();
-        let git = Canonical::new(git, &repo);
+        let git = repository(temp.path());
         let tree = |add: &str, waits: &str| {
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir(dir.path().join("tests")).unwrap();

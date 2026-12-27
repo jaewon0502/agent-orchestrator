@@ -772,8 +772,9 @@ struct VerdictSummary {
     finding_kind: Option<String>,
     notes: Vec<String>,
     findings_count: i64,
-    /// The tests of its counterexamples that prove a defect.
+    /// The tests of its counterexamples that prove a defect, and how many more do.
     proved: Vec<String>,
+    proved_left_out: i64,
 }
 
 /// The verdict `verdict_id`, or else the latest one on the attempt.
@@ -849,13 +850,20 @@ fn load_verdict(
     let id: String = row.get(5)?;
     let counterexamples = repro::load(conn, &id)?;
     notes.extend(repro::told(&counterexamples));
-    let proved = counterexamples
-        .into_iter()
-        .filter(|c| c.shows.is_some_and(repro::Shows::proves));
+    let (mut proved, mut left_out) = (Vec::new(), 0);
+    for c in counterexamples {
+        if c.shows.is_some_and(repro::Shows::proves) {
+            proved.extend(c.tests);
+            left_out += c.left_out;
+        }
+    }
+    left_out += proved.len().saturating_sub(AttemptBrief::FAILED_TESTS_MAX);
+    proved.truncate(AttemptBrief::FAILED_TESTS_MAX);
 
     Ok(Some(VerdictSummary {
         id,
-        proved: proved.flat_map(|c| c.tests).collect(),
+        proved,
+        proved_left_out: i64::try_from(left_out).unwrap_or(i64::MAX),
         verdict,
         verdict_model,
         diversity,
@@ -955,9 +963,9 @@ fn load_attempt(
     let cause = cause(conn, card, row, attempts.get(i + 1).map(|a| a.started_at))?;
     let verdict = load_verdict(conn, &row.id, cause.verdict.as_deref(), offerings, routes)?;
     // A FAIL names no check. What its counterexamples showed failed all the same.
-    let failed_tests = match &verdict {
-        Some(v) if cause.verdict.is_some() => &v.proved,
-        _ => &cause.tests,
+    let (failed_tests, left_out) = match &verdict {
+        Some(v) if cause.verdict.is_some() => (&v.proved, v.proved_left_out),
+        _ => (&cause.tests, cause.left_out),
     };
     let row_reason = row.reason.as_deref().map_or("", str::trim);
     let mut log = Vec::new();
@@ -1021,10 +1029,9 @@ fn load_attempt(
         check_stage,
         failed_tests: failed_tests
             .iter()
-            .take(AttemptBrief::FAILED_TESTS_MAX)
             .map(|t| shown(t, TextOrigin::Worker))
             .collect(),
-        failed_tests_left_out: (cause.left_out > 0).then_some(cause.left_out),
+        failed_tests_left_out: (left_out > 0).then_some(left_out),
         verdict: verdict.as_ref().and_then(|v| v.verdict),
         verdict_model: verdict.as_ref().and_then(|v| v.verdict_model.clone()),
         diversity: verdict.as_ref().and_then(|v| v.diversity),
@@ -1871,7 +1878,7 @@ mod tests {
         assert!(report.attempts[0].failed_tests.is_empty());
 
         // The manager ran the counterexamples that came with it: one proves the defect.
-        let test = |shows: &str, name: &str| serde_json::json!({"text":"", "shows":shows, "tests":[name], "error":"assert 1 == 2"});
+        let test = |shows: &str, name: &str| serde_json::json!({"text":"", "shows":shows, "tests":[name], "left_out":0, "error":"assert 1 == 2"});
         conn.execute(
             "INSERT INTO kv (key, value, updated_at) VALUES ('verdict:V1:repros', ?1, 1)",
             [serde_json::json!([test("broke", "test_a"), test("flips", "test_b")]).to_string()],
@@ -1887,6 +1894,24 @@ mod tests {
                 note.contains(says) && note.ends_with("assert 1 == 2"),
                 "{note}"
             );
+        }
+
+        // Two of them prove 11 tests each, and one of these did not keep all of its names.
+        let many = |file: &str| {
+            let names: Vec<_> = (0..11).map(|n| format!("test_{file}{n}")).collect();
+            serde_json::json!({"text":"", "shows":"broke", "tests":names, "left_out":0, "error":""})
+        };
+        let mut both = [many("a"), many("b")];
+        for (left_out, all) in [(0, 2), (3, 5)] {
+            both[1]["left_out"] = left_out.into();
+            conn.execute(
+                "UPDATE kv SET value = ?1 WHERE key = 'verdict:V1:repros'",
+                [serde_json::json!(both).to_string()],
+            )
+            .unwrap();
+            let first = &load().attempts[0];
+            assert_eq!(first.failed_tests.len(), 20);
+            assert_eq!(first.failed_tests_left_out, Some(all));
         }
 
         // Then the acceptance tests failed twice.

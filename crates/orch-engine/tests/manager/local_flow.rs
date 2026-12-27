@@ -225,18 +225,25 @@ fn criterion() -> DoneCriterion {
 }
 
 pub(super) fn pair() -> Registered {
+    pair_with("test_calc.py")
+}
+
+/// [`pair`] with this file for its tests.
+fn pair_with(file: &str) -> Registered {
+    let mut criterion = criterion();
+    criterion.argv[1] = file.into();
     let mut test = CardSpec::new(CARD, CardKind::Test, "Addition test", "Specify addition");
-    test.owns_paths = vec!["test_calc.py".into()];
-    test.done_criteria.push(criterion());
+    test.owns_paths = vec![file.into()];
+    test.done_criteria.push(criterion.clone());
     let mut build = CardSpec::new(SIBLING, CardKind::Build, "Addition", "Implement addition");
     build.size_planned = Size::Standard;
     build.owns_paths = vec!["calc.py".into()];
     build.acceptance = Some(Acceptance {
         card: CARD.into(),
         paths: test.owns_paths.clone(),
-        test_ids: vec!["test_calc.py::test_add".into()],
+        test_ids: vec![format!("{file}::test_add")],
     });
-    build.done_criteria.push(criterion());
+    build.done_criteria.push(criterion);
     let f = Registered::with_cards(test, build);
     let base = one_file(&f.git, "calc.py", b"def add(a, b):\n    return 0\n");
     f.git
@@ -1616,7 +1623,8 @@ fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what
     );
     let mut judge = Disproves {
         tests: vec![
-            counterexample(asked, "test_neg", "assert calc.neg(2) < 0"),
+            counterexample(asked, "test_neg", "assert calc.neg(2) < 0")
+                + "\n\ndef test_nine():\n    assert calc.neg(9) < 0\n",
             counterexample(asked, "test_sub", "assert calc.sub(3, 2) == 1"),
             counterexample("", "test_own_idea", "assert calc.neg(2) == -2"),
             counterexample(asked, "test_both", "assert calc.add(2, 3) == 6"),
@@ -1666,11 +1674,12 @@ fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what
     // The stand-in worker knows one effort, which failures in a row raise.
     let once_more = "DELETE FROM lineage_strikes; UPDATE lineages SET strikes = 0;";
     f.conn.execute_batch(once_more).unwrap();
-    // Another change with one of the two defects: its judge is told what the tests say of it.
+    // Another change with two of the three defects: its judge is told what each test says of it.
     let mended = Action::Change(
         "calc.py",
         "def add(a, b):\n    return b + a\n\n\n\
-         def neg(a, less=False):\n    return -a\n\n\ndef sub(a, b):\n    return a\n",
+         def neg(a, less=False):\n    return a if a == 9 else -a\n\n\n\
+         def sub(a, b):\n    return a\n",
         false,
     );
     assert_eq!(
@@ -1701,7 +1710,8 @@ fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what
     assert!(!third.contains("Counterexample"), "{third}");
     assert!(!first.contains("Counterexample"), "{first}");
     for says in [
-        "test_neg passes on this change",
+        ": test_neg passes on this change",
+        ": test_nine still fails in 3 of 3 runs on this change.",
         "test_sub still fails in 3 of 3 runs on this change. Main did not have the code it \
          tests, so the test itself may be wrong",
     ] {
@@ -1710,6 +1720,42 @@ fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what
     assert!(!told[3].contains("nothing"), "{}", told[3]);
     // Only what proved a defect is asked again.
     assert!(!second.contains("test_both"), "{second}");
+}
+
+/// A test card can leave the names of its tests to its build. A counterexample runs in their
+/// folder all the same, where it finds their fixtures.
+#[test]
+fn a_counterexample_of_a_test_card_runs_beside_the_tests_that_its_build_names() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    const FILE: &str = "tests/test_calc.py";
+    let f = pair_with(FILE);
+    let fixture = "import pytest\n\n@pytest.fixture\ndef two():\n    return 2\n";
+    let files = tempfile::tempdir().unwrap();
+    fs::create_dir(files.path().join("tests")).unwrap();
+    fs::write(files.path().join("tests/conftest.py"), fixture).unwrap();
+    fs::write(files.path().join("calc.py"), WITH_NEG).unwrap();
+    let tree = f.git.collect_tree(files.path(), &Default::default());
+    let main = f.git.commit_for_tree(&tree.unwrap(), None).unwrap();
+    f.git.set_ref(MAIN, &main).unwrap();
+    let mut judge = Disproves {
+        tests: vec![
+            "# promise: Specify addition\nimport calc\n\n\ndef test_two(two):\n    \
+             assert calc.add(two, 2) == 4\n"
+                .into(),
+        ],
+        summaries: Vec::new(),
+    };
+    assert_eq!(
+        local_worker(&f, &python, CARD, Action::Change(FILE, TEST, false)).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+    let left = read::kv_get(&f.conn, &format!("card:{CARD}:handoff")).unwrap();
+    let left = left.unwrap();
+    let told = left["last_verdict"]["counterexamples"][0].as_str().unwrap();
+    assert!(told.contains("test_two: fails in 3 of 3 runs"), "{told}");
 }
 
 /// The verdict is saved before its counterexamples run, so what ends them changes nothing of it.
