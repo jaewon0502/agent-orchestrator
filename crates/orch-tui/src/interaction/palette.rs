@@ -104,6 +104,16 @@ impl Palette {
             .filter_map(move |&(command, _, terms)| terms.contains(&query).then_some(command))
     }
 
+    /// A key held with Ctrl, or else Alt.
+    pub(crate) fn chord(&mut self, key: KeyCode, ctrl: bool) {
+        match key {
+            KeyCode::Char('n' | 'j') if ctrl => self.navigate(KeyCode::Down),
+            KeyCode::Char('p' | 'k') if ctrl => self.navigate(KeyCode::Up),
+            _ if self.query.chord(key, ctrl) => self.index = 0,
+            _ => {}
+        }
+    }
+
     pub(crate) fn navigate(&mut self, key: KeyCode) {
         let last = self.results().count().saturating_sub(1);
         self.index = match key {

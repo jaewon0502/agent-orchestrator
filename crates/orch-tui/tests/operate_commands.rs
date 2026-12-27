@@ -109,6 +109,74 @@ fn typed_or_pasted_words_never_run_and_esc_closes_the_search() {
 }
 
 #[test]
+fn an_empty_line_makes_room_for_the_command_search() {
+    let mut r = Rig::home(&running());
+    r.key('/');
+    let line = r.draw();
+    ctrl(&mut r, 'p');
+    assert!(r.draw().contains(ko(T::Palette)));
+    // Esc leads back to the line.
+    r.press(KeyCode::Esc);
+    r.settle();
+    let shown = r.draw();
+    assert!(
+        !shown.contains(ko(T::Palette))
+            && line.contains(ko(T::KeysText)) == shown.contains(ko(T::KeysText)),
+        "{shown}"
+    );
+    ctrl(&mut r, 'p');
+    words(&mut r, "실행 구");
+    r.settle();
+    r.enter();
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::MakeupWhat)), "{shown}");
+    assert!(r.none_sent());
+}
+
+#[test]
+fn the_command_search_moves_and_deletes_as_a_terminal_does() {
+    let mut r = Rig::home(&running());
+    ctrl(&mut r, 'p');
+    let picked = |r: &mut Rig| -> String {
+        let shown = r.draw();
+        let line = shown.lines().find(|l| l.contains('▸')).unwrap();
+        line.split('▸').nth(1).unwrap().trim().to_owned()
+    };
+    let first = picked(&mut r);
+    ctrl(&mut r, 'n');
+    let second = picked(&mut r);
+    assert_ne!(first, second);
+    ctrl(&mut r, 'j');
+    assert_ne!(second, picked(&mut r));
+    ctrl(&mut r, 'k');
+    ctrl(&mut r, 'p');
+    assert_eq!(first, picked(&mut r));
+    words(&mut r, "실행 구성");
+    ctrl(&mut r, 'w');
+    assert!(r.draw().contains("> 실행 "));
+    ctrl(&mut r, 'u');
+    assert!(!r.draw().contains("> 실행"));
+}
+
+#[test]
+fn a_long_search_scrolls_along_with_its_cursor() {
+    for width in [48, 80] {
+        let mut r = Rig::home(&running());
+        r.size = (width, 24);
+        r.settle();
+        ctrl(&mut r, 'p');
+        words(&mut r, &"가나다라마바사아자차".repeat(6));
+        words(&mut r, "끝");
+        let shown = r.draw();
+        assert!(shown.contains("차끝"), "{shown}");
+        let (x, _) = r.screen.cursor().map(|at| (at.x, at.y)).unwrap();
+        assert!(x < width, "{x}");
+        r.press(KeyCode::Home);
+        assert!(r.draw().contains("> 가나다"));
+    }
+}
+
+#[test]
 fn a_draft_is_kept_from_the_command_search() {
     let mut r = Rig::home(&running());
     r.key('/');

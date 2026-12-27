@@ -1,6 +1,6 @@
 //! `Ctrl+P`: find a command by its Korean or English name (DESIGN.md §26.8, §26.13). A result
 //! runs the same key as on the home. The typed words are never run themselves.
-use super::{HomePage, Operate, T, over, running};
+use super::{Draft, HomePage, Operate, T, over, running};
 use crate::{
     interaction::{Command, MISSING_PAGES, Palette, paste},
     maedeup::theme::*,
@@ -39,7 +39,10 @@ impl Operate {
         if self.canvas_blank() {
             self.close_compose(now);
         }
-        if self.draft.get_mut().is_some() {
+        // An empty line waits below the search, and is there again after its Esc.
+        let sent = self.sent.is_some();
+        let keeps = |d: &Draft| sent || !d.editor.text().is_empty();
+        if self.draft.get_mut().as_ref().is_some_and(keeps) {
             return self.tell(T::PaletteBusy);
         }
         // The log belongs to the attempt that is being watched.
@@ -72,15 +75,17 @@ impl Operate {
                 let command = palette.selected();
                 if let Some(command) = command {
                     self.palette = None;
+                    if self.draft.get_mut().is_some() {
+                        self.back(now);
+                    }
                     return self.run_command(command, now);
                 }
             }
             KeyCode::Char(c) if plain && paste::printable(c) => {
                 palette.paste(c.encode_utf8(&mut [0; 4]));
             }
-            KeyCode::Char(_) => {}
             code if plain => palette.navigate(code),
-            _ => {}
+            code => palette.chord(code, key.modifiers.contains(KeyModifiers::CONTROL)),
         }
         false
     }
@@ -130,8 +135,14 @@ impl Operate {
         background(a, b);
         let inner = panel(b, a, format!(" {} ", T::Palette.text(l)), GOLD);
         let query = palette.query();
-        line(b, inner, 0, format!("> {}", query.text()), WHITE);
-        let at = Line::from(&query.text()[..query.cursor()]).width() as u16 + 2;
+        let (before, after) = query.text().split_at(query.cursor());
+        // The beginning of a long search gives way to where the person writes.
+        let room = usize::from(inner.width.saturating_sub(3));
+        let mut ends = before.char_indices().map(|(at, _)| &before[at..]);
+        let seen = ends.find(|rest| Line::from(*rest).width() <= room);
+        let before = seen.unwrap_or_default();
+        line(b, inner, 0, format!("> {before}{after}"), WHITE);
+        let at = Line::from(before).width() as u16 + 2;
         let at = Position::new(inner.x + at, inner.y);
         if inner.contains(at) {
             self.cursor.set(Some(at));

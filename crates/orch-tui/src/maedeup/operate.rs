@@ -1783,14 +1783,12 @@ impl Operate {
             self.choose_exit(key.code, now);
             return false;
         }
-        if modifiers == KeyModifiers::CONTROL && key.code == Char('p') {
-            if self.palette.take().is_none() {
-                self.open_palette(now);
-            }
-            return false;
-        }
         if self.palette.is_some() {
             return self.palette_key(key, now);
+        }
+        if modifiers == KeyModifiers::CONTROL && key.code == Char('p') {
+            self.open_palette(now);
+            return false;
         }
         let chips = |d: &mut Draft| !d.editor.chips().is_empty();
         if typing
