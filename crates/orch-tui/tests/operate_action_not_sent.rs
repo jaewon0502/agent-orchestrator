@@ -301,3 +301,115 @@ mod socket {
         }
     }
 }
+
+fn wait_with(r: &mut Rig, keys: &str) {
+    r.wire.hold_answer.store(true, SeqCst);
+    r.key('1');
+    r.until("the request", |r| r.wire.waiting.load(SeqCst));
+    for key in keys.chars() {
+        r.settle();
+        r.key(key);
+    }
+}
+
+#[test]
+fn keys_during_the_wait_send_nothing_and_get_no_word_of_their_own() {
+    for (lost, word) in [(UNSENT, T::Late), (DROP, T::NoAnswer)] {
+        for keys in ["1", "2", "121"] {
+            let mut r = Rig::load("s0_three_questions", 5.0);
+            wait_with(&mut r, keys);
+            fate(&r, lost);
+            r.wire.hold_answer.store(false, SeqCst);
+            r.until("the end of the wait", |r| !r.screen.busy());
+            go_on(&mut r);
+            assert_eq!(r.screen.notice(), Some(word), "{keys}");
+            assert!(r.none_sent(), "{keys}");
+        }
+    }
+}
+
+#[test]
+fn an_answer_lost_with_the_connection_is_never_called_unsent() {
+    let mut r = Rig::load("s0_three_questions", 5.0);
+    r.wire.lose_answer.store(true, SeqCst);
+    r.key('1');
+    r.until("the loss", |r| !r.screen.connected() && !r.screen.busy());
+    let lost = r.screen.notice();
+    r.reconnect();
+    go_on(&mut r);
+    assert!(matches!(lost, Some(T::Unknown | T::NoAnswer)), "{lost:?}");
+    assert!(
+        matches!(r.screen.notice(), Some(T::Unknown | T::NewState)),
+        "{:?}",
+        r.screen.notice()
+    );
+    assert_eq!(r.kinds(), [ActionKind::Phase0Answer]);
+}
+
+#[test]
+fn an_unsent_action_stays_unsent_over_a_reconnect() {
+    let mut r = Rig::load("s0_three_questions", 5.0);
+    for _ in 0..2 {
+        fate(&r, UNSENT);
+        r.key('1');
+        r.until("the end of the wait", |r| !r.screen.busy());
+        assert_eq!(r.screen.notice(), Some(T::Late));
+        r.settle();
+    }
+    r.lose();
+    r.reconnect();
+    go_on(&mut r);
+    assert_eq!(r.screen.notice(), Some(T::Late));
+    assert!(r.none_sent());
+    r.settle();
+    r.key('1');
+    r.until("the answer", |r| !r.none_sent() && !r.screen.busy());
+    go_on(&mut r);
+    assert_eq!(r.kinds(), [ActionKind::Phase0Answer]);
+}
+
+/// The first try may have been carried out: "nothing was sent, try again" is not true of both.
+#[test]
+fn an_unsent_repeat_does_not_hide_that_the_first_is_unknown() {
+    let mut data = scenario("s0_plain_folder");
+    data["queries"]["folder"]["kind"] = json!("git");
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    r.key('/');
+    for c in "mapapp".chars() {
+        r.key(c);
+    }
+    r.until_shown(ko(T::FolderGit));
+    r.settle();
+    fate(&r, DROP);
+    r.enter();
+    r.until("the end of the wait", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(T::NoAnswer));
+    assert!(r.draw().contains("mapapp"));
+    r.settle();
+    fate(&r, UNSENT);
+    r.enter();
+    r.until("the end of the wait", |r| !r.screen.busy());
+    assert!(r.draw().contains("mapapp") && r.none_sent());
+    assert_eq!(r.screen.notice(), Some(T::NoAnswer));
+}
+
+/// Another choice than the first is no news about the first either.
+#[test]
+fn another_action_that_did_not_go_out_leaves_the_one_before_unknown() {
+    let mut r = Rig::load("s0_three_questions", 5.0);
+    for (key, lost) in [('1', DROP), ('2', UNSENT), ('2', UNSENT)] {
+        fate(&r, lost);
+        r.key(key);
+        r.until("the end of the wait", |r| !r.screen.busy());
+        assert_eq!(r.screen.notice(), Some(T::NoAnswer), "{key}");
+        r.settle();
+    }
+    go_on(&mut r);
+    assert!(r.none_sent());
+    // One that goes out has a result of its own.
+    r.key('2');
+    r.until("the answer", |r| !r.none_sent() && !r.screen.busy());
+    go_on(&mut r);
+    assert_ne!(r.screen.notice(), Some(T::NoAnswer));
+    assert_eq!(r.kinds(), [ActionKind::Phase0Answer]);
+}

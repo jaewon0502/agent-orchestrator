@@ -244,6 +244,8 @@ struct Sent {
     basis: Basis,
     /// The page the request was made from, to notice when its effect arrives.
     before: Option<Content>,
+    /// The result of the request before it, if nobody knew that when this one went out.
+    doubted: Option<(Basis, Option<String>)>,
 }
 
 /// What only the engine can change: no page the person opens and no answer it reads is part.
@@ -1493,6 +1495,10 @@ impl Operate {
                 match error {
                     LinkError::ReadOnly => self.report(T::NoRights, about),
                     LinkError::InvalidAction => self.report(T::NotNow, about),
+                    // The one before may have been carried out, so nobody is told to try again.
+                    LinkError::Late if let Some((basis, about)) = sent.doubted => {
+                        self.doubt(T::NoAnswer, basis, about);
+                    }
                     LinkError::Late => self.report(T::Late, about),
                     LinkError::StaleSkills => self.report(T::Stale, about),
                     LinkError::NoConfirmation => self.report(T::Changed, about),
@@ -2247,6 +2253,7 @@ impl Operate {
                     settles,
                     basis,
                     before,
+                    doubted: self.unsure.take(),
                 });
                 self.result = None;
                 self.refusals.clear();
@@ -2325,6 +2332,7 @@ impl Operate {
                     settles: !self.at_home() && self.session().is_some(),
                     basis: self.basis(Some(&self.here())),
                     before: self.current(),
+                    doubted: None,
                 });
                 self.notice = None;
             }
