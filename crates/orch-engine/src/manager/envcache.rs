@@ -2,7 +2,7 @@
 //! repository, made once and then read by the checks and the workers. An approved change of
 //! the packages is a new lock file, and so a new environment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -13,16 +13,19 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use orch_contract::{Ecosystem, PackageChange};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::local::{Problem, TAIL, execute};
 use super::worker_status::MissingDependency;
+use crate::cards::norm_glob;
 use crate::loopback::Stubs;
+use crate::protected::{glob_match, glob_takes_in};
 use crate::stacks::{Stack, Tools, toolchain_env};
 use crate::state::StatePaths;
 
 /// Part of every key: environments of another way to make them are not used.
-const BUILDER: &str = "1";
+const BUILDER: &str = "2";
 /// Lets a project with a `src` folder import its own packages, which are not installed, from
 /// the copy a command runs in. They come last, as with an editable installation.
 const OWN_CODE: &str =
@@ -31,6 +34,8 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long a failed installation is not tried again.
 const FAILED_REST: Duration = Duration::from_secs(10 * 60);
 const MANIFEST_MAX: u64 = 32 * 1024 * 1024;
+/// What cargo may say about the members of a workspace.
+const METADATA_MAX: usize = 32 * 1024 * 1024;
 /// Entries of a folder looked at for the manifests of its workspace packages.
 const WALK_MAX: usize = 20_000;
 /// What an installation sees of the manager's environment: its programs, the person's own
@@ -223,8 +228,12 @@ impl Recipe {
     }
 
     fn digest(&self) -> String {
+        self.digest_of(BUILDER)
+    }
+
+    fn digest_of(&self, builder: &str) -> String {
         let mut hash = Sha256::new();
-        for part in [BUILDER.as_bytes(), self.installer.name().as_bytes()]
+        for part in [builder.as_bytes(), self.installer.name().as_bytes()]
             .into_iter()
             .chain(self.files.iter().flat_map(|(n, d)| [n.as_bytes(), &d[..]]))
         {
@@ -663,8 +672,24 @@ fn tail(text: &[u8]) -> Vec<String> {
 /// A file of the project, by its path, with what is in it now.
 pub(super) type Written = Vec<(String, Vec<u8>)>;
 
+/// What came of a change of the packages.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Change {
+    Made {
+        installer: Installer,
+        files: Written,
+        /// The members of a Cargo workspace it was made in, by their names. Empty for a project
+        /// whose top folder has the packages.
+        members: Vec<String>,
+    },
+    /// None of the members of the workspace, which are these, is a place for it.
+    NoPlace(Vec<String>),
+}
+
 /// Let the package manager of the project in `folder` make the change `asked` for, in its
-/// manifest and its lock file. The files that differ now come back; nothing is installed.
+/// manifest and its lock file. The files that differ now come back; nothing is installed. In a
+/// Cargo workspace whose top is no package, the change is made in each member that has files in
+/// the paths `within`.
 ///
 /// # Errors
 /// When no package manager here can, or it refuses.
@@ -672,13 +697,31 @@ pub(super) fn change(
     base: Base<'_>,
     folder: &Path,
     asked: &MissingDependency,
+    within: &[String],
     stopped: &dyn Fn() -> bool,
-) -> Result<(Installer, Written), Failure> {
+) -> Result<Change, Failure> {
     let refused = |why: String| Failure { log: vec![why] };
     let ecosystem = asked.ecosystem.as_str();
     let installer = Installer::keeps(asked.ecosystem, folder)
         .ok_or_else(|| refused(format!("no known {ecosystem} manifest and lock file here")))?;
-    let read = || installer.files().map(|name| read_file(&folder.join(name)));
+    let mut commands = steps(installer, folder, asked);
+    let mut names = installer.files().map(str::to_owned).to_vec();
+    let mut members = Vec::new();
+    // `cargo update`, for a newer version alone, is about the whole workspace.
+    if installer == Installer::Cargo
+        && commands[0][0] != "update"
+        && let Some(all) = workspace(base, folder, stopped)?
+    {
+        let Some(places) = places(&all, asked, within) else {
+            return Ok(Change::NoPlace(all.into_iter().map(|m| m.name).collect()));
+        };
+        let each = places.iter().map(|place| place.command(asked));
+        commands.splice(..1, each);
+        members = places.iter().map(|p| p.member.name.clone()).collect();
+        members.dedup();
+        names.extend(all.iter().map(|m| format!("{}/Cargo.toml", m.folder)));
+    }
+    let read = || -> Vec<_> { names.iter().map(|n| read_file(&folder.join(n))).collect() };
     let before = read();
     if installer == Installer::Pip {
         let text = String::from_utf8_lossy(before[0].as_deref().unwrap_or_default()).into_owned();
@@ -698,7 +741,7 @@ pub(super) fn change(
         fs::write(folder.join(installer.lock()), now).map_err(|_| Failure { log: Vec::new() })?;
     }
     let private = tempfile::tempdir().map_err(|_| Failure { log: Vec::new() })?;
-    for args in steps(installer, folder, asked) {
+    for args in commands {
         let name = installer.name();
         let program = base
             .tools
@@ -717,13 +760,196 @@ pub(super) fn change(
             });
         }
     }
-    let after = installer.files().into_iter().zip(read());
+    let after = names.iter().zip(read());
     let written: BTreeMap<_, _> = after
         .zip(before)
         .filter(|((_, now), old)| now != old)
-        .filter_map(|((name, now), _)| Some((name.to_owned(), now?)))
+        .filter_map(|((name, now), _)| Some((name.clone(), now?)))
         .collect();
-    Ok((installer, written.into_iter().collect()))
+    Ok(Change::Made {
+        installer,
+        files: written.into_iter().collect(),
+        members,
+    })
+}
+
+/// A package of a Cargo workspace, below its top folder.
+struct Member {
+    name: String,
+    folder: String,
+    dependencies: Vec<Dependency>,
+}
+
+/// A package that a member has, and which of its tables that is in.
+struct Dependency {
+    package: String,
+    /// What the member calls it.
+    key: String,
+    table: Vec<String>,
+}
+
+/// The members of the Cargo workspace in `folder`, as cargo tells them. `None` when the top
+/// folder is a package, which cargo then changes by itself, or no workspace.
+fn workspace(
+    base: Base<'_>,
+    folder: &Path,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<Vec<Member>>, Failure> {
+    let top = read_file(&folder.join("Cargo.toml")).and_then(|t| String::from_utf8(t).ok());
+    let top = top.and_then(|text| text.parse::<toml::Table>().ok());
+    if top.is_none_or(|top| top.contains_key("package") || !top.contains_key("workspace")) {
+        return Ok(None);
+    }
+    let failed = |log| Failure { log };
+    let program =
+        (base.tools.find("cargo")).ok_or_else(|| failed(vec!["cargo: not found".to_owned()]))?;
+    let ask = |limit, merged| {
+        let mut cmd = command(&program, folder);
+        cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
+        execute(cmd, INSTALL_TIMEOUT, limit, merged, stopped).map_err(|_| failed(Vec::new()))
+    };
+    let told = ask(METADATA_MAX, false)?;
+    if told.exit != 0 {
+        // Again, for what it says about the reason.
+        return Err(failed(tail(&ask(TAIL, true)?.stdout)));
+    }
+    let unread = || {
+        failed(vec![
+            "cargo metadata: an answer that cannot be read".to_owned(),
+        ])
+    };
+    let told: Value = serde_json::from_slice(&told.stdout).map_err(|_| unread())?;
+    let root = Path::new(told["workspace_root"].as_str().ok_or_else(unread)?);
+    let packages = told["packages"].as_array().ok_or_else(unread)?;
+    Ok(Some(
+        packages.iter().filter_map(|p| member(p, root)).collect(),
+    ))
+}
+
+/// One package of `cargo metadata`, unless its folder is outside of `root`.
+fn member(package: &Value, root: &Path) -> Option<Member> {
+    let manifest = Path::new(package["manifest_path"].as_str()?);
+    let dependency = |d: &Value| {
+        let package = d["name"].as_str()?.to_owned();
+        let mut table = match d["kind"].as_str() {
+            Some(kind) => vec![format!("--{kind}")],
+            None => Vec::new(),
+        };
+        if let Some(target) = d["target"].as_str() {
+            table.extend(["--target".to_owned(), target.to_owned()]);
+        }
+        Some(Dependency {
+            key: d["rename"].as_str().unwrap_or(&package).to_owned(),
+            package,
+            table,
+        })
+    };
+    Some(Member {
+        name: package["name"].as_str()?.to_owned(),
+        folder: manifest
+            .parent()?
+            .strip_prefix(root)
+            .ok()?
+            .to_str()?
+            .to_owned(),
+        dependencies: (package["dependencies"].as_array()?.iter())
+            .filter_map(dependency)
+            .collect(),
+    })
+}
+
+/// Where in a workspace a change is made.
+struct Place<'a> {
+    member: &'a Member,
+    /// The dependency that goes or gets other versions.
+    old: Option<&'a Dependency>,
+}
+
+impl Place<'_> {
+    fn command(&self, asked: &MissingDependency) -> Vec<String> {
+        let remove = asked.change == PackageChange::Remove;
+        let mut args = vec![if remove { "remove" } else { "add" }.to_owned()];
+        args.extend(["--package".to_owned(), self.member.name.clone()]);
+        args.extend(self.old.iter().flat_map(|old| old.table.clone()));
+        args.push(match self.old {
+            Some(old) if remove => old.key.clone(),
+            _ => asked.spec(),
+        });
+        args
+    }
+}
+
+impl Member {
+    /// Whether the files `path` can be this member's own. Those of a member below its folder are
+    /// not.
+    fn takes(&self, path: &str, all: &[Self]) -> bool {
+        let below = format!("{}/", self.folder);
+        let inner: Vec<String> = (all.iter())
+            .filter(|m| m.folder.starts_with(&below))
+            .map(|m| format!("{}/**", m.folder))
+            .collect();
+        let (path, folder): (Vec<_>, Vec<_>) =
+            (path.split('/').collect(), self.folder.split('/').collect());
+        (left_in(&path, &folder).iter()).any(|left| {
+            let own = format!("{below}{left}");
+            !inner.iter().any(|files| glob_takes_in(files, &own, true))
+        })
+    }
+}
+
+/// What `path` can still mean once it came into `folder`, both by their parts.
+fn left_in(path: &[&str], folder: &[&str]) -> Vec<String> {
+    // The places in `path` where it can be, each once.
+    let mut at = BTreeSet::from([0]);
+    for name in folder {
+        let mut next = BTreeSet::new();
+        while let Some(i) = at.pop_first() {
+            match path.get(i) {
+                Some(&"**") => {
+                    next.insert(i);
+                    at.insert(i + 1);
+                }
+                Some(part) if glob_match(name, part, true) => {
+                    next.insert(i + 1);
+                }
+                _ => {}
+            }
+        }
+        at = next;
+    }
+    at.into_iter().map(|i| path[i..].join("/")).collect()
+}
+
+/// The members with files in the paths `within`. What is there already goes, or gets other
+/// versions, only where it is. `None` when no member is a place for the change; a package that
+/// none of them has any more is no such case.
+fn places<'a>(
+    all: &'a [Member],
+    asked: &MissingDependency,
+    within: &[String],
+) -> Option<Vec<Place<'a>>> {
+    let plain = |name: &str| name.replace('_', "-");
+    let within: Vec<String> = within.iter().map(|path| norm_glob(path)).collect();
+    let inside: Vec<&Member> = (all.iter())
+        .filter(|m| within.iter().any(|path| m.takes(path, all)))
+        .collect();
+    if inside.is_empty() {
+        return None;
+    }
+    if asked.change == PackageChange::Add {
+        let new = inside.into_iter().map(|member| Place { member, old: None });
+        return Some(new.collect());
+    }
+    let mut having = Vec::new();
+    for member in inside {
+        let named = member.dependencies.iter();
+        let named = named.filter(|d| plain(&d.package) == plain(&asked.name));
+        having.extend(named.map(|old| Place {
+            member,
+            old: Some(old),
+        }));
+    }
+    (asked.change == PackageChange::Remove || !having.is_empty()).then_some(having)
 }
 
 /// The commands that make a change, in order. `uv` and `cargo` keep the versions of the other
@@ -770,6 +996,9 @@ fn steps(installer: Installer, folder: &Path, asked: &MissingDependency) -> Vec<
             let mut args = vec![verb, "--config.lockfile-only=true"];
             if folder.join("pnpm-workspace.yaml").is_file() {
                 args.push("--workspace-root");
+            }
+            if !remove && Stack::of(name).is_some() {
+                args.push("--save-dev");
             }
             args.push(what);
             vec![args]
@@ -877,7 +1106,11 @@ impl Install<'_> {
                     cmd
                 };
                 let mut install = pip();
-                for name in ["requirements.txt", "requirements-dev.txt"] {
+                for name in [
+                    "requirements.txt",
+                    "requirements-dev.txt",
+                    "requirements-test.txt",
+                ] {
                     if self.recipe.files.contains_key(name) {
                         install.args(["-r", name]);
                     }
@@ -1016,6 +1249,49 @@ ln -s ../vitest/vitest.mjs node_modules/.bin/vitest
 echo a > node_modules/@scope/a/index.js
 ln -s ../packages/own node_modules/own
 "#;
+
+    /// A Cargo workspace of the members `a` and `b`, whose top is no package. Its registry is a
+    /// folder with the packages `tiny` and `small`, so that cargo needs no network.
+    pub(in crate::manager) fn workspace() -> Vec<(&'static str, &'static str)> {
+        const SUM: &str = "{\"files\":{}}";
+        vec![
+            (
+                ".cargo/config.toml",
+                "[source.crates-io]\nreplace-with = \"here\"\n\n[source.here]\ndirectory = \"vendor\"\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
+                 [[package]]\nname = \"b\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("crates/a/src/lib.rs", ""),
+            (
+                "crates/b/Cargo.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("crates/b/src/lib.rs", ""),
+            ("vendor/small/.cargo-checksum.json", SUM),
+            (
+                "vendor/small/Cargo.toml",
+                "[package]\nname = \"small\"\nversion = \"0.3.0\"\nedition = \"2021\"\n",
+            ),
+            ("vendor/small/src/lib.rs", ""),
+            ("vendor/tiny/.cargo-checksum.json", SUM),
+            (
+                "vendor/tiny/Cargo.toml",
+                "[package]\nname = \"tiny\"\nversion = \"1.2.3\"\nedition = \"2021\"\n",
+            ),
+            ("vendor/tiny/src/lib.rs", ""),
+        ]
+    }
 
     impl Machine {
         fn new() -> Self {
@@ -1185,7 +1461,16 @@ ln -s ../packages/own node_modules/own
             identity: "one",
             tools: &machine.tools,
         };
-        let change = |what: &MissingDependency| change(base, &machine.project(), what, &|| false);
+        let change = |what: &MissingDependency| {
+            let made = change(base, &machine.project(), what, &[], &|| false)?;
+            let Change::Made {
+                installer, files, ..
+            } = made
+            else {
+                panic!("{made:?}");
+            };
+            Ok::<_, Failure>((installer, files))
+        };
         let react = asked(Npm, "react", "^18", Add);
         assert!(change(&react).unwrap_err().log[0].contains("no known npm"));
 
@@ -1266,6 +1551,11 @@ ln -s ../packages/own node_modules/own
                 "add --config.lockfile-only=true @scope/a@latest",
             ),
             (
+                Installer::Pnpm,
+                asked(Npm, "vitest", "", Add),
+                "add --config.lockfile-only=true --save-dev vitest",
+            ),
+            (
                 Installer::Go,
                 asked(Go, "golang.org/x/text", "v0.20.0", Add),
                 "get golang.org/x/text@v0.20.0",
@@ -1309,11 +1599,28 @@ esac
             &script.replace("ROOT", machine.root.path().to_str().unwrap()),
         );
         machine.write("requirements.txt", "attrs==25.1.0\n");
+        machine.write("requirements-test.txt", "pytest-cov\n");
+        // The environment of an orch that left requirements-test.txt out has the same files.
+        let recipe = Recipe::read(Stack::Pytest, &machine.project()).unwrap();
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let digest = recipe.digest_of("1");
+        let old = crate::hex::sha256([&*digest, os, arch, "one"].join("\n"));
+        let root = machine.cache().root;
+        fs::create_dir_all(root.join(&old)).unwrap();
+        fs::write(root.join(&old).join("ready"), "").unwrap();
+        symlink(&old, root.join(format!("last-{digest}"))).unwrap();
+        let known = machine.cache().project(&machine.project());
+        assert!(known.packages.is_empty());
         let made = machine.get(&python).unwrap();
+        assert!(!made.dir.ends_with(&old));
+        assert_eq!(machine.get(&python).unwrap(), made);
         let log = fs::read_to_string(machine.root.path().join("python.log")).unwrap();
         let lines: Vec<_> = log.lines().collect();
         assert!(lines[0].starts_with("-m venv "), "{log}");
-        assert!(lines[1].ends_with("-r requirements.txt"), "{log}");
+        assert!(
+            lines[1].ends_with("-r requirements.txt -r requirements-test.txt"),
+            "{log}"
+        );
         assert!(lines[3].ends_with(" pytest"), "{log}");
         assert_eq!(lines.len(), 4);
 
@@ -1381,6 +1688,25 @@ esac
         assert_eq!(out.exit, 0, "{said}");
         assert!(said.contains("project/src/own/__init__.py"), "{said}");
         assert_ne!(run(machine.root.path().to_owned()).exit, 0);
+    }
+
+    #[test]
+    fn what_is_left_of_a_path_in_a_folder_is_told_once_each() {
+        let left = |path: &str, folder: &str| {
+            let (path, folder): (Vec<_>, Vec<_>) =
+                (path.split('/').collect(), folder.split('/').collect());
+            left_in(&path, &folder)
+        };
+        assert_eq!(left("crates/a*/child/src/**", "crates/a"), ["child/src/**"]);
+        assert_eq!(left("crates/**/src", "crates/a"), ["**/src"]);
+        assert_eq!(
+            left("crates/**/**/src", "crates/a"),
+            ["**/**/src", "**/src"]
+        );
+        assert_eq!(left("crates/b/**", "crates/a"), [""; 0]);
+        // Each place in the path at most once, however many ways lead there.
+        let (path, folder) = (["**/a"; 6].join("/"), ["a"; 10].join("/"));
+        assert!(left(&path, &folder).len() <= 12);
     }
 
     #[test]

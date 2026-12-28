@@ -36,6 +36,7 @@ const CARD: Later = later(&[
     "cause_ask",
 ]);
 const PLACE: Later = later(&["free_disk_gib"]);
+const ORCHESTRATION: Later = later(&["effective_width"]);
 const ONE_WAY: Later = later(&["approval", "paths_left_out"]);
 const VIOLATION: Later = later(&["reason"]);
 const LANDING: Later = later(&["remote_public"]);
@@ -115,11 +116,15 @@ const LATER_FIELDS: &[(&str, &str, &Later)] = &[
     ("snapshot", "todo/fyi/*", &TODO),
     ("snapshot", "phase0/*", &SESSION),
     ("snapshot", "places/*", &PLACE),
+    ("snapshot", "orchestration", &ORCHESTRATION),
     ("goal_upsert", "goal", &GOAL),
     ("card_upsert", "card", &CARD),
     ("todo_upsert", "item", &TODO),
     ("phase0_update", "session", &SESSION),
     ("prepare_progress", "", &PREPARE_EVENT),
+    // The event and the query have one name: its body and its answer.
+    ("orchestration", "orchestration", &ORCHESTRATION),
+    ("orchestration", "", &ORCHESTRATION),
     ("blueprint", "", &BLUEPRINT),
     ("plan", "", &PLAN),
     ("briefing", "", &BRIEFING),
@@ -159,7 +164,7 @@ const LATER_SETTINGS: [&str; 1] = ["memory.max_workers"];
 /// Titles that say more than an older key of the same row or question did. The row matters more
 /// than what the new title adds, so an older peer gets it under the older key, none of which takes
 /// arguments.
-const FORMER_KEYS: [(MessageKey, MessageKey); 8] = [
+const FORMER_KEYS: [(MessageKey, MessageKey); 9] = [
     (MessageKey::OneWayHeld, MessageKey::OneWayWaiting),
     (
         MessageKey::TodoCredentialMissingCliTitle,
@@ -188,6 +193,10 @@ const FORMER_KEYS: [(MessageKey, MessageKey); 8] = [
     (
         MessageKey::PlaceBlockedMemoryGrowth,
         MessageKey::PlaceBlockedMemory,
+    ),
+    (
+        MessageKey::PlaybookSignalNoScorer,
+        MessageKey::PlaybookSignalNone,
     ),
 ];
 

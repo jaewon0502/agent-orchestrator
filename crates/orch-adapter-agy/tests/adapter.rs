@@ -872,18 +872,18 @@ fn the_windows_of_a_models_quota_group_are_read_with_their_resets() {
     let recorded = include_str!("../../../tests/fixtures/recorded/agy/agy-usage-shape.jsonl");
     let reset = Some(4_102_444_800.0);
     assert_eq!(
-        quota_windows(recorded, "gemini-4-neon"),
+        quota_windows(recorded, "gemini-4-neon", None),
         [
             ("weekly".to_owned(), 0.5, reset),
             ("five_hour".to_owned(), 0.5, reset)
         ]
     );
-    assert!(quota_windows(recorded, "another-model").is_empty());
+    assert!(quota_windows(recorded, "another-model", None).is_empty());
     let read = |bucket: serde_json::Value| {
         let usage = json!({"command":{"name":"usage","data":{"groups":[
             {"description":"Models within this group: Gemini Pro","buckets":[bucket]}
         ]}}});
-        quota_windows(&usage.to_string(), "gemini-pro")
+        quota_windows(&usage.to_string(), "m-1", Some("m-1\tGemini Pro"))
     };
     for (time, seconds) in [
         ("2026-12-24T09:30:15Z", Some(1_798_104_615.0)),

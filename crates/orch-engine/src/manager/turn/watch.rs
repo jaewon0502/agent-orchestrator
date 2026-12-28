@@ -485,7 +485,7 @@ impl Watch {
     /// Whether only the time limit ended the turn.
     pub(in crate::manager) fn timed_out(&self) -> bool {
         let state = self.lock();
-        state.rules.hit.is_none() && state.rules.calls < state.rules.cap && self.late(&state)
+        state.rules.hit.is_none() && state.rules.calls <= state.rules.cap && self.late(&state)
     }
 
     /// Why the task failed: the rule that ended the turn, or a limit its launcher keeps.
@@ -496,7 +496,7 @@ impl Watch {
             Some(hit.reason())
         } else if rules.calls == 0 {
             None
-        } else if rules.calls >= rules.cap {
+        } else if rules.calls > rules.cap {
             Some(Hit::Calls { cap: rules.cap }.reason())
         } else if self.late(&state) {
             Some(format!(
@@ -984,6 +984,14 @@ mod tests {
         watch.lock().ended = Some(HOUR);
         assert!(watch.timed_out());
         assert!(watch.failure().unwrap().starts_with("time limit of 60 "));
+        // As many calls as the cap allows are no runaway, whatever ended the turn.
+        let cap = watch.lock().rules.cap;
+        watch.lock().rules.calls = cap;
+        assert!(watch.timed_out());
+        assert!(watch.failure().unwrap().starts_with("time limit of 60 "));
+        watch.lock().ended = None;
+        assert_eq!(watch.failure(), None);
+        watch.lock().ended = Some(HOUR);
         watch.lock().rules.hit(Hit::Stall { minutes: 10 });
         assert!(!watch.timed_out());
     }

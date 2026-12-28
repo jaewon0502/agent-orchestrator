@@ -22,7 +22,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::envcache::{
-    self, Base, Cache, Environment, Failure, Installer, Project, Recipe, Written,
+    self, Base, Cache, Change, Environment, Failure, Installer, Project, Recipe,
 };
 use super::worker_status::MissingDependency;
 use crate::criteria::{self, DoneCriterion};
@@ -872,9 +872,10 @@ impl Local {
         &self,
         asked: &MissingDependency,
         folder: &Path,
+        within: &[String],
         stopped: &dyn Fn() -> bool,
-    ) -> Result<(Installer, Written), Failure> {
-        envcache::change(self.base(), folder, asked, stopped)
+    ) -> Result<Change, Failure> {
+        envcache::change(self.base(), folder, asked, within, stopped)
     }
 
     fn base(&self) -> Base<'_> {
