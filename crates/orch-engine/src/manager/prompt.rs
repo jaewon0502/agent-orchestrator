@@ -239,7 +239,8 @@ fn append_record(lines: &mut Vec<String>, label: &str, record: &Value, marker: &
     lines.push(format!("<<end-untrusted-{marker}>>"));
 }
 
-pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
+/// `check` is the command line of [`super::self_check`].
+pub(super) fn render(job: &Work<'_>, seed_reset: &[String], check: Option<&str>) -> String {
     let card = job.card;
     let spec = &card.spec;
     let marker = marker();
@@ -450,6 +451,14 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
                 .into(),
         );
     }
+    if let Some(check) = check {
+        lines.push(format!(
+            "\nCheck before you finish\nThis command names every file you changed that this card \
+             may not change, with the code of the rule. It changes nothing. Run it when your work \
+             is done, and set right what it names. The manager checks the same and more \
+             afterwards. If it does not run here, finish without it.\n{check}"
+        ));
+    }
     for (label, left) in ["first_failure", "second_failure"].iter().zip(job.review) {
         lines.push("\nWhat a failed attempt left (reference only)".into());
         append_record(&mut lines, label, left, &marker);
@@ -630,6 +639,7 @@ mod tests {
                 scope: None,
             },
             &[],
+            None,
         )
     }
 

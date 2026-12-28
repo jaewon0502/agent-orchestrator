@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::gitops::check_attempt_id;
+use crate::manager::self_check;
 
 /// The hidden subcommand of the orch binary that calls [`run`].
 pub const COMMAND: &str = "__worker";
@@ -43,6 +44,11 @@ static ORCH: OnceLock<PathBuf> = OnceLock::new();
 /// Start every later turn of this process under `orch`, the orch binary.
 pub fn install(orch: PathBuf) {
     let _ = ORCH.set(orch);
+}
+
+/// The binary of [`install`].
+pub(in crate::manager) fn orch() -> Option<&'static Path> {
+    ORCH.get().map(PathBuf::as_path)
 }
 
 /// The same turn, `left` before the manager ends it, under its own deadline. Without
@@ -91,17 +97,23 @@ pub(in crate::manager) fn ended_by(worktree: &Path) -> Option<&'static str> {
 /// it, unless something else is in there.
 pub(in crate::manager) fn forget(worktree: &Path) {
     if let Some(dir) = reports(worktree) {
-        let _ = fs::remove_file(dir.join(REPORT));
+        for file in [REPORT, self_check::FILE] {
+            let _ = fs::remove_file(dir.join(file));
+        }
         let _ = fs::remove_dir(dir);
     }
 }
 
 /// `attempts/<id>` beside a worker's `worktrees/<id>`. A review's snapshot has none.
-fn reports(dir: &Path) -> Option<PathBuf> {
+pub(in crate::manager) fn reports(dir: &Path) -> Option<PathBuf> {
     let id = dir.file_name()?.to_str()?;
     check_attempt_id(id).ok()?;
     let trees = dir.parent()?;
     (trees.file_name()? == "worktrees").then(|| trees.with_file_name("attempts").join(id))
+}
+
+pub(in crate::manager) fn private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 /// `orch __worker <deadline> <grace> <grace> <manager> <reports> <cli> [args]`, times in ms.
@@ -225,7 +237,7 @@ impl Turn {
     fn report(&self, child: &Child, reason: &str, status: Option<ExitStatus>) {
         let Some(dir) = &self.reports else { return };
         let write = || -> io::Result<()> {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            private_dir(dir)?;
             let next = dir.join("selfdeadline.next");
             OpenOptions::new()
                 .write(true)
