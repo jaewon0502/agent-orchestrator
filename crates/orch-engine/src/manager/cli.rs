@@ -533,6 +533,8 @@ mod tests {
         let timeout = || Failure::Infra(WorkerFailure::Timeout);
         for (calls, limit, ended, timed_out) in [
             (1, past, timeout(), true),
+            // As many calls as it may make are no runaway.
+            (500, past, timeout(), true),
             // Stopped by the rule against runaway turns, just before its limit.
             (501, past, timeout(), false),
             (1, hour, Failure::Task, false),

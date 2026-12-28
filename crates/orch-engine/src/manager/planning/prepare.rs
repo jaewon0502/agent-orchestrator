@@ -17,12 +17,16 @@ use orch_contract::{
 };
 use orch_store::work::RepoRow;
 use orch_store::write::kv_set;
-use orch_store::{Connection, read, v4, work};
+use orch_store::{Connection, StoreError, Transaction, read, v4, work};
+use serde_json::{Value, json};
 
 use super::{Context, Goal, draft, refused, stacks};
 use crate::estimate;
+use crate::events::Level;
+use crate::manager::engine::event;
 use crate::manager::engine::{Error, Result};
-use crate::manager::envcache::{Cache, Failure, Installer, Recipe};
+use crate::manager::envcache::{Cache, Change, Failure, Installer, Recipe};
+use crate::manager::packages;
 use crate::manager::undo::run_seed_check;
 use crate::manager::worker_status::MissingDependency;
 use crate::manager::{codec, integrity, runtime};
@@ -100,6 +104,18 @@ struct Ended {
     result: SeedResult<SeedOutcome>,
     /// What the baseline check printed last.
     log: Vec<String>,
+    placed: Placed,
+}
+
+/// Where the packages of a design went in a Cargo workspace.
+#[derive(Default)]
+struct Placed {
+    /// Each package, with the members that have it now.
+    added: Vec<Value>,
+    /// Those that no member was a place for. A worker can ask for them later.
+    left_out: Vec<MissingDependency>,
+    /// The members there were.
+    members: Vec<String>,
 }
 
 /// What a preparation adds to the packages of the project (§25.3 step 3).
@@ -107,6 +123,8 @@ struct Wanted {
     stack: Stack,
     /// The packages of the design.
     packages: Vec<MissingDependency>,
+    /// The files that the zones of the design are about.
+    within: Vec<String>,
     /// The first goal of a repository chooses its test runner.
     first: bool,
 }
@@ -120,6 +138,9 @@ impl Wanted {
                 .iter()
                 .filter(|p| p.source == draft::FROM_DESIGN)
                 .map(draft::added)
+                .collect(),
+            within: (bp.contracts.work.zones.iter())
+                .flat_map(|zone| zone.owns_paths.clone())
                 .collect(),
             first,
         }
@@ -173,10 +194,11 @@ impl Job {
         };
         let spec = &self.blueprint.contracts.verification;
         let mut log = Vec::new();
+        let mut placed = Placed::default();
         let result = prepare_seed(
             &request,
             self.now,
-            |dir| self.environment(dir),
+            |dir| self.environment(dir, &mut placed),
             |dir| {
                 let project = Cache::of(&self.paths).project(dir);
                 project.attach(dir)?;
@@ -190,13 +212,18 @@ impl Job {
             },
             &mut AskManager(news),
         );
-        Ended { result, log }
+        Ended {
+            result,
+            log,
+            placed,
+        }
     }
 
     /// The packages of the project in `dir`, a checkout of its own, and those the design adds
     /// to them. What is not there yet is installed (§24.2). The dependency files that changed
-    /// come back, or `None` for a project without packages.
-    fn environment(&self, dir: &Path) -> SeedResult<Option<Files>> {
+    /// come back, or `None` for a project without packages. A package that has no place in the
+    /// workspace, such as one for a crate the goal is to make, stops nothing.
+    fn environment(&self, dir: &Path, placed: &mut Placed) -> SeedResult<Option<Files>> {
         let stack = self.wanted.stack;
         let manager = |ecosystem: Ecosystem| {
             Installer::keeps(ecosystem, dir).map_or(stack.runner(), Installer::name)
@@ -233,12 +260,32 @@ impl Job {
         Cache::of(&self.paths).forget_failures();
         let mut files = BTreeMap::new();
         for asked in missing {
-            let (_, written) = local
-                .change(&asked, dir, &stopped)
+            let change = local
+                .change(&asked, dir, &self.wanted.within, &stopped)
                 .map_err(|why| failed(manager(asked.ecosystem), why))?;
-            files.extend(written);
+            match change {
+                Change::Made {
+                    files: written,
+                    members,
+                    ..
+                } => {
+                    files.extend(written);
+                    if !members.is_empty() {
+                        let added = json!({"package": asked.spec(), "members": members});
+                        placed.added.push(added);
+                    }
+                }
+                Change::NoPlace(members) => {
+                    placed.left_out.push(asked);
+                    placed.members = members;
+                }
+            }
         }
-        for recipe in recipes() {
+        let recipes = recipes();
+        if recipes.is_empty() && files.is_empty() && !placed.left_out.is_empty() {
+            return Ok(None);
+        }
+        for recipe in recipes {
             // Another language of the project does without: no check needs its packages.
             if let Err(why) = local.install(&recipe, dir, &stopped)
                 && recipe.installer().serves(stack)
@@ -372,7 +419,11 @@ impl Preparation {
     fn finish(mut self, conn: &mut Connection, cx: &Context<'_>, now: f64) -> Result<()> {
         self.news(conn, now)?;
         let took = self.began.elapsed().as_secs_f64();
-        let Ended { result, log } = self
+        let Ended {
+            result,
+            log,
+            placed,
+        } = self
             .thread
             .join()
             .map_err(|_| Error::Invalid("the preparation thread failed"))?;
@@ -387,6 +438,7 @@ impl Preparation {
                         let full = codec::criterion_value(&self.stack.full_test());
                         kv_set(tx, &key, &full, now)?;
                     }
+                    keep_placed(tx, (&self.goal_id, &self.repo_id), &placed, now)?;
                     crate::loopback::keep_mocks(tx, &self.repo_id, &self.mocks, now)
                 })?;
                 estimate::record(conn, PREPARE, None, None, took, now);
@@ -426,6 +478,43 @@ impl Preparation {
             .map_err(refused)?;
         Ok(())
     }
+}
+
+/// Write down where the packages of the design went, and which found no place. The latest
+/// preparation of the goal counts.
+fn keep_placed(
+    tx: &Transaction<'_>,
+    (goal, repo): (&str, &str),
+    placed: &Placed,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let key = packages::design_key(goal);
+    if placed.added.is_empty() && placed.left_out.is_empty() && read::kv_get(tx, &key)?.is_none() {
+        return Ok(());
+    }
+    let by = v4::latest_blueprint(tx, goal)?.and_then(|bp| bp.confirmed_by);
+    let kept = json!({"added": placed.added, "left_out": placed.left_out, "by": by});
+    kv_set(tx, &key, &kept, now)?;
+    let names = placed.left_out.iter().map(MissingDependency::spec);
+    let level = if placed.left_out.is_empty() {
+        Level::Info
+    } else {
+        Level::Warn
+    };
+    event(
+        tx,
+        "goal_state",
+        level,
+        &[("goal", goal), ("repo", repo)],
+        json!({
+            "state": "preparing",
+            "reason": "the packages of the design in the workspace",
+            "added": placed.added,
+            "left_out": names.collect::<Vec<_>>(),
+            "members": placed.members,
+        }),
+        now,
+    )
 }
 
 /// Show the steps of the running preparation, and store what came of one that ended. One whose
@@ -489,8 +578,8 @@ fn cause(
         }
         SeedError::EnvironmentFailed { manager, log } => {
             detail.key = MessageKey::PrepareDetailInstallFailed;
-            let manager = DisplayText::new(*manager, TextOrigin::Engine);
-            detail.text_args.insert("manager".to_owned(), manager);
+            let manager = Scalar::Str((*manager).to_owned());
+            detail.args.insert("manager".to_owned(), manager);
             let external = |line: &String| DisplayText::new(line.as_str(), TextOrigin::External);
             return Some((detail, log.iter().map(external).collect()));
         }
@@ -547,4 +636,37 @@ fn finished(mut progress: PrepareProgress) -> PrepareProgress {
         }
     }
     progress
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A screen shows the name of the key where the two differ.
+    #[test]
+    fn why_a_preparation_failed_has_the_arguments_of_its_sentence() {
+        let errors = [
+            SeedError::BaselineFailed,
+            SeedError::EnvironmentFailed {
+                manager: "cargo",
+                log: vec!["error: no such crate".to_owned()],
+            },
+            SeedError::InvalidSkeletonPath("../x".to_owned()),
+            SeedError::SameNameOnDisk(vec!["A".to_owned(), "a".to_owned()]),
+            SeedError::Invalid("x"),
+            SeedError::GitFailed("x"),
+            SeedError::BranchMissing("gone".to_owned()),
+            SeedError::Io(std::io::Error::other("x")),
+        ];
+        for error in errors {
+            let (detail, _) = cause(&error, "test_tool", &[]).expect("a reason");
+            let args: Vec<_> = detail.args.keys().map(String::as_str).collect();
+            let texts: Vec<_> = detail.text_args.keys().map(String::as_str).collect();
+            assert_eq!(
+                (args.as_slice(), texts.as_slice()),
+                (detail.key.args(), detail.key.text_args()),
+                "{error:?}"
+            );
+        }
+    }
 }

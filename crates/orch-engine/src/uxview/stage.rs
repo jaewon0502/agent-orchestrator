@@ -55,6 +55,9 @@ pub(super) fn step(
         }
         CardState::Merging => (ActivityVerb::Merging, MessageKey::StageMerging),
         CardState::WaitingEnv => (ActivityVerb::WaitingEnv, MessageKey::StageWaitingEnv),
+        CardState::Ready if underway.full_test => {
+            (ActivityVerb::WaitingEnv, MessageKey::StageWaitingEnv)
+        }
         _ => return Ok(None),
     };
     Ok(Some((verb, message(key, &[]))))

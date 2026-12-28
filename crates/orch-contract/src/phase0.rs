@@ -884,8 +884,8 @@ pub struct PlanPreview {
     pub one_way: Option<Vec<OneWayFlag>>,
 }
 
-/// DESIGN.md §27.7 `PlaybookGuess`: the first guess from the person's own words, shown on
-/// screen 0 before there is a blueprint.
+/// DESIGN.md §27.7 `PlaybookGuess`: the first guess from the person's own words, and what the
+/// call for the questions chose once it answered. Shown on screen 0 before there is a blueprint.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaybookGuess {
