@@ -2,7 +2,7 @@
 //! that a model wrote. As with a worker's tests, it goes only into the disposable copy of a
 //! check, never into a Git tree. What it shows is told, and changes no verdict.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -289,6 +289,18 @@ fn classify<'a, E>(
     if found.keys().any(|shows| shows.proves()) {
         found.retain(|shows, _| shows.proves());
     }
+    // A test that is there in both ways comes first in both, so that [`named`] keeps all of its
+    // cases or none.
+    let mut ways: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for (shows, case) in found
+        .iter()
+        .flat_map(|(s, cases)| cases.iter().map(move |c| (s, c)))
+    {
+        ways.entry(test(case)).or_default().insert(*shows);
+    }
+    for cases in found.values_mut() {
+        cases.sort_by_key(|case| ways[test(case)].len() == 1);
+    }
     Ok(found)
 }
 
@@ -511,6 +523,11 @@ fn in_file(id: &str) -> &str {
     id.split_once("::").map_or(id, |(_, name)| name)
 }
 
+/// The name of the test of a case, without its file and parameters.
+fn test(c: &CaseResult) -> &str {
+    in_file(criteria::strip_params(&c.id))
+}
+
 /// What tells a case from the others of its file: its parameters may hold a secret.
 fn case(c: &CaseResult) -> String {
     crate::hex::encode(&Sha256::digest(in_file(&c.id))[..8])
@@ -521,7 +538,7 @@ fn case(c: &CaseResult) -> String {
 fn named(cases: &[&CaseResult]) -> (Vec<String>, Vec<Vec<String>>, usize) {
     let (mut names, mut of): (Vec<String>, Vec<Vec<String>>) = Default::default();
     for c in cases {
-        let name = in_file(criteria::strip_params(&c.id));
+        let name = test(c);
         if names.last().is_none_or(|last| last != name) {
             names.push(name.to_owned());
             of.push(Vec::new());
@@ -795,51 +812,73 @@ mod tests {
         assert_eq!(kept.found[0].shows, Shows::NotRun);
     }
 
-    /// `test_it[add]` broke and `test_it[sub]` tests new code. One line tells how both end now.
+    /// The report of a run of these tests of one file, each with its end as [`ran`] takes it.
+    fn ran_all(tests: &[(&str, &str)]) -> JunitReport {
+        let mut report = ran("passes");
+        report.cases = (tests.iter())
+            .map(|(name, end)| CaseResult {
+                id: format!("test_a.py::{name}"),
+                ..ran(end).cases.remove(0)
+            })
+            .collect();
+        report
+    }
+
+    /// `test_it[add]` broke and `test_it[sub]` tests new code. One line tells how both end now,
+    /// however many tests of new code come before it in the file.
     #[test]
     fn a_test_that_proved_a_defect_in_two_ways_is_told_once_by_its_worst_case() {
-        let run = |ends: [&str; 2]| {
-            let mut report = ran(ends[0]);
-            report.cases.extend(ran(ends[1]).cases);
-            for (case, of) in report.cases.iter_mut().zip(["add", "sub"]) {
-                case.id = format!("test_a.py::test_it[{of}]");
-            }
-            report
-        };
-        let wrong = "assert 1 == 2";
-        let failed = run([wrong; 2]);
-        let of = |shows, n| Found::new(shows, &[&failed.cases[n]], "");
-        let found = [of(Shows::Broke, 0), of(Shows::NewCode, 1)];
-        let still = "still fails in 3 of 3 runs on this change";
-        for (ends, says) in [
-            (["passes", "passes"], "passes on this change"),
-            (["passes", "skips"], "gave no result on this change"),
-            (["skips", wrong], still),
-            (["passes", wrong], still),
-            ([wrong, "passes"], still),
-        ] {
-            let runs = [(); RUNS].map(|()| run(ends));
-            let told = again(&found, &runs);
-            assert_eq!(told.len(), 1, "{ends:?}: {told:?}");
-            assert!(told[0].0.starts_with(says), "{ends:?}: {told:?}");
-            assert_eq!(told[0].1, ["test_it"], "{ends:?}");
-        }
-        let flips = [["passes"; 2], ["passes", wrong], ["passes"; 2]].map(run);
-        let told = again(&found, &flips);
-        assert_eq!(
-            told,
-            [("fails in some of 3 runs on this change", vec!["test_it"])]
+        let (wrong, absent) = (
+            "assert 1 == 2",
+            "AttributeError: module 'calc' has no attribute 'sub'",
         );
+        let still = "still fails in 3 of 3 runs on this change";
+        for before in [0, handoff::NAMES_MAX - 1, handoff::NAMES_MAX] {
+            let others: Vec<_> = (0..before).map(|n| format!("test_a{n:02}")).collect();
+            let run = |ends: [&str; 2], other| {
+                let mut tests: Vec<_> = others.iter().map(|name| (name.as_str(), other)).collect();
+                tests.extend([("test_it[add]", ends[0]), ("test_it[sub]", ends[1])]);
+                ran_all(&tests)
+            };
+            let failed = [(); RUNS].map(|()| run([wrong; 2], wrong));
+            let main = || Ok::<_, Problem>(run(["passes", absent], absent));
+            let shown = classify(&failed, main).unwrap();
+            let found: Vec<_> = (shown.iter())
+                .map(|(shows, cases)| Found::new(*shows, cases, ""))
+                .collect();
+            assert_eq!(found.len(), 2);
+            assert!(found.iter().all(|f| f.tests.len() <= handoff::NAMES_MAX));
+            let says = |runs: [JunitReport; RUNS]| {
+                let told = again(&found, &runs).into_iter();
+                let told: Vec<_> = told
+                    .filter(|(_, names)| names.contains(&"test_it"))
+                    .collect();
+                assert_eq!(told.len(), 1, "{before}: {told:?}");
+                told[0].0
+            };
+            for (ends, end) in [
+                (["passes", "passes"], "passes on this change"),
+                (["passes", "skips"], "gave no result on this change"),
+                (["skips", wrong], still),
+                (["passes", wrong], still),
+                ([wrong, "passes"], still),
+            ] {
+                let told = says([(); RUNS].map(|()| run(ends, "passes")));
+                assert!(told.starts_with(end), "{before}, {ends:?}: {told}");
+            }
+            let flips = [["passes"; 2], ["passes", wrong], ["passes"; 2]];
+            let told = says(flips.map(|ends| run(ends, "passes")));
+            assert_eq!(told, "fails in some of 3 runs on this change", "{before}");
+        }
     }
 
     #[test]
     fn the_tests_a_file_has_too_many_of_to_name_are_counted() {
-        let all: Vec<_> = (0..handoff::NAMES_MAX + 2)
-            .map(|n| CaseResult {
-                id: format!("test_a.py::test_{n}"),
-                ..ran("assert 1 == 2").cases.remove(0)
-            })
+        let names: Vec<_> = (0..handoff::NAMES_MAX + 2)
+            .map(|n| format!("test_{n}"))
             .collect();
+        let all: Vec<_> = names.iter().map(|n| (&**n, "assert 1 == 2")).collect();
+        let all = ran_all(&all).cases;
         let kept = Found::new(Shows::Broke, &all.iter().collect::<Vec<_>>(), "");
         assert_eq!(kept.tests.len(), handoff::NAMES_MAX);
         assert_eq!(json!(kept)["left_out"], 2);
