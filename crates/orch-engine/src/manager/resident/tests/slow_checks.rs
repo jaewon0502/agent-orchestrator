@@ -11,12 +11,12 @@ use orch_contract::{
 
 use super::*;
 use crate::human::server::PeerContext;
-use crate::manager::undo::tests::smoke_profile;
+use crate::manager::undo::{UndoError, tests::smoke_profile};
 use crate::peercheck::{PeerLevel, PeerVerdict};
 use crate::phase0::git::testing::{end_one_with, kill_after_moving, leave_unanswered};
 
-/// How long a held check waits for its [`Gate`]: past every bound these tests put on an answer.
-const HELD: Duration = Duration::from_secs(5);
+/// How long a held check waits for its [`Gate`]: past all that a slow machine takes until then.
+const HELD: Duration = Duration::from_secs(60);
 /// More than an answer takes and less than a held check.
 const AT_ONCE: Duration = Duration::from_secs(2);
 
@@ -35,7 +35,10 @@ impl Gate {
         let gate = Arc::clone(&self.0);
         Board::new().with_undo_check(move |_, _| {
             let since = Instant::now();
-            while !gate.open.load(Ordering::Relaxed) && since.elapsed() < HELD {
+            while !gate.open.load(Ordering::Relaxed) {
+                if since.elapsed() > HELD {
+                    return Err(UndoError::Invalid("the test never opened the gate"));
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(!gate.fails.load(Ordering::Relaxed))
