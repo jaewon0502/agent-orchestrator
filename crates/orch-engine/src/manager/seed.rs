@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -61,23 +62,21 @@ fn on_top(
     Ok(None)
 }
 
-/// As in schedule._seed_without_denied, git trouble leaves the seed intact.
-/// Post-run checks still compare the result to the original start tree.
-pub(super) fn prepare(job: &Work<'_>) -> (String, Vec<String>) {
+/// The tree to go on from, and the paths in it that were put back. Unlike in
+/// schedule._seed_without_denied, git trouble is an error: the seed as it is may break rules
+/// that no work on it can satisfy.
+pub(super) fn prepare(job: &Work<'_>) -> Result<(String, Vec<String>), CanonicalError> {
     let Some(seed) = job.seed_tree else {
-        return (job.start_tree.to_owned(), Vec::new());
+        return Ok((job.start_tree.to_owned(), Vec::new()));
     };
-    prepare_seed(job, seed).unwrap_or_else(|_| (seed.to_owned(), Vec::new()))
-}
-
-fn prepare_seed(job: &Work<'_>, seed: &str) -> Result<(String, Vec<String>), CanonicalError> {
     let mut entries = job.git.ls_tree(seed)?;
     let start = job.git.ls_tree(job.start_tree)?;
     let mut globs = restrictions(job, Some(&start));
     // The manager alone changes these, and may have by now (§9.3, X27).
     let changes = job.git.changes::<&str>(job.start_tree, seed, &[])?;
     globs.extend(nonexec::dependencies(job.git, &changes)?);
-    let reset = restore(&mut entries, &start, &globs, job.decisions);
+    let owns = &job.card.spec.owns_paths;
+    let reset = restore(&mut entries, &start, &globs, owns, job.decisions);
     if reset.is_empty() {
         return Ok((seed.to_owned(), reset));
     }
@@ -113,19 +112,35 @@ fn restore(
     seed: &mut Entries,
     start: &Entries,
     globs: &[String],
+    owns: &[String],
     decisions: &[Decision],
 ) -> Vec<String> {
-    let paths: BTreeSet<_> = seed
+    let mut paths: BTreeSet<_> = seed
         .keys()
         .chain(start.keys())
         .filter(|p| seed.get(*p) != start.get(*p))
         .filter(|p| {
             let path = glob_text(p);
-            protected::matches_any(&path, globs, false)
+            // The worktree is made of the seed alone, so no worker could put such a path back.
+            !protected::matches_any(&path, owns, false)
+                || protected::matches_any(&path, globs, false)
                 || decisions::forbidding(decisions, &path).is_some()
         })
         .cloned()
         .collect();
+    // No tree has a file and a folder of one name: what is in the way of an original goes too.
+    let originals = paths.iter().filter(|p| start.contains_key(*p));
+    let originals: HashSet<_> = originals.map(Path::new).collect();
+    let folders: HashSet<_> = originals
+        .iter()
+        .flat_map(|p| p.ancestors().skip(1))
+        .collect();
+    let in_the_way = seed.keys().filter(|p| {
+        let path = Path::new(p);
+        folders.contains(path) || path.ancestors().skip(1).any(|dir| originals.contains(dir))
+    });
+    let in_the_way: Vec<_> = in_the_way.cloned().collect();
+    paths.extend(in_the_way);
     let mut reset = Vec::with_capacity(paths.len());
     for path in paths {
         reset.push(glob_text(&path).into_owned());
@@ -242,7 +257,7 @@ mod tests {
         ]);
         let globs = write_deny_globs(CardKind::Chore, &["qa/**".into()], &[], None);
         assert_eq!(
-            restore(&mut seed, &start, &globs, &[]),
+            restore(&mut seed, &start, &globs, &["**".into()], &[]),
             ["conftest.py", "pytest.ini", "qa/extra"]
         );
         let mut expected = start;
@@ -277,6 +292,9 @@ mod tests {
         )?;
         fs::write(files.join("requirements.txt"), "attrs\n")?;
         fs::write(files.join("package.json"), "{\"scripts\": {}}")?;
+        fs::write(files.join("file"), "")?;
+        fs::create_dir(files.join("folder"))?;
+        fs::write(files.join("folder/a.txt"), "")?;
         let snapshot = || git.collect_tree(&files, &CollectOpts::default());
         let start = snapshot()?;
 
@@ -294,6 +312,13 @@ mod tests {
         }
         fs::create_dir(files.join("old"))?;
         fs::write(files.join("old/a.py"), "forbidden by a decision")?;
+        fs::write(files.join("other.txt"), "of no path of the card")?;
+        // The card may write both, but neither fits in a tree with the original beside it.
+        fs::remove_file(files.join("file"))?;
+        fs::create_dir(files.join("file"))?;
+        fs::write(files.join("file/a.txt"), "in the way of a file")?;
+        fs::remove_dir_all(files.join("folder"))?;
+        fs::write(files.join("folder"), "in the way of a folder")?;
         let seed = snapshot()?;
         let criterion = |dir: &str| DoneCriterion {
             runner: "pytest".into(),
@@ -306,6 +331,12 @@ mod tests {
         };
         let mut spec = CardSpec::new("app", CardKind::Build, "Build", "Implement");
         spec.done_criteria.push(criterion("card"));
+        spec.owns_paths = [
+            "src/**", "qa/**", "card/**", "full/**", "old/**", "*.ini", "*.json", "req*", "file/*",
+            "folder",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Running);
         let job = Work {
             git: &git,
@@ -342,19 +373,30 @@ mod tests {
             stop: None,
             scope: None,
         };
-        let (tree, paths) = prepare(&job);
+        let (tree, paths) = prepare(&job)?;
         assert_eq!(
             paths,
             [
                 "card/check_x.py",
+                "file",
+                "file/a.txt",
+                "folder",
+                "folder/a.txt",
                 "full/check_x.py",
                 "old/a.py",
+                "other.txt",
                 "pytest.ini",
                 "qa/unit/check_x.py",
                 "requirements.txt"
             ]
         );
         assert_eq!(tree, expected);
+        let unread = "1".repeat(40);
+        let job = Work {
+            seed_tree: Some(&unread),
+            ..job
+        };
+        assert!(prepare(&job).is_err());
         Ok(())
     }
 }

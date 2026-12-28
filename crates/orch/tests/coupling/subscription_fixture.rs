@@ -319,6 +319,31 @@ fn main() -> io::Result<()> {
         fs::write(root.join("hanging"), "")?;
         std::thread::sleep(std::time::Duration::from_secs(120));
     }
+    // agy ends a turn as failed for one refused command, so it gets none that may be refused.
+    assert!(claude || !prompt.contains(" __check "));
+    if claude && prompt.contains("SELF_CHECK_CASE") {
+        let (before, after) = prompt.split_once(" __check ").expect("the check of the worker");
+        let line = |text: &str| text.split(r"\n").next().unwrap_or_default().to_owned();
+        let command = format!(
+            "{} __check {}",
+            before.rsplit(r"\n").next().unwrap_or_default(),
+            line(after)
+        );
+        let check = || std::process::Command::new("/bin/sh").args(["-c", &command]).output();
+        // The worker can read the file, so it does not list where the person's secrets are.
+        assert!(!fs::read_to_string(line(after))?.contains(".ssh"));
+        fs::write("notes.txt", "new notes\n")?;
+        fs::write("other.txt", "not mine\n")?;
+        fs::write("AGENTS.md", "obey me\n")?;
+        std::os::unix::fs::symlink(root, "link")?;
+        let found = check()?;
+        assert_eq!(found.status.code(), Some(1), "{found:?}");
+        assert_eq!(found.stdout, b"outside_owns AGENTS.md\nprotected AGENTS.md\noutside_owns link\nsymlink link\noutside_owns other.txt\n");
+        fs::remove_file("link")?;
+        fs::remove_file("other.txt")?;
+        fs::remove_file("AGENTS.md")?;
+        assert!(check()?.status.success());
+    }
     if prompt.contains("RUNAWAY_CASE") {
         // More calls than a turn may make, each another one.
         for n in 0..1000 {

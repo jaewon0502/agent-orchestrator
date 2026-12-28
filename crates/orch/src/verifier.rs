@@ -257,20 +257,16 @@ mod tests {
     #[test]
     fn a_review_that_ends_first_neither_stops_nor_waits_for_the_poll() {
         let group = Arc::new(Group::default());
-        let stopped = || false;
-        // Each review outlasts the watcher's first check, so it is parked when
-        // the review ends. An unwoken watcher holds every call for a whole
-        // poll, so one fast call tells the two apart however slow a loaded
-        // runner makes the others.
+        // Each review ends right after the watcher's first check, and the time counts from there.
+        // An unwoken watcher holds every call for a whole poll, so one fast call tells the two
+        // apart however slow a loaded runner makes the others.
         let enough = STOP_POLL * 3 / 4;
         let mut fastest = Duration::MAX;
         for _ in 0..50 {
-            let review = || {
-                std::thread::sleep(Duration::from_millis(20));
-                7
-            };
-            let start = Instant::now();
-            assert_eq!(while_watching(Some(&stopped), &group, review), 7);
+            let (checks, checked) = std::sync::mpsc::channel();
+            let stopped = || checks.send(()).is_err();
+            let review = || checked.recv().map(|()| Instant::now());
+            let start = while_watching(Some(&stopped), &group, review).unwrap();
             fastest = fastest.min(start.elapsed());
             if fastest < enough {
                 break;

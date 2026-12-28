@@ -56,6 +56,7 @@ pub mod runtime;
 pub mod sample;
 mod scope;
 mod seed;
+pub mod self_check;
 pub mod settings;
 pub(crate) mod setup;
 pub mod setup_checks;
