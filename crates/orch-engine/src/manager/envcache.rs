@@ -22,7 +22,7 @@ use crate::stacks::{Stack, Tools, toolchain_env};
 use crate::state::StatePaths;
 
 /// Part of every key: environments of another way to make them are not used.
-const BUILDER: &str = "1";
+const BUILDER: &str = "2";
 /// Lets a project with a `src` folder import its own packages, which are not installed, from
 /// the copy a command runs in. They come last, as with an editable installation.
 const OWN_CODE: &str =
@@ -223,8 +223,12 @@ impl Recipe {
     }
 
     fn digest(&self) -> String {
+        self.digest_of(BUILDER)
+    }
+
+    fn digest_of(&self, builder: &str) -> String {
         let mut hash = Sha256::new();
-        for part in [BUILDER.as_bytes(), self.installer.name().as_bytes()]
+        for part in [builder.as_bytes(), self.installer.name().as_bytes()]
             .into_iter()
             .chain(self.files.iter().flat_map(|(n, d)| [n.as_bytes(), &d[..]]))
         {
@@ -1322,7 +1326,20 @@ esac
         );
         machine.write("requirements.txt", "attrs==25.1.0\n");
         machine.write("requirements-test.txt", "pytest-cov\n");
+        // The environment of an orch that left requirements-test.txt out has the same files.
+        let recipe = Recipe::read(Stack::Pytest, &machine.project()).unwrap();
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let digest = recipe.digest_of("1");
+        let old = crate::hex::sha256([&*digest, os, arch, "one"].join("\n"));
+        let root = machine.cache().root;
+        fs::create_dir_all(root.join(&old)).unwrap();
+        fs::write(root.join(&old).join("ready"), "").unwrap();
+        symlink(&old, root.join(format!("last-{digest}"))).unwrap();
+        let known = machine.cache().project(&machine.project());
+        assert!(known.packages.is_empty());
         let made = machine.get(&python).unwrap();
+        assert!(!made.dir.ends_with(&old));
+        assert_eq!(machine.get(&python).unwrap(), made);
         let log = fs::read_to_string(machine.root.path().join("python.log")).unwrap();
         let lines: Vec<_> = log.lines().collect();
         assert!(lines[0].starts_with("-m venv "), "{log}");
