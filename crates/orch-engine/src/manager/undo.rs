@@ -928,6 +928,9 @@ pub struct RecoveredReverts {
     /// Goal IDs whose previously landed source branch was verified or safely fast-forwarded to the
     /// revert commit and recorded as `reverted` in `landings`.
     pub synced_landing_goals: Vec<String>,
+    /// Goal IDs whose undo waits for no landed branch any more: there is none, or the person moved
+    /// it on.
+    pub unlanded_goals: Vec<String>,
     /// Goal IDs whose canonical revert succeeded but whose previously landed source target could
     /// not yet be synced; their pending recovery intent stays recorded so recovery can retry.
     /// Also those with a revert that nobody could look for on canonical `main`.
@@ -1171,7 +1174,7 @@ pub fn recover_pending_reverts(
                 "SELECT m.id, m.card_id, m.candidate_sha, c.goal_id, m.revert_of \
                  FROM merges m JOIN cards c ON c.id = m.card_id \
                  WHERE m.repo_id = ?1 AND m.revert_of IS NOT NULL AND m.status = 'committing' \
-                 ORDER BY m.enqueued_at ASC, m.id ASC",
+                 ORDER BY m.enqueued_at ASC, m.rowid ASC",
             )
             .map_err(StoreError::Sqlite)?;
         let rows = stmt
@@ -1380,6 +1383,7 @@ pub fn recover_pending_reverts(
                     tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
                 }
                 LandingRecovery::NoLanding => {
+                    recovered.unlanded_goals.push(intent.goal_id.clone());
                     tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
                 }
                 LandingRecovery::Blocked(reason) => {
@@ -3576,9 +3580,11 @@ pub(super) mod tests {
     fn undo_nobody_wrote_down(whole_goal: bool) -> RepoFixture {
         let mut f = RepoFixture::new();
         let landed = f.land_to_branch();
+        // The ids of its rows are M9 and M10, which sort the other way round as text.
         f.conn
             .execute_batch(
-                "CREATE TRIGGER fail_hold BEFORE UPDATE ON cards WHEN NEW.state = 'held' \
+                "INSERT INTO id_counters (kind, last) VALUES ('M', 8); \
+                 CREATE TRIGGER fail_hold BEFORE UPDATE ON cards WHEN NEW.state = 'held' \
                  BEGIN SELECT RAISE(ABORT, 'injected'); END",
             )
             .unwrap();
@@ -3710,7 +3716,7 @@ pub(super) mod tests {
                 let waits = [("G3".to_owned(), LandingBlockReason::BranchDiverged)];
                 assert_eq!(found.blocked_landing_sync_goals, waits);
             } else {
-                assert_eq!(found, RecoveredReverts::default());
+                assert_eq!(found.unlanded_goals, ["G3"]);
                 assert!(pending_undo(&f).is_none());
             }
             assert_eq!(landed_branch(&f), theirs);
@@ -3784,6 +3790,26 @@ pub(super) mod tests {
             assert_eq!(found.abandoned_merge_ids.len(), 1, "{in_canonical}");
             assert_eq!(reverts(&f, "failed"), 1, "{in_canonical}");
             assert!(pending_undo(&f).is_none(), "{in_canonical}");
+        }
+    }
+
+    #[test]
+    fn recovery_names_the_merges_that_the_undo_itself_would_have_named() {
+        for on_main in [true, false] {
+            let mut f = undo_nobody_wrote_down(true);
+            if !on_main {
+                git_ok(&f.canonical, &["update-ref", "refs/heads/main", &f.c2_sha]);
+            }
+            let found = recover_now(&mut f, NOW + 6.0);
+            let named = |id: &str| BTreeMap::from([("G3".to_owned(), id.to_owned())]);
+            let (done, failed) = if on_main {
+                (named("M10"), BTreeMap::new())
+            } else {
+                (BTreeMap::new(), named("M2"))
+            };
+            assert_eq!((found.settled_goals, found.abandoned_goals), (done, failed));
+            let again = recover_now(&mut f, NOW + 7.0);
+            assert_eq!(again, RecoveredReverts::default(), "{on_main}");
         }
     }
 
@@ -3876,7 +3902,7 @@ pub(super) mod tests {
         leave_undo_unfetched(&mut f);
         git_ok(&f.source, &["branch", "-q", "-f", "orch/G3", "main"]);
         let theirs = landed_branch(&f);
-        assert_eq!(recover_now(&mut f, NOW + 15.0), RecoveredReverts::default());
+        assert_eq!(recover_now(&mut f, NOW + 15.0).unlanded_goals, ["G3"]);
         assert_eq!(landed_branch(&f), theirs);
         assert!(pending_undo(&f).is_none());
     }
@@ -4034,7 +4060,7 @@ pub(super) mod tests {
         git_ok(&f.source, &["commit", "-q", "-m", "human commit"]);
         let theirs = landed_branch(&f);
 
-        assert_eq!(recover_now(&mut f, NOW + 25.0), RecoveredReverts::default());
+        assert_eq!(recover_now(&mut f, NOW + 25.0).unlanded_goals, ["G3"]);
         assert_eq!(landed_branch(&f), theirs);
         assert_eq!(v4::list_landings(&f.conn, "G3").unwrap().len(), 1);
         assert!(pending_undo(&f).is_none());

@@ -109,6 +109,25 @@ fn main() -> io::Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
+    if prompt.contains("FAKE_CHECK") {
+        let command = prompt.lines().find(|l| l.contains(" __check "));
+        // The shell of a Codex worker has no TMPDIR, and its sandbox closes the folder that the
+        // system then names. A missing one stands in for that here.
+        let check = || {
+            process::Command::new("/bin/sh")
+                .args(["-c", command.expect("the check of the worker")])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("TMPDIR", "/missing")
+                .output()
+        };
+        fs::write("other.txt", "not mine\n")?;
+        let found = check()?;
+        assert_eq!(found.status.code(), Some(1), "{found:?}");
+        assert_eq!(found.stdout, b"outside_owns other.txt\n");
+        fs::remove_file("other.txt")?;
+        assert!(check()?.status.success());
+    }
     let report = if prompt.contains("FAKE_BLOCK") {
         fs::write("notes.txt", "blocked\n")?;
         r#"{"status":"blocked","blocked_reason":"missing_env","claims":{"done":"started notes","remaining":"finish notes","caution":"","ruled_out":[]}}"#

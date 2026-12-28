@@ -14,10 +14,11 @@ use super::envcache::Project;
 use super::ports::{Facts, Work, WorkResult, Worker, WorkerFailure};
 use super::turn::{Watch, deadline};
 use super::worker_status::{WorkerStatus, parse_worker_status};
-use super::{prompt, scope, seed, snapshot};
+use super::{prompt, scope, seed, self_check, snapshot};
 use crate::casefold::casefold;
 use crate::gitops::{
-    CanonicalError, CollectOpts, DEFAULT_LOCK_TIMEOUT, LockError, check_attempt_id, glob_text,
+    Canonical, CanonicalError, CollectOpts, DEFAULT_LOCK_TIMEOUT, LockError, check_attempt_id,
+    glob_text,
 };
 use crate::loopback::Stubs;
 use crate::router::Offering;
@@ -56,12 +57,17 @@ pub fn workspace_for(
 
 impl Workspace {
     pub(super) fn hidden(&self, path: &OsStr) -> bool {
-        glob_text(path).split('/').enumerate().any(|(i, part)| {
-            let name = casefold(part);
-            self.rule_names.iter().any(|n| casefold(n) == name)
-                || (i == 0 && self.root_rule_names.iter().any(|n| casefold(n) == name))
-        })
+        is_rule_file(path, self.rule_names, self.root_rule_names)
     }
+}
+
+/// Whether a CLI would take `path` for rules of its own: by a name anywhere, or at the top.
+pub(super) fn is_rule_file<S: AsRef<str>>(path: &OsStr, names: &[S], at_top: &[S]) -> bool {
+    glob_text(path).split('/').enumerate().any(|(i, part)| {
+        let name = casefold(part);
+        let is = |n: &S| casefold(n.as_ref()) == name;
+        names.iter().any(is) || (i == 0 && at_top.iter().any(is))
+    })
 }
 
 /// A prompt belongs on stdin. The engine neither chooses a binary from
@@ -274,7 +280,7 @@ impl<A: Adapter> CliWorker<A> {
                 .git
                 .lock(DEFAULT_LOCK_TIMEOUT)
                 .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
-            let seed = seed::prepare(&job);
+            let seed = seed::prepare(&job).map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
             job.git
                 .materialize(&seed.0, workdir, "main", Some(&hide))
                 .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
@@ -310,6 +316,8 @@ impl<A: Adapter> CliWorker<A> {
             stored: job.start_tree.to_owned(),
             rules: scope::Rules::new(&job),
         };
+        let packages = files.packages;
+        let check = self_check::command(&job, workspace, (workdir, &seed, packages));
         let ended = watch.during(
             || files.partial(),
             || {
@@ -317,7 +325,7 @@ impl<A: Adapter> CliWorker<A> {
                     workdir,
                     offering: job.offering,
                     effort: job.effort,
-                    prompt: &prompt::render(&job, &reset),
+                    prompt: &prompt::render(&job, &reset, check.as_deref()),
                     write_deny: &denied,
                     project: &project,
                     timeout,
@@ -392,6 +400,34 @@ impl<A: Adapter> CliWorker<A> {
     }
 }
 
+/// The tree of the files in `workdir`, which was made of `seed` for a change of `start`. What is
+/// `hidden` comes from the seed, and `packages` of the manager's are no work of the worker's.
+pub(super) fn collect(
+    git: &Canonical,
+    workdir: &Path,
+    (start, seed): (&str, &str),
+    hidden: &dyn Fn(&OsStr) -> bool,
+    refuse_links_into: &[PathBuf],
+    packages: bool,
+) -> Result<String, CanonicalError> {
+    let in_packages = |path: &OsStr| {
+        Path::new(path)
+            .components()
+            .any(|part| part.as_os_str() == "node_modules")
+    };
+    git.collect_tree(
+        workdir,
+        &CollectOpts {
+            base_tree: Some(start),
+            keep_hidden: Some(hidden),
+            hidden_tree: Some(seed),
+            leave_out: packages.then_some(&in_packages),
+            refuse_links_into,
+            ..Default::default()
+        },
+    )
+}
+
 /// The worktree of one attempt, as its snapshots read it.
 struct Files<'a> {
     job: Work<'a>,
@@ -410,28 +446,20 @@ impl Files<'_> {
     // even on a resume. Missing workspace rules come back from the seed.
     fn read(&self) -> Result<String, Failure> {
         let hide = |path: &OsStr| self.workspace.hidden(path);
-        let packages = |path: &OsStr| {
-            Path::new(path)
-                .components()
-                .any(|part| part.as_os_str() == "node_modules")
-        };
-        self.job
-            .git
-            .collect_tree(
-                self.workdir,
-                &CollectOpts {
-                    base_tree: Some(self.job.start_tree),
-                    keep_hidden: Some(&hide),
-                    hidden_tree: Some(self.seed),
-                    leave_out: self.packages.then_some(&packages),
-                    refuse_links_into: &self.workspace.refuse_links_into,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| match e {
-                CanonicalError::Collect(e) if e.refused => Failure::Task,
-                _ => Failure::Infra(WorkerFailure::Snapshot),
-            })
+        let trees = (self.job.start_tree, self.seed);
+        let links = &self.workspace.refuse_links_into;
+        collect(
+            self.job.git,
+            self.workdir,
+            trees,
+            &hide,
+            links,
+            self.packages,
+        )
+        .map_err(|e| match e {
+            CanonicalError::Collect(e) if e.refused => Failure::Task,
+            _ => Failure::Infra(WorkerFailure::Snapshot),
+        })
     }
 
     fn safe(&self, tree: &str, message: &str) -> Result<(), Failure> {

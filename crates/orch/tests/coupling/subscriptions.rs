@@ -71,7 +71,11 @@ fn install(paths: &StatePaths, harness: &str, version: &str, inside: &str) -> Pa
 fn observe(root: &Path, harness: &str, card: &str, workdir: &Path, pid: u32) -> Option<()> {
     assert!(matches!(harness, "claude" | "agy") && pid > 0);
     assert_eq!(card, "C1");
-    assert!(workdir.starts_with(root.join("work")));
+    assert!(
+        ["work", "worktrees"]
+            .iter()
+            .any(|d| workdir.starts_with(root.join(d)))
+    );
     fs::write(root.join("observed"), harness).unwrap();
     Some(())
 }
@@ -231,7 +235,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
     }
 
     let (git, base, start) = repository(&root.0);
-    let worktrees = private_dir(paths.root.join("work"));
+    let worktrees = private_dir(paths.root.join("worktrees"));
     let last = RefCell::new(None::<Arc<Group>>);
     // Whether the last turn's group reported its init, and how often the turn
     // marked it: the group reports a mark once however often it was set.
@@ -319,6 +323,11 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         assert!(wip(attempt).is_none());
         assert_eq!(delivered(), (settled, u32::from(settled)), "{case}");
     }
+    // The check that a Claude worker runs itself names what it may not change, as the one after
+    // it would. The turn takes that back and ends well. An agy worker is not told of it.
+    let checked = worker("A16", "SELF_CHECK_CASE");
+    assert!(matches!(checked, WorkResult::Collected(_)), "{checked:?}");
+    assert!(!paths.root.join("attempts/A16").exists());
     // A turn that repeats one call is ended by the rule, with its draft kept (§7.3).
     let looped = worker("A11", "LOOP_CASE");
     assert!(
@@ -345,7 +354,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         // A CLI that does not end by itself after its answer takes nothing from it.
         let killed = worker("A15", "KILLED_AFTER");
         assert!(matches!(killed, WorkResult::Collected(_)), "{killed:?}");
-        let workdir = private_dir(paths.root.join("work/limit"));
+        let workdir = private_dir(paths.root.join("worktrees/limit"));
         let answered = Observe(reserve().unwrap().unwrap()).invoke(Request {
             workdir: &workdir,
             offering: &offering,

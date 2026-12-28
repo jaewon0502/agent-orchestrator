@@ -146,7 +146,7 @@ fn codex_worker_snapshots_only_completed_turns() {
 
     let mut worker = CliWorker {
         adapter: Observe(adapter, Arc::clone(&group)),
-        worktrees: private_dir(root.0.join("work")),
+        worktrees: private_dir(root.0.join("worktrees")),
     };
     let run = |worker: &mut CliWorker<Observe>, attempt_id: &str, mode: &str| {
         let mut spec = CardSpec::new(
@@ -194,6 +194,7 @@ fn codex_worker_snapshots_only_completed_turns() {
         ("A2", "", Some("done\n")),
         ("A3", "FAKE_BLOCK", Some("blocked\n")),
         ("A4", "FAKE_NO_CHANGE", None),
+        ("A10", "FAKE_CHECK", Some("done\n")),
     ] {
         let _ = group.outbox().take();
         assert!(

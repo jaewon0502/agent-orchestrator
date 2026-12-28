@@ -675,6 +675,79 @@ fn an_undo_found_done_later_tells_when_the_landed_branch_lags() -> Test {
     Ok(())
 }
 
+/// Main took the undo of a goal that never landed, and the first look after that sees only the
+/// reverts. No branch lags then, and nothing is left to wait for after the next look.
+#[test]
+fn an_undo_found_done_later_names_no_branch_when_the_goal_never_landed() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let (paths, mut db) = startable(tmp.path())?;
+    let outside = tempfile::tempdir()?;
+    let src = outside.path().canonicalize()?.join("source-repo");
+    landed_goal(&paths, &mut db, &src)?;
+    db.execute("DELETE FROM landings", [])?;
+    let clock = StepClock(Cell::new(100.0));
+    let mut measure = roomy;
+    let mut resident = resident_at(&paths, &clock, &mut measure)?;
+    let gate = Gate::default();
+    serve(&mut resident, gate.board())?;
+    let seq = shown(&resident)?.seq;
+    let answer = confirmed(&mut resident, "undo", undo_goal())?;
+    assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+    kill_after_moving("refs/heads/main");
+    gate.open();
+    wait_until(&mut resident, |r| Ok(refusal(r)?.is_some()))?;
+
+    // It finds the one revert on main, and cannot look for the end of the undo.
+    end_one_with("merge-base --is-ancestor", 1, 128);
+    resident.step(&mut Nothing::default())?;
+    leave_unanswered(None);
+    assert_eq!(undo_rows(&db)?, (1, 1));
+    let sql = "SELECT id FROM merges WHERE revert_of IS NOT NULL";
+    let revert: String = db.query_row(sql, [], |r| r.get(0))?;
+    let done = [(revert, "done".to_owned())];
+    assert_eq!(ends(&resident, seq)?, done);
+    let told = refusal(&resident)?.ok_or("no banner")?;
+    assert_eq!(told.message.key, MessageKey::UndoRefusedInProgress);
+
+    clock.0.set(100.0 + 2.0 * UNDO_LANDING_RETRY_INTERVAL);
+    resident.step(&mut Nothing::default())?;
+    assert_eq!(undo_rows(&db)?, (1, 0));
+    assert_eq!(ends(&resident, seq)?, done);
+    assert_eq!(refusal(&resident)?, None);
+    Ok(())
+}
+
+/// The branch the undo waited for has work of the person by then, so it stays as it is and no
+/// word that it lags is left.
+#[test]
+fn an_undo_stops_telling_of_a_landed_branch_the_person_moved_on() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let (paths, mut db) = startable(tmp.path())?;
+    let outside = tempfile::tempdir()?;
+    let src = outside.path().canonicalize()?.join("source-repo");
+    let (_, _, lock) = landed_goal(&paths, &mut db, &src)?;
+    let clock = StepClock(Cell::new(100.0));
+    let mut measure = roomy;
+    let mut resident = resident_at(&paths, &clock, &mut measure)?;
+    let gate = Gate::default();
+    gate.open();
+    serve(&mut resident, gate.board())?;
+    let answer = confirmed(&mut resident, "undo", undo_last())?;
+    assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+    wait_until(&mut resident, |r| Ok(refusal(r)?.is_some()))?;
+    let told = refusal(&resident)?.ok_or("no banner")?;
+    assert_eq!(told.message.key, MessageKey::UndoLandingBehind);
+
+    fs::remove_file(&lock)?;
+    persons_git(&src, &["switch", "-q", "orch/G3"])?;
+    persons_git(&src, &["commit", "-q", "--allow-empty", "-m", "mine"])?;
+    clock.0.set(100.0 + 2.0 * UNDO_LANDING_RETRY_INTERVAL);
+    resident.step(&mut Nothing::default())?;
+    assert_eq!(pending_count(&db)?, 0);
+    assert_eq!(refusal(&resident)?, None);
+    Ok(())
+}
+
 #[test]
 fn an_undo_whose_checks_fail_names_the_check_every_time() -> Test {
     let tmp = tempfile::tempdir()?;

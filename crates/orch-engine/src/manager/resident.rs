@@ -1799,7 +1799,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
             changed |= !recovered.finalized_merge_ids.is_empty()
                 || !recovered.abandoned_merge_ids.is_empty()
-                || !recovered.synced_landing_goals.is_empty();
+                || !recovered.synced_landing_goals.is_empty()
+                || !recovered.unlanded_goals.is_empty();
         }
         if let Ok(wrote) = self.sync_lease() {
             changed |= wrote;

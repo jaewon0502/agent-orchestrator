@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::python::functions::takes_unknown_names;
 use crate::gitops::{Canonical, CanonicalError, EXEC_MODE, FILE_MODE, TreeEntry, glob_text};
@@ -30,7 +30,7 @@ const NAMES: &[&str] = &["python_functions", "python_classes"];
 /// How the name of every hook of pytest begins, and that of its list of plugins.
 const HOOK: &[u8] = b"pytest_";
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PytestCollect {
     pub test_globs: Vec<String>,
     /// A text file matching one of these still needs a doctest example to count.

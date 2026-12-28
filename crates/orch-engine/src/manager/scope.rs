@@ -136,7 +136,7 @@ pub(super) fn uncollected(
 }
 
 /// `path` as a record or a prompt may hold it.
-fn shown(path: &str) -> String {
+pub(super) fn shown(path: &str) -> String {
     py_prefix(&clean_text(path), PATH_CHARS).to_owned()
 }
 
