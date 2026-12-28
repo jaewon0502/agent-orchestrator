@@ -2396,7 +2396,7 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 - 고정 포맷: 선지 정확히 3개, `recommended=true`는 1번 하나뿐. 모양이 어긋나면 한 번 다시 부르고, 또 어긋나면 질문 없이 "AI 알아서 결정"으로 넘어가며 알린다.
 - **미응답 진행(`U12`)과 기다림 표시(`U13`):** 다 답하지 않고 `Enter`를 누르면 남은 질문은 AI가 정하고 설계안을 만든다. 기다리는 동안 진행 단계, 지난 시간, 남은 예상 시간을 보인다(기록이 적으면 `"처음이라 대략"`, §26.13). `Esc`로 홈에 나갈 수 있고, 다 되면 `'지금 할 일'`에 올린다.
 
-**플레이북 고르기(`U53`):** 목표마다 플레이북 하나가 마일스톤 틀, 기본 구동 증거, 테스트 방향을 정한다(§25.4 표). 같은 `plan` 호출이 질문과 함께 고르고, 스키마는 다섯 값(`feature`·`prototype`·`bugfix`·`hillclimb`·`gardening`)만 받는다. 엔진이 호출 전에 아래 신호를 찾아 사실로 넘기고, 화면의 이유(`playbook_reason`)는 그 신호의 문구 키다(모델이 다르게 고르면 "AI가 정함(신호와 다름)").
+**플레이북 고르기(`U53`):** 목표마다 플레이북 하나가 마일스톤 틀, 기본 구동 증거, 테스트 방향을 정한다(§25.4 표). 같은 `plan` 호출이 질문과 함께 고르고, 스키마는 다섯 값(`feature`·`prototype`·`bugfix`·`hillclimb`·`gardening`) 가운데 이 목표가 고를 수 있는 것만 받는다. 엔진이 호출 전에 아래 신호를 찾아 첫 추정으로 삼고 사실로 넘긴다. 화면의 이유(`playbook_reason`)는 그 신호의 문구 키다. 모델이 다르게 고르면 모델을 따르고 이유는 "AI가 정함(신호와 다름)"이 된다. 쓸 수 있는 답을 두 번 받지 못하면 첫 추정이 남는다.
 
 | 신호(입력 문장·붙인 파일·저장소 상태) | 플레이북 |
 |---|---|
@@ -2406,7 +2406,10 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 | "정리"·"리팩터"·"죽은 코드"·"옛 방식 걷어내기" | `gardening` 정리 |
 | 위 신호 없음 | `feature` 새 기능 |
 
+- 표의 신호 가운데 엔진이 찾는 것은 붙인 오류 추적 기록과 입력 문장의 낱말이다. 숫자 목표는 "정확도를 0.9까지"처럼 지표 낱말 바로 뒤에 적힌 수만 본다. "2명이 하는 게임에 점수를 보여 줘"의 2는 목표가 아니다. 실패하는 테스트, 짧은 마감, 지표가 있는 저장소는 아직 엔진이 찾지 않고, 저장소와 문장을 읽는 모델이 판단한다.
+- **아직 하지 않는 것:** 지금 엔진은 붙인 오류 추적 기록과 오류·급함을 나타내는 낱말만 보고 `bugfix`·`prototype`·`feature` 가운데 하나를 정해 모델에 알려 준다. 모델이 고르기, 지표와 정리 낱말 찾기, `playbook.signal.no_scorer`는 아직 없다. `hillclimb`과 `gardening`은 사람이 `k`로 고른다.
 - 빈 폴더에서는 `bugfix`·`gardening`을 고르지 않는다(고칠 코드도 지킬 동작도 없다).
+- 채점 스크립트와 홀드아웃(§8.7) 가운데 하나라도 없으면 `hillclimb`을 고르지 않는다. 지표가 없는 설계안은 확정할 수 없어서 목표가 거기서 멈추기 때문이다. 입력에 지표 신호가 있었으면 그 이유를 말한다(`playbook.signal.no_scorer`). 사람은 화면 1에서 `k`로 그래도 고를 수 있고, 그러면 지표가 필요하다는 위반이 보인다.
 - 기존 저장소의 `.orch/features/README.md`(Feature Map, `U52`, §25.3)는 파서가 읽어 어느 구역 이야기인지 판단에 쓴다.
 - **플레이북별 질문 하나:** 질문 수 한도 안에서 꼭 필요한 것 하나를 먼저 물을 수 있다: `bugfix`는 재현 방법(`data`), `hillclimb`은 지표와 기준선(`success_criteria`), `gardening`은 지킬 동작(`constraint`). 모양은 같고, 답이 없으면 설계안에 `AI가 정함`으로 남는다.
 - 고른 플레이북은 목표에 저장하고(`goals.playbook`, §32.1) 화면 1에서 `k`로 바꾼다(§25.2). 전역 플레이북 설정은 없다.
@@ -2473,7 +2476,7 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 - **임시 추정과 한도(`U16`~`U18`, `U44`):** 예상은 범위와 안전 판정(`여유`·`주의`·`API 전환 가능`)으로 보이고 `"임시 추정 · 계획표에서 다시 계산"`을 밝힌다. 지난 기록이 적으면 시간은 `"짧음·보통·김"` 등급만, 한도는 계정·창마다 보인다(둘 다 §26.13 규칙). `"한도 아끼기"`의 아낄 순서와 무료 등급(`⚠ 무료 등급`, 비공개 저장소는 기본 제외)은 부록 A `U17`·`U18`대로다.
 - **목표별 모델 고르기(`w`, `U14`):** ① 결과 프리셋(`빠르게`·`균형`·`최고 품질`·`한도 아끼기`) → ② 이번 목표의 제공사와 API 허용 → ③ 역할별 고정(`Tab` 뒤) 순이다. 실제 배치를 미리 보이고, 충돌 표시(`↺`·`⚠`), 전역 고정 유지, 실행 중 변경 규칙은 부록 A `U14`대로다. 결과 프리셋은 한도가 허락하면 검증 역할에 회사마다 가장 강한 모델을 먼저 둔다(`U56`, §26.12).
 - **②의 스킬과 채점 방식:** 엔진이 고른 개인 스킬 이름을 작게 보인다(카드마다 최대 3개, 판정자 제외, 관리는 설정 `[o]`, `U35`, `U42`, §24.4). 지표가 있는 목표(ML 양식)는 채점 방식(로컬·대회용 Docker, §24.1)도 보이고, 로컬 채점이면 `지표 격리 약함`을 붙여 대회 목표는 `i`로 대회용 Docker 채점을 고를 수 있다고 알린다(§30 X18).
-- **플레이북 줄(`U53`, §25.1):** 플레이북, 이유(`playbook_reason`), 자동이면 `(자동)`(`playbook_auto`)을 보인다. `k`로 바꾸면(확인 없음) 엔진이 플레이북 틀(`playbooks`)로 마일스톤 틀(§25.4), 기본 구동 증거, 테스트 방향, 가드레일 강도를 다시 채운 새 판을 만든다. 틀로 못 채우는 값(`bugfix` 재현 방법, `hillclimb` 목표치와 최소 실험 횟수, `gardening` 지킬 동작)이 비면 `e`와 같은 길로 설계안 모델을 한 번 다시 부른다.
+- **플레이북 줄(`U53`, §25.1):** 플레이북, 이유(`playbook_reason`), 자동이면 `(자동)`(`playbook_auto`)을 보인다. `k`로 바꾸면(확인 없음) 엔진이 플레이북 틀(`playbooks`)로 마일스톤 역할(§25.4), 테스트 방향, 가드레일 강도(§25.3)를 바꾼 새 판을 바로 만들고, `e`와 같은 길로 설계안 모델을 한 번 다시 부른다. 마일스톤 설명, 구동 증거의 명령, 플레이북마다 더 붙는 절(`bugfix` 재현 방법, `hillclimb` 기준선과 목표치, `gardening` 지킬 동작)은 틀로 채울 수 없어서다. 그 판이 나올 때까지는 확정할 수 없다. 아직 받지 못한 `e`의 요청이 있으면 그 요청도 함께 넘긴다. 거꾸로 `k` 다음에 `e`를 보내거나 만들기에 실패해 다시 부탁해도, 새 플레이북에 맞춰 다시 써야 한다는 것은 그대로 넘긴다. **아직 하지 않는 것:** 지금 엔진은 `k`에서 마일스톤 역할과 테스트 방향만 바꾸고 모델을 다시 부르지 않아서, 그 판을 바로 확정할 수 있다.
 - **가드레일 목록(새 프로젝트, `U49`):** ①에 Seed가 넣을 가드레일(`GuardrailSpec`, §27.7)을 보인다. 스택별 고정 틀에서 오고(목록과 강도는 §25.3), 레이어 순서(위 예의 `ui→api→data`, 안쪽 층은 바깥을 import하지 않음)는 설계안 `skeleton`에서 만든다. `r`로 열어 규칙마다 `Space`로 끄는 것은 확정 전 이 화면에서만 되고, 그 뒤 변경은 `kind=plan` 카드와 실수 구조화 루프로만 간다(§25.5, §30 X30). 기존 저장소는 찾아낸 린터·타입 검사기를 보이고, 화면 2에서 래칫 기준선을 잰다(§25.3).
 - **구동 증거 계획(`U51`):** ①에 마일스톤마다 모을 증거 종류(`ProofKind`: 스크린샷, 상태 차트, HTTP 확인, DOM 확인, CLI 입출력, ML 실측 지표, 제출 제한 확인)와 돌릴 명령 그대로(`CommandSpec.display`, 표준 입력이 있으면 그 내용까지), 웹·API 목표면 주요 상태(`Blueprint.states`)를 보인다. 명령은 이 컴퓨터에서 돌므로 사람이 확정하기 전에 본다. 증거 단계(`ProofStep`, §27.8)는 구조화된 필드이고 명령은 `CommandSpec`이다. 해당되는 곳마다 성공·취소·오류·빈 상태·저장 유지 경로를 덮는다. 증거 단계와 수락 테스트는 CLI·HTTP·UI 같은 바깥 입구로 돌리고, 시계와 난수 시드는 넣은 값을 기록해 찾은 반례를 똑같이 다시 돌려 볼 수 있게 한다(§27.8). `required` 증거만 카드를 막고, 나머지 실패와 미검증 전이는 메모다.
 - **2안 비교(`prototype`, 원전 명령 `/arena`):** 설계안이 핵심 선택 하나(`ArenaSpec`, 예: 라이브러리 A 대 B)를 적으면 2안 비교 줄이 보인다. `[quality] arena = "ask"`(기본)면 켠 채로 제안하고 사람은 `a`로 끈다. `"off"`면 제안하지 않는다. 두 길로 도는 조건은 §25.5다.
@@ -2496,7 +2499,7 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 | `c` (`ㅊ`) | 취소 | `blueprint_cancel` | 확인 모달 |
 
 - **Auto:** 오른쪽 위에 20초 카운트다운(`deadline_at`은 엔진 값)이 보이고, 아무 키나 누르면 멈추고 `Enter`를 기다린다. Auto가 확정하면 플레이북, 가드레일, 2안 비교도 보이는 그대로 확정된다.
-- **엔진 검사(확정 전, 코드로 강제):** `VerificationSpec`(§27.8)·`EnvConfig`(§27.9) 규칙, `owns_paths` glob 문법과 구역끼리 겹침 없음, 착지 대상 가능 여부, 플레이북별 필수 값(`bugfix` 재현 방법, `hillclimb` 지표·기준선 측정 명령·목표치·최소 실험 횟수, `gardening` 지킬 동작), 증거 단계 규칙(§27.8), 가드레일 규칙 id가 그 스택 틀에 있는지. 어기면 `Enter`가 막히고 어긴 항목이 빨간 줄로 보인다. `$EDITOR`로 고친 값(`origin=human`)도 같은 검사를 받는다.
+- **엔진 검사(확정 전, 코드로 강제):** `VerificationSpec`(§27.8)·`EnvConfig`(§27.9) 규칙, `owns_paths` glob 문법과 구역끼리 겹침 없음, 착지 대상 가능 여부, 플레이북별 필수 값(`bugfix` 재현 방법, `hillclimb` 지표와 기준선을 재는 증거(지금 엔진은 지표만 본다), `gardening` 지킬 동작(지금 엔진은 보지 않는다)), 증거 단계 규칙(§27.8), 가드레일 규칙 id가 그 스택 틀에 있는지. 어기면 `Enter`가 막히고 어긴 항목이 빨간 줄로 보인다. `$EDITOR`로 고친 값(`origin=human`)도 같은 검사를 받는다.
 
 **예외:** 설계안을 만들지 못함(모양 오류 2회) → `[1] 다시 만들기 [2] 빈 틀을 편집기로 직접 쓰기 [3] 취소`. 착지 대상이 사라짐(원격 삭제 등) → 브랜치로 되돌리고 알림.
 
@@ -2557,6 +2560,8 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 
 - **`bugfix`의 M2:** 판정 루브릭이 증상만 덮는 땜질(예외 삼키기, 테스트 입력만 특별 취급, 허용 오차 넓히기, 결정적 버그를 재시도 루프로 감싸기)을 거부한다. 증상이 처음 어긋난 곳에서 고치고, 가드는 다루는 상태가 정상일 때만 고침으로 친다.
 - **`hillclimb`(원전 `hillclimb` 플레이북: 변경 하나, 측정 하나, 남기거나 되돌리기):** 지표가 시드 잡음 폭(§8.7)을 넘어 좋아질 때만 커밋을 받는다. 못 넘은 실험은 `Outcome.NEGATIVE_RESULT`로 기록하고 작업 실패로 세지 않는다(3연속 밖, §30 X36). **멈춤 규칙**(`HillclimbStop`, §27.7): 운 좋은 첫 결과로 끝나지 않게, 목표치에 닿고 최소 실험 횟수도 채워야 M2가 끝난다. 목표치에 못 닿은 채 실험 예산(`max_experiments`·시간 상자·한도)을 다 쓰면 '지금 결정 필요'에 `1 실험 더 하기(Planner Lite가 지난 기록으로 새 가설 카드를 만듦) 2 지금 결과로 M3`을 묻는다.
+- **`hillclimb`이 지금 하는 것:** M1이 기준선을 재고, M2의 카드가 모두 병합된 뒤 한 번 재서 잡음 폭을 넘어 좋아져야 M2가 끝나며(그 증거를 맡은 카드는 병합하기 전에도 같은 기준으로 잰다), M3은 확인용 fold로 다시 잰다. 못 넘으면 구동 증거 실패로 '지금 결정 필요'에 오르고(§25.5), 사람이 다시 돌리거나 고칠 카드를 부탁한다. **아직 하지 않는 것:** 카드(실험)마다 재서 남기거나 되돌리기, `NEGATIVE_RESULT` 기록, 목표치·최소 실험 횟수·실험 예산으로 멈추기, 예산을 다 썼을 때의 질문, `limit_check`. 설계안의 `HillclimbStop`은 비어 있고, 목표치는 설계안의 절에 글로만 남는다.
+- **`gardening`이 지금 하는 것:** 아래 고정 테스트, M2 정리 카드, M3의 종단 카드와 구동 증거가 모두 돈다. **아직 하지 않는 것:** Feature Map의 구동 단계를 모두 다시 돌리는 회귀 스윕(`U52`). M3은 설계안이 적은 증거와 전체 테스트로 본다.
 - **`gardening`의 고정 테스트:** M1의 고정 테스트는 `kind=test` 카드가 `BasePolarity.MUST_PASS`로 쓰고, §3.2 6번 확인은 반대 방향(정상 수집되고 base에서 통과)으로 돈다. 이 테스트가 M2 정리 카드의 수락 테스트라서 "build 카드마다 수락 테스트 카드가 있다"(v4 §3.2 3번)가 그대로 성립한다. M2 카드는 고정 테스트와 전체 테스트(§8.1 4번)를 초록으로 지켜야 끝난다(§30 X34).
 - **출처:** 넷은 원전 `pstack`의 플레이북이고(`pstack` 이름은 `bug-fix`), `gardening`은 원전 발표의 '정원 가꾸기'에서 왔다. 가장 가까운 `pstack` 항목은 `refactoring`과 `/correct`의 "에이전트가 베낄 옛 방식과 죽은 코드를 지운다"다(§20).
 
@@ -3690,7 +3695,7 @@ class ActionResponse:
 - **`hold_workspace_done`의 `note`:** 사람이 쓴 글이다. 엔진은 비밀값을 가린 뒤 저장하고, 다음 시도의 지시와 판정자가 받는 변경 통계 옆에 사람의 글로 붙인다. 폴더에서 고친 것이 없으면 아무것도 바꾸지 않고 `rejected`(`hold.workspace.no_changes`)로 답한다. 예외: 사람이 고쳐 낸 카드가 파일이 아닌 이유로 다시 보류됐으면, 같은 내용을 다시 내도 받는다. 사람의 수정은 이미 있고 막은 이유만 풀린 것이기 때문이다. 카드 밖의 파일이나 보호 파일을 바꿨으면 어긴 규칙의 코드와 파일(앞의 셋)을 `hold.workspace.broken_rule`로, 파일 내용이 규칙에 걸렸으면 그 코드를 `prepare.detail.check_failed`로 답한다.
 - **되돌리기를 바로 거절할 때:** `undo_last_merge`와 `undo_goal`은 사람이 풀 수 있는 이유를 `undo.refused.*`로 답한다(확인할 검사가 없음, 나중 병합과 충돌, 이미 진행 중, 내 저장소의 브랜치 상태, 정본에 있는 다른 목표의 작업이 그 브랜치에 아직 없음). orch의 정본에서 Git이 실패한 것은 사람의 저장소 탓이 아니므로 `prepare.detail.git_error`다. 검사를 돌리고 난 뒤의 결과는 배너로 온다: 떨어진 검사는 `prepare.detail.check_failed`, 전체 정지가 끝냈으면 `checks.full_stop`, 화면 연결이 끊기거나 관리 프로그램이 끝나서 도중에 멈췄으면 `checks.stopped`, 그 사이 정본 `main`이 바뀌었으면 `checks.changed`, 사람 저장소의 착지한 브랜치가 그 사이 되돌림을 받을 수 없게 됐으면 바로 거절할 때와 같은 `undo.refused.*`, 직접 고친 카드나 폴더의 기록이 바뀌었으면 `error.conflict`, 되돌렸지만 착지한 브랜치가 아직 따라오지 못했으면 `undo.landing_behind`. 착지했던 목표를 되돌려 사람 저장소에 되돌림 커밋을 더했으면 `brief.landing.reverted_main`이나 `brief.landing.reverted_branch`다.
 - **`skills_confirm`:** 흐름은 §24.4다. `sha256s`는 사람이 본 목록의 해시라 그새 바뀐 스킬이 있으면 `STALE`이다.
-- **`blueprint_set_playbook`(`U53`):** 엔진이 플레이북 틀(`playbooks`, §28.3)로 다시 채운 새 판을 만들고(바뀌는 것은 §25.2) `playbook_auto=False`로 둔다. 설명 글은 계획 모델이 다시 쓰므로 `ACCEPTED` 뒤 `phase0_update`로 온다. 매개변수가 `kind`가 아닌 것은 `ActionParams` 태그와 겹치기 때문이다(§27.1).
+- **`blueprint_set_playbook`(`U53`):** 엔진이 플레이북 틀(`playbooks`, §28.3)로 다시 채운 새 판을 만들고(바뀌는 것은 §25.2) `playbook_auto=False`로 둔다. 틀로 바로 바뀌는 것은 마일스톤 역할, 테스트 방향, 가드레일 강도(§25.3)다. 이 판은 답하기 전에 저장하므로 답은 `ACCEPTED`가 아니라 `DONE`이다. 마일스톤 설명, 증거, 플레이북마다 더 적는 절은 계획 모델이 다시 써서 그다음 판으로 `phase0_update`에 오고, 쓰는 동안은 `Phase0Session.running`이 있다. 그 판이 나올 때까지는 다시 만들기를 부탁한 것과 같아 확정을 `conflict`로 거절한다(§27.7). 매개변수가 `kind`가 아닌 것은 `ActionParams` 태그와 겹치기 때문이다(§27.1).
 - **`lesson_accept`·`lesson_dismiss`(`U50`):** 초안 카드로 그 저장소에 `gardening` 목표를 만든다(출발 전 교훈 목표가 있으면 거기에 더함). 역질문 없이 레포 프로필로 설계안을 만들어 이 `Enter`를 확정으로 치고(`ConfirmInfo.by="human"`) 화면 2·3을 지난다. 카드 규칙은 §25.5이고(보호된 가드레일 설정을 건드리면 `kind=plan`, v4 §9.3대로 최소 standard), 수락 테스트의 나쁜 예는 실패한 시도에서 관리 프로그램이 뽑은 고정 자료다(원전 명령 `/correct`). `lesson_dismiss`는 서명을 `dismissed`로 기억하고, 3번 더 나와야 다시 제안한다.
 - **`proof_open`(`U51`):** 엔진은 `artifact_id`가 DB `proof_artifacts`(§32.1)에 있고, 파일이 상태 디렉터리 `proofs/<goal_id>/` 안의 일반 파일(심볼릭 링크 아님)이며, 스크립트가 돌지 않는 그림 형식(`png`, `jpg`. 영상·HTML·SVG는 안 됨)일 때만 경로를 준다. 글 종류(`cli_transcript`, `http_check`, `dom_check`, `state_chart`의 Mermaid 원문)는 OS 열기 프로그램에 넘기지 않고 `proof_text`로 받아 읽기 전용 겹창에 보인다(§26.11). 로컬이면 TUI가 `open`(macOS)·`xdg-open`(Linux)에 그 경로 하나만 argv로 넘기고(셸 없음), SSH 터미널(`TerminalInfo`, §27.10)이면 경로만 보인다(§31 I5).
 - **`proof_rerun`·`proof_fix_card`(`U51`):** rerun은 환경을 고친 뒤 같은 SHA에서 그 묶음을 다시 돌리고(하나도 돌지 못한 묶음은 그 SHA의 증거가 아니므로 그때의 정본 `main`에서 돌린다), fix_card는 떨어진 증거 단계를 수락 기준으로 삼은 고치기 카드를 Planner Lite로 그 마일스톤에 더한다(§3.2 검사). 결과는 맞는데 증거가 보여 줄 것을 저장하는 단계가 그 마일스톤에 없어서 떨어졌으면, 카드 대신 저장하는 명령(`cli_transcript`)을 처음 떨어진 증거 바로 앞에 넣어 설계안의 새 버전으로 남기고 같은 SHA에서 다시 돌린다. 있던 증거는 빼거나 고치지 않고, 설계안의 확정도 그대로 이어진다. 넣는 명령은 설계안의 증거가 돌리는 프로그램만 부를 수 있다. 셸이나 `python -c`로 데이터를 직접 써 넣는 답은 받지 않는다. 넣은 명령은 준비일 뿐이라 성패를 묻지 않는다(`required=false`). 그래도 같은 증거가 또 떨어져서 다시 고치면, 그 증거 때문에 전에 넣은 명령만 새 명령으로 바꾼다. 넣은 명령의 id는 `<증거 id>-data-<번호>`이고, 넣을 때 `field_origins`의 `contracts.verification.proofs.<id>`에 `AI_AUTO`로 적어 둔다. 바꿀 것은 이 기록으로 가리므로, 사람이 확정한 증거는 선택(`required=false`)이거나 id가 비슷해도 그대로 남는다. 지표 증거(`metric`)는 앞 명령이 남긴 것을 보지 못하므로(§27.8 규칙 9) 명령으로 고치는 답을 받지 않고 카드로만 고친다. 확정한 뒤에 생긴 규칙에 어긋나는 설계안에는 넣지 못하고, 사람에게 같은 항목이 다시 나온다.
@@ -3897,7 +3902,7 @@ class PlanCard: card_id: str | None; slug: str; title: DisplayText; kind: CardKi
 class PlanPreview: cards: tuple[PlanCard, ...]; review_rounds: int; violations: tuple[Violation, ...]
                   one_way: tuple[OneWayFlag, ...] | None = None   # Blueprint.one_way와 같은 뜻이고 카드 전체에서 찾은 것. m1_eta, total_eta, limit_safety는 §27.14. 판 고정 뒤
 
-class PlaybookGuess: playbook: PlaybookKind; reason: MessageRef   # 설계안 전, 사람이 쓴 글만 보고 한 첫 추정과 그 이유(playbook.signal.* 키)
+class PlaybookGuess: playbook: PlaybookKind; reason: MessageRef   # 설계안 전. 사람이 쓴 글만 보고 한 첫 추정과 그 이유(playbook.signal.* 키)이고, 질문을 만드는 호출이 답하면 그 호출이 고른 것
 class PlanningWait:                           # 쓸 수 있는 실행 경로가 없어 질문·설계안·계획을 만들지 못하고 기다림
     skipped: tuple[RouteSkip, ...]            # 계획 역할의 경로마다 건너뛴 이유(§27.3). 비었으면 연결한 경로가 없음
     retry_at: float | None                    # 한도가 가장 먼저 풀리는 시각. 기다려서 풀릴 것이 아니면 None
@@ -3926,7 +3931,7 @@ class Phase0Session:
 - **계획 모델을 기다릴 때(`waiting`):** 목표의 단계는 그대로이고 `phase0_waiting` 행의 제목이 `todo.phase0_waiting.no_route.title`로 바뀐다. 계정마다 건너뛴 이유(`waiting.skipped`)는 그 행에 함께 보인다. 경로가 돌아오면 엔진이 스스로 이어 가고 이 칸을 비운다. 질문을 만들지 못해 정해 둔 질문 목록을 쓰면 배너 `phase0.fixed_questions`를 한 번 보인다.
 - **요구사항(`Requirement`):** 설계안을 만들 때 사람의 말에서 뽑고, 사람이 화면 1에서 고칠 수 있다(`blueprint_revise`·`blueprint_replace`). 계획은 요구사항마다 덮는 카드(`PlanCard.requirement_ids`)를 적어야 하고, 완료 브리핑의 `requirements`(§27.10)가 하나씩 결과를 답한다. `requirements`가 없는 옛 설계안의 `hash`는 그대로다.
 
-**플레이북별 마일스톤 틀(`U53`, `playbooks`, §28.3):** 설계안과 Planner Lite는 이 틀로 `WorkPlan.milestones`를 채운다. 역할(`MilestoneRole`)과 증거 기본값은 틀이 정하고, 마일스톤 설명(`goal`)만 계획 모델이 쓴다.
+**플레이북별 마일스톤 틀(`U53`, `playbooks`, §28.3):** 설계안과 Planner Lite는 이 틀로 `WorkPlan.milestones`를 채운다. 역할(`MilestoneRole`), 증거 종류의 기본값, 테스트 방향은 틀이 정하고, 마일스톤 설명(`goal`)과 증거 단계(`proofs`, 돌릴 명령)는 계획 모델이 쓴다.
 
 | `PlaybookKind` | M1 | M2 | M3 | 기본 구동 증거(`ProofKind`, §27.10) | test·chore 카드가 더하거나 바꾼 테스트의 red-on-base(`BasePolarity`, §27.8, §30 X34) |
 |---|---|---|---|---|---|
@@ -3937,7 +3942,7 @@ class Phase0Session:
 | `gardening` 정리 | `lock`: 지금 동작을 테스트로 고정(`kind=test` 카드, M2 정리 카드의 수락 테스트) | `cleanup`: 죽은 코드·옛 방식을 작은 카드로 지움(고정 테스트는 계속 통과) | `accept_sweep`: 고정 테스트 전체 + 회귀 스윕 | 회귀 스윕 | 고정 테스트는 반대로 base에서 통과(`MUST_PASS`) |
 
 - **출처:** 다섯 가운데 넷은 원전 `pstack`(Cursor 공개 플러그인 모음)의 플레이북 `feature`·`prototype`·`bug-fix`·`hillclimb`이다. `gardening`은 원전 발표의 "정원 가꾸기"에서 왔다(`pstack`에서 가장 가까운 것은 `refactoring`과 원전 명령 `/correct`).
-- **고르기(`U53`):** 파서와 Planner Lite가 화면 0 입력과 저장소 상태로 고르고(신호는 §25.1), 화면 1의 `k`로 바꾼다(§25.2, §27.5). 전역 플레이북 설정은 없다(늘 목표마다 자동).
+- **고르기(`U53`):** 파서가 화면 0 입력에서 신호를 찾아 첫 추정을 하고(§25.1), 질문을 만드는 계획 호출이 저장소까지 보고 고른다. 둘이 다르면 호출이 고른 것을 따르고 이유는 `playbook.signal.model_differs`다. 화면 1의 `k`로 바꾼다(§25.2, §27.5). 전역 플레이북 설정은 없다(늘 목표마다 자동).
 - **증거 계획:** `MilestonePlan.proofs`는 `VerificationSpec.proofs`(§27.8)의 `proof_id`다. 마일스톤 카드가 모두 병합되면 병합된 `main`에서 결정적 검사 뒤 그 증거가 돌고, `ProofBundle`(§27.10)이 `proof_ready`(§27.6)로 온다. `accept_sweep`에는 Feature Map(`U52`, §27.10 `FeatureMapRef`)의 구동 단계 전부가 회귀 스윕으로 붙는다.
 - **red-on-base(`U55`, §30 X34):** 표의 마지막 칸이 §27.8의 `red_on_base`가 된다. build 카드는 여전히 테스트를 쓰지 않으므로(v4 §8.1 1번) 대상은 `kind=test`·`kind=chore` 카드가 더하거나 바꾼 테스트 파일 전부(수락 테스트 id 밖의 것 포함)다. `lock` 고정 테스트가 M2 정리 카드의 수락 테스트라 §3.2 3번이 그대로 선다. 교훈 카드는 "기록된 나쁜 예를 가드가 잡는다"로 본다.
 - **hillclimb(원전 플레이북 `hillclimb`):** 규칙은 §25.4다. 시드 잡음 폭(§8.7)을 넘지 못한 실험은 커밋 없이 `Outcome.NEGATIVE_RESULT`(§27.1)로 남고 3연속(§5)에 세지 않는다(§30 X36). M2는 목표치에 닿고 실험 수(결과와 상관없이 셈)가 `min_experiments`(파서가 채움, 틀 기본 5) 이상이면 끝나고, 목표에 못 닿은 채 예산(`max_experiments`·시간 상자·한도)을 다 쓰면 `hillclimb_decision` 항목(§27.4)이다.
@@ -3945,7 +3950,7 @@ class Phase0Session:
 - **상태 차트(`U51`):** 웹·API 양식의 `states`·`transitions`로 §27.8의 `state_chart`가 못 지나간 전이(`ProofBundle.unexercised_transitions`)를 적는다. breaker는 이 차트를 모델로 삼아 상태 기반 테스트(Hypothesis 상태 기계, fast-check 모델 기반 테스트 같은 것)를 쓰고, 미검증 전이를 먼저 노린다(`U55`).
 - **arena(`U53`, 원전 명령 `/arena`):** `prototype` 설계안이 핵심 선택지 하나(라이브러리 A·B, 구조 A·B)를 `arena`로 적으면 Planner Lite가 그 선택이 걸린 카드 하나에 `PlanCard.arena=True`를 붙인다. 되돌리기 어려운 선택(`U57`: DB 스키마, 공개 API 모양, 언어·프레임워크, 데이터 형식)이면 파서가 arena를 먼저 제안한다. 서로 다른 두 모델(되도록 다른 회사)이 A안·B안을 동시에 만들고(`AttemptMode.ARENA`) 같은 검사·수락 테스트·증거를 받는다. 비교 판정자는 되도록 세 번째 회사, 없으면 고른 안을 쓴 모델과 다른 모델이다(순서와 세는 법은 §27.14). 고른 안도 보통 병합 판정(결정 3, §31 I1)을 지나고, 진 안은 보관한다.
 - 판정이 '가져올 부분'을 적으면 엔진이 다음 마일스톤에 가져오기 카드를 자동으로 더한다(§3.2 검사, `arena_decided.graft_card_id`). 두 안이 모두 작업 실패면 계보 실패 1번이고 다음은 보통 단일 시도다. 입장 심사(v4 §17.3)와 한도 보기(`U44`)가 두 시도를 받아 주지 않으면 `options[0]` 한 길로 가고 피드에 `2안 비교 건너뜀 · <이유>`를 남긴다(§25.5). `[quality] arena = "off"`면 제안하지 않고, `"ask"`(기본)면 화면 1에서 `blueprint_set{arena}`로 끌 수 있다.
-- **엔진 검사(확정 전, §25.2):** `arena`는 `prototype`에서만 받고 `options`는 정확히 2개, `criteria`는 3~6개다. `states`는 slug(영문 소문자·숫자·`_`, 32자 이하)이고 `transitions`는 `states` 안의 이름만 쓴다. `hillclimb`은 `MetricCheck`와 `experiment` 마일스톤의 `hillclimb` 조건이 있어야 한다. 마일스톤 역할은 플레이북 틀과 맞아야 하고, `GuardrailSpec.rule_id`는 그 스택 틀이나 감지 결과에 있어야 한다. 어기면 `Violation`이다.
+- **엔진 검사(확정 전, §25.2):** `arena`는 `prototype`에서만 받고 `options`는 정확히 2개, `criteria`는 3~6개다. `states`는 slug(영문 소문자·숫자·`_`, 32자 이하)이고 `transitions`는 `states` 안의 이름만 쓴다. `hillclimb`은 `MetricCheck`와 `experiment` 마일스톤의 `hillclimb` 조건이 있어야 하고, M1이 재고 M3이 다시 재는 지표여야 한다(기준선이 없으면 M2와 M3의 증거는 통과할 수 없다). `hillclimb` 조건은 실험 순환이 생길 때 검사한다(§25.4). 마일스톤 역할은 플레이북 틀과 맞아야 하고, `GuardrailSpec.rule_id`는 그 스택 틀이나 감지 결과에 있어야 한다. 어기면 `Violation`이다.
 
 ### 27.8 `VerificationSpec`
 
@@ -4114,7 +4119,7 @@ class VerificationSpec:
 15. **못 돌림 ≠ 통과(`U55` 보강):** 필수 검사나 증거가 실제로 돌지 않았으면(도구 없음, 수집 0개, 전부 skip, 결과 전 시간 초과, 러너 중단) 통과가 아니다. 원인의 실패 부류로 간다(환경 탓은 v4 §5의 인프라 실패·보류, 코드 탓은 `task_fail`). 흔들린 필수 증거도 같고, 브리핑에는 "검사 못 돌림"으로 보인다(§27.10).
 16. **규칙 id와 발동 기록(`U50` 보강):** 가드레일 규칙(`GuardrailSpec.rule_id`), 루브릭 항목(규칙 13), orch 작업자·판정자 지시문 틀의 규칙마다 id가 있고, 발동한 id(검사 실패, 루브릭 항목별 판정 지적)는 덧붙이기만 하는 원장 `rule_firings`(§32.1)에 남는다. 최근 30개 목표에서 한 번도 발동하지 않은 id는 완료 브리핑(`Briefing.idle_rules`, §27.10)과 `orch doctor`에 '정리 후보'로만 보이고 자동으로 지우지 않는다. orch 지시문 틀에는 코드에서 읽을 수 없는 것만 적고 IMPORTANT·NEVER 같은 강조를 남발하지 않는다(개인 스킬 상한은 `U42` 그대로).
 
-**플레이북별 값(`U53`):** 마일스톤 틀, 기본 증거 종류, 역할별 red-on-base(실패해야 하나·통과해야 하나)의 뜻은 §27.7 표가 정한다. 엔진(`playbooks`, §28.3)이 그 틀로 `proofs`와 `red_on_base`를 채우고, 사람은 화면 1에서 고칠 수 있다(§25.2).
+**플레이북별 값(`U53`):** 마일스톤 틀, 기본 증거 종류, 역할별 red-on-base(실패해야 하나·통과해야 하나)의 뜻은 §27.7 표가 정한다. 엔진(`playbooks`, §28.3)이 그 틀로 `red_on_base`를 채우고 `proofs`는 계획 모델이 쓴다(§27.7). 사람은 화면 1에서 고칠 수 있다(§25.2).
 
 | 플레이북 | `red_on_base` | 꼭 통과해야 하는 증거(`required`) |
 |---|---|---|
@@ -4519,7 +4524,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 손으로 고친 제어 파일 반영 | `TodoItem(control_apply)`와 그 `control_apply`(`ControlApplyRef`), `control_apply{plan_hash}`, `NEEDS_CONFIRM`(`human_only`), `rejected`(`conflict`) | `control_apply_review`(확인 뒤 파일이 바뀌어 `conflict` → 새 내용·새 해시로 다시 확인 → 반영), `control_apply_old_engine`(이전 계약 판: 칸 없는 행, 보내지 않음), `control_apply_refused`(반영할 수 없는 파일: 동작 없이 `violations`만, 고치면 보통 행으로) |
 | 화면 0 입력·역질문 | `Phase0Session`(`playbook_guess`·`waiting` 포함), `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder`, `s0_no_route_waits`(첫 플레이북 추정과 이유, 계획 경로가 하나도 없어 기다리는 이유와 풀리는 시각, 한도가 풀린 뒤 정해 둔 질문 목록) |
 | 화면 1 | `Blueprint`(`requirements`·`follows_goal` 포함), `Violation`, `FailureMenu`, `blueprint_*`, `countdown` | `s1_web`(전체 테스트 둘: `web`의 vitest와 `api`의 pytest), `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_auto_hold`(`blueprint_hold`로 카운트다운을 멈추고 사람이 확정), `s1_stale_confirm`, `s1_violations`, `s1_requirements`(끝난 목표를 잇는 목표의 요구사항. 다시 만들어도 남은 요구사항은 id를 지킴. 설계안을 만드는 단계의 시작 시각과 예상 시간, `limits.time_box_min` 90분), `s1_design_failed`(설계안을 만들지 못했을 때의 메뉴 셋) |
-| 화면 1 플레이북 자동 매칭(`U53`) | `PlaybookKind`, `Blueprint.playbook`·`playbook_reason`·`playbook_auto`, `blueprint_set_playbook`, 플레이북별 `VerificationSpec` 기본값 | `s1_playbook_auto`(스택 추적을 붙인 입력에서 `bugfix`를 고름) |
+| 화면 1 플레이북 자동 매칭(`U53`) | `PlaybookKind`, `Blueprint.playbook`·`playbook_reason`·`playbook_auto`, `blueprint_set_playbook`, 플레이북별 `VerificationSpec` 기본값 | `s1_playbook_auto`(스택 추적을 붙인 입력에서 `bugfix`를 고름. `k`로 바꾼 판은 계획 모델이 다시 쓰기 전이라 확정을 `conflict`로 거절하고, 다시 쓴 판을 확정함) |
 | 화면 2 | `PrepareProgress`, `SuiteLeftOut`, `FailureMenu`, `prepare_progress` | `s2_progress_ok`, `s2_local_fail`, `s2_metric_docker_down`, `s2_suites_left_out`(폴더 넷: 도는 것, 도구가 없는 것, 테스트를 모을 수 없는 것, 사람이 뺀 것. 다시 접속한 화면도 이유를 모두 읽음), `s2_suites_after_reconnect`(잠금 파일이 없어 건너뛴 뒤 다시 접속. 이유 없는 건너뜀이 이어져도 이유와 목록이 남음) |
 | 화면 3 | `PlanPreview`, `launch_*`, `countdown`, `CardSpecView` | `s3_launch_countdown`, `s3_plan_failed`, `s3_plan_facts`(카드마다 요구사항·난이도·경로·모델·스킬, 폴더를 채우지 않은 이유, 질의 `card_spec`의 글을 고쳐 `base_hash`와 함께 보냄. 옛 해시는 `stale`. 계획 카드의 `notes`, 계획의 `one_way`, 공개 원격), `s3_launch_hold`(`launch_hold`로 카운트다운을 멈추면 계획은 그대로 있고, `launch_now`가 시작) |
 | 화면 3 2안 비교 arena(`U53`) | `ArenaSpec`, `PlanCard.arena`, `AttemptMode.ARENA`, `CardRow.arena_peer`, `arena_started`·`arena_decided`, `ArenaOutcome`, `arena_pick` | `s3_arena` |
