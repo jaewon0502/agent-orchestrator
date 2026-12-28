@@ -1017,22 +1017,27 @@ impl Engine<'_> {
             let (Some(head), Some(old)) = (row.candidate_sha, row.expected_old_sha) else {
                 continue;
             };
-            let result = self
-                .git
-                .run(
-                    &[
-                        "merge-base",
-                        "--is-ancestor",
-                        check_oid(&head).map_err(CanonicalError::from)?,
-                        base,
-                    ],
-                    Run {
-                        ok: &[0, 1, 128],
-                        ..Default::default()
-                    },
-                )
-                .map_err(CanonicalError::from)?;
-            if result.returncode != 0 {
+            let result = self.git.run(
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    check_oid(&head).map_err(CanonicalError::from)?,
+                    base,
+                ],
+                Run {
+                    ok: &[0, 1],
+                    ..Default::default()
+                },
+            );
+            let held = match result {
+                Ok(result) => result.returncode == 0,
+                // Git fails for a build whose commit is gone as well, which is in no base.
+                // Where it cannot say, the check waits: with the build still in the base, new
+                // tests would pass there and count as never red.
+                Err(error) => super::landing::holds(&self.git.path, &head, base)
+                    .map_err(|_| CanonicalError::from(error))?,
+            };
+            if !held {
                 continue;
             }
             let Some(build) = cards.iter().find(|b| b.id == row.card_id) else {
@@ -1346,4 +1351,81 @@ pub(super) fn actual_size(
         &texts,
         &sizing::DEFAULT_THRESHOLDS,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::resident::tests::{StepClock, card, commit_main, registered};
+    use super::*;
+
+    type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    /// On a base taken for one without the build, tests of the build pass, which counts against
+    /// the worker that wrote them.
+    #[test]
+    fn the_red_check_waits_while_git_cannot_say_whether_the_build_is_in_its_base() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let paths = registered(tmp.path())?;
+        let mut db = orch_store::open(paths.db())?;
+        let git = super::super::runtime::registered(&paths, &db, "R1")?;
+        commit_main(&git, "base.txt", "base\n")?;
+        let old = git.rev_parse("refs/heads/main")?;
+        commit_main(&git, "feature.txt", "feature\n")?;
+        let tree = git.tree_of("refs/heads/main")?;
+        let build = git.commit_for_tree(&tree, Some(&old))?;
+        let later = git.commit_for_tree(&tree, Some(&build))?;
+        let base = git.commit_for_tree(&tree, Some(&later))?;
+        card(&mut db, "C00002", "checking", 2.0)?;
+        db.execute(
+            "UPDATE cards SET kind = 'build', spec = json_set(spec, '$.kind', 'build', \
+             '$.owns_paths', json_array('feature.txt')) WHERE id = 'C00001'",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO merges (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+             enqueued_at, updated_at, merged_at) \
+             VALUES ('M1', 'C00001', 'R1', ?1, ?2, 'merged', 1, 1, 1)",
+            (&build, &old),
+        )?;
+        let clock = StepClock(std::cell::Cell::new(5.0));
+        let engine = Engine::for_phase(&mut db, "R1", &git, &[], None, &clock);
+        let cards = engine.cards()?;
+        let test = &cards[1];
+
+        let undone = engine.red_base(test, &cards, &base)?;
+        assert!(undone.is_some_and(|tree| Some(tree) != git.tree_of(&base).ok()));
+        assert_eq!(engine.red_base(test, &cards, &old)?, None);
+        // Git cannot read the history of the base for a moment.
+        let object = git.path.join("objects").join(&later[..2]).join(&later[2..]);
+        let away = tmp.path().join("away");
+        std::fs::rename(&object, &away)?;
+        let unknown = engine.red_base(test, &cards, &base);
+        std::fs::rename(&away, &object)?;
+        // The step is tried again.
+        assert!(matches!(unknown, Err(Error::Git(_))), "{unknown:?}");
+        Ok(())
+    }
+
+    /// A build whose commit is gone from the repository is in no base there.
+    #[test]
+    fn the_red_check_leaves_out_a_build_whose_commit_is_gone() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let paths = registered(tmp.path())?;
+        let mut db = orch_store::open(paths.db())?;
+        let git = super::super::runtime::registered(&paths, &db, "R1")?;
+        commit_main(&git, "base.txt", "base\n")?;
+        let base = git.rev_parse("refs/heads/main")?;
+        db.execute("UPDATE cards SET kind = 'build'", [])?;
+        db.execute(
+            "INSERT INTO merges (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+             enqueued_at, updated_at, merged_at) \
+             VALUES ('M1', 'C00001', 'R1', ?1, ?2, 'merged', 1, 1, 1)",
+            ("1".repeat(40), &base),
+        )?;
+        let clock = StepClock(std::cell::Cell::new(5.0));
+        let engine = Engine::for_phase(&mut db, "R1", &git, &[], None, &clock);
+        let cards = engine.cards()?;
+        assert_eq!(engine.red_base(&cards[0], &cards, &base)?, None);
+        Ok(())
+    }
 }

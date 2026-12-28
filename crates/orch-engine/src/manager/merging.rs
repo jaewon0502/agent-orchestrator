@@ -16,7 +16,7 @@ use super::handoff::{Failed, Handoff, RECHECK};
 use super::holds::{hold, reset_answered, strike};
 use super::ports::{Check, CheckResult};
 use super::proofs::CardProofs;
-use super::{commit, integrity, oneway, rules};
+use super::{commit, integrity, oneway, rules, undo};
 use crate::decisions;
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, Run, glob_text};
@@ -140,6 +140,12 @@ impl Engine<'_> {
         let now = self.now();
         let mut actions = Vec::new();
         for row in work::get_committing(self.conn, Some(self.repo))? {
+            // Git did not say yet whether main has this undo. As a merge of its card it would
+            // count as one, and only `undo::recover_pending_reverts` may settle it.
+            if undo::is_revert(self.conn, &row.id)? {
+                actions.push((row.id, RecoveryKind::Skipped));
+                continue;
+            }
             let outcome = commit::settle(self.conn, self.git, &row, MAIN_REF, now)?;
             if outcome == RecoveryKind::Merged {
                 self.after_merge(&row.card_id)?;
@@ -1092,8 +1098,13 @@ impl Engine<'_> {
             let of = |state: &str| own.iter().filter(|c| c.state == state).count();
             let merged = of("merged");
             // A skipped card is finished too, even when no other is left (§25.6). A goal
-            // without cards is still being planned.
-            if !own.is_empty() && merged + of("cancelled") == own.len() {
+            // without cards is still being planned. While an undo of it is open, a card that
+            // counts as merged may be undone.
+            if !own.is_empty()
+                && merged + of("cancelled") == own.len()
+                && !(orch_store::user_version(self.conn)? >= 4
+                    && undo::has_open_revert_for_goal(self.conn, &goal.id)?)
+            {
                 write(self.conn, |tx| {
                     // `set_goal_state` also moves the phase to `done`, which stays the end of
                     // a goal made without Screen 0. A Screen 0 goal that was `running` stays
