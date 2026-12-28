@@ -281,6 +281,8 @@ pub struct Resident<'a, P> {
     unwatched: bool,
     /// Earliest timestamp to retry a blocked `undo_goal_pending` landing-branch sync on ticks.
     undo_landing_retry_after: Option<f64>,
+    /// The undos that waited when recovery last looked, and why, as the event log has them.
+    undo_waits: Vec<(String, super::undo::LandingBlockReason)>,
     /// What an earlier manager left in progress, while a changed repository keeps it from
     /// being settled.
     unrecovered: Option<Vec<Left>>,
@@ -779,6 +781,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         let mut undo_landing_retry_after = None;
+        let mut undo_waits = Vec::new();
         let source_guard = source_guard(paths);
         // A changed repository keeps no manager from its start (§24.2): the person sees why
         // the queue stands still, and what was left in progress is settled once they resume.
@@ -801,6 +804,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             if !recovered.blocked_landing_sync_goals.is_empty() {
                 undo_landing_retry_after = Some(now + UNDO_LANDING_RETRY_INTERVAL);
             }
+            let waits = recovered.blocked_landing_sync_goals;
+            super::undo::tell_waits(&mut conn, repo, &mut undo_waits, waits, now)?;
         }
         orch_store::write(&mut conn, |tx| {
             super::worker_failure::retry_routes(tx, clock.now())
@@ -840,6 +845,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             unwatched_since: None,
             unwatched: false,
             undo_landing_retry_after,
+            undo_waits,
             unrecovered: (!intact).then_some(left),
             look_at: (!intact).then_some(0.0),
             source_guard,
@@ -1780,12 +1786,21 @@ impl<'a, P: Pool> Resident<'a, P> {
             } else {
                 self.undo_landing_retry_after = Some(now + UNDO_LANDING_RETRY_INTERVAL);
             }
-            if let Some(board) = self.board() {
-                board.landings_followed(&self.conn, &recovered.synced_landing_goals, now);
+            super::undo::tell_waits(
+                &mut self.conn,
+                &self.repo,
+                &mut self.undo_waits,
+                recovered.blocked_landing_sync_goals.clone(),
+                now,
+            )?;
+            if let Some(humans) = &self.humans {
+                let board = humans.desk.board();
+                board.undos_recovered(&mut self.conn, &self.repo, &recovered, now);
             }
             changed |= !recovered.finalized_merge_ids.is_empty()
                 || !recovered.abandoned_merge_ids.is_empty()
-                || !recovered.synced_landing_goals.is_empty();
+                || !recovered.synced_landing_goals.is_empty()
+                || !recovered.unlanded_goals.is_empty();
         }
         if let Ok(wrote) = self.sync_lease() {
             changed |= wrote;
@@ -4218,19 +4233,16 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn open_recovers_pending_undo_revert_before_ordinary_merge_recovery() -> Test {
-        let tmp = tempfile::tempdir()?;
-        let (paths, mut db) = startable(tmp.path())?;
-        let git = runtime::registered(&paths, &db, "R1")?;
+    /// M1 (merged) and M2, its revert (`committing`), both on canonical main already.
+    fn left_undo(paths: &StatePaths, db: &mut Connection) -> Test {
+        let git = runtime::registered(paths, db, "R1")?;
         let base_sha = git.rev_parse("refs/heads/main")?;
         commit_main(&git, "undo_target.txt", "before revert\n")?;
         let c1_sha = git.rev_parse("refs/heads/main")?;
         commit_main(&git, "undo_target.txt", "")?;
         let revert_sha = git.rev_parse("refs/heads/main")?;
 
-        // Seed M1 (merged) and M2 (committing revert_of = M1) already present on canonical main.
-        orch_store::write(&mut db, |tx| {
+        orch_store::write(db, |tx| {
             tx.execute(
                 "UPDATE cards SET state = 'merged', updated_at = 95.0 WHERE id = 'C00001'",
                 [],
@@ -4251,6 +4263,14 @@ pub(super) mod tests {
             )?;
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_recovers_pending_undo_revert_before_ordinary_merge_recovery() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        left_undo(&paths, &mut db)?;
 
         let python = PathBuf::from("/usr/bin/python3");
         let mut measure = roomy;
@@ -4266,6 +4286,48 @@ pub(super) mod tests {
         let card = read::get_card(&db, "C00001")?.ok_or("card C00001")?;
         assert_eq!(card.state, "held");
         assert_eq!(card.hold_kind.as_deref(), Some("human_undo"));
+        Ok(())
+    }
+
+    /// Nobody knows then whether main has it, and as a merge of its card it would count as one.
+    #[test]
+    fn an_undo_git_did_not_answer_for_stays_open_and_is_no_merge_of_its_card() -> Test {
+        use crate::phase0::git::testing::leave_unanswered;
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        left_undo(&paths, &mut db)?;
+        // No worker of another card starts; an undo is settled all the same.
+        orch_store::write(&mut db, |tx| {
+            kv_set(tx, "paused", &serde_json::json!({"since": 95.0}), 95.0)
+        })?;
+        let state = |db: &Connection| -> Test<(String, String)> {
+            let sql = "SELECT m.status, c.state FROM merges m JOIN cards c ON c.id = m.card_id \
+                       WHERE m.id = 'M2'";
+            Ok(db.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        };
+        let open = ("committing".to_owned(), "merged".to_owned());
+
+        let mut measure = roomy;
+        leave_unanswered(Some("merge-base --is-ancestor"));
+        let resident = Resident::open(
+            &paths,
+            "R1",
+            Path::new("/usr/bin/python3"),
+            Seats::default(),
+            &mut measure,
+            &At,
+        );
+        let at_start = state(&db)?;
+        let mut resident = resident?;
+        let mut judge = Nothing::default();
+        let waited = resident.step(&mut judge);
+        leave_unanswered(None);
+        assert_eq!(at_start, open);
+        assert_eq!(waited?, Step::Idle);
+        assert_eq!(state(&db)?, open);
+
+        resident.step(&mut judge)?;
+        assert_eq!(state(&db)?, ("merged".to_owned(), "held".to_owned()));
         Ok(())
     }
 
@@ -5686,6 +5748,123 @@ pub(super) mod tests {
         resident.step(&mut judge)?;
         assert_eq!(landed(&resident.conn)?, 1);
         git(&src, &["rev-parse", "--verify", "orch/G1"]);
+        Ok(())
+    }
+
+    /// The state of `goal` and `card`, and how many undos wait in `kv`.
+    fn undone(db: &Connection, goal: &str, card: &str) -> Test<(String, String, i64)> {
+        let sql = "SELECT g.state, c.state, \
+                   (SELECT COUNT(*) FROM kv WHERE key LIKE 'undo_goal_pending:%') \
+                   FROM goals g, cards c WHERE g.id = ?1 AND c.id = ?2";
+        Ok(db.query_row(sql, [goal, card], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
+    }
+
+    fn is_undone(db: &Connection, goal: &str, card: &str, want: (&str, &str, i64)) -> Test {
+        let (goal, card, keys) = undone(db, goal, card)?;
+        assert_eq!((goal.as_str(), card.as_str(), keys), want);
+        Ok(())
+    }
+
+    /// With all its cards merged a goal is done. One whose undo is still open is not.
+    #[test]
+    fn a_goal_is_not_finished_again_while_git_cannot_say_whether_it_was_undone() -> Test {
+        use crate::phase0::git::testing::{end_one_with, leave_unanswered};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let (git, _) = merged_goal(&paths, &mut db)?;
+        db.execute("UPDATE cards SET state = 'held' WHERE id = 'C00002'", [])?;
+        // The manager dies after canonical main moved, before it wrote that down.
+        db.execute_batch(
+            "CREATE TRIGGER died BEFORE UPDATE ON cards WHEN NEW.state = 'held' \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        )?;
+        let guard = source_guard(&paths);
+        let yes = |_: &Path, _| Ok(true);
+        let died = crate::manager::undo::execute_undo_goal_with_check(
+            &mut db, &git.path, None, &guard, "G3", 110.0, yes,
+        );
+        assert!(died.is_err(), "{died:?}");
+        db.execute_batch("DROP TRIGGER died")?;
+
+        let clock = StepClock(std::cell::Cell::new(120.0));
+        let mut measure = roomy;
+        end_one_with("merge-base --is-ancestor", 0, 128);
+        let resident = resident_at(&paths, &clock, &mut measure);
+        leave_unanswered(None);
+        let mut resident = resident?;
+        is_undone(&db, "G3", "C00003", ("done", "merged", 1))?;
+
+        let mut judge = Nothing::default();
+        for at in [121.0, 140.0] {
+            clock.0.set(at);
+            resident.step(&mut judge)?;
+            is_undone(&db, "G3", "C00003", ("active", "held", 0))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_goal_with_an_open_undo_is_not_finished_by_its_other_cards() -> Test {
+        use crate::phase0::git::testing::{end_with, leave_unanswered};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        left_undo(&paths, &mut db)?;
+        // The person skipped the only other card.
+        db.execute(
+            "UPDATE cards SET state = 'cancelled' WHERE id = 'C00002'",
+            [],
+        )?;
+        let clock = StepClock(std::cell::Cell::new(120.0));
+        let mut measure = roomy;
+        end_with("merge-base --is-ancestor", 128);
+        let resident = resident_at(&paths, &clock, &mut measure);
+        leave_unanswered(None);
+        let mut resident = resident?;
+        is_undone(&db, "G1", "C00001", ("active", "merged", 0))?;
+        resident.step(&mut Nothing::default())?;
+        is_undone(&db, "G1", "C00001", ("active", "held", 0))?;
+        Ok(())
+    }
+
+    /// Merges stand still meanwhile, so the event log says why, once for each reason.
+    #[test]
+    fn an_undo_that_waits_says_why_in_the_event_log() -> Test {
+        use crate::phase0::git::testing::{end_with, leave_unanswered};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        left_undo(&paths, &mut db)?;
+        let said = || -> Test<Vec<String>> {
+            let sql = "SELECT payload FROM events WHERE kind = 'goal_state' AND level = 'warn' \
+                       AND payload LIKE '%undo%' ORDER BY id";
+            let mut stmt = db.prepare(sql)?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        };
+        let clock = StepClock(std::cell::Cell::new(120.0));
+        let mut measure = roomy;
+        let mut judge = Nothing::default();
+        end_with("merge-base --is-ancestor", 128);
+        let resident = resident_at(&paths, &clock, &mut measure);
+        let run = || -> Test<Vec<usize>> {
+            let mut resident = resident?;
+            let mut counts = vec![said()?.len()];
+            for at in [121.0, 122.0] {
+                clock.0.set(at);
+                assert_eq!(resident.step(&mut judge)?, Step::Idle);
+                counts.push(said()?.len());
+            }
+            leave_unanswered(Some("merge-base --is-ancestor"));
+            clock.0.set(123.0);
+            resident.step(&mut judge)?;
+            counts.push(said()?.len());
+            Ok(counts)
+        };
+        let counts = run();
+        leave_unanswered(None);
+        assert_eq!(counts?, [1, 1, 1, 2]);
+        let said = said()?;
+        assert!(said[0].contains("git ended with an error"), "{said:?}");
+        assert!(said[1].contains("git ran past its time"), "{said:?}");
         Ok(())
     }
 

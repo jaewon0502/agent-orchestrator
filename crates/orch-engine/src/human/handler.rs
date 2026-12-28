@@ -2368,9 +2368,11 @@ impl Board {
                 rejected(ErrorCode::BadRequest, MessageKey::ErrorBadRequest)
             }
             End::BranchMoved
-            | End::Refused(LandingError::InvalidRepository(_) | LandingError::GitFailed(_)) => {
-                rejected(ErrorCode::Conflict, MessageKey::ErrorConflict)
-            }
+            | End::Refused(
+                LandingError::InvalidRepository(_)
+                | LandingError::GitFailed(_)
+                | LandingError::NoAnswer { .. },
+            ) => rejected(ErrorCode::Conflict, MessageKey::ErrorConflict),
         };
         Ok((response, events))
     }
@@ -4263,7 +4265,9 @@ fn undo_error(
 ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
     match error {
         UndoError::Invalid(_) => Ok((bad_request_response(req), Vec::new())),
-        UndoError::GitFailed(_) => Ok((git_failed_response(req), Vec::new())),
+        UndoError::GitFailed(_) | UndoError::Unsettled => {
+            Ok((git_failed_response(req), Vec::new()))
+        }
         UndoError::Store(_) | UndoError::Io(_) => Err(()),
     }
 }
@@ -4346,7 +4350,7 @@ fn blocked(branch: &str, reason: LandingBlockReason) -> MessageRef {
         }
         R::EarlierUndoWaits => message(MessageKey::UndoRefusedInProgress),
         R::OtherWorkNotLanded => about_branch(MessageKey::UndoRefusedOtherWork, branch),
-        R::SourceRepoMissing | R::InvalidRepository | R::SymbolicRef => {
+        R::SourceRepoMissing | R::InvalidRepository(_) | R::NoAnswer { .. } | R::SymbolicRef => {
             message(MessageKey::UndoRefusedRepository)
         }
         R::GitFailed => message(MessageKey::PrepareDetailGitError),
