@@ -21,7 +21,7 @@ use orch_engine::manager::ports::{Clock as _, LiveJudge};
 use orch_engine::manager::resident::{Resident, Step};
 use orch_engine::manager::runtime::{self, Turn};
 use orch_engine::manager::turn::deadline;
-use orch_engine::manager::{Error, sample, watch};
+use orch_engine::manager::{Error, sample, self_check, watch};
 use orch_engine::manager::{install, pinned};
 use orch_engine::phase0::folder::{FolderGuard, inspect};
 use orch_engine::platform::daemon::{self, Services};
@@ -517,6 +517,7 @@ fn main() -> ExitCode {
             placed(|place| cred::add(&place, &kind.to_string_lossy()).emit())
         }
         [cmd, args @ ..] if cmd == deadline::COMMAND => deadline::run(args),
+        [cmd, args @ ..] if cmd == self_check::COMMAND => self_check::run(args),
         [cmd, action, repo, python] if cmd == "__manager" && action == "--resident-local" => {
             let Some(repo) = repo.to_str().filter(|s| !s.is_empty()) else {
                 return ExitCode::from(2);
