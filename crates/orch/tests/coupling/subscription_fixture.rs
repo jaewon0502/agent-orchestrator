@@ -319,6 +319,22 @@ fn main() -> io::Result<()> {
         fs::write(root.join("hanging"), "")?;
         std::thread::sleep(std::time::Duration::from_secs(120));
     }
+    if prompt.contains("RUNAWAY_CASE") {
+        // More calls than a turn may make, each another one.
+        for n in 0..1000 {
+            if claude {
+                println!(
+                    r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t{n}","name":"Read","input":{{"file_path":"{n}.txt"}}}}]}}}}"#
+                );
+            } else {
+                println!(
+                    r#"{{"event":"step_update","step_update":{{"step_index":{n},"state":"DONE","step_type":"tool","tool_info":{{"name":"read_file","parameters":{{"Path":"{n}.txt"}}}}}}}}"#
+                );
+            }
+        }
+        io::stdout().flush()?;
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
     if prompt.contains("LOOP_CASE") {
         // The same call again and again: only a rule of the watch ends this turn.
         fs::write("notes.txt", "draft\n")?;

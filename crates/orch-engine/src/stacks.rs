@@ -225,11 +225,12 @@ impl Stack {
                 argv
             }
             Self::Cargo => {
-                let mut argv = owned(self.suite());
+                let (mut argv, mut seen) = (owned(self.suite()), Vec::new());
                 let targets: Option<Vec<_>> = files.iter().map(|f| cargo_target(f)).collect();
                 // A file that is no test target of its own is reached by the whole suite only.
                 for name in targets.unwrap_or_default() {
-                    if !argv.contains(&name.to_owned()) {
+                    if !seen.contains(&name) {
+                        seen.push(name);
                         argv.extend(["--test".to_owned(), name.to_owned()]);
                     }
                 }
@@ -444,6 +445,14 @@ mod tests {
                 &["tests/api.rs", "crates/x/tests/cli/main.rs"]
             ),
             "cargo test --workspace --test api --test cli"
+        );
+        // Targets that are called as the words of the command, one of them twice.
+        assert_eq!(
+            command(
+                Stack::Cargo,
+                &["tests/test.rs", "crates/x/tests/test.rs", "tests/cargo.rs"]
+            ),
+            "cargo test --workspace --test test --test cargo"
         );
         // A unit test is in no target of its own.
         assert_eq!(
