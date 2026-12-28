@@ -841,7 +841,6 @@ fn a_key_that_the_engine_never_answered_is_not_pressed_again() {
     let silent = text("ui.operate.result.no_answer");
     let unknown = text("ui.operate.result.unknown");
     let offline = format!("{}\n{unknown}", text("ui.operate.offline"));
-    let times = (Duration::ZERO, Duration::ZERO, Duration::from_millis(50));
     let (old, loading) = (text("ui.operate.old_again"), text("ui.operate.loading"));
     // The same, once something else came from the engine. It says nothing about the key.
     let new_state = text("ui.operate.result.new_state");
@@ -859,9 +858,18 @@ fn a_key_that_the_engine_never_answered_is_not_pressed_again() {
         let mut pages = vec![("a question", 1)];
         pages.extend(between.iter().map(|page| (page.as_str(), 1)));
         pages.push((last, 1));
-        let at = Pages::new(&pages);
-        let page = press_until(&at, "\r", |page| page == END, times);
-        assert_eq!((page, at.keys.get()), (Err(last.clone()), 1), "{between:?}");
+        // On a slow machine the time can be over before the last page came.
+        let mut wait = Duration::from_millis(50);
+        let (page, keys) = loop {
+            let at = Pages::new(&pages);
+            let times = (Duration::ZERO, Duration::ZERO, wait);
+            let page = press_until(&at, "\r", |page| page == END, times);
+            if at.looks.get() > 4 * pages.len() {
+                break (page, at.keys.get());
+            }
+            wait *= 2;
+        };
+        assert_eq!((page, keys), (Err(last.clone()), 1), "{between:?}");
     }
     // What an earlier key left there is about that key.
     assert_eq!(pressed(&[(&silent, 9)]), 2);
