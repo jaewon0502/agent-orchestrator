@@ -708,7 +708,7 @@ if os.fork() == 0:
     time.sleep(600)
     os._exit(0)
 time.sleep(60)";
-        for failure in [LoginRequired, Timeout, SensitiveOutput] {
+        let ends = |failure| {
             let mut cmd = fake(&format!("exec python3 -c '{STRAY}'"));
             cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
             let stray = Cell::new(0);
@@ -738,7 +738,13 @@ time.sleep(60)";
                 Err(failure),
                 "{failure:?}"
             );
-        }
+        };
+        // Each waits out the grace of its stop, so they wait together.
+        std::thread::scope(|s| {
+            for failure in [LoginRequired, Timeout, SensitiveOutput] {
+                s.spawn(move || ends(failure));
+            }
+        });
     }
 
     #[test]
