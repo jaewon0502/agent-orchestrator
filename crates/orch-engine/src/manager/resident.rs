@@ -1790,15 +1790,12 @@ impl<'a, P: Pool> Resident<'a, P> {
                 &mut self.conn,
                 &self.repo,
                 &mut self.undo_waits,
-                recovered.blocked_landing_sync_goals,
+                recovered.blocked_landing_sync_goals.clone(),
                 now,
             )?;
-            if let Some(board) = self.board() {
-                let mut goals = recovered.synced_landing_goals.clone();
-                goals.extend(recovered.settled_goals);
-                goals.sort_unstable();
-                goals.dedup();
-                board.landings_followed(&self.conn, &goals, now);
+            if let Some(humans) = &self.humans {
+                let board = humans.desk.board();
+                board.undos_recovered(&mut self.conn, &self.repo, &recovered, now);
             }
             changed |= !recovered.finalized_merge_ids.is_empty()
                 || !recovered.abandoned_merge_ids.is_empty()

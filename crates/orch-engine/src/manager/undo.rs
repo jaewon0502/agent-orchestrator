@@ -921,8 +921,10 @@ pub struct RecoveredReverts {
     pub finalized_merge_ids: Vec<String>,
     /// Revert merge IDs absent from canonical `main`, marked `failed`.
     pub abandoned_merge_ids: Vec<String>,
-    /// The goals of the finalized ones.
-    pub settled_goals: Vec<String>,
+    /// The goals of the finalized ones, each with its last revert.
+    pub settled_goals: BTreeMap<String, String>,
+    /// The goals of the abandoned ones, each with the first merge that was to be undone.
+    pub abandoned_goals: BTreeMap<String, String>,
     /// Goal IDs whose previously landed source branch was verified or safely fast-forwarded to the
     /// revert commit and recorded as `reverted` in `landings`.
     pub synced_landing_goals: Vec<String>,
@@ -1163,10 +1165,10 @@ pub fn recover_pending_reverts(
             "canonical_repo does not match repo_id canonical_path",
         ));
     }
-    let pending: Vec<(String, String, Option<String>, String)> = {
+    let pending: Vec<(String, String, Option<String>, String, String)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT m.id, m.card_id, m.candidate_sha, c.goal_id \
+                "SELECT m.id, m.card_id, m.candidate_sha, c.goal_id, m.revert_of \
                  FROM merges m JOIN cards c ON c.id = m.card_id \
                  WHERE m.repo_id = ?1 AND m.revert_of IS NOT NULL AND m.status = 'committing' \
                  ORDER BY m.enqueued_at ASC, m.id ASC",
@@ -1174,7 +1176,7 @@ pub fn recover_pending_reverts(
             .map_err(StoreError::Sqlite)?;
         let rows = stmt
             .query_map([repo_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
             .map_err(StoreError::Sqlite)?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1210,14 +1212,14 @@ pub fn recover_pending_reverts(
     let mut to_finalize = Vec::new();
     let mut to_abandon = Vec::new();
     let mut unanswered = BTreeMap::new();
-    for (merge_id, card_id, candidate_sha, goal_id) in pending {
+    for (merge_id, card_id, candidate_sha, goal_id, undone) in pending {
         let on_main = match candidate_sha.as_deref().filter(|sha| is_hex_sha(sha)) {
             Some(sha) => landing::holds(canonical_repo, sha, &main_sha),
             None => Ok(false),
         };
         match on_main {
             Ok(true) => to_finalize.push((merge_id, card_id, goal_id)),
-            Ok(false) => to_abandon.push((merge_id, goal_id)),
+            Ok(false) => to_abandon.push((merge_id, goal_id, undone)),
             // Nobody knows yet, and a `failed` row of an undo that main has is never read again.
             Err(error) => {
                 unanswered.insert(goal_id, LandingBlockReason::from(error));
@@ -1228,7 +1230,7 @@ pub fn recover_pending_reverts(
     // The rows of one goal are settled together. A card that is held for the undo can be sent back
     // to work, which opens the goal again.
     to_finalize.retain(|(_, _, goal)| !unanswered.contains_key(goal));
-    to_abandon.retain(|(_, goal)| !unanswered.contains_key(goal));
+    to_abandon.retain(|(_, goal, _)| !unanswered.contains_key(goal));
 
     enum LandingRecovery {
         NoLanding,
@@ -1337,17 +1339,18 @@ pub fn recover_pending_reverts(
             )?;
             hold_undone(tx, card_id, now)?;
             recovered.finalized_merge_ids.push(merge_id.clone());
-            if !recovered.settled_goals.contains(goal_id) {
-                recovered.settled_goals.push(goal_id.clone());
-            }
+            let settled = &mut recovered.settled_goals;
+            settled.insert(goal_id.clone(), merge_id.clone());
         }
-        for (merge_id, _) in &to_abandon {
+        for (merge_id, goal_id, undone) in &to_abandon {
             tx.execute(
                 "UPDATE merges SET status = 'failed', updated_at = ?1 \
                  WHERE id = ?2 AND status = 'committing'",
                 (now, merge_id),
             )?;
             recovered.abandoned_merge_ids.push(merge_id.clone());
+            let abandoned = recovered.abandoned_goals.entry(goal_id.clone());
+            abandoned.or_insert_with(|| undone.clone());
         }
         for (key, intent, landing_state, landed_since) in &goal_undos_to_finalize {
             if !intent.goal_restored {
@@ -2305,7 +2308,7 @@ fn other_work_not_landed(
 
 /// The landed branch that an earlier undo of the goal has yet to reach. Its recorded intent
 /// must stay until recovery has finished it, so no other undo of the goal may start.
-fn earlier_undo_waits(
+pub(crate) fn earlier_undo_waits(
     conn: &Connection,
     goal_id: &str,
 ) -> Result<Option<(String, LandingBlockReason)>, StoreError> {
@@ -3808,8 +3811,8 @@ pub(super) mod tests {
                 assert_eq!(goal_state(&f), end, "{about}");
                 let done = first.finalized_merge_ids.len() + second.finalized_merge_ids.len();
                 assert_eq!(done, undone, "{about}");
-                let settled = [first.settled_goals, second.settled_goals].concat();
-                assert_eq!(settled, ["G3"], "{about}");
+                let settled = first.settled_goals.len() + second.settled_goals.len();
+                assert_eq!(settled, 1, "{about}");
                 assert_eq!(reverts(&f, "merged"), undone, "{about}");
                 assert!(pending_undo(&f).is_none(), "{about}");
                 assert_eq!(

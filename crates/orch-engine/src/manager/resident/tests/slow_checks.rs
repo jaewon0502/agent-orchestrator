@@ -13,6 +13,7 @@ use super::*;
 use crate::human::server::PeerContext;
 use crate::manager::undo::tests::smoke_profile;
 use crate::peercheck::{PeerLevel, PeerVerdict};
+use crate::phase0::git::testing::{end_one_with, end_with, leave_unanswered};
 
 /// How long a held check waits for its [`Gate`]: past every bound these tests put on an answer.
 const HELD: Duration = Duration::from_secs(5);
@@ -201,6 +202,18 @@ fn recorded(db: &Connection) -> Test<Option<serde_json::Value>> {
         Some(row) => Some(serde_json::from_str(&row.get::<_, String>(0)?)?),
         None => None,
     })
+}
+
+/// The merges and the ends of the undos told after `seq`.
+fn ends(resident: &Resident<'_, Seats>, seq: i64) -> Test<Vec<(String, String)>> {
+    let sent = resident.board().ok_or("no screens")?.sent_after(seq);
+    let undo = |body| match body {
+        UxEventBody::Undo {
+            merge_id, state, ..
+        } => Some((merge_id, state)),
+        _ => None,
+    };
+    Ok(sent.into_iter().filter_map(|e| undo(e.body)).collect())
 }
 
 fn alive(pid: i32) -> bool {
@@ -565,6 +578,103 @@ fn an_undo_tells_when_the_landed_branch_lags_and_when_it_followed() -> Test {
     Ok(())
 }
 
+/// Main did not take the undo and could not be read right after. That it goes on is told only
+/// until the manager knows, and then, once, that it failed.
+#[test]
+fn an_undo_that_main_turns_out_not_to_have_is_told_as_failed_once() -> Test {
+    for undo in [undo_goal(), undo_last()] {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let outside = tempfile::tempdir()?;
+        let src = outside.path().canonicalize()?.join("source-repo");
+        let (git, merged, _) = landed_goal(&paths, &mut db, &src)?;
+        db.execute("DELETE FROM landings", [])?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let gate = Gate::default();
+        serve(&mut resident, gate.board())?;
+        let seq = shown(&resident)?.seq;
+        let answer = confirmed(&mut resident, "undo", undo)?;
+        assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+
+        let held = git.path.join("refs/heads/main.lock");
+        fs::write(&held, "")?;
+        end_one_with("--quiet refs/heads/main^{commit}", 0, 128);
+        gate.open();
+        wait_until(&mut resident, |r| Ok(refusal(r)?.is_some()))?;
+        leave_unanswered(None);
+        fs::remove_file(held)?;
+        let told = refusal(&resident)?.ok_or("no banner")?;
+        assert_eq!(told.message.key, MessageKey::UndoRefusedInProgress);
+        assert_eq!(ends(&resident, seq)?, []);
+
+        for _ in 0..2 {
+            clock
+                .0
+                .set(clock.0.get() + 2.0 * UNDO_LANDING_RETRY_INTERVAL);
+            resident.step(&mut Nothing::default())?;
+            let failed = [("M3".to_owned(), "failed".to_owned())];
+            assert_eq!(ends(&resident, seq)?, failed);
+            let told = refusal(&resident)?.ok_or("no banner")?;
+            assert_eq!(told.message.key, MessageKey::PrepareDetailGitError);
+        }
+        assert_eq!(git.rev_parse(MAIN_REF)?, merged);
+    }
+    Ok(())
+}
+
+/// Main took the undo and could not be read right after, and the landed branch is locked: both
+/// ends are told as when the manager knew at once.
+#[test]
+fn an_undo_found_done_later_tells_when_the_landed_branch_lags() -> Test {
+    for undo in [undo_goal(), undo_last()] {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let outside = tempfile::tempdir()?;
+        let src = outside.path().canonicalize()?.join("source-repo");
+        let (git, merged, lock) = landed_goal(&paths, &mut db, &src)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let gate = Gate::default();
+        serve(&mut resident, gate.board())?;
+        let seq = shown(&resident)?.seq;
+        let answer = confirmed(&mut resident, "undo", undo.clone())?;
+        assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+
+        end_with("refs/heads/main", 128);
+        gate.open();
+        wait_until(&mut resident, |r| Ok(refusal(r)?.is_some()))?;
+        leave_unanswered(None);
+        let told = refusal(&resident)?.ok_or("no banner")?;
+        assert_eq!(told.message.key, MessageKey::UndoRefusedInProgress);
+        assert_ne!(git.rev_parse(MAIN_REF)?, merged);
+
+        resident.step(&mut Nothing::default())?;
+        let sql = "SELECT id FROM merges WHERE revert_of IS NOT NULL";
+        let revert: String = db.query_row(sql, [], |r| r.get(0))?;
+        let done = [(revert, "done".to_owned())];
+        assert_eq!(ends(&resident, seq)?, done);
+        let told = refusal(&resident)?.ok_or("no banner")?;
+        assert_eq!(told.message.key, MessageKey::UndoLandingBehind);
+        assert_eq!(told.message.text_args["branch"].text(), "orch/G3");
+
+        fs::remove_file(&lock)?;
+        clock.0.set(100.0 + 2.0 * UNDO_LANDING_RETRY_INTERVAL);
+        resident.step(&mut Nothing::default())?;
+        assert_eq!(pending_count(&db)?, 0);
+        assert_eq!(ends(&resident, seq)?, done);
+        let told = refusal(&resident)?.map(|b| b.message.key);
+        let whole = undo == undo_goal();
+        assert_eq!(
+            told,
+            whole.then_some(MessageKey::BriefLandingRevertedBranch)
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn an_undo_whose_checks_fail_names_the_check_every_time() -> Test {
     let tmp = tempfile::tempdir()?;
@@ -804,16 +914,7 @@ fn an_undo_whose_landed_branch_follows_later_is_told_as_done() -> Test {
         [],
         |r| r.get(0),
     )?;
-    let told = |resident: &Resident<'_, Seats>| -> Test<Vec<(String, String)>> {
-        let sent = resident.board().ok_or("no screens")?.sent_after(seq);
-        let undo = |body| match body {
-            UxEventBody::Undo {
-                merge_id, state, ..
-            } => Some((merge_id, state)),
-            _ => None,
-        };
-        Ok(sent.into_iter().filter_map(|e| undo(e.body)).collect())
-    };
+    let told = |resident: &_| ends(resident, seq);
     assert_eq!(told(&resident)?, [(revert.clone(), "done".to_owned())]);
     let line = |resident: &_| -> Test<_> { Ok(refusal(resident)?.map(|b| b.message.key)) };
     assert_eq!(line(&resident)?, Some(MessageKey::UndoLandingBehind));
