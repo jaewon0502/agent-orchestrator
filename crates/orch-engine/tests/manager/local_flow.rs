@@ -1722,8 +1722,8 @@ fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what
     assert!(!second.contains("test_both"), "{second}");
 }
 
-/// One file can prove a defect in two ways, and of a test with parameters only one case may do
-/// so. Each is told, and the next change is asked about those cases alone.
+/// One file, and even one test with parameters, can prove a defect in two ways, and only one case
+/// of a test may do so. Each is told, and the next change is asked about those cases alone.
 #[test]
 fn a_counterexample_is_asked_again_by_the_cases_that_proved_a_defect() {
     let Some(python) = pytest::python() else {
@@ -1734,13 +1734,15 @@ fn a_counterexample_is_asked_again_by_the_cases_that_proved_a_defect() {
                 @pytest.mark.parametrize('n', [2, 9])\ndef test_neg(n):\n    \
                 if n == 2 and hasattr(calc, 'mul'):\n        pytest.skip('not here')\n    \
                 assert calc.neg(n) < 0\n\n\n\
-                def test_sub():\n    assert calc.sub(3, 2) == 1\n";
+                def test_sub():\n    assert calc.sub(3, 2) == 1\n\n\n\
+                @pytest.mark.parametrize('name', ['neg', 'sub'])\ndef test_math(name):\n    \
+                assert getattr(calc, name)(3, 3) in (-3, 0)\n";
     let mut judge = Disproves {
         tests: vec![file.into()],
         summaries: Vec::new(),
     };
     let change = "def add(a, b):\n    return a + b\n\n\n\
-                  def neg(a, less=False):\n    return a if a == 2 else -a\n\n\n\
+                  def neg(a, less=False):\n    return a if a < 4 else -a\n\n\n\
                   def sub(a, b):\n    return a\n";
     let next = "def add(a, b):\n    return b + a\n\n\n\
                 def neg(a, less=False):\n    return a if a == 2 else -a\n\n\n\
@@ -1769,20 +1771,22 @@ fn a_counterexample_is_asked_again_by_the_cases_that_proved_a_defect() {
     for (text, says) in [
         (
             told,
-            "test_neg: fails in 3 of 3 runs on this change and passes on main.",
+            " test_math, test_neg: fails in 3 of 3 runs on this change and passes on main.",
         ),
         (
             told,
-            "test_sub: fails in 3 of 3 runs on this change, and main does not have",
+            " test_math, test_sub: fails in 3 of 3 runs on this change, and main does not have",
         ),
         (asked, ": test_neg gave no result on this change."),
         (
             asked,
-            ": test_sub still fails in 3 of 3 runs on this change. Main did not have",
+            ": test_math, test_sub still fails in 3 of 3 runs on this change. Main did not have",
         ),
     ] {
         assert!(text.contains(says), "{says}: {told}\n{asked}");
     }
+    // One of the two cases of `test_math` does pass now.
+    assert!(!asked.contains("passes on this change"), "{asked}");
 }
 
 /// A test card can leave the names of its tests to its build. A counterexample runs in their

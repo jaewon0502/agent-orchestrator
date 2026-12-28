@@ -452,7 +452,7 @@ impl Earlier<'_> {
                 break;
             }
             let runs = runs.unwrap_or_default();
-            for (says, names) in test.found.iter().flat_map(|found| again(found, &runs)) {
+            for (says, names) in again(&test.found, &runs) {
                 let names = names.join(", ");
                 told.push_str(&format!(
                     "\n- Counterexample of an earlier review: {names} {says}."
@@ -464,30 +464,42 @@ impl Earlier<'_> {
 }
 
 /// What `runs` on a later change say of the tests that `found` names, those of which they say the
-/// same together. Only the cases it is about count, and a test passes when all of its own do.
-fn again<'a>(found: &'a Found, runs: &[JunitReport]) -> Vec<(&'static str, Vec<&'a str>)> {
-    let mut told: Vec<(_, Vec<_>)> = Vec::new();
-    for (name, cases) in found.tests.iter().zip(&found.cases) {
-        let mut own = runs.to_vec();
-        for run in &mut own {
-            run.cases.retain(|c| cases.contains(&case(c)));
+/// same together. Only the cases it is about count. Of a test whose cases prove a defect in two
+/// ways the worst is told, so it passes when all of them do.
+fn again<'a>(found: &'a [Found], runs: &[JunitReport]) -> Vec<(&'static str, Vec<&'a str>)> {
+    let mut ends: Vec<(&str, _)> = Vec::new();
+    for found in found {
+        for (name, cases) in found.tests.iter().zip(&found.cases) {
+            let mut own = runs.to_vec();
+            for run in &mut own {
+                run.cases.retain(|c| cases.contains(&case(c)));
+            }
+            let shown = classify(&own, || Err(()));
+            let shown = shown.map(|shown| shown.into_iter().next());
+            // The worst first.
+            let end = match shown {
+                Err(()) if found.shows == Shows::NewCode => (
+                    1,
+                    "still fails in 3 of 3 runs on this change. Main did not have the code it \
+                     tests, so the test itself may be wrong",
+                ),
+                Err(()) => (0, "still fails in 3 of 3 runs on this change"),
+                Ok(Some((Shows::Flips, _))) => (2, "fails in some of 3 runs on this change"),
+                Ok(Some((Shows::Passes, passed))) if passed.len() == cases.len() => {
+                    (4, "passes on this change")
+                }
+                Ok(_) => (3, "gave no result on this change"),
+            };
+            match ends.iter_mut().find(|(known, _)| known == name) {
+                Some((_, worst)) => *worst = end.min(*worst),
+                None => ends.push((name, end)),
+            }
         }
-        let shown = classify(&own, || Err(()));
-        let shown = shown.map(|shown| shown.into_iter().next());
-        let says = match shown {
-            Err(()) if found.shows == Shows::NewCode => {
-                "still fails in 3 of 3 runs on this change. Main did not have the code it tests, \
-                 so the test itself may be wrong"
-            }
-            Err(()) => "still fails in 3 of 3 runs on this change",
-            Ok(Some((Shows::Flips, _))) => "fails in some of 3 runs on this change",
-            Ok(Some((Shows::Passes, passed))) if passed.len() == cases.len() => {
-                "passes on this change"
-            }
-            Ok(_) => "gave no result on this change",
-        };
+    }
+    let mut told: Vec<(_, Vec<_>)> = Vec::new();
+    for (name, (_, says)) in ends {
         match told.iter_mut().find(|(said, _)| *said == says) {
-            Some((_, names)) => names.push(name.as_str()),
+            Some((_, names)) => names.push(name),
             None => told.push((says, vec![name])),
         }
     }
@@ -781,6 +793,43 @@ mod tests {
         };
         assert!(!json!(kept).to_string().contains(&secret));
         assert_eq!(kept.found[0].shows, Shows::NotRun);
+    }
+
+    /// `test_it[add]` broke and `test_it[sub]` tests new code. One line tells how both end now.
+    #[test]
+    fn a_test_that_proved_a_defect_in_two_ways_is_told_once_by_its_worst_case() {
+        let run = |ends: [&str; 2]| {
+            let mut report = ran(ends[0]);
+            report.cases.extend(ran(ends[1]).cases);
+            for (case, of) in report.cases.iter_mut().zip(["add", "sub"]) {
+                case.id = format!("test_a.py::test_it[{of}]");
+            }
+            report
+        };
+        let wrong = "assert 1 == 2";
+        let failed = run([wrong; 2]);
+        let of = |shows, n| Found::new(shows, &[&failed.cases[n]], "");
+        let found = [of(Shows::Broke, 0), of(Shows::NewCode, 1)];
+        let still = "still fails in 3 of 3 runs on this change";
+        for (ends, says) in [
+            (["passes", "passes"], "passes on this change"),
+            (["passes", "skips"], "gave no result on this change"),
+            (["skips", wrong], still),
+            (["passes", wrong], still),
+            ([wrong, "passes"], still),
+        ] {
+            let runs = [(); RUNS].map(|()| run(ends));
+            let told = again(&found, &runs);
+            assert_eq!(told.len(), 1, "{ends:?}: {told:?}");
+            assert!(told[0].0.starts_with(says), "{ends:?}: {told:?}");
+            assert_eq!(told[0].1, ["test_it"], "{ends:?}");
+        }
+        let flips = [["passes"; 2], ["passes", wrong], ["passes"; 2]].map(run);
+        let told = again(&found, &flips);
+        assert_eq!(
+            told,
+            [("fails in some of 3 runs on this change", vec!["test_it"])]
+        );
     }
 
     #[test]
