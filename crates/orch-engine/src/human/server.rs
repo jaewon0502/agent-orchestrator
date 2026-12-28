@@ -1699,7 +1699,9 @@ mod tests {
 
         fn connect(&self) -> (UnixStream, BufReader<UnixStream>) {
             let c = UnixStream::connect(&self.path).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // Only bounds a test that hangs. macOS refuses it (EINVAL) once a busy server has
+            // answered and closed.
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
             let r = BufReader::new(c.try_clone().unwrap());
             (c, r)
         }
