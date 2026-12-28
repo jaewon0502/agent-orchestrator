@@ -851,10 +851,10 @@ fn load_verdict(
     let counterexamples = repro::load(conn, &id)?;
     notes.extend(repro::told(&counterexamples));
     let (mut proved, mut left_out) = (Vec::new(), 0);
-    for c in counterexamples {
-        if c.shows.is_some_and(repro::Shows::proves) {
-            proved.extend(c.tests);
-            left_out += c.left_out;
+    for found in counterexamples.into_iter().flat_map(|c| c.found) {
+        if found.shows.proves() {
+            proved.extend(found.tests);
+            left_out += found.left_out;
         }
     }
     left_out += proved.len().saturating_sub(AttemptBrief::FAILED_TESTS_MAX);
@@ -1878,7 +1878,7 @@ mod tests {
         assert!(report.attempts[0].failed_tests.is_empty());
 
         // The manager ran the counterexamples that came with it: one proves the defect.
-        let test = |shows: &str, name: &str| serde_json::json!({"text":"", "shows":shows, "tests":[name], "left_out":0, "error":"assert 1 == 2"});
+        let test = |shows: &str, name: &str| serde_json::json!({"text":"", "found":[{"shows":shows, "tests":[name], "cases":[[]], "left_out":0, "error":"assert 1 == 2"}]});
         conn.execute(
             "INSERT INTO kv (key, value, updated_at) VALUES ('verdict:V1:repros', ?1, 1)",
             [serde_json::json!([test("broke", "test_a"), test("flips", "test_b")]).to_string()],
@@ -1899,11 +1899,11 @@ mod tests {
         // Two of them prove 11 tests each, and one of these did not keep all of its names.
         let many = |file: &str| {
             let names: Vec<_> = (0..11).map(|n| format!("test_{file}{n}")).collect();
-            serde_json::json!({"text":"", "shows":"broke", "tests":names, "left_out":0, "error":""})
+            serde_json::json!({"text":"", "found":[{"shows":"broke", "tests":names, "cases":[], "left_out":0, "error":""}]})
         };
         let mut both = [many("a"), many("b")];
         for (left_out, all) in [(0, 2), (3, 5)] {
-            both[1]["left_out"] = left_out.into();
+            both[1]["found"][0]["left_out"] = left_out.into();
             conn.execute(
                 "UPDATE kv SET value = ?1 WHERE key = 'verdict:V1:repros'",
                 [serde_json::json!(both).to_string()],

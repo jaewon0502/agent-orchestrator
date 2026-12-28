@@ -39,7 +39,7 @@ pub(super) use stacks::run_in_worktree;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
-pub(super) const TAIL: usize = 8 * 1024;
+pub(crate) const TAIL: usize = 8 * 1024;
 /// Preflight results by the hash of the interpreter and its installed
 /// modules, so that a manager does not repeat the pytest runs every tick.
 type Probe = (Vec<String>, String);
@@ -487,7 +487,7 @@ fn mark(path: &Path) -> Option<Mark> {
     ))
 }
 
-pub(super) struct Output {
+pub(crate) struct Output {
     pub exit: i32,
     pub stdout: Vec<u8>,
 }
@@ -496,7 +496,7 @@ pub(super) struct Output {
 /// Its end by the time or by a signal that orch did not send is told apart.
 /// `limit` bounds what it may print: above [`TAIL`] a longer answer is no answer. With
 /// `merged`, standard error is part of that, in the order it was written.
-pub(super) fn execute(
+pub(crate) fn execute(
     mut cmd: Command,
     timeout: Duration,
     limit: usize,
@@ -635,6 +635,16 @@ impl Local {
     /// # Errors
     /// Returns a refusal for a relative interpreter or an unusable environment.
     pub fn new(python: &Path) -> Result<Self, Problem> {
+        Self::ended_by(python, None, None, None)
+    }
+
+    /// As [`Self::new`], with what ends the look at the environment.
+    fn ended_by(
+        python: &Path,
+        stop: Option<StatePaths>,
+        over: Option<Arc<AtomicBool>>,
+        by: Option<Instant>,
+    ) -> Result<Self, Problem> {
         if !python.is_absolute() {
             return Err(Problem::Invalid);
         }
@@ -653,9 +663,9 @@ impl Local {
             identity: String::new(),
             shadows: vec![],
             tools: Tools::from_env(),
-            stop: None,
-            over: None,
-            by: None,
+            stop,
+            over,
+            by,
             source: None,
             timeout: CHECK_TIMEOUT,
             cache: None,
@@ -735,6 +745,8 @@ impl Local {
     }
 
     fn execute(&self, cmd: Command, timeout: Duration, limit: usize) -> Result<Output, Problem> {
+        let left = |by: Instant| by.saturating_duration_since(Instant::now()).min(timeout);
+        let timeout = self.by.map_or(timeout, left);
         execute(cmd, timeout, limit, false, &|| self.interrupted())
     }
 
@@ -795,9 +807,10 @@ impl Local {
             Some("python" | "python3") => 3,
             _ => return Err(Problem::Invalid),
         };
-        let found = self
-            .packages(stack, &dir.work)
-            .map(|made| Self::new(&made.ok()?.python()?).ok());
+        let found = self.packages(stack, &dir.work).map(|made| {
+            let python = made.ok()?.python()?;
+            Self::ended_by(&python, self.stop.clone(), self.over.clone(), self.by).ok()
+        });
         // Where the packages of the lock file cannot be had, the person's Python may have them.
         let lacking = matches!(found, Some(None));
         let python = found
@@ -823,9 +836,7 @@ impl Local {
         if self.late() {
             return Err(Problem::Infra);
         }
-        let left = |by: Instant| by.saturating_duration_since(Instant::now());
-        let timeout = self.by.map_or(self.timeout, left);
-        let run = self.execute(cmd, timeout, TAIL).and_then(|output| {
+        let run = self.execute(cmd, self.timeout, TAIL).and_then(|output| {
             if site.join("outside").exists() {
                 return Err(Problem::Infra);
             }

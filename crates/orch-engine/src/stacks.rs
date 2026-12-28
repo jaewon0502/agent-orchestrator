@@ -4,15 +4,18 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use orch_contract::{Blueprint, Check, Ecosystem};
 use serde_json::Value;
 
 use crate::criteria::{DoneCriterion, Expect};
 use crate::junit::PYTEST;
+use crate::manager::local;
 
 /// Largest `package.json` read to find the test runner it names.
 const MANIFEST_MAX: u64 = 1024 * 1024;
@@ -372,12 +375,13 @@ impl Tools {
     /// version is no evidence.
     #[must_use]
     pub fn identity(&self, stack: Stack) -> Option<String> {
-        self.version(stack.tool()?)
+        self.version(stack.tool()?, &|| false)
     }
 
-    /// A hash of where `name` is and what it says of its version.
+    /// A hash of where `name` is and what it says of its version. `None` as well once `stopped`
+    /// answers yes, which ends the program.
     #[must_use]
-    pub fn version(&self, name: &str) -> Option<String> {
+    pub fn version(&self, name: &str, stopped: &dyn Fn() -> bool) -> Option<String> {
         use std::os::unix::fs::MetadataExt;
         let program = self.find(name)?;
         let meta = program.metadata().ok()?;
@@ -390,14 +394,14 @@ impl Tools {
             "cargo" => &["-vV"],
             _ => &["--version"],
         };
-        let out = Command::new(&program)
-            .args(args)
+        let mut cmd = Command::new(&program);
+        cmd.args(args)
             // Not in a project, whose own settings could choose another version.
             .current_dir("/")
             .env("PATH", &self.0)
             .stdin(Stdio::null())
-            .output()
-            .ok()?;
+            .process_group(0);
+        let out = local::execute(cmd, Duration::MAX, local::TAIL, false, stopped).ok()?;
         let identity = crate::hex::sha256(format!(
             "{}\n{}",
             program.display(),
