@@ -11,6 +11,7 @@
 //! Nothing of the action is written before that, so a manager that ends in between, whichever
 //! way, leaves what the person acted on, and the action can be asked for again.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,8 +34,8 @@ use crate::hold_actions::{
 use crate::manager::finish;
 use crate::manager::undo::{
     ConfiguredUndoChecks, FULL_TEST, LandingBlockReason, ReadyGoalUndo, ReadyLastUndo,
-    RevertCheckScope, UndoError, UndoGoalOutcome, UndoLastOutcome, apply_undo_goal,
-    apply_undo_last_merge, load_configured_undo_checks,
+    RecoveredReverts, RevertCheckScope, UndoError, UndoGoalOutcome, UndoLastOutcome,
+    apply_undo_goal, apply_undo_last_merge, earlier_undo_waits, load_configured_undo_checks,
 };
 use crate::uxview::EngineFacts;
 
@@ -163,6 +164,8 @@ pub(super) enum Refusal {
     /// A lost screen or the end of the manager ended the checks.
     Stopped,
     Git,
+    /// Nobody knows yet whether the undo is done. The manager goes on finding out.
+    Unsettled,
     Internal,
 }
 
@@ -170,6 +173,7 @@ impl From<UndoError> for Refusal {
     fn from(error: UndoError) -> Self {
         match error {
             UndoError::GitFailed(_) => Self::Git,
+            UndoError::Unsettled => Self::Unsettled,
             UndoError::Invalid(_) | UndoError::Store(_) | UndoError::Io(_) => Self::Internal,
         }
     }
@@ -191,6 +195,7 @@ impl Refusal {
             Self::FullStop => message(MessageKey::ChecksFullStop),
             Self::Stopped => message(MessageKey::ChecksStopped),
             Self::Git => message(MessageKey::PrepareDetailGitError),
+            Self::Unsettled => message(MessageKey::UndoRefusedInProgress),
             Self::Internal => message(MessageKey::ErrorInternal),
         }
     }
@@ -208,6 +213,7 @@ impl Refusal {
                 format!("{what} refused: stopped while its checks ran")
             }
             Self::Git => format!("{what} failed: git error"),
+            Self::Unsettled => format!("{what}: nobody knows yet whether canonical main has it"),
             Self::Internal => format!("{what} failed: internal error"),
         }
     }
@@ -221,6 +227,7 @@ impl Refusal {
             Self::FullStop => "full_stop",
             Self::Stopped => "stopped",
             Self::Git => "git_error",
+            Self::Unsettled => "unsettled",
             Self::Internal => "internal",
         }
         .to_owned()
@@ -562,11 +569,7 @@ impl Board {
             }
         };
         if let Some(branch) = behind {
-            events.push(banner(
-                undo_banner(&undone),
-                UNDO,
-                about_branch(MessageKey::UndoLandingBehind, &branch),
-            ));
+            events.push(landing_behind(&undone, &branch));
         }
         // A feed that cannot be read now is brought up to date after the step.
         let _ = self.publish(conn, facts, now);
@@ -574,14 +577,33 @@ impl Board {
         true
     }
 
-    /// The branches that `goals` had landed on have followed their undo at last.
-    pub(crate) fn landings_followed(&self, conn: &Connection, goals: &[String], now: f64) {
-        for goal_id in goals {
+    /// Tell what recovery found out: how the undos ended that nobody knew the end of, and that
+    /// the branches which goals had landed on have followed their undo at last.
+    pub(crate) fn undos_recovered(
+        &self,
+        conn: &mut Connection,
+        repo_id: &str,
+        recovered: &RecoveredReverts,
+        now: f64,
+    ) {
+        let settled = &recovered.settled_goals;
+        for (goal_id, revert) in settled {
+            self.emit_events(vec![undo_done(goal_id.clone(), revert.clone())], now);
+        }
+        let synced = &recovered.synced_landing_goals;
+        for goal_id in settled.keys().chain(synced).collect::<BTreeSet<_>>() {
             let mut events = finish::taken_back(conn, goal_id);
-            if events.is_empty() {
+            if let Ok(Some((branch, _))) = earlier_undo_waits(conn, goal_id) {
+                events = vec![landing_behind(goal_id, &branch)];
+            } else if events.is_empty() {
                 // The rest of the goal stays landed.
                 events.extend(self.withdrawn(&undo_banner(goal_id), &[UNDO]));
             }
+            self.emit_events(events, now);
+        }
+        for (goal_id, merge) in &recovered.abandoned_goals {
+            let (goal_id, merge, failed) = (goal_id.clone(), merge.clone(), Err(Refusal::Git));
+            let events = undo_told(conn, goal_id, repo_id, merge, failed, None, now);
             self.emit_events(events, now);
         }
     }
@@ -632,6 +654,20 @@ fn banner(banner_id: String, kind: &str, message: MessageRef) -> UxEventBody {
     }
 }
 
+/// The undo of the goal is done, but its landed `branch` does not have it yet.
+fn landing_behind(goal_id: &str, branch: &str) -> UxEventBody {
+    let line = about_branch(MessageKey::UndoLandingBehind, branch);
+    banner(undo_banner(goal_id), UNDO, line)
+}
+
+fn undo_done(goal_id: String, revert: String) -> UxEventBody {
+    UxEventBody::Undo {
+        goal_id,
+        merge_id: revert,
+        state: "done".to_owned(),
+    }
+}
+
 /// What the screens hear about an undo that is `done`, as its revert, or not. `target` is the
 /// merge it was about. `landed` takes back that the goal landed, which an undo makes untrue.
 fn undo_told(
@@ -645,16 +681,17 @@ fn undo_told(
 ) -> Vec<UxEventBody> {
     let why = match done {
         Ok(revert) => {
-            let undone = UxEventBody::Undo {
-                goal_id,
-                merge_id: revert,
-                state: "done".to_owned(),
-            };
-            return landed.into_iter().chain([undone]).collect();
+            return (landed.into_iter())
+                .chain([undo_done(goal_id, revert)])
+                .collect();
         }
         Err(why) => why,
     };
     log_undo(conn, &goal_id, repo_id, &why.reason("undo"), now);
+    if matches!(why, Refusal::Unsettled) {
+        // `undos_recovered` takes this back once it is known.
+        return vec![banner(undo_banner(&goal_id), UNDO, why.message())];
+    }
     vec![
         banner(undo_banner(&goal_id), UNDO, why.message()),
         UxEventBody::Undo {
@@ -785,4 +822,35 @@ fn warn(
     events::emit(tx, kind, Level::Warn, &subjects, &payload, now)
         .map(drop)
         .map_err(|_| StoreError::Invalid("cannot log a refused action"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_undo_nobody_knows_the_end_of_yet_is_told_as_going_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        let mut told = |why: UndoError| {
+            let done = Err(why.into());
+            undo_told(&mut conn, "G1".into(), "R1", "M1".into(), done, None, 1.0)
+        };
+        let keys = |events: &[UxEventBody]| -> Vec<MessageKey> {
+            let banners = events.iter().filter_map(|e| match e {
+                UxEventBody::Banner { banner } => Some(banner.message.key),
+                _ => None,
+            });
+            banners.collect()
+        };
+        let failed = |events: &[UxEventBody]| {
+            events
+                .iter()
+                .any(|e| matches!(e, UxEventBody::Undo { state, .. } if state == "failed"))
+        };
+        let open = told(UndoError::Unsettled);
+        assert_eq!(keys(&open), [MessageKey::UndoRefusedInProgress]);
+        assert!(!failed(&open));
+        assert!(failed(&told(UndoError::GitFailed("x"))));
+    }
 }

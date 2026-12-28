@@ -1252,10 +1252,12 @@ pub enum MessageKey {
     PlaceBlockedMemoryGrowth,
     #[serde(rename = "notify.card_cost")]
     NotifyCardCost,
+    #[serde(rename = "playbook.signal.no_scorer")]
+    PlaybookSignalNoScorer,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 618] = [
+    pub const ALL: [MessageKey; 619] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1874,6 +1876,7 @@ impl MessageKey {
         MessageKey::StageRepairPlanning,
         MessageKey::PlaceBlockedMemoryGrowth,
         MessageKey::NotifyCardCost,
+        MessageKey::PlaybookSignalNoScorer,
     ];
 
     /// The JSON value.
@@ -2557,6 +2560,7 @@ impl MessageKey {
             MessageKey::StageRepairPlanning => "stage.repair_planning",
             MessageKey::PlaceBlockedMemoryGrowth => "place.blocked.memory_growth",
             MessageKey::NotifyCardCost => "notify.card_cost",
+            MessageKey::PlaybookSignalNoScorer => "playbook.signal.no_scorer",
         }
     }
 
@@ -3216,6 +3220,7 @@ impl MessageKey {
             MessageKey::StageRepairPlanning => &[],
             MessageKey::PlaceBlockedMemoryGrowth => &[],
             MessageKey::NotifyCardCost => &["card_id"],
+            MessageKey::PlaybookSignalNoScorer => &[],
         }
     }
 
@@ -3842,6 +3847,7 @@ impl MessageKey {
             MessageKey::StageRepairPlanning => &[],
             MessageKey::PlaceBlockedMemoryGrowth => &[],
             MessageKey::NotifyCardCost => &[],
+            MessageKey::PlaybookSignalNoScorer => &[],
         }
     }
 }

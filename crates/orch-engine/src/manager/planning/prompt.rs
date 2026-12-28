@@ -169,7 +169,9 @@ fn tests(stack: Stack) -> &'static str {
         }
         Stack::Cargo => {
             "- A test id is the file and the test function, such as \
-             \"tests/add.rs::adds_an_item\", and acceptance tests are files directly in tests/. A \
+             \"tests/add.rs::adds_an_item\", and acceptance tests are files directly in tests/, in a \
+             workspace in the tests/ of the member they start, such as \
+             \"crates/notes/tests/add.rs::adds_an_item\". A \
              test that names what does not exist yet does not compile and is refused. So they \
              show the program from outside, by starting env!(\"CARGO_BIN_EXE_<name>\") of the \
              program there is already.\n"

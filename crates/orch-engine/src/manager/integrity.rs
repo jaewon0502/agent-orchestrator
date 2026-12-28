@@ -40,8 +40,11 @@ pub(super) fn look(conn: &Connection, git: &Canonical, repo: &str) -> Result<Loo
         };
         Ok((changes, seen, git.ref_value(MAIN_REF)?))
     };
-    // A busy machine can fail one look. A person is asked only when the second fails too.
-    match compare().or_else(|_: crate::gitops::CanonicalError| compare()) {
+    // A busy machine can fail one look, and a `main` git failed to look up reads as one that is
+    // gone. A person is asked only when the second look says so too.
+    let first: std::result::Result<_, crate::gitops::CanonicalError> = compare();
+    let seen_well = matches!(&first, Ok((_, _, Some(_))));
+    match if seen_well { first } else { compare() } {
         Ok((mut changes, mut seen, main)) => {
             if !seed::is_known_main(conn, repo, main.as_deref())? {
                 let how = main.as_ref().map_or("removed", |_| "moved");
@@ -143,9 +146,10 @@ fn attempted(conn: &Connection, repo: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::resident::tests::registered;
+    use super::super::resident::tests::{commit_main, registered};
     use super::super::runtime;
     use super::*;
+    use crate::gitops::{Git, GitOptions};
 
     type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -181,6 +185,41 @@ mod tests {
         let (git, mut conn) = unmarked(tmp.path())?;
         first_baseline(&mut conn, &git, "R1", 2.0)?;
         assert!(intact(&mut conn, &git, "R1", 2.0)?);
+        Ok(())
+    }
+
+    /// Git says 1 as well for a ref it cannot read just now.
+    #[test]
+    fn one_failed_look_at_main_is_not_a_main_that_is_gone() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let paths = registered(tmp.path())?;
+        let mut conn = orch_store::open(paths.db())?;
+        let git = runtime::registered(&paths, &conn, "R1")?;
+        commit_main(&git, "a.txt", "a\n")?;
+        let main = git.ref_value(MAIN_REF)?;
+        write(&mut conn, |tx| seed::remember_main(tx, "R1", &[main], 1.0))?;
+        // A git that ends one lookup of main with the code in `fault`.
+        let (fake, fault) = (tmp.path().join("fake-git"), tmp.path().join("fault"));
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *'--quiet {MAIN_REF}'*)\n\
+             if code=$(cat '{0}' 2>/dev/null); then rm '{0}'; exit \"$code\"; fi;; esac\n\
+             exec git \"$@\"\n",
+            fault.display()
+        );
+        crate::test_program::install(&fake, &script);
+        let opts = GitOptions {
+            binary: Some(fake),
+            ..GitOptions::default()
+        };
+        let flaky = Canonical::new(Git::new(&tmp.path().join("none"), opts)?, &git.path);
+        for code in ["1", "128"] {
+            std::fs::write(&fault, code)?;
+            let now = look(&conn, &flaky, "R1")?;
+            assert!(!fault.exists());
+            assert_eq!(now.changes, Vec::<String>::new(), "{code}");
+        }
+        git.delete_ref(MAIN_REF, None)?;
+        assert_eq!(look(&conn, &flaky, "R1")?.changes, ["main: removed"]);
         Ok(())
     }
 

@@ -325,6 +325,11 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         matches!(&looped, WorkResult::Failed(why) if why.starts_with("stopped as a loop: the same tool call ")),
         "{looped:?}"
     );
+    let runaway = worker("A17", "RUNAWAY_CASE");
+    assert!(
+        matches!(&runaway, WorkResult::Failed(why) if why.starts_with("stopped as a runaway: more than ")),
+        "{runaway:?}"
+    );
     let draft = git.ls_tree(&wip("A11").unwrap()).unwrap();
     assert_eq!(
         draft[OsStr::new("notes.txt")].oid,
@@ -843,4 +848,10 @@ fn agy_tells_its_limits_and_stops_at_a_used_up_window() {
         matches!(result, Some(Failure::Infra(WorkerFailure::ModelLimit(w, None))) if w == window)
     );
     assert!(limits.is_empty());
+    // The group names the model by its label, which only the catalog gives.
+    let (result, _) = agy_turn("mapped", LOGIN_PROMPT);
+    assert!(matches!(
+        result,
+        Some(Failure::Infra(WorkerFailure::LimitReached))
+    ));
 }

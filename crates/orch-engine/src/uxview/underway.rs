@@ -11,6 +11,8 @@ use orch_contract::Milestone;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Underway {
     pub steps: Vec<StepRun>,
+    /// The full test of a new main runs, which every card that may start waits for.
+    pub full_test: bool,
     /// The card in review and what is done with it: one has its turn at a time.
     pub review: Option<(String, Review)>,
     pub proofs: Option<ProofRun>,
@@ -65,6 +67,10 @@ impl Shared {
 
     pub(crate) fn set_steps(&self, steps: Vec<StepRun>) {
         self.lock().steps = steps;
+    }
+
+    pub(crate) fn set_full_test(&self, runs: bool) {
+        self.lock().full_test = runs;
     }
 
     pub(crate) fn set_proofs(&self, proofs: Option<ProofRun>) {

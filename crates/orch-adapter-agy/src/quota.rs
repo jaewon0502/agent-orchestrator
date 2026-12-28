@@ -99,8 +99,12 @@ fn buckets(text: &str, model: &str, models: Option<&str>) -> Option<Vec<Value>> 
 /// other CLIs give it, the used share (0 to 1) and the reset (epoch seconds). A window that
 /// cannot be read is left out.
 #[must_use]
-pub fn quota_windows(text: &str, model: &str) -> Vec<(String, f64, Option<f64>)> {
-    buckets(text, model, None)
+pub fn quota_windows(
+    text: &str,
+    model: &str,
+    models: Option<&str>,
+) -> Vec<(String, f64, Option<f64>)> {
+    buckets(text, model, models)
         .unwrap_or_default()
         .iter()
         .filter_map(|bucket| {
