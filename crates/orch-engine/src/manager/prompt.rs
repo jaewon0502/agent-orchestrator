@@ -345,8 +345,7 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String], check: Option<&str>)
         lines.push(
             "\nA build for this goal has already merged. For the red check the manager \
                     restores only this goal's build paths on main to their pre-merge versions. \
-                    Tests must collect without syntax or import errors and fail on that tree. \
-                    Import new modules and functions inside the test functions."
+                    Tests must collect without syntax or import errors and fail on that tree."
                 .into(),
         );
     }
@@ -369,6 +368,14 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String], check: Option<&str>)
                 .into(),
         ),
         _ => {}
+    }
+    if spec.kind != CardKind::Build && job.on_base != BasePolarity::MustPass {
+        lines.push(
+            "Every one of them has to load and compile there too. Name what does not exist yet \
+             only inside the test functions. Where the language compiles the tests, as Rust and \
+             Go do, do not name it at all: start the program that is there and check what it does."
+                .into(),
+        );
     }
     let seeded = job.seed_tree.is_some();
     if seeded && !seed_reset.is_empty() {
@@ -575,6 +582,18 @@ mod tests {
     }
 
     fn rendered_with(handoff: &Value, review: &[Value], decisions: &[Decision]) -> String {
+        let mut spec = CardSpec::new("auth", CardKind::Chore, "Auth fix", "Fix auth");
+        spec.proofs = vec!["m1-cli-1".into()];
+        rendered_of(spec, BasePolarity::MustFail, handoff, review, decisions)
+    }
+
+    fn rendered_of(
+        spec: CardSpec,
+        on_base: BasePolarity,
+        handoff: &Value,
+        review: &[Value],
+        decisions: &[Decision],
+    ) -> String {
         let dir = tempfile::tempdir().unwrap();
         let git = crate::gitops::Canonical::new(
             crate::gitops::Git::new(
@@ -584,8 +603,6 @@ mod tests {
             .unwrap(),
             &dir.path().join("can.git"),
         );
-        let mut spec = CardSpec::new("auth", CardKind::Chore, "Auth fix", "Fix auth");
-        spec.proofs = vec!["m1-cli-1".into()];
         let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Ready);
         let cards = [card];
         let offering = crate::router::Offering {
@@ -611,7 +628,7 @@ mod tests {
                 decisions,
                 review,
                 test_after_build: false,
-                on_base: BasePolarity::MustFail,
+                on_base,
                 attempt_id: "A00001",
                 offering: &offering,
                 effort: None,
@@ -624,6 +641,21 @@ mod tests {
             &[],
             None,
         )
+    }
+
+    /// §3.2 item 6: a test that does not compile on the code before the work is no failing test.
+    #[test]
+    fn a_test_run_before_its_work_is_asked_to_compile_there() {
+        for (kind, on_base, told) in [
+            (CardKind::Test, BasePolarity::MustFail, true),
+            (CardKind::Chore, BasePolarity::MustFail, true),
+            (CardKind::Test, BasePolarity::MustPass, false),
+            (CardKind::Build, BasePolarity::MustFail, false),
+        ] {
+            let spec = CardSpec::new("add", kind, "Add", "Add a note");
+            let prompt = rendered_of(spec, on_base, &json!({}), &[], &[]);
+            assert_eq!(prompt.contains("load and compile"), told, "{prompt}");
+        }
     }
 
     #[test]

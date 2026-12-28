@@ -985,7 +985,10 @@ mod process {
     fn stat(pid: i32) -> Result<Option<(u64, i32)>, ()> {
         let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
             Ok(stat) => stat,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            // The second when it ends between the open and the read.
+            Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+                return Ok(None);
+            }
             Err(_) => return Err(()),
         };
         // The command name may hold spaces or ')'. Field 3 follows the last ')'.
@@ -1027,7 +1030,11 @@ mod process {
         match std::fs::read_link(format!("/proc/{pid}/cwd")) {
             Ok(path) => Ok(Some(path)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(()),
+            // Linux denies the link of a process that ends meanwhile, as that of somebody else's.
+            Err(_) => match stat(pid) {
+                Ok(None) => Ok(None),
+                _ => Err(()),
+            },
         }
     }
 }
@@ -1404,6 +1411,25 @@ mod tests {
         let (done, status) = channel();
         std::thread::spawn(move || done.send(child.wait().unwrap()));
         (pgid, status)
+    }
+
+    /// Every process of this user is looked at when a manager opens, and any of them can end at
+    /// that moment.
+    #[test]
+    fn a_process_that_ends_while_it_is_looked_at_is_gone_and_not_unreadable() {
+        for _ in 0..300 {
+            let mut child = Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap();
+            let pid = i32::try_from(child.id()).unwrap();
+            let reaper = std::thread::spawn(move || child.wait().unwrap());
+            loop {
+                let started = process::started(pid).expect("started");
+                let cwd = process::cwd(pid).expect("cwd");
+                if started.is_none() && cwd.is_none() {
+                    break;
+                }
+            }
+            reaper.join().unwrap();
+        }
     }
 
     #[test]

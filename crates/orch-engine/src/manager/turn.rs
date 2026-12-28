@@ -66,7 +66,7 @@ pub struct Google {
     pub usage_auth_error: fn(&str) -> bool,
     pub quota_headroom: fn(&str, &str, Option<&str>) -> Option<bool>,
     /// The windows of the model's quota group: name, used share and reset.
-    pub quota_windows: fn(&str, &str) -> Vec<Window>,
+    pub quota_windows: fn(&str, &str, Option<&str>) -> Vec<Window>,
 }
 
 type Window = (String, f64, Option<f64>);
@@ -374,11 +374,15 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                         stream.late(&run.adapter, line, &run.live);
                         return Ok(());
                     }
-                    stream.line(&run.adapter, &launch, line, &run.live)?;
-                    if let Some(heard) = &self.output {
+                    let checked = stream.line(&run.adapter, &launch, line, &run.live);
+                    // The call past the cap is told too: the watch names the runaway by it.
+                    if matches!(checked, Ok(()) | Err(Timeout))
+                        && let Some(heard) = &self.output
+                    {
                         let events = run.adapter.parse_stdout_line(line);
                         heard(super::live::Output::now(line, events));
                     }
+                    checked?;
                     // Only an init that passed its check sets this (a failed
                     // one fails the turn); `seen` reports it once.
                     if stream.initialized
@@ -715,8 +719,18 @@ impl<A: WorkerAdapter> Session<A> {
             match self.probe(provider, &reserved.seat, USAGE, left) {
                 Ok(text) => {
                     let model = &self.offering.model;
-                    let windows = (provider.quota_windows)(&text, model);
-                    if (provider.quota_headroom)(&text, model, None) == Some(false) {
+                    let mut room = (provider.quota_headroom)(&text, model, None);
+                    let mut catalog = None;
+                    if room.is_none()
+                        && let Some(left) = budget.checked_sub(started.elapsed())
+                    {
+                        // An opaque model id is in its group by the label of the catalog. Without
+                        // one the turn starts all the same.
+                        catalog = (self.probe(provider, &reserved.seat, &["models"], left)).ok();
+                        room = (provider.quota_headroom)(&text, model, catalog.as_deref());
+                    }
+                    let windows = (provider.quota_windows)(&text, model, catalog.as_deref());
+                    if room == Some(false) {
                         return Err(super::live::used_up(&self.offering, &windows));
                     }
                     return Ok(super::live::by_vendor(&self.offering, windows));

@@ -8,6 +8,9 @@
 //! the tests read, the workflows, xtask/, a new top-level file), a push to main, a manual run,
 //! and any doubt (no event, not the merge commit, git failing).
 //!
+//! On macOS documents count as unread: the tests that read them do the same on every system, and
+//! the Linux jobs run them. The suite takes 13 minutes of a macOS runner, 4 of a Linux one.
+//!
 //! The `crates/` files the suite does read are listed in [`INPUTS`]. tests/conftest.py fails a
 //! test that reads any other, so the list cannot fall behind unnoticed.
 
@@ -18,6 +21,11 @@ use std::process::Command;
 pub const INPUTS: &str = ".github/python-suite-crates-inputs.txt";
 /// The only tree whose changes can leave the suite's result as it was on the base.
 const SKIPPABLE: &str = "crates/";
+
+/// Whether the suite reads `path` as text only.
+fn document(path: &str) -> bool {
+    path.starts_with("docs/") || (path.ends_with(".md") && !path.contains('/'))
+}
 
 /// Whether to skip, and why, for the step's log.
 pub struct Decision {
@@ -33,16 +41,22 @@ pub fn run() -> Decision {
         &root,
         var("GITHUB_EVENT_NAME").as_deref(),
         var("GITHUB_SHA").as_deref(),
+        var("RUNNER_OS").as_deref() == Some("macOS"),
     )
 }
 
-fn decide(root: &Path, event: Option<&str>, sha: Option<&str>) -> Decision {
-    match may_skip_here(root, event, sha) {
+fn decide(root: &Path, event: Option<&str>, sha: Option<&str>, macos: bool) -> Decision {
+    match may_skip_here(root, event, sha, macos) {
         Ok(n) => Decision {
             skip: true,
             reason: format!(
                 "skipped: all {n} changed file(s) are under {SKIPPABLE} and none is listed in \
-                 {INPUTS}"
+                 {INPUTS}{}",
+                if macos {
+                    ", or are documents, which the Linux jobs check"
+                } else {
+                    ""
+                }
             ),
         },
         Err(why) => Decision {
@@ -53,7 +67,12 @@ fn decide(root: &Path, event: Option<&str>, sha: Option<&str>) -> Decision {
 }
 
 /// The number of changed files when the suite may be skipped, else why it runs.
-fn may_skip_here(root: &Path, event: Option<&str>, sha: Option<&str>) -> Result<usize, String> {
+fn may_skip_here(
+    root: &Path,
+    event: Option<&str>,
+    sha: Option<&str>,
+    macos: bool,
+) -> Result<usize, String> {
     if event != Some("pull_request") {
         return Err(format!(
             "the event is {}, not pull_request",
@@ -62,7 +81,7 @@ fn may_skip_here(root: &Path, event: Option<&str>, sha: Option<&str>) -> Result<
     }
     let inputs =
         std::fs::read_to_string(root.join(INPUTS)).map_err(|e| format!("{INPUTS}: {e}"))?;
-    may_skip(&changed(root, sha)?, &listed(&inputs))
+    may_skip(&changed(root, sha)?, &listed(&inputs), macos)
 }
 
 /// The paths named in [`INPUTS`]: its lines without blanks and `#` comments.
@@ -73,12 +92,13 @@ pub fn listed(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn may_skip(changed: &[String], inputs: &[&str]) -> Result<usize, String> {
+fn may_skip(changed: &[String], inputs: &[&str], macos: bool) -> Result<usize, String> {
     if changed.is_empty() {
         return Err("no changed file found".into());
     }
     match changed
         .iter()
+        .filter(|p| !(macos && document(p)))
         .find(|p| !p.starts_with(SKIPPABLE) || inputs.contains(&p.as_str()))
     {
         Some(p) => Err(format!("{p} changed")),
@@ -146,10 +166,14 @@ mod tests {
     fn only_unread_files_under_crates_skip() {
         let inputs = ["crates/orch/src/workers.rs"];
         assert_eq!(
-            may_skip(&paths(&["crates/a/src/lib.rs", "crates/b/x.snap"]), &inputs),
+            may_skip(
+                &paths(&["crates/a/src/lib.rs", "crates/b/x.snap"]),
+                &inputs,
+                false
+            ),
             Ok(2)
         );
-        assert!(may_skip(&[], &inputs).is_err());
+        assert!(may_skip(&[], &inputs, true).is_err());
         for other in [
             "crates/orch/src/workers.rs",
             "src/orch/model.py",
@@ -158,6 +182,7 @@ mod tests {
             "verify.sh",
             "pyproject.toml",
             "DESIGN.md",
+            "tests/README.md",
             "Cargo.lock",
             "xtask/src/python_suite.rs",
             ".github/workflows/ci.yml",
@@ -166,10 +191,12 @@ mod tests {
         ] {
             let changed = paths(&["crates/a/src/lib.rs", other]);
             assert_eq!(
-                may_skip(&changed, &inputs),
+                may_skip(&changed, &inputs, false),
                 Err(format!("{other} changed")),
                 "{other}"
             );
+            let on_macos = may_skip(&changed, &inputs, true);
+            assert_eq!(on_macos.is_ok(), other == "DESIGN.md", "{other}");
         }
     }
 
@@ -246,11 +273,11 @@ mod tests {
         repo.commit(&[(INPUTS, "# c\ncrates/a/read.rs\n"), ("src/x.py", "1\n")]);
         // A commit on a root or a plain branch is not a merge: run.
         let head = repo.git(&["rev-parse", "HEAD"]);
-        let plain = decide(&repo.0, Some("pull_request"), Some(&head));
+        let plain = decide(&repo.0, Some("pull_request"), Some(&head), false);
         assert!(!plain.skip, "{}", plain.reason);
 
         let sha = repo.merge("unread", |r| r.commit(&[("crates/a/new.rs", "x\n")]));
-        let skipped = decide(&repo.0, Some("pull_request"), Some(&sha));
+        let skipped = decide(&repo.0, Some("pull_request"), Some(&sha), false);
         assert!(skipped.skip, "{}", skipped.reason);
         for (event, sha) in [
             (Some("push"), Some(sha.as_str())),
@@ -259,7 +286,10 @@ mod tests {
             (Some("pull_request"), None),
             (Some("pull_request"), Some(head.as_str())),
         ] {
-            assert!(!decide(&repo.0, event, sha).skip, "{event:?} {sha:?}");
+            assert!(
+                !decide(&repo.0, event, sha, false).skip,
+                "{event:?} {sha:?}"
+            );
         }
 
         // Moving a file out of src/ into crates/ still names the src/ path.
@@ -268,7 +298,7 @@ mod tests {
             r.git(&["mv", "src/x.py", "crates/a/x.py"]);
             r.git(&["commit", "--quiet", "-m", "mv"]);
         });
-        let moved = decide(&repo.0, Some("pull_request"), Some(&sha));
+        let moved = decide(&repo.0, Some("pull_request"), Some(&sha), false);
         assert_eq!(moved.reason, "runs: src/x.py changed");
     }
 }
