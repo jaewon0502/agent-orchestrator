@@ -590,10 +590,14 @@ impl Board {
         for (goal_id, revert) in settled {
             self.emit_events(vec![undo_done(goal_id.clone(), revert.clone())], now);
         }
-        let synced = &recovered.synced_landing_goals;
-        for goal_id in settled.keys().chain(synced).collect::<BTreeSet<_>>() {
+        let over = (recovered.synced_landing_goals.iter()).chain(&recovered.unlanded_goals);
+        for goal_id in settled.keys().chain(over).collect::<BTreeSet<_>>() {
             let mut events = finish::taken_back(conn, goal_id);
             if let Ok(Some((branch, _))) = earlier_undo_waits(conn, goal_id) {
+                if branch.is_empty() {
+                    // No branch lags. What was told of the undo goes with its intent.
+                    continue;
+                }
                 events = vec![landing_behind(goal_id, &branch)];
             } else if events.is_empty() {
                 // The rest of the goal stays landed.
