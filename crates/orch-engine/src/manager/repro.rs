@@ -979,7 +979,7 @@ mod tests {
             git.run(&all, Default::default()).unwrap().stdout
         };
         let before = objects();
-        local.timeout = Duration::from_secs(40);
+        local.timeout = Duration::from_secs(30);
         let mut runner = Runner {
             local,
             git: &git,
@@ -989,24 +989,27 @@ mod tests {
             format!("# promise: add numbers\nfrom calc import add\n\ndef test_it({body}\n")
         };
         let files = [
-            test("two):\n    assert add(two, 2) == 4"),
             test("):\n    while True:\n        pass"),
             test("):\n    import os\n    os._exit(3)"),
+            test("two):\n    assert add(two, 2) == 4"),
             "def broken(:\n".to_owned(),
             test("):\n    assert add(2, 2) == 5"),
         ];
-        let ran = runner.all((&main, &change), of_verdict(&files), "Add numbers");
+        // The first takes all of its share, and the second still has its own.
+        let mut ran = runner.all((&main, &change), of_verdict(&files[..2]), "Add numbers");
+        // The others end by themselves, on a slow machine too.
+        runner.local.timeout = Duration::from_secs(600);
+        ran.extend(runner.all((&main, &change), of_verdict(&files[2..]), "Add numbers"));
         let ran: Vec<_> = ran.iter().map(|t| &t.found[0]).collect();
         let shows: Vec<_> = ran.iter().map(|found| found.shows).collect();
-        assert_eq!(shows[0], Shows::Broke, "{:?}", ran[0]);
-        assert_eq!(shows[1..4], [Shows::NotRun; 3]);
-        assert_eq!(shows[4], Shows::FailsOnMain);
-        assert_eq!(ran[0].tests, ["test_it"]);
-        assert!(ran[0].error.contains("assert 0 == 4"), "{}", ran[0].error);
+        let (none, broke, on_main) = (Shows::NotRun, Shows::Broke, Shows::FailsOnMain);
+        assert_eq!(shows, [none, none, broke, none, on_main], "{ran:?}");
+        assert_eq!(ran[2].tests, ["test_it"]);
+        assert!(ran[2].error.contains("assert 0 == 4"), "{}", ran[2].error);
         // They ran, and what they call may be what is wrong.
         for (test, why) in [
-            (ran[1], "It did not end within its time"),
-            (ran[2], "The run ended without a report"),
+            (ran[0], "It did not end within its time"),
+            (ran[1], "The run ended without a report"),
         ] {
             let told = test.told();
             assert!(
@@ -1017,7 +1020,6 @@ mod tests {
         }
         assert_eq!(ran[3].error, "It could not be loaded.");
         // A change that hangs is shown by a test that ends by itself.
-        runner.local.timeout = Duration::from_secs(90);
         let hangs = "):\n    import subprocess, sys\n    end = 'import calc; calc.end()'\n    \
                      subprocess.run([sys.executable, '-c', end], timeout=3, check=True)";
         let own_idea = files[4].replace("add numbers", "my own idea");
