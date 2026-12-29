@@ -399,6 +399,8 @@ pub struct Operate {
     settling: Option<Settling>,
     /// The state before a request whose result is unknown, and what the request was about.
     unsure: Option<(Basis, Option<String>)>,
+    /// The word that a full stop was not sent is set aside while news comes in.
+    stop_unsent: bool,
     /// The engine process of the last frame.
     run: Option<String>,
     /// The language of the last frame. A lost connection does not change it.
@@ -640,6 +642,7 @@ impl Operate {
             stop: None,
             settling: None,
             unsure: None,
+            stop_unsent: false,
             run: None,
             locale: Locale::Ko,
             state_dir: None,
@@ -821,9 +824,18 @@ impl Operate {
         };
         if self.basis_now(&old) == old {
             self.unsure = Some((old, about));
-        } else {
+        } else if !self.told_stop_unsent() {
             self.report(T::NewState, about);
         }
+    }
+
+    /// The person hears that a full stop was not sent. It sent nothing and changed nothing.
+    fn told_stop_unsent(&self) -> bool {
+        self.stop_unsent
+            || self
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.text == T::StopUnsent)
     }
 
     fn opened(&self) -> Option<String> {
@@ -1269,10 +1281,11 @@ impl Operate {
         self.run = Some(run.clone());
         self.locale = frame.snapshot.modes.locale;
         self.history.follow(&frame.snapshot);
-        if !self
-            .notice
-            .as_ref()
-            .is_some_and(|n| matches!(n.text, T::Unknown | T::NoAnswer))
+        if !self.told_stop_unsent()
+            && !self
+                .notice
+                .as_ref()
+                .is_some_and(|n| matches!(n.text, T::Unknown | T::NoAnswer))
         {
             // The person has moved on from it.
             self.unsure = None;
@@ -1434,7 +1447,9 @@ impl Operate {
             )
         };
         let stop = self.notice.take_if(|n| about_stop(n));
+        self.stop_unsent = stop.as_ref().is_some_and(|n| n.text == T::StopUnsent);
         run(self);
+        self.stop_unsent = false;
         if stop.is_some() && !self.notice.as_ref().is_some_and(about_stop) {
             self.notice = stop;
         }
