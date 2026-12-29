@@ -2576,8 +2576,9 @@ fn prepare_revert_commits(
         let failed = "git revert failed";
         match landing::ask_git_with(&scratch, false, &revert, None, &env, failed) {
             Ok(Ok(_)) => {}
-            // git's own word for changes that overlap. It ends with 128 when it failed.
-            Ok(Err(1)) => {
+            // git's word for changes that overlap, which leave paths unmerged, and for a revert
+            // with nothing left to commit. It ends with 128 when it failed.
+            Ok(Err(1)) if has_unmerged_paths(&scratch) => {
                 return Ok(PrepareResult::Conflict {
                     merge_id: target.merge_id.clone(),
                     card_id: target.card_id.clone(),
@@ -2645,6 +2646,11 @@ fn apply_prepared_to_canonical(
     Ok(main
         .ok()
         .map(|main| main.as_ref() == Some(&prepared.final_main)))
+}
+
+/// Whether git says so. No answer is no.
+fn has_unmerged_paths(dir: &Path) -> bool {
+    run_git(dir, true, &["ls-files", "--unmerged", "-z"]).is_some_and(|out| !out.is_empty())
 }
 
 fn rev_parse_tree(dir: &Path, rev: &str) -> Option<String> {
@@ -3180,6 +3186,11 @@ pub(super) mod tests {
 
     /// Another commit on canonical main that adds `file`, as a merge of some card leaves it.
     fn merge_on_canonical(f: &RepoFixture, file: &str) -> String {
+        merge_editing(f, file, |_| {})
+    }
+
+    /// As [`merge_on_canonical`], with what `edit` does to the work tree as well.
+    fn merge_editing(f: &RepoFixture, file: &str, edit: impl FnOnce(&Path)) -> String {
         let work = f.source.parent().unwrap().join(format!("work-{file}"));
         git_ok(
             f.source.parent().unwrap(),
@@ -3191,6 +3202,7 @@ pub(super) mod tests {
             ],
         );
         fs::write(work.join(file), "other\n").unwrap();
+        edit(&work);
         git_ok(&work, &["add", "."]);
         git_ok(&work, &["commit", "-q", "-m", file]);
         git_ok(&work, &["push", "-q", "origin", "main"]);
@@ -4754,7 +4766,7 @@ pub(super) mod tests {
         assert_eq!(c2.state, "merged");
     }
 
-    /// Only exit code 1 of `git revert` is a conflict.
+    /// Only exit code 1 of `git revert` can be a conflict.
     #[test]
     fn a_revert_that_was_cut_off_or_failed_is_no_conflict_and_changes_nothing() {
         for whole_goal in [true, false] {
@@ -4772,6 +4784,45 @@ pub(super) mod tests {
                     "{code:?} {out:?}"
                 );
                 assert_eq!((canonical_main(&f), f.conn.total_changes()), before);
+            }
+        }
+    }
+
+    /// `git revert` ends with 1 on a conflict, and also when a later merge already took the
+    /// change back and there is nothing to commit.
+    #[test]
+    fn an_undo_of_a_change_that_is_gone_already_is_no_conflict() {
+        let unmerged = Some("ls-files --unmerged");
+        for whole_goal in [true, false] {
+            for (later, unanswered, want) in [
+                (None, None, "Err(GitFailed"),
+                (Some("beta\n"), None, "Ok(Undone"),
+                (Some("gamma\n"), None, "Ok(Conflict"),
+                (Some("gamma\n"), unmerged, "Err(GitFailed"),
+            ] {
+                let mut f = RepoFixture::new();
+                merge_editing(&f, "other.txt", |work| {
+                    let file = work.join("feature_b.txt");
+                    match later {
+                        Some(text) => fs::write(file, text).unwrap(),
+                        None => fs::remove_file(file).unwrap(),
+                    }
+                });
+                let before = (canonical_main(&f), f.conn.total_changes());
+                leave_unanswered(unanswered);
+                let (conn, at) = (&mut f.conn, NOW + 5.0);
+                let out = if whole_goal {
+                    let out = execute_undo_goal(conn, &f.canonical, None, "G3", at);
+                    format!("{out:?}")
+                } else {
+                    let out = execute_undo_last_merge(conn, &f.canonical, "G3", "M2", at);
+                    format!("{out:?}")
+                };
+                leave_unanswered(None);
+                assert!(out.starts_with(want), "{whole_goal} {later:?} {out}");
+                let same = (canonical_main(&f), f.conn.total_changes()) == before;
+                assert_eq!(same, want != "Ok(Undone", "{whole_goal} {later:?}");
+                git_ok(&f.canonical, &["cat-file", "-e", "main:other.txt"]);
             }
         }
     }
