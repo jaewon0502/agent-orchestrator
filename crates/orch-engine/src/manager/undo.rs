@@ -47,7 +47,7 @@ use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
 use super::envcache::{Cache, Project};
-use super::landing::{self, LandingError, rev_parse_commit, run_git, run_git_with};
+use super::landing::{self, LandingError, rev_parse_commit, run_git};
 use super::local;
 use crate::criteria::{self, DoneCriterion};
 use crate::events::Level;
@@ -2573,11 +2573,17 @@ fn prepare_revert_commits(
     let mut steps = Vec::with_capacity(targets.len());
     for target in targets {
         let revert = ["revert", "--no-edit", &target.commit_sha];
-        if run_git_with(&scratch, false, &revert, None, &env).is_none() {
-            return Ok(PrepareResult::Conflict {
-                merge_id: target.merge_id.clone(),
-                card_id: target.card_id.clone(),
-            });
+        let failed = "git revert failed";
+        match landing::ask_git_with(&scratch, false, &revert, None, &env, failed) {
+            Ok(Ok(_)) => {}
+            // git's own word for changes that overlap. It ends with 128 when it failed.
+            Ok(Err(1)) => {
+                return Ok(PrepareResult::Conflict {
+                    merge_id: target.merge_id.clone(),
+                    card_id: target.card_id.clone(),
+                });
+            }
+            Ok(Err(_)) | Err(_) => return Err(UndoError::GitFailed(failed)),
         }
         let next_sha = rev_parse_commit(&scratch, "HEAD")
             .ok_or(UndoError::GitFailed("reverted HEAD missing"))?;
@@ -4746,6 +4752,28 @@ pub(super) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(c2.state, "merged");
+    }
+
+    /// Only exit code 1 of `git revert` is a conflict.
+    #[test]
+    fn a_revert_that_was_cut_off_or_failed_is_no_conflict_and_changes_nothing() {
+        for whole_goal in [true, false] {
+            for code in [None, Some(128), Some(-9)] {
+                let mut f = RepoFixture::new();
+                let before = (canonical_main(&f), f.conn.total_changes());
+                match code {
+                    None => leave_one_unanswered("revert --no-edit", 0),
+                    Some(code) => end_one_with("revert --no-edit", 0, code),
+                }
+                let out = undo_while(&mut f, whole_goal, || panic!("nothing to check"));
+                leave_unanswered(None);
+                assert!(
+                    matches!(out, Err(UndoError::GitFailed("git revert failed"))),
+                    "{code:?} {out:?}"
+                );
+                assert_eq!((canonical_main(&f), f.conn.total_changes()), before);
+            }
+        }
     }
 
     #[test]

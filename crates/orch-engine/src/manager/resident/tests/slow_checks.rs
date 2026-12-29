@@ -478,7 +478,7 @@ fn an_undo_refused_at_once_says_what_is_in_its_way() -> Test {
     let (paths, mut db) = startable(tmp.path())?;
     let outside = tempfile::tempdir()?;
     let src = outside.path().canonicalize()?.join("source-repo");
-    let (canonical, _, lock) = landed_goal(&paths, &mut db, &src)?;
+    let (canonical, merged, lock) = landed_goal(&paths, &mut db, &src)?;
     fs::remove_file(lock)?;
     let clock = StepClock(Cell::new(100.0));
     let mut measure = roomy;
@@ -520,10 +520,21 @@ fn an_undo_refused_at_once_says_what_is_in_its_way() -> Test {
     fs::rename(&src, src.with_extension("gone"))?;
     refused(&mut resident, goal(), MessageKey::UndoRefusedRepository)?;
 
-    // Never landed, and `main` changed the same lines since.
+    // Never landed, and git was cut off in the revert: no word of a conflict.
     db.execute("DELETE FROM landings", [])?;
+    let seq = shown(&resident)?.seq;
+    leave_unanswered(Some("revert --no-edit"));
+    let cut_off = refused(&mut resident, both(), MessageKey::PrepareDetailGitError);
+    leave_unanswered(None);
+    cut_off?;
+    assert_eq!(ends(&resident, seq)?, []);
+    // Now `main` changed the same lines since, on top of the merge.
     commit_main(&canonical, "goal_feature.txt", "changed again\n")?;
+    let tree = canonical.rev_parse(&format!("{MAIN_REF}^{{tree}}"))?;
+    canonical.set_ref(MAIN_REF, &canonical.commit_for_tree(&tree, Some(&merged))?)?;
     refused(&mut resident, both(), MessageKey::UndoRefusedConflict)?;
+    let conflict = [("M3".to_owned(), "conflict".to_owned())];
+    assert_eq!(ends(&resident, seq)?, conflict);
     db.execute(
         "INSERT INTO merges (id, card_id, repo_id, status, enqueued_at, updated_at, revert_of) \
          VALUES ('M4', 'C00003', 'R1', 'queued', 99.0, 99.0, 'M3')",

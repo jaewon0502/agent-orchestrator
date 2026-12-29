@@ -846,7 +846,7 @@ pub(super) fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<
 }
 
 /// [`run_git`] with `input` on git's stdin and `env` over its environment.
-pub(super) fn run_git_with(
+fn run_git_with(
     dir: &Path,
     read_only: bool,
     args: &[&str],
@@ -900,7 +900,7 @@ fn ask_git(
 }
 
 /// [`ask_git`] with `env` over git's environment.
-fn ask_git_with(
+pub(super) fn ask_git_with(
     dir: &Path,
     read_only: bool,
     args: &[&str],
