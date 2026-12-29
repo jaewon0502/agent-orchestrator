@@ -962,7 +962,7 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     /// [`Self::serve_humans`] with an explicitly configured [`Board`] (e.g., `with_detect`,
-    /// `with_cli_probe`, `with_peek_store`, or `Board::reading`).
+    /// `with_cli_probe`, or `Board::reading`).
     ///
     /// # Errors
     /// As [`Self::serve_humans`].

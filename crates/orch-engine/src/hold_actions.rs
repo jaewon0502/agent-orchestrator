@@ -934,27 +934,6 @@ pub fn skip_card(
     res.map_err(Into::into)
 }
 
-/// Record that the human opened a repair workspace for a held card (`ActionParams::HoldOpenWorkspace`).
-/// The card remains `held` until [`complete_workspace_fix`] is confirmed.
-///
-/// # Errors
-/// Returns [`HoldActionError::Invalid`] on malformed `card_id`, empty/relative `workspace_path`,
-/// or non-finite `now`, or propagates SQLite errors.
-pub fn record_workspace_opened(
-    conn: &mut Connection,
-    card_id: &str,
-    workspace_path: &str,
-    now: f64,
-) -> Result<HoldActionOutcome, HoldActionError> {
-    record_workspace_opened_with_tree(
-        conn,
-        card_id,
-        workspace_path,
-        &WorkspaceSource::default(),
-        now,
-    )
-}
-
 /// What a human repair workspace was made from.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WorkspaceSource<'a> {
@@ -1310,50 +1289,6 @@ pub(crate) fn fix_note(
     Ok(ws
         .filter(|ws| ws["attempt_id"] == attempt_id)
         .and_then(|ws| Some(ws["note"].as_str()?.to_owned())))
-}
-
-/// Mark a human repair workspace done (`ActionParams::HoldWorkspaceDone`) and release the held
-/// card for re-checking/retry. Returns [`HoldActionOutcome::Stale`] if no open workspace exists.
-///
-/// # Errors
-/// Returns [`HoldActionError::Invalid`] on malformed `card_id` or non-finite `now`, or propagates
-/// SQLite/event errors.
-pub fn complete_workspace_fix(
-    conn: &mut Connection,
-    card_id: &str,
-    now: f64,
-) -> Result<HoldActionOutcome, HoldActionError> {
-    parse_canonical_id(card_id, Some(Kind::Card))
-        .map_err(|_| HoldActionError::Invalid("invalid card_id"))?;
-    if !now.is_finite() {
-        return Err(HoldActionError::Invalid("now must be finite"));
-    }
-    let mut emit_err: Option<EmitError> = None;
-    let res = orch_store::write(conn, |tx| {
-        let Some(card) = require_actionable_held(tx, card_id)? else {
-            return missing_or_stale(tx, card_id);
-        };
-        let key = workspace_kv_key(card_id);
-        let Some(Value::Object(mut ws)) = read::kv_get(tx, &key)? else {
-            return Ok(HoldActionOutcome::Stale);
-        };
-        if ws.get("completed_at").is_some_and(|v| !v.is_null()) {
-            return Ok(HoldActionOutcome::Stale);
-        }
-        ws.insert("completed_at".to_owned(), json!(now));
-        kv_set(tx, &key, &Value::Object(ws), now)?;
-        let next_state =
-            release_for_retry(tx, &card, "workspace_done", json!({}), now, &mut emit_err)?;
-        Ok(HoldActionOutcome::Applied {
-            card_id: card.id,
-            lineage_id: card.lineage_id,
-            next_state,
-        })
-    });
-    if let Some(err) = emit_err {
-        return Err(err.into());
-    }
-    res.map_err(Into::into)
 }
 
 fn sync_and_validate_depends_on(
@@ -2776,12 +2711,19 @@ mod tests {
     fn accept_replan_skip_card_and_workspace_roundtrip_work_atomically() {
         // 1. Workspace open + done lifecycle.
         let (_d1, mut c1) = setup_held_db();
+        let tree = "2222222222222222222222222222222222222222";
+        let done = |conn: &mut Connection, now| {
+            complete_workspace_fix_with_tree(conn, "C00014", tree, &[], None, &[], now).unwrap()
+        };
+        assert_eq!(done(&mut c1, NOW), HoldActionOutcome::Stale);
+        let source = WorkspaceSource {
+            base_sha: Some("1111111111111111111111111111111111111111"),
+            start_tree: Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+            ..WorkspaceSource::default()
+        };
+        let path = "/tmp/ws/C00014";
         assert_eq!(
-            complete_workspace_fix(&mut c1, "C00014", NOW).unwrap(),
-            HoldActionOutcome::Stale
-        );
-        assert_eq!(
-            record_workspace_opened(&mut c1, "C00014", "/tmp/ws/C00014", NOW + 1.0).unwrap(),
+            record_workspace_opened_with_tree(&mut c1, "C00014", path, &source, NOW + 1.0).unwrap(),
             HoldActionOutcome::WorkspaceOpened {
                 card_id: "C00014".into(),
                 workspace_path: "/tmp/ws/C00014".into(),
@@ -2794,11 +2736,11 @@ mod tests {
             "held"
         );
         assert_eq!(
-            complete_workspace_fix(&mut c1, "C00014", NOW + 2.0).unwrap(),
+            done(&mut c1, NOW + 2.0),
             HoldActionOutcome::Applied {
                 card_id: "C00014".into(),
                 lineage_id: "L1".into(),
-                next_state: "waiting".into(),
+                next_state: "checking".into(),
             }
         );
 

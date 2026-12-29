@@ -407,29 +407,6 @@ pub fn diff_stats(repo: &Path, base: &str, head: &str) -> Result<DiffStat, DiffE
     Ok(summarize_numstat(&raw))
 }
 
-/// Summary diff statistics between commit `base` and the current working tree in `repo`.
-///
-/// # Errors
-/// Returns [`DiffError`] if `base` cannot be resolved or git fails.
-pub fn worktree_diff_stats(repo: &Path, base: &str) -> Result<DiffStat, DiffError> {
-    let base_rev = resolve(repo, base)?;
-    let raw = run_git_bytes(
-        repo,
-        "diff --numstat",
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "-M",
-            "--numstat",
-            "-z",
-            &base_rev.full,
-        ],
-    )?;
-    Ok(summarize_numstat(&raw))
-}
-
 struct Resolved {
     full: String,
     short: String,
@@ -1121,17 +1098,6 @@ mod tests {
                 Err(DiffError::InvalidRevision(_))
             ));
         }
-
-        fs::write(repo.join("f.txt"), "one\nchanged\nthree\n").unwrap();
-        let wt = worktree_diff_stats(repo, &base).unwrap();
-        assert_eq!(
-            wt,
-            DiffStat {
-                files_changed: 1,
-                added: 2,
-                removed: 1,
-            }
-        );
     }
 
     #[test]
@@ -1198,10 +1164,14 @@ mod tests {
             run_git_bytes(repo, "rev-parse", &["rev-parse", sha]).unwrap();
         }
         let one_each = one_each.elapsed();
-        let named = std::time::Instant::now();
-        name_cards(&db, repo, "G1", &mut view).unwrap();
-        let named = named.elapsed();
-        assert!(named < one_each, "{named:?} is not below {one_each:?}");
+        // One fast call tells the two apart, however slow a loaded runner makes the others.
+        let mut name = || {
+            let named = std::time::Instant::now();
+            name_cards(&db, repo, "G1", &mut view).unwrap();
+            named.elapsed()
+        };
+        let named = (0..20).map(|_| name()).find(|t| *t < one_each / 2);
+        assert!(named.is_some(), "never below half of {one_each:?}");
 
         let of = |path: &str| {
             let file = view.files.iter().find(|f| f.path == path).unwrap();

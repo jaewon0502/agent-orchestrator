@@ -47,11 +47,11 @@ use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
 use super::envcache::{Cache, Project};
-use super::landing::{self, LandingError};
+use super::landing::{self, LandingError, rev_parse_commit, run_git};
 use super::local;
 use crate::criteria::{self, DoneCriterion};
 use crate::events::Level;
-use crate::gitops::{CommitIdentity, TRANSPORT_ENV};
+use crate::gitops::CommitIdentity;
 use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
 use crate::loopback::Stubs;
 use crate::phase0::folder::{self, FolderGuard, Unfit};
@@ -2439,7 +2439,7 @@ fn apply_landed_target_revert(
             "canonical path is not UTF-8",
         ));
     };
-    if landing::run_git(
+    if run_git(
         &prep.source_canon,
         false,
         &["fetch", "--no-tags", "--", canonical_str, "refs/heads/main"],
@@ -2455,7 +2455,7 @@ fn apply_landed_target_revert(
     if prep.checked_out_main {
         checkout_allowed(&prep.source_canon, guard)?;
         let clear_merge_opts = format!("branch.{}.mergeOptions=", prep.branch);
-        if landing::run_git(
+        if run_git(
             &prep.source_canon,
             false,
             &[
@@ -2480,7 +2480,7 @@ fn apply_landed_target_revert(
         {
             return Err(LandingBlockReason::NotFastForward);
         }
-    } else if landing::run_git(
+    } else if run_git(
         &prep.source_canon,
         false,
         &[
@@ -2568,22 +2568,23 @@ fn prepare_revert_commits(
         .last()
         .and_then(|oldest| rev_parse_tree(&scratch, &format!("{}^", oldest.commit_sha)));
 
+    let who = who.env(None);
+    let env: Vec<_> = who.iter().map(|(key, value)| (*key, &**value)).collect();
     let mut steps = Vec::with_capacity(targets.len());
     for target in targets {
-        let ok = build_git_cmd(
-            &scratch,
-            false,
-            &["revert", "--no-edit", &target.commit_sha],
-        )
-        .envs(who.env(None))
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-        if !ok {
-            return Ok(PrepareResult::Conflict {
-                merge_id: target.merge_id.clone(),
-                card_id: target.card_id.clone(),
-            });
+        let revert = ["revert", "--no-edit", &target.commit_sha];
+        let failed = "git revert failed";
+        match landing::ask_git_with(&scratch, false, &revert, None, &env, failed) {
+            Ok(Ok(_)) => {}
+            // git's word for changes that overlap, which leave paths unmerged, and for a revert
+            // with nothing left to commit. It ends with 128 when it failed.
+            Ok(Err(1)) if has_unmerged_paths(&scratch) => {
+                return Ok(PrepareResult::Conflict {
+                    merge_id: target.merge_id.clone(),
+                    card_id: target.card_id.clone(),
+                });
+            }
+            Ok(Err(_)) | Err(_) => return Err(UndoError::GitFailed(failed)),
         }
         let next_sha = rev_parse_commit(&scratch, "HEAD")
             .ok_or(UndoError::GitFailed("reverted HEAD missing"))?;
@@ -2637,11 +2638,7 @@ fn apply_prepared_to_canonical(
         &prepared.final_main,
         &prepared.initial_main,
     ];
-    let moved = run_git(canonical_repo, false, &args).is_some();
-    // A test may have this git killed once it moved main.
-    #[cfg(test)]
-    let moved = moved && matches!(crate::phase0::git::testing::exit_of(&args), Ok(None));
-    if moved {
+    if run_git(canonical_repo, false, &args).is_some() {
         return Ok(Some(true));
     }
     // A signal can end git after it moved main, so only main itself says that it did not.
@@ -2651,11 +2648,9 @@ fn apply_prepared_to_canonical(
         .map(|main| main.as_ref() == Some(&prepared.final_main)))
 }
 
-fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
-    let target = format!("{rev}^{{commit}}");
-    let out = run_git(dir, true, &["rev-parse", "--verify", "--quiet", &target])?;
-    let sha = String::from_utf8(out).ok()?.trim().to_owned();
-    is_hex_sha(&sha).then_some(sha)
+/// Whether git says so. No answer is no.
+fn has_unmerged_paths(dir: &Path) -> bool {
+    run_git(dir, true, &["ls-files", "--unmerged", "-z"]).is_some_and(|out| !out.is_empty())
 }
 
 fn rev_parse_tree(dir: &Path, rev: &str) -> Option<String> {
@@ -2669,35 +2664,6 @@ fn is_hex_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// `git -C <dir>` for the scratch tree and canonical only: repositories the manager made, whose
-/// config names no program. Git in the person's source goes through [`landing::run_git`].
-fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
-    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let mut cmd = Command::new("git");
-    cmd.env_clear()
-        .env("PATH", path_env)
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .envs(TRANSPORT_ENV.iter().copied());
-    if read_only {
-        cmd.env("GIT_OPTIONAL_LOCKS", "0");
-    }
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    cmd
-}
-
-fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
-    let out = build_git_cmd(dir, read_only, args).output().ok()?;
-    out.status.success().then_some(out.stdout)
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use std::fs;
@@ -2706,25 +2672,14 @@ pub(super) mod tests {
     use orch_contract::LandingTarget;
 
     use super::*;
-    use crate::manager::landing::lures::{self, ALL, Folder, Lure};
+    use crate::manager::landing::lures::{self, ALL, Folder, Lure, git as git_ok};
     use crate::manager::landing::{LandingOutcome, LandingRequest, land};
     use crate::phase0::git::testing::{
-        end_one_with, end_with, leave_one_unanswered, leave_unanswered,
+        end_one_with, end_with, kill_after, kill_after_moving, leave_one_unanswered,
+        leave_unanswered,
     };
 
     const NOW: f64 = 1_765_400_000.0;
-
-    fn git_ok(dir: &Path, args: &[&str]) -> String {
-        let out = build_git_cmd(dir, false, args)
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@local")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@local")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    }
 
     struct RepoFixture {
         _tmp: tempfile::TempDir,
@@ -3231,6 +3186,11 @@ pub(super) mod tests {
 
     /// Another commit on canonical main that adds `file`, as a merge of some card leaves it.
     fn merge_on_canonical(f: &RepoFixture, file: &str) -> String {
+        merge_editing(f, file, |_| {})
+    }
+
+    /// As [`merge_on_canonical`], with what `edit` does to the work tree as well.
+    fn merge_editing(f: &RepoFixture, file: &str, edit: impl FnOnce(&Path)) -> String {
         let work = f.source.parent().unwrap().join(format!("work-{file}"));
         git_ok(
             f.source.parent().unwrap(),
@@ -3242,6 +3202,7 @@ pub(super) mod tests {
             ],
         );
         fs::write(work.join(file), "other\n").unwrap();
+        edit(&work);
         git_ok(&work, &["add", "."]);
         git_ok(&work, &["commit", "-q", "-m", file]);
         git_ok(&work, &["push", "-q", "origin", "main"]);
@@ -3704,7 +3665,7 @@ pub(super) mod tests {
             let mut f = RepoFixture::new();
             let landed = f.land_to_branch();
             let out = undo_while(&mut f, whole_goal, || {
-                end_with("update-ref refs/heads/main", -9)
+                kill_after("update-ref refs/heads/main")
             });
             leave_unanswered(None);
             assert_eq!(out.unwrap(), None);
@@ -3715,7 +3676,7 @@ pub(super) mod tests {
             // Nor may it be written off while nobody can say where main is.
             let mut f = RepoFixture::new();
             f.land_to_branch();
-            let out = undo_while(&mut f, whole_goal, || end_with("refs/heads/main", 128));
+            let out = undo_while(&mut f, whole_goal, || kill_after_moving("refs/heads/main"));
             leave_unanswered(None);
             assert!(matches!(out, Err(UndoError::Unsettled)), "{out:?}");
             assert_eq!(reverts(&f, "committing"), undone);
@@ -3733,7 +3694,7 @@ pub(super) mod tests {
             let mut f = RepoFixture::new();
             f.land_to_branch();
             let out = undo_while(&mut f, whole_goal, || {
-                crate::phase0::git::testing::kill_after("update-ref --no-deref");
+                kill_after("update-ref --no-deref");
             });
             leave_unanswered(None);
             assert_eq!(out.unwrap(), None);
@@ -3751,7 +3712,7 @@ pub(super) mod tests {
             let mut f = RepoFixture::new();
             let landed = f.land_to_branch();
             if whole_goal {
-                let out = undo_while(&mut f, true, || end_with("fetch", 128));
+                let out = undo_while(&mut f, true, || end_with("fetch --no-tags --", 128));
                 leave_unanswered(None);
                 assert_eq!(out.unwrap(), Some(LandingBlockReason::GitFailed));
             } else {
@@ -3936,7 +3897,7 @@ pub(super) mod tests {
 
     /// Undo M2 on canonical main alone: the person's repository could not fetch it.
     fn leave_undo_unfetched(f: &mut RepoFixture) {
-        let out = undo_last_while(f, |_| end_with("fetch", 128));
+        let out = undo_last_while(f, |_| end_with("fetch --no-tags --", 128));
         leave_unanswered(None);
         assert!(
             matches!(out, UndoLastOutcome::LandingSyncFailed { .. }),
@@ -4803,6 +4764,67 @@ pub(super) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(c2.state, "merged");
+    }
+
+    /// Only exit code 1 of `git revert` can be a conflict.
+    #[test]
+    fn a_revert_that_was_cut_off_or_failed_is_no_conflict_and_changes_nothing() {
+        for whole_goal in [true, false] {
+            for code in [None, Some(128), Some(-9)] {
+                let mut f = RepoFixture::new();
+                let before = (canonical_main(&f), f.conn.total_changes());
+                match code {
+                    None => leave_one_unanswered("revert --no-edit", 0),
+                    Some(code) => end_one_with("revert --no-edit", 0, code),
+                }
+                let out = undo_while(&mut f, whole_goal, || panic!("nothing to check"));
+                leave_unanswered(None);
+                assert!(
+                    matches!(out, Err(UndoError::GitFailed("git revert failed"))),
+                    "{code:?} {out:?}"
+                );
+                assert_eq!((canonical_main(&f), f.conn.total_changes()), before);
+            }
+        }
+    }
+
+    /// `git revert` ends with 1 on a conflict, and also when a later merge already took the
+    /// change back and there is nothing to commit.
+    #[test]
+    fn an_undo_of_a_change_that_is_gone_already_is_no_conflict() {
+        let unmerged = Some("ls-files --unmerged");
+        for whole_goal in [true, false] {
+            for (later, unanswered, want) in [
+                (None, None, "Err(GitFailed"),
+                (Some("beta\n"), None, "Ok(Undone"),
+                (Some("gamma\n"), None, "Ok(Conflict"),
+                (Some("gamma\n"), unmerged, "Err(GitFailed"),
+            ] {
+                let mut f = RepoFixture::new();
+                merge_editing(&f, "other.txt", |work| {
+                    let file = work.join("feature_b.txt");
+                    match later {
+                        Some(text) => fs::write(file, text).unwrap(),
+                        None => fs::remove_file(file).unwrap(),
+                    }
+                });
+                let before = (canonical_main(&f), f.conn.total_changes());
+                leave_unanswered(unanswered);
+                let (conn, at) = (&mut f.conn, NOW + 5.0);
+                let out = if whole_goal {
+                    let out = execute_undo_goal(conn, &f.canonical, None, "G3", at);
+                    format!("{out:?}")
+                } else {
+                    let out = execute_undo_last_merge(conn, &f.canonical, "G3", "M2", at);
+                    format!("{out:?}")
+                };
+                leave_unanswered(None);
+                assert!(out.starts_with(want), "{whole_goal} {later:?} {out}");
+                let same = (canonical_main(&f), f.conn.total_changes()) == before;
+                assert_eq!(same, want != "Ok(Undone", "{whole_goal} {later:?}");
+                git_ok(&f.canonical, &["cat-file", "-e", "main:other.txt"]);
+            }
+        }
     }
 
     #[test]
@@ -5914,26 +5936,5 @@ EOF\n\
                 .run(wt.path(), RevertCheckScope::TreeChanged)
                 .unwrap()
         );
-    }
-
-    #[test]
-    fn a_canonical_config_cannot_make_a_read_run_a_program() {
-        use crate::gitops::lure::{Lure, bare};
-        let read = [
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "refs/remotes/origin/HEAD^{commit}",
-        ];
-        for lure in Lure::ALL {
-            let l = bare(lure);
-            l.check_site(
-                || {
-                    let head = rev_parse_commit(&l.repo, "refs/remotes/origin/HEAD");
-                    assert_eq!(head, None, "{lure:?}");
-                },
-                || build_git_cmd(&l.repo, true, &read),
-            );
-        }
     }
 }

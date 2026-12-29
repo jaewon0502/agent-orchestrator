@@ -213,24 +213,6 @@ pub(crate) fn apply_in(
 
 /// Transition a `received` feedback entry to `archived` (no cards changed), emitting
 /// `receipt.archived` events.
-///
-/// # Errors
-/// Returns [`StoreError`] on schema < 4, non-finite `now`, or SQLite failure.
-pub fn archive_feedback(
-    conn: &mut Connection,
-    feedback_id: &str,
-    now: f64,
-) -> Result<TransitionOutcome, StoreError> {
-    if !now.is_finite() {
-        return Err(StoreError::Invalid("now must be finite"));
-    }
-    if orch_store::user_version(conn)? < 4 {
-        return Err(StoreError::Invalid("feedbacks requires schema version 4"));
-    }
-    orch_store::write(conn, |tx| archive_in(tx, feedback_id, now))
-}
-
-/// [`archive_feedback`] in a transaction that is open.
 pub(crate) fn archive_in(
     tx: &Transaction<'_>,
     feedback_id: &str,
@@ -683,8 +665,11 @@ mod tests {
         assert_eq!(applied.state, FeedbackState::Applied);
 
         // Terminal feedback cannot be re-applied or archived.
+        let archive = |conn: &mut Connection, id: &str, now| {
+            orch_store::write(conn, |tx| archive_in(tx, id, now)).unwrap()
+        };
         assert_eq!(
-            archive_feedback(&mut conn, "F1", 1_020.0).unwrap(),
+            archive(&mut conn, "F1", 1_020.0),
             TransitionOutcome::AlreadyTerminal
         );
         assert_eq!(
@@ -699,9 +684,7 @@ mod tests {
             panic!("expected accepted");
         };
         assert_eq!(ev2.receipt_id, "F2");
-        let TransitionOutcome::Updated(archived) =
-            archive_feedback(&mut conn, "F2", 1_040.0).unwrap()
-        else {
+        let TransitionOutcome::Updated(archived) = archive(&mut conn, "F2", 1_040.0) else {
             panic!("expected archived");
         };
         assert_eq!(archived.state, FeedbackState::Archived);

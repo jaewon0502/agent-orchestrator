@@ -337,41 +337,6 @@ pub fn is_v3_card_file_goal(conn: &Connection, goal_id: &str) -> Result<bool, St
     Ok(exists.is_some())
 }
 
-/// List all goal ids in `v3_card_file_goals` in deterministic order.
-pub fn list_v3_card_file_goals(conn: &Connection) -> Result<Vec<String>, StoreError> {
-    query_all(
-        conn,
-        "SELECT goal_id FROM v3_card_file_goals ORDER BY goal_id",
-        &[],
-        |r| Ok(r.get("goal_id")?),
-    )
-}
-
-/// Accept cards for a legacy schema 3 card-file goal: update `goals.state` and `goals.phase`
-/// and delete its `v3_card_file_goals` row in one transaction (proposal 15).
-pub fn accept_v3_card_file_goal(
-    tx: &Transaction<'_>,
-    goal_id: &str,
-    new_state: &str,
-    new_phase: &str,
-    now: f64,
-) -> Result<(), StoreError> {
-    non_empty(new_state, "goal state must not be empty")?;
-    non_empty(new_phase, "goal phase must not be empty")?;
-    let removed = tx.execute(
-        "DELETE FROM v3_card_file_goals WHERE goal_id = ?",
-        [goal_id],
-    )?;
-    if removed == 0 {
-        return Err(StoreError::Invalid("goal is not in v3_card_file_goals"));
-    }
-    tx.execute(
-        "UPDATE goals SET state = ?, phase = ?, updated_at = ? WHERE id = ?",
-        params![new_state, new_phase, now, goal_id],
-    )?;
-    Ok(())
-}
-
 /// Check the schema 4 invariant (proposal 15): a goal in phase `'intake'` must have either a
 /// `phase0_sessions` row or a `v3_card_file_goals` row.
 pub fn validate_intake_goal(conn: &Connection, goal_id: &str) -> Result<(), StoreError> {
@@ -1778,21 +1743,6 @@ pub struct BriefingRow {
     pub created_at: f64,
 }
 
-fn briefing_from_row(row: &Row<'_>) -> Result<BriefingRow, StoreError> {
-    let id: String = row.get("id")?;
-    let payload_raw: String = row.get("payload_json")?;
-    Ok(BriefingRow {
-        payload: from_json(&payload_raw, "briefings", "payload_json", &id)?,
-        scope: row.get("scope")?,
-        goal_id: row.get("goal_id")?,
-        period_from: row.get("period_from")?,
-        period_to: row.get("period_to")?,
-        read_at: row.get("read_at")?,
-        created_at: row.get("created_at")?,
-        id,
-    })
-}
-
 /// Insert a new briefing row.
 pub fn insert_briefing(tx: &Transaction<'_>, row: &BriefingRow) -> Result<(), StoreError> {
     non_empty(&row.id, "briefing id must not be empty")?;
@@ -1826,53 +1776,6 @@ pub fn set_briefing_payload(
         params![id, to_json_text(payload)?],
     )?;
     Ok(())
-}
-
-/// Read one briefing by id.
-pub fn get_briefing(conn: &Connection, id: &str) -> Result<Option<BriefingRow>, StoreError> {
-    query_one(
-        conn,
-        "SELECT * FROM briefings WHERE id = ?",
-        &[&id],
-        briefing_from_row,
-    )
-}
-
-/// List unread briefings in `created_at` order (uses partial index `briefings_unread`).
-pub fn list_unread_briefings(conn: &Connection) -> Result<Vec<BriefingRow>, StoreError> {
-    query_all(
-        conn,
-        "SELECT * FROM briefings WHERE read_at IS NULL ORDER BY created_at, id",
-        &[],
-        briefing_from_row,
-    )
-}
-
-/// List briefings for a goal in `created_at` order.
-pub fn list_goal_briefings(
-    conn: &Connection,
-    goal_id: &str,
-) -> Result<Vec<BriefingRow>, StoreError> {
-    query_all(
-        conn,
-        "SELECT * FROM briefings WHERE goal_id = ? ORDER BY created_at, id",
-        &[&goal_id],
-        briefing_from_row,
-    )
-}
-
-/// List recent briefings newest-first (`created_at DESC, rowid DESC`), up to `limit` rows.
-pub fn list_briefings(conn: &Connection, limit: usize) -> Result<Vec<BriefingRow>, StoreError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let lim = i64::try_from(limit).unwrap_or(i64::MAX);
-    query_all(
-        conn,
-        "SELECT * FROM briefings ORDER BY created_at DESC, rowid DESC LIMIT ?",
-        &[&lim],
-        briefing_from_row,
-    )
 }
 
 /// Count unread briefings (`read_at IS NULL`).
@@ -2302,22 +2205,6 @@ pub fn record_quota_observation(
         [cutoff],
     )?;
     Ok(inserted_id)
-}
-
-/// Read the newest quota observation for `(account, window_name)`.
-pub fn latest_quota_observation(
-    conn: &Connection,
-    account: &str,
-    window_name: &str,
-) -> Result<Option<QuotaObservationRow>, StoreError> {
-    query_one(
-        conn,
-        "SELECT * FROM quota_observations \
-         WHERE account = ? AND window_name = ? \
-         ORDER BY observed_at DESC, id DESC LIMIT 1",
-        &[&account, &window_name],
-        quota_obs_from_row,
-    )
 }
 
 /// List quota observations for `(account, window_name)` in chronological order.
