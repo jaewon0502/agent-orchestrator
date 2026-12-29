@@ -114,8 +114,9 @@ fn a_full_stop_that_did_not_go_out_is_called_unsent() {
     }
 }
 
-#[test]
-fn a_confirmation_that_did_not_go_out_closes_its_dialog() {
+/// A blueprint whose cancel the engine asks about, each time it is asked for. A new version of
+/// the blueprint comes after a minute.
+fn asks_before_a_cancel() -> Rig {
     let mut data = scenario("s1_web");
     let modal = scenario("s3_arena");
     let asks = |r: &&Value| r["response"]["status"] == "needs_confirm";
@@ -124,8 +125,21 @@ fn a_confirmation_that_did_not_go_out_closes_its_dialog() {
     ask["match"] = json!({"action": "blueprint_cancel"});
     ask["response"]["challenge"]["op"] = json!("blueprint_cancel");
     ask["response"]["challenge"]["op_label"]["key"] = json!("action.blueprint_cancel.label");
-    data["responses"] = json!([ask]);
-    let mut r = Rig::start(&data, 7.0, OPERATE);
+    let mut again = ask.clone();
+    again["response"]["challenge"]["challenge_id"] = json!("ch-2");
+    data["responses"] = json!([ask, again]);
+    let script = data["script"].as_array_mut().unwrap();
+    let mut newer = script[0].clone();
+    newer["after_s"] = json!(60);
+    newer["event"]["session"]["blueprint"]["version"] = json!(2);
+    newer["event"]["session"]["blueprint"]["hash"] = json!("sha256:g1-v2");
+    *script = vec![script[0].clone(), newer];
+    Rig::start(&data, 7.0, OPERATE)
+}
+
+#[test]
+fn a_confirmation_that_did_not_go_out_closes_its_dialog() {
+    let mut r = asks_before_a_cancel();
     r.key('c');
     r.until_shown(ko(T::KeysDialog));
     r.settle();
@@ -391,6 +405,92 @@ fn an_unsent_repeat_does_not_hide_that_the_first_is_unknown() {
     r.until("the end of the wait", |r| !r.screen.busy());
     assert!(r.draw().contains("mapapp") && r.none_sent());
     assert_eq!(r.screen.notice(), Some(T::NoAnswer));
+}
+
+/// The question of the engine is an answer to the second action only.
+#[test]
+fn an_unsent_confirmation_does_not_hide_that_the_action_before_is_unknown() {
+    // The action before is the same cancel, its confirmation, or another action.
+    for before in ["cancel", "confirmation", "another"] {
+        let mut r = asks_before_a_cancel();
+        if before == "confirmation" {
+            r.key('c');
+            r.until_shown(ko(T::KeysDialog));
+            r.settle();
+        }
+        fate(&r, DROP);
+        if before == "cancel" {
+            r.key('c');
+        } else {
+            r.enter();
+        }
+        r.until("the end of the wait", |r| !r.screen.busy());
+        assert_eq!(r.screen.notice(), Some(T::NoAnswer), "{before}");
+        go_on(&mut r);
+        r.settle();
+        r.key('c');
+        r.until_shown(ko(T::KeysDialog));
+        go_on(&mut r);
+        r.settle();
+        fate(&r, UNSENT);
+        r.enter();
+        r.until("the end of the wait", |r| !r.screen.busy());
+        assert_eq!(r.screen.notice(), Some(T::NoAnswer), "{before}");
+        go_on(&mut r);
+        assert_eq!(r.screen.notice(), Some(T::NoAnswer), "{before}");
+        assert!(!r.kinds().contains(&ActionKind::Confirm), "{before}");
+        r.advance(60.0);
+        r.until("the new state", |r| r.screen.notice() == Some(T::NewState));
+    }
+}
+
+/// A new state takes the question away, and the doubt with it: the person sees that state.
+#[test]
+fn a_new_state_ends_the_question_and_the_doubt_that_it_carried() {
+    let mut r = asks_before_a_cancel();
+    fate(&r, DROP);
+    r.key('c');
+    r.until("the end of the wait", |r| !r.screen.busy());
+    r.settle();
+    r.key('c');
+    r.until_shown(ko(T::KeysDialog));
+    r.advance(60.0);
+    r.question_gone();
+    assert_ne!(r.screen.notice(), Some(T::Late));
+    r.settle();
+    r.key('c');
+    r.until_shown(ko(T::KeysDialog));
+    r.settle();
+    fate(&r, UNSENT);
+    r.enter();
+    r.until("the end of the wait", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(T::Late));
+    assert!(!r.kinds().contains(&ActionKind::Confirm));
+}
+
+/// What the person cancelled is over, and so is the doubt that it carried.
+#[test]
+fn a_cancelled_confirmation_leaves_no_doubt_to_a_later_one() {
+    let mut r = asks_before_a_cancel();
+    fate(&r, DROP);
+    r.key('c');
+    r.until("the end of the wait", |r| !r.screen.busy());
+    r.settle();
+    r.key('c');
+    r.until_shown(ko(T::KeysDialog));
+    r.settle();
+    r.press(ratatui::crossterm::event::KeyCode::Esc);
+    r.question_gone();
+    assert_eq!(r.screen.notice(), Some(T::Cancelled));
+    go_on(&mut r);
+    r.settle();
+    r.key('c');
+    r.until_shown(ko(T::KeysDialog));
+    r.settle();
+    fate(&r, UNSENT);
+    r.enter();
+    r.until("the end of the wait", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(T::Late));
 }
 
 /// Another choice than the first is no news about the first either.

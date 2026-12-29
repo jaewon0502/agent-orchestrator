@@ -373,6 +373,8 @@ pub struct Operate {
     asker: Option<String>,
     /// What that request was about, for the person's answer to the engine's question.
     asked: Option<String>,
+    /// The result that nobody knew when the action of that question went out.
+    asked_in_doubt: Option<(Basis, Option<String>)>,
     /// The route or the held change of the last request. The engine's question does not name it.
     named: Option<String>,
     draft: RefCell<Option<Draft>>,
@@ -620,6 +622,7 @@ impl Operate {
             landed: None,
             asker: None,
             asked: None,
+            asked_in_doubt: None,
             named: None,
             draft: RefCell::new(None),
             dialog: None,
@@ -1571,7 +1574,10 @@ impl Operate {
                     fetch.again = true;
                 }
             }
-            ActionStatus::NeedsConfirm => self.notice = None,
+            ActionStatus::NeedsConfirm => {
+                self.asked_in_doubt = sent.doubted;
+                self.notice = None;
+            }
             _ => {
                 let locale = self.locale();
                 self.notice = Some(Notice {
@@ -2332,7 +2338,7 @@ impl Operate {
                     settles: !self.at_home() && self.session().is_some(),
                     basis: self.basis(Some(&self.here())),
                     before: self.current(),
-                    doubted: None,
+                    doubted: self.asked_in_doubt.take(),
                 });
                 self.notice = None;
             }
