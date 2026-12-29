@@ -2132,12 +2132,14 @@ fn a_goal_cancelled_while_counterexamples_run_again_ends_them_and_starts_no_judg
     let mut resident =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
     resident.serve_humans(operate()).unwrap();
+    // No screen opens here, and without one a foreground manager pauses after a while.
+    resident.set_run_mode(orch_contract::RunMode::Unattended);
     resident.step(&mut judge).unwrap();
     pool.finish(0, pool.run(0, &f, Action::Write));
-    for _ in 0..6 {
-        resident.step(&mut judge).unwrap();
-    }
-    assert_eq!((judge.1, pool.starts.borrow().len()), (1, 2));
+    let steps: Vec<_> = (0..6).map(|_| resident.step(&mut judge).unwrap()).collect();
+    let did = (judge.1, pool.starts.borrow().len());
+    let paused = read::kv_get(&f.conn, "paused").unwrap();
+    assert_eq!(did, (1, 2), "{steps:?} {} {paused:?}", row(&f, CARD).state);
 
     fs::write(&again, "").unwrap();
     let next = one_file(&f.git, "notes.txt", b"again\n");
