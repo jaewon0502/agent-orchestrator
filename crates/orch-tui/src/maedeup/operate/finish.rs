@@ -7,6 +7,7 @@ use super::{
     draw::{labelled, list, one_line, one_way_changes},
     evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
+    running,
 };
 use crate::{
     link::briefing,
@@ -29,11 +30,13 @@ pub(super) static PAGE: Module = Module {
     answers,
     content,
     rows: |v| match opened(v) {
+        Open::Hold => (running::PAGE.rows)(v),
         Open::Briefing => read(v).map_or(0, |b| artifacts(&b).len()),
         Open::Evidence(page) => evidence::rows(v, page),
         _ => 0,
     },
     row_name: |v, at| match opened(v) {
+        Open::Hold => (running::PAGE.row_name)(v, at),
         Open::Briefing => artifacts(&read(v)?).get(at).map(|a| a.artifact_id.clone()),
         Open::Evidence(page) => evidence::row_name(v, page, at),
         _ => None,
@@ -42,6 +45,7 @@ pub(super) static PAGE: Module = Module {
     stage: |_| T::Finish,
     draw,
     keys: |v| match opened(v) {
+        Open::Hold => (running::PAGE.keys)(v),
         Open::Briefing if read(v).is_none() => T::KeysRead,
         Open::Briefing if landings(v).is_empty() => T::KeysFinished,
         Open::Briefing => T::KeysFinish,
@@ -49,7 +53,10 @@ pub(super) static PAGE: Module = Module {
         Open::Landing | Open::Undo | Open::Copy => T::KeysPick,
     },
     key,
-    write: |_, _, _| Err(T::NotNow),
+    write: |v, id, text| match opened(v) {
+        Open::Hold => (running::PAGE.write)(v, id, text),
+        _ => Err(T::NotNow),
+    },
 };
 
 const LANDING: &str = "landing";
@@ -61,6 +68,8 @@ const REFUSED_UNDO: &str = "undo";
 /// What lies over the briefing.
 enum Open<'a> {
     Briefing,
+    /// The diagnosis of a card whose merge a person undid, as on the page of a running goal.
+    Hold,
     Evidence(evidence::Page<'a>),
     Landing,
     Undo,
@@ -69,6 +78,7 @@ enum Open<'a> {
 
 fn opened<'a>(v: &View<'a>) -> Open<'a> {
     match v.open {
+        Some(id) if running::undone_hold(v.snapshot, &v.goal.goal_id, id).is_some() => Open::Hold,
         Some(LANDING) => Open::Landing,
         Some(UNDO) => Open::Undo,
         Some(COPY) => Open::Copy,
@@ -123,10 +133,17 @@ fn unread<'a>(v: &View<'a>) -> Option<&'a TodoItem> {
     )
 }
 
-/// `2` lands the goal and `x` marks its briefing as read. No other row has a key here.
+/// `2` lands the goal, `x` marks its briefing as read, and the row of an undone card opens its
+/// diagnosis. No other row has a key here.
 fn answers(v: &View, item: &TodoItem) -> bool {
     let is = |row: Option<&TodoItem>| row.is_some_and(|r| r.item_id == item.item_id);
-    is(unread(v)) || (is(landing_row(v)) && !landings(v).is_empty())
+    is(unread(v))
+        || (is(landing_row(v)) && !landings(v).is_empty())
+        || is(running::undone_hold(
+            v.snapshot,
+            &v.goal.goal_id,
+            &item.item_id,
+        ))
 }
 
 fn landing_row<'a>(v: &View<'a>) -> Option<&'a TodoItem> {
@@ -168,6 +185,9 @@ fn undone<'a>(v: &View<'a>) -> Vec<&'a str> {
 }
 
 fn content(v: &View) -> Value {
+    if let Open::Hold = opened(v) {
+        return (running::PAGE.content)(v);
+    }
     // A merge or an undo shows in the merged cards before the briefing is written again.
     let merged: Vec<_> = v
         .snapshot
@@ -190,6 +210,9 @@ fn content(v: &View) -> Value {
 }
 
 fn query(v: &View) -> Option<Look> {
+    if let Open::Hold = opened(v) {
+        return (running::PAGE.query)(v);
+    }
     if let Open::Evidence(page) = opened(v) {
         return Some(evidence::look(v, page));
     }
@@ -301,8 +324,10 @@ fn key(v: &View, code: KeyCode) -> Step {
     use KeyCode::{Char, Enter};
     let goal_id = v.goal.goal_id.clone();
     let pick = |c: char| (c as usize) - ('1' as usize);
-    if let Open::Evidence(page) = opened(v) {
-        return evidence::key(v, page, code);
+    match opened(v) {
+        Open::Hold => return (running::PAGE.key)(v, code),
+        Open::Evidence(page) => return evidence::key(v, page, code),
+        _ => {}
     }
     // An answer came, but the page can show nothing of it.
     if code == Char('r') && (v.failed || (v.found.is_some() && read(v).is_none())) {
@@ -410,8 +435,10 @@ fn key(v: &View, code: KeyCode) -> Step {
 
 fn draw(v: &View, out: &mut Lines) -> Focus {
     let l = v.locale;
-    if let Open::Evidence(page) = opened(v) {
-        return evidence::draw(v, page, out);
+    match opened(v) {
+        Open::Hold => return (running::PAGE.draw)(v, out),
+        Open::Evidence(page) => return evidence::draw(v, page, out),
+        _ => {}
     }
     if seed_only(v) {
         out.push(Line::from(span(T::OnlySeed.text(l), TEXT)));

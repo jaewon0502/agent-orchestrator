@@ -431,6 +431,23 @@ fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
     item.kind == TodoKind::Unhold && card(s, item).is_some_and(|c| c.hold.is_some())
 }
 
+/// The row of a card on hold because a person undid its merge. A goal that finished stays so
+/// (§25.6), and its page shows the diagnosis that this row opens. A row about several cards has
+/// no single one to show.
+pub(super) fn undone_hold<'a>(s: &'a Snapshot, goal: &'a str, id: &str) -> Option<&'a TodoItem> {
+    rows(s, goal).find(|row| {
+        let hold = card(s, row).and_then(|c| c.hold.as_ref());
+        let enter = row.actions.iter().find(|a| a.key == "enter");
+        row.item_id == id
+            && row.covers.is_none()
+            && diagnosable(s, row)
+            && hold.is_some_and(|h| h.hold_kind == HoldKind::HumanUndo)
+            && enter.is_some_and(|a| {
+                sole_key(row, a) && a.action.is_none() && a.query.as_deref() == Some("diagnosis")
+            })
+    })
+}
+
 /// The engine found something hard to undo and cannot read what. A held row may only lack it
 /// because an older engine sent none.
 fn unread(item: &TodoItem) -> bool {
