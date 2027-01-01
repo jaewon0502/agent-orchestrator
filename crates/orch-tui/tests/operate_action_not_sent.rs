@@ -292,6 +292,9 @@ fn with_picture(opens: bool) -> Rig {
         data["responses"][0]["response"] = json!({"request_id": "", "status": "rejected",
             "error": {"code": "refused", "message": {"key": "error.refused"}}});
     }
+    let read = scenario("s5_web")["responses"][0].clone();
+    assert_eq!(read["match"]["action"], "briefing_mark_read");
+    data["responses"].as_array_mut().unwrap().push(read);
     let script = data["script"].as_array_mut().unwrap();
     let mut other = script.iter().find(|e| e["event"]["kind"] == "counters");
     let mut other = other.take().unwrap().clone();
@@ -305,25 +308,88 @@ fn with_picture(opens: bool) -> Rig {
     r
 }
 
+/// Mark the briefing as read, and let `lost` become of it.
+fn mark_read(r: &mut Rig, lost: u8, word: T) {
+    r.settle();
+    fate(r, lost);
+    r.key('x');
+    r.until("the end of the wait", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(word));
+}
+
+fn see_picture(r: &mut Rig, opens: bool) -> T {
+    r.settle();
+    r.key('o');
+    r.until("the picture", |r| !r.screen.busy());
+    let told = if opens { T::PictureOpened } else { T::Rejected };
+    assert_eq!(r.screen.notice(), Some(told));
+    told
+}
+
 #[test]
 fn a_picture_that_was_answered_says_nothing_about_the_action_before_it() {
     for opens in [true, false] {
-        let mut r = with_picture(opens);
-        fate(&r, DROP);
-        r.key('x');
-        r.until("the end of the wait", |r| !r.screen.busy());
-        assert_eq!(r.screen.notice(), Some(T::NoAnswer));
-        r.settle();
-        r.key('o');
-        r.until("the picture", |r| !r.screen.busy());
-        let told = if opens { T::PictureOpened } else { T::Rejected };
-        assert_eq!(r.screen.notice(), Some(told));
-        r.settle();
-        fate(&r, UNSENT);
-        r.key('x');
-        r.until("the end of the wait", |r| !r.screen.busy());
-        assert_eq!(r.screen.notice(), Some(T::NoAnswer), "{opens}");
+        for news in [false, true] {
+            let mut r = with_picture(opens);
+            mark_read(&mut r, DROP, T::NoAnswer);
+            let told = see_picture(&mut r, opens);
+            if news {
+                r.advance(60.0);
+                r.take_news();
+                assert_eq!(r.screen.notice(), Some(told));
+            }
+            mark_read(&mut r, UNSENT, T::NoAnswer);
+        }
     }
+}
+
+#[test]
+fn what_the_action_before_a_picture_changed_is_still_a_new_state() {
+    for opens in [true, false] {
+        let mut r = with_picture(opens);
+        r.wire.hold_events.store(true, SeqCst);
+        mark_read(&mut r, LATE, T::NoAnswer);
+        see_picture(&mut r, opens);
+        r.wire.hold_events.store(false, SeqCst);
+        r.until("the new state", |r| r.screen.notice() == Some(T::NewState));
+    }
+}
+
+#[test]
+fn a_picture_without_such_an_action_before_it_leaves_no_doubt() {
+    for opens in [true, false] {
+        let mut r = with_picture(opens);
+        let told = see_picture(&mut r, opens);
+        r.advance(60.0);
+        r.take_news();
+        assert_eq!(r.screen.notice(), Some(told));
+        mark_read(&mut r, UNSENT, T::Late);
+    }
+}
+
+#[test]
+fn news_while_a_picture_opens_does_not_end_the_doubt() {
+    let mut r = with_picture(true);
+    let shown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wait = std::sync::Arc::clone(&shown);
+    r.screen.set_viewer(move |_| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !wait.load(SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    });
+    mark_read(&mut r, DROP, T::NoAnswer);
+    r.settle();
+    r.key('o');
+    r.until("the request", |r| !r.sent().is_empty());
+    r.advance(60.0);
+    r.take_news();
+    assert!(r.screen.busy());
+    shown.store(true, SeqCst);
+    r.until("the picture", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(T::PictureOpened));
+    mark_read(&mut r, UNSENT, T::NoAnswer);
 }
 
 #[test]

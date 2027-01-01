@@ -23,7 +23,7 @@ pub(super) enum Picture {
         Receiver<Result<ProofOpen, LinkError>>,
         Option<(Basis, Option<String>)>,
     ),
-    Opening(PathBuf, Receiver<bool>),
+    Opening(PathBuf, Receiver<bool>, Option<(Basis, Option<String>)>),
 }
 
 /// Over SSH the picture would open on the other computer, or nowhere.
@@ -83,59 +83,62 @@ impl Operate {
     }
 
     pub(super) fn show_picture(&mut self) {
-        match self.picture.take() {
-            None => {}
+        let mut detail = None;
+        let (text, doubted) = match self.picture.take() {
+            None => return,
             Some(Picture::Asked(reply, doubted)) => match reply.try_recv() {
-                Err(TryRecvError::Empty) => self.picture = Some(Picture::Asked(reply, doubted)),
-                answer => {
-                    // No answer about a picture says anything about the action before it.
-                    if doubted.is_some() {
-                        self.unsure = doubted;
-                    }
-                    self.show_answer(answer);
+                Err(TryRecvError::Empty) => {
+                    self.picture = Some(Picture::Asked(reply, doubted));
+                    return;
                 }
-            },
-            Some(Picture::Opening(path, shown)) => match shown.try_recv() {
-                Err(TryRecvError::Empty) => self.picture = Some(Picture::Opening(path, shown)),
-                Ok(true) => self.tell(T::PictureOpened),
-                Ok(false) | Err(TryRecvError::Disconnected) => {
-                    self.notice = Some(Notice {
-                        text: T::PicturePath,
-                        detail: Some(path.display().to_string()),
-                        about: None,
+                Ok(Ok(ProofOpen::File(path))) => {
+                    let (done, shown) = mpsc::channel();
+                    let (path, viewer) = (path.as_path().to_owned(), Arc::clone(&self.viewer));
+                    let file = path.clone();
+                    thread::spawn(move || {
+                        let _ = done.send(viewer(&file));
                     });
+                    self.picture = Some(Picture::Opening(path, shown, doubted));
+                    return;
+                }
+                Ok(Ok(ProofOpen::NotOpened(ActionStatus::Stale))) => (T::Stale, doubted),
+                Ok(Ok(ProofOpen::NotOpened(_))) => (T::Rejected, doubted),
+                Ok(Err(LinkError::ReadOnly)) => (T::NoRights, doubted),
+                Ok(Err(LinkError::InvalidAction)) => (T::NotNow, doubted),
+                // The action before may have been carried out, so nobody is told to try again.
+                Ok(Err(LinkError::Late)) => match doubted {
+                    Some((basis, about)) => return self.doubt(T::NoAnswer, basis, about),
+                    None => (T::Late, None),
+                },
+                // Nothing was opened, so asking again is safe.
+                Ok(Err(LinkError::Offline)) | Err(TryRecvError::Disconnected) => {
+                    (self.away, doubted)
+                }
+                // The engine named another file than the page shows.
+                Ok(Err(_)) => (T::LoadFailed, doubted),
+            },
+            Some(Picture::Opening(path, shown, doubted)) => match shown.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    self.picture = Some(Picture::Opening(path, shown, doubted));
+                    return;
+                }
+                Ok(true) => (T::PictureOpened, doubted),
+                Ok(false) | Err(TryRecvError::Disconnected) => {
+                    detail = Some(path.display().to_string());
+                    (T::PicturePath, doubted)
                 }
             },
-        }
-    }
-
-    fn show_answer(&mut self, answer: Result<Result<ProofOpen, LinkError>, TryRecvError>) {
-        match answer {
-            Err(TryRecvError::Empty) => {}
-            Ok(Ok(ProofOpen::File(path))) => {
-                let (done, shown) = mpsc::channel();
-                let (path, viewer) = (path.as_path().to_owned(), Arc::clone(&self.viewer));
-                let file = path.clone();
-                thread::spawn(move || {
-                    let _ = done.send(viewer(&file));
-                });
-                self.picture = Some(Picture::Opening(path, shown));
-            }
-            Ok(Ok(ProofOpen::NotOpened(ActionStatus::Stale))) => self.tell(T::Stale),
-            Ok(Ok(ProofOpen::NotOpened(_))) => self.tell(T::Rejected),
-            Ok(Err(LinkError::ReadOnly)) => self.tell(T::NoRights),
-            Ok(Err(LinkError::InvalidAction)) => self.tell(T::NotNow),
-            // The action before may have been carried out, so nobody is told to try again.
-            Ok(Err(LinkError::Late)) => match self.unsure.take() {
-                Some((basis, about)) => self.doubt(T::NoAnswer, basis, about),
-                None => self.tell(T::Late),
-            },
-            // Nothing was opened, so asking again is safe.
-            Ok(Err(LinkError::Offline)) | Err(TryRecvError::Disconnected) => {
-                self.tell(self.away);
-            }
-            // The engine named another file than the page shows.
-            Ok(Err(_)) => self.tell(T::LoadFailed),
+        };
+        self.notice = Some(Notice {
+            text,
+            detail,
+            about: None,
+        });
+        if doubted.is_some() {
+            // No answer about a picture says anything about the action before it.
+            self.unsure = doubted;
+            self.picture_word = Some(text);
+            self.look_again();
         }
     }
 }

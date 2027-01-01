@@ -400,6 +400,8 @@ pub struct Operate {
     settling: Option<Settling>,
     /// The state before a request whose result is unknown, and what the request was about.
     unsure: Option<(Basis, Option<String>)>,
+    /// What a picture was told with while that result was unknown.
+    picture_word: Option<T>,
     /// The word that a full stop was not sent is set aside while news comes in.
     stop_unsent: bool,
     /// The engine process of the last frame.
@@ -643,6 +645,7 @@ impl Operate {
             stop: None,
             settling: None,
             unsure: None,
+            picture_word: None,
             stop_unsent: false,
             run: None,
             locale: Locale::Ko,
@@ -829,6 +832,7 @@ impl Operate {
     fn doubt(&mut self, text: T, basis: Basis, about: Option<String>) {
         self.report(text, about.clone());
         self.unsure = Some((basis, about));
+        self.picture_word = None;
         self.look_again();
     }
 
@@ -853,6 +857,12 @@ impl Operate {
                 .notice
                 .as_ref()
                 .is_some_and(|n| n.text == T::StopUnsent)
+    }
+
+    /// The word on a picture still stands. It says nothing about the action before it.
+    fn told_picture(&self) -> bool {
+        let told = self.notice.as_ref().map(|n| n.text);
+        self.picture_word.is_some() && self.picture_word == told
     }
 
     fn opened(&self) -> Option<String> {
@@ -1299,6 +1309,7 @@ impl Operate {
         self.locale = frame.snapshot.modes.locale;
         self.history.follow(&frame.snapshot);
         if !self.told_stop_unsent()
+            && !self.told_picture()
             && !self
                 .notice
                 .as_ref()
