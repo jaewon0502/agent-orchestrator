@@ -1364,11 +1364,19 @@ impl Operate {
         } else {
             keys
         };
+        let stop = if self.has_sentence() {
+            T::StopKeyText
+        } else {
+            T::StopKey
+        };
         let mut text = vec![
             self.focus_mark(l),
-            span(T::StopKey.text(l), GOLD),
+            span(stop.text(l), GOLD),
             span(format!(" · {}", keys.text(l)), MUTED),
         ];
+        if stop == T::StopKey && matches!(keys, T::KeysText | T::KeysGoal | T::KeysGoalFill) {
+            text.push(span(format!(" · {}", T::KeysMark.text(l)), MUTED));
+        }
         if !self.mouse_on {
             text.push(span(format!(" · {}", T::MouseIsOff.text(l)), MUTED));
         }

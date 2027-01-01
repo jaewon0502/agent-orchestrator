@@ -1,14 +1,17 @@
 //! A draft contains committed text only. Offsets always address the original UTF-8
 //! string; terminal columns are measured separately for vertical movement and scrolling.
 use super::paste;
-use crossterm::event::KeyCode;
-use std::{borrow::Cow, ops::Range};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::{borrow::Cow, collections::VecDeque, ops::Range};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 pub const MAX_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, PartialEq, Eq)]
+/// How many steps back the draft remembers.
+const MAX_STEPS: usize = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PasteChip {
     pub bytes: Range<usize>,
     pub lines: usize,
@@ -24,6 +27,40 @@ pub struct Viewport {
     pub column: usize,
 }
 
+/// How a step grows while the person goes on in the same way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Typed,
+    Rubbed,
+    Whole,
+}
+
+/// One change of the text, with what it takes to go back before it.
+struct Change {
+    step: Step,
+    at: usize,
+    removed: String,
+    added: usize,
+    cursor: usize,
+    chips: Vec<PasteChip>,
+}
+
+/// What a word is made of. Blanks only part words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Blank,
+    Word,
+    Mark,
+}
+
+fn class(grapheme: &str) -> Class {
+    match grapheme.chars().next() {
+        Some(c) if c.is_alphanumeric() || c == '_' => Class::Word,
+        Some(c) if !c.is_whitespace() => Class::Mark,
+        _ => Class::Blank,
+    }
+}
+
 #[derive(Default)]
 pub struct Editor {
     text: String,
@@ -32,6 +69,7 @@ pub struct Editor {
     top: usize,
     left: usize,
     chips: Vec<PasteChip>,
+    changes: VecDeque<Change>,
 }
 
 pub(super) fn cell_width(grapheme: &str, column: usize) -> usize {
@@ -243,12 +281,19 @@ impl Editor {
         }
         self.chips = chips;
         self.text = safe;
+        // A step back would show the secret again.
+        self.changes.clear();
         self.set_cursor(cursor);
         Ok(true)
     }
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Put this in the place of the whole text. Unlike [`Self::clear`], it can be undone.
+    pub(crate) fn set(&mut self, text: &str) -> bool {
+        self.replace(0..self.text.len(), text, false, false)
     }
 
     /// Insert already-cleaned text. An oversized edit leaves the draft intact.
@@ -277,6 +322,7 @@ impl Editor {
         if text.is_empty() && range.is_empty() {
             return true;
         }
+        self.remember(&range, text, chip);
         self.text.replace_range(range.clone(), text);
         let end = range.start + text.len();
         // A chip owns the exact UTF-8 bytes pasted, even when a combining mark
@@ -307,6 +353,179 @@ impl Editor {
         } else {
             step(&self.text, end, true)
         };
+        self.preferred_column = None;
+        true
+    }
+
+    /// Note how to go back before this change. Letters are undone by the word, and so are letters
+    /// that were rubbed out one after the other.
+    fn remember(&mut self, range: &Range<usize>, text: &str, chip: bool) {
+        let removed = &self.text[range.clone()];
+        let one = |text: &str| text.graphemes(true).count() == 1;
+        let touched = |c: &PasteChip| c.bytes.start < range.end && range.start < c.bytes.end;
+        let step = if chip || self.chips.iter().any(touched) {
+            Step::Whole
+        } else if range.is_empty() && one(text) && text != "\n" {
+            Step::Typed
+        } else if text.is_empty() && range.end == self.cursor && one(removed) {
+            Step::Rubbed
+        } else {
+            Step::Whole
+        };
+        let before = self.text[..range.start].chars().next_back();
+        let new_word = before.is_some_and(char::is_whitespace) && !text.trim().is_empty();
+        if let Some(last) = self.changes.back_mut().filter(|last| last.step == step) {
+            match step {
+                Step::Typed if last.at + last.added == range.start && !new_word => {
+                    last.added += text.len();
+                    return;
+                }
+                Step::Rubbed if range.end == last.at => {
+                    last.removed.insert_str(0, removed);
+                    last.at = range.start;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.changes.len() == MAX_STEPS {
+            self.changes.pop_front();
+        }
+        self.changes.push_back(Change {
+            step,
+            at: range.start,
+            removed: removed.to_owned(),
+            added: text.len(),
+            cursor: self.cursor,
+            chips: self.chips.clone(),
+        });
+    }
+
+    fn undo(&mut self) {
+        let Some(last) = self.changes.pop_back() else {
+            return;
+        };
+        self.text
+            .replace_range(last.at..last.at + last.added, &last.removed);
+        self.chips = last.chips;
+        self.cursor = last.cursor;
+    }
+
+    /// The end of the line that is drawn. A line break inside a paste is not drawn.
+    fn edge(&self, forward: bool) -> usize {
+        let mut at = self.cursor;
+        loop {
+            let end = if forward {
+                self.line_end(at)
+            } else {
+                self.line_start(at)
+            };
+            let Some(line_break) = (if forward {
+                Some(end)
+            } else {
+                end.checked_sub(1)
+            }) else {
+                return end;
+            };
+            let Some(chip) = self.chips.iter().find(|c| c.bytes.contains(&line_break)) else {
+                return end;
+            };
+            at = if forward {
+                chip.bytes.end
+            } else {
+                chip.bytes.start
+            };
+        }
+    }
+
+    /// Where the word next to the caret ends. A paste is one word. With `marks` a word goes on
+    /// until the next blank.
+    fn word(&self, forward: bool, marks: bool) -> usize {
+        let (mut at, mut within) = (self.cursor, None);
+        loop {
+            let chip = self.chips.iter().find(|c| {
+                if forward {
+                    c.bytes.contains(&at)
+                } else {
+                    c.bytes.start < at && at <= c.bytes.end
+                }
+            });
+            if let Some(chip) = chip {
+                return match within {
+                    Some(_) => at,
+                    None if forward => chip.bytes.end,
+                    None => chip.bytes.start,
+                };
+            }
+            let next = step(&self.text, at, forward);
+            if next == at {
+                return at;
+            }
+            let class = match class(&self.text[at.min(next)..at.max(next)]) {
+                Class::Mark if marks => Class::Word,
+                class => class,
+            };
+            if within.is_some_and(|within| within != class) {
+                return at;
+            }
+            within = within.or((class != Class::Blank).then_some(class));
+            at = next;
+        }
+    }
+
+    /// Delete from the caret to this place. A paste that is touched goes whole.
+    fn rub(&mut self, to: usize) {
+        let mut range = self.cursor.min(to)..self.cursor.max(to);
+        if range.is_empty() {
+            return;
+        }
+        for chip in &self.chips {
+            if chip.bytes.start < range.end && range.start < chip.bytes.end {
+                range = range.start.min(chip.bytes.start)..range.end.max(chip.bytes.end);
+            }
+        }
+        self.replace(range, "", false, false);
+    }
+
+    /// The editing keys of a terminal (§26.8). A Mac sends Option with an arrow as an arrow with
+    /// Alt, or with the bit of Super, or as Alt and the letter that a shell knows.
+    pub(crate) fn chord(&mut self, key: KeyEvent) -> bool {
+        use KeyCode::{Backspace, Char, Delete, End, Home, Left, Right};
+        const OPTION: KeyModifiers = KeyModifiers::ALT
+            .union(KeyModifiers::SUPER)
+            .union(KeyModifiers::META);
+        let held = key.modifiers - KeyModifiers::SHIFT;
+        let code = match key.code {
+            Char(c) => Char(c.to_ascii_lowercase()),
+            code => code,
+        };
+        let option = !held.is_empty() && OPTION.contains(held);
+        match code {
+            Char('a') if held == KeyModifiers::CONTROL => self.cursor = self.edge(false),
+            Char('e') if held == KeyModifiers::CONTROL => self.cursor = self.edge(true),
+            Home if held.is_empty() => self.cursor = self.edge(false),
+            End if held.is_empty() => self.cursor = self.edge(true),
+            Char('w') if held == KeyModifiers::CONTROL => self.rub(self.word(false, true)),
+            Char('u') if held == KeyModifiers::CONTROL => self.rub(self.edge(false)),
+            Char('k') if held == KeyModifiers::CONTROL => {
+                let end = self.edge(true);
+                // At the end of a line it takes the line break.
+                let at_end = end == self.cursor;
+                self.rub(if at_end {
+                    step(&self.text, end, true)
+                } else {
+                    end
+                });
+            }
+            Char('z') if held == KeyModifiers::CONTROL => self.undo(),
+            // Some terminals send this for Backspace.
+            Char('h') if held == KeyModifiers::CONTROL => return self.key(Backspace, 1),
+            Left | Char('b') if option => self.cursor = self.word(false, false),
+            Right | Char('f') if option => self.cursor = self.word(true, false),
+            Backspace if option => self.rub(self.word(false, false)),
+            Delete | Char('d') if option => self.rub(self.word(true, false)),
+            _ => return false,
+        }
         self.preferred_column = None;
         true
     }
@@ -469,6 +688,112 @@ mod tests {
         draft.set_cursor(usize::MAX);
         assert_eq!(draft.cursor(), 0);
         assert!(!draft.key(Enter, 1));
+    }
+
+    fn press(draft: &mut Editor, code: KeyCode, with: KeyModifiers) {
+        assert!(draft.chord(KeyEvent::new(code, with)));
+    }
+
+    fn ctrl(draft: &mut Editor, c: char) {
+        press(draft, Char(c), KeyModifiers::CONTROL);
+    }
+
+    /// Whatever was done, undo leads back through it to the empty draft.
+    #[test]
+    fn undo_goes_back_through_every_kind_of_change() {
+        let mut draft = Editor::default();
+        let mut seen = vec![(String::new(), 0, 0)];
+        let now = |d: &Editor| (d.text().to_owned(), d.cursor(), d.chips().len());
+        let steps: [fn(&mut Editor); 9] = [
+            |d| assert!(d.insert("한")),
+            |d| assert!(d.paste("첫\n둘", false)),
+            |d| press(d, Backspace, KeyModifiers::ALT),
+            |d| assert!(d.paste("셋\n넷", false)),
+            |d| assert!(d.insert("\n")),
+            |d| assert!(d.insert("긴 글")),
+            |d| ctrl(d, 'u'),
+            |d| ctrl(d, 'w'),
+            |d| assert!(d.set("새 글")),
+        ];
+        for step in steps {
+            step(&mut draft);
+            seen.push(now(&draft));
+        }
+        assert_eq!(seen.pop().unwrap().0, "새 글");
+        while let Some(before) = seen.pop() {
+            ctrl(&mut draft, 'z');
+            assert_eq!(now(&draft), before);
+        }
+        ctrl(&mut draft, 'z');
+        assert_eq!(draft.text(), "");
+    }
+
+    #[test]
+    fn letters_are_undone_by_the_word_and_rubbed_letters_together() {
+        let mut draft = Editor::default();
+        for c in "새 \u{1112}\u{1161}\u{11ab}글".chars() {
+            draft.insert(&c.to_string());
+        }
+        ctrl(&mut draft, 'z');
+        assert_eq!(draft.text(), "새 ");
+        draft.insert("가");
+        draft.insert("나");
+        draft.key(Backspace, 1);
+        ctrl(&mut draft, 'h');
+        draft.key(Backspace, 1);
+        assert_eq!(draft.text(), "새");
+        ctrl(&mut draft, 'z');
+        assert_eq!((draft.text(), draft.cursor()), ("새 가나", "새 가나".len()));
+        ctrl(&mut draft, 'z');
+        assert_eq!(draft.text(), "새 ");
+    }
+
+    #[test]
+    fn a_word_ends_at_a_blank_a_mark_and_a_paste_and_never_inside_a_letter() {
+        let family = "👩\u{200d}👩\u{200d}👧";
+        let mut draft = Editor::default();
+        draft.insert(&format!("e\u{301}a, 한글{family} \u{1112}\u{1161}\u{11ab}"));
+        draft.paste("둘\n셋", false);
+        draft.insert("끝");
+        let text = draft.text().to_owned();
+        let places = ["끝", "둘", "\u{1112}", family, "한", ",", "e"];
+        for place in places {
+            press(&mut draft, Left, KeyModifiers::ALT);
+            assert_eq!(draft.cursor(), text.find(place).unwrap(), "{place}");
+        }
+        press(&mut draft, Left, KeyModifiers::ALT);
+        assert_eq!(draft.cursor(), 0);
+        for place in [",", " 한", family, " \u{1112}", "둘", "끝"] {
+            press(&mut draft, Right, KeyModifiers::ALT);
+            assert_eq!(draft.cursor(), text.find(place).unwrap(), "{place}");
+        }
+        // To the last blank, whatever is between.
+        ctrl(&mut draft, 'w');
+        assert!(draft.text().ends_with("\u{11ab}끝") && draft.chips().is_empty());
+        ctrl(&mut draft, 'w');
+        ctrl(&mut draft, 'w');
+        assert_eq!(draft.text(), "e\u{301}a, 끝");
+    }
+
+    #[test]
+    fn a_line_ends_where_it_is_drawn() {
+        let mut draft = Editor::default();
+        draft.insert("위\n앞 ");
+        draft.paste("둘\n셋", false);
+        draft.insert(" 뒤\n아래");
+        draft.set_cursor("위\n앞 둘\n셋 ".len());
+        ctrl(&mut draft, 'a');
+        assert_eq!(draft.cursor(), "위\n".len());
+        press(&mut draft, End, KeyModifiers::NONE);
+        assert_eq!(draft.cursor(), "위\n앞 둘\n셋 뒤".len());
+        ctrl(&mut draft, 'u');
+        assert_eq!(draft.text(), "위\n\n아래");
+        ctrl(&mut draft, 'k');
+        ctrl(&mut draft, 'k');
+        assert_eq!(draft.text(), "위\n");
+        ctrl(&mut draft, 'k');
+        ctrl(&mut draft, 'u');
+        assert_eq!(draft.text(), "위\n");
     }
 
     #[test]

@@ -217,8 +217,8 @@ fn a_key_that_sends_needs_its_enter() {
 }
 
 #[test]
-fn the_full_stop_is_never_a_letter() {
-    for typed in ["", "make a page"] {
+fn the_full_stop_is_a_letter_only_in_a_sentence() {
+    for typed in ["", "  "] {
         let mut r = canvas();
         types(&mut r, typed);
         r.key('!');
@@ -226,6 +226,10 @@ fn the_full_stop_is_never_a_letter() {
         r.until("the stop", |r| !r.sent().is_empty());
         assert_eq!(r.kinds(), [ActionKind::Stop]);
     }
+    let mut r = canvas();
+    types(&mut r, "make a page!");
+    assert!(r.draw().contains("make a page!"));
+    assert!(r.none_sent());
     let mut r = canvas();
     let literal = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::ALT);
     types(&mut r, "go");

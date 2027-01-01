@@ -1,6 +1,6 @@
 //! Search the local command table only. Labels and search terms are never dispatched.
 use super::editor::Editor;
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent};
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,9 +118,22 @@ impl Palette {
             KeyCode::PageUp => 0,
             KeyCode::PageDown => last,
             _ => {
+                let before = self.query.text().len();
                 self.query.key(key, 1);
-                0
+                if self.query.text().len() == before {
+                    self.index
+                } else {
+                    0
+                }
             }
         };
+    }
+
+    /// An editing key of a terminal. The choice stays while the words do.
+    pub(crate) fn chord(&mut self, key: KeyEvent) {
+        let before = self.query.text().to_owned();
+        if self.query.chord(key) && self.query.text() != before {
+            self.index = 0;
+        }
     }
 }

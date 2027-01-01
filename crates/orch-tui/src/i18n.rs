@@ -535,6 +535,8 @@ screen_text! {
     KeysText = "keys.text",
     KeysDialog = "keys.dialog",
     StopKey = "keys.stop",
+    StopKeyText = "keys.stop_text",
+    KeysMark = "keys.mark",
     SwitchGoal = "keys.switch",
     OpenGoal = "keys.open",
     RowOpen = "home.row.open",

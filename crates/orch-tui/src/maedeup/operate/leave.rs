@@ -74,7 +74,7 @@ impl Operate {
             let typed = ctrl_c && !palette.query().text().is_empty();
             self.palette = None;
             if typed {
-                self.open_palette(now);
+                self.open_palette();
             }
             return false;
         }
@@ -83,7 +83,7 @@ impl Operate {
             && let Some(draft) = self.draft.get_mut()
         {
             if ctrl_c && self.sent.is_none() && !draft.editor.text().is_empty() {
-                draft.editor.clear();
+                draft.editor.set("");
                 self.find_files(false);
                 self.repaint(now);
             } else {

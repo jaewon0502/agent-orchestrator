@@ -165,8 +165,7 @@ impl Operate {
         let text = fill(self.locale(), n);
         if let (Some(compose), Some(draft)) = (&mut self.compose, self.draft.get_mut()) {
             compose.line.start = Some(n);
-            draft.editor.clear();
-            draft.editor.insert(&text);
+            draft.editor.set(&text);
         }
         self.notice = None;
         self.repaint(now);

@@ -45,6 +45,7 @@ use crate::{
         editor::Editor,
         external,
         mouse::Mouse,
+        option::Keys,
         paste,
         terminal::{self, CopyRoute},
     },
@@ -1614,6 +1615,8 @@ impl Operate {
                 false
             }
             Event::Resize(width, height) => {
+                // Nobody has seen the input in the new window yet.
+                self.cursor.set(None);
                 self.mouse.get_mut().resize(width, height);
                 false
             }
@@ -1694,8 +1697,9 @@ impl Operate {
         let typing = self.draft.get_mut().is_some() && self.dialog.is_none() && !self.asking();
         let modifiers = key.modifiers - KeyModifiers::SHIFT;
         let literal = typing && modifiers == KeyModifiers::ALT && key.code == Char('!');
-        // The emergency stop works on every page, over every dialog and while typing (§26.11).
-        if key.code == Char('!') && modifiers.is_empty() {
+        // The emergency stop works on every page and over every dialog. Only in a sentence that the
+        // person sees is it a letter (§26.11).
+        if key.code == Char('!') && modifiers.is_empty() && !self.in_sentence() {
             if key.kind == KeyEventKind::Press {
                 self.take_alone();
                 self.stop_all();
@@ -1777,15 +1781,18 @@ impl Operate {
             return false;
         }
         if modifiers == KeyModifiers::CONTROL && key.code == Char('p') {
-            if self.palette.take().is_none() {
-                self.open_palette(now);
+            // Over the open search it chooses, as Ctrl+N does.
+            if self.palette.is_none() {
+                self.open_palette();
+                return false;
             }
-            return false;
         }
         if self.palette.is_some() {
             return self.palette_key(key, now);
         }
-        if typing && modifiers == KeyModifiers::CONTROL && key.code == Char('e') {
+        let pasted = self.draft.get_mut().as_ref();
+        let pasted = pasted.is_some_and(|d| !d.editor.chips().is_empty());
+        if typing && pasted && modifiers == KeyModifiers::CONTROL && key.code == Char('e') {
             self.edit_paste();
             return false;
         }
@@ -2864,6 +2871,23 @@ impl Operate {
         session.is_some_and(|s| s.phase == Phase::Questioning && !s.questions.is_empty())
     }
 
+    /// Whether the person sees a sentence of theirs and goes on with it, so that `!` is a letter
+    /// of it. The caret is only there while the last drawing showed the input.
+    fn in_sentence(&self) -> bool {
+        self.cursor.get().is_some() && self.has_sentence()
+    }
+
+    /// Whether the keys go to an input that has more than blanks in it.
+    fn has_sentence(&self) -> bool {
+        let connected = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
+        let over = self.dialog.is_some() || self.asking() || self.leaving.is_some();
+        let choosing = self.picking || self.compose.as_ref().is_some_and(|c| c.choosing);
+        let away = self.sent.is_some() || self.started.is_some() || self.palette.is_some();
+        let draft = self.draft.borrow();
+        let text = draft.as_ref().map_or("", |d| d.editor.text());
+        connected && !over && !choosing && !away && !text.trim().is_empty()
+    }
+
     fn type_key(&mut self, key: KeyEvent, literal: bool, now: Instant) {
         use KeyCode::{Char, Enter, Esc, Tab};
         if key.code == Esc {
@@ -2885,6 +2909,7 @@ impl Operate {
         };
         let one_line = draft.purpose.one_line();
         let fits = match key.code {
+            _ if !newline && draft.editor.chord(key) => true,
             _ if newline => one_line || draft.editor.insert("\n"),
             Char(c) if (plain || literal) && paste::printable(c) => {
                 draft.editor.insert(c.encode_utf8(&mut [0; 4]))
@@ -3029,6 +3054,7 @@ fn run_in(
     let mut modes = Modes::enter(screen.mouse_on())?;
     let mut terminal = blank(CrosstermBackend::new(io::stdout()))?;
     let mut shown = None;
+    let mut keys = Keys::default();
     let titles = takes_title(|name| std::env::var(name).ok()) && known::title_badge();
     if saved.may_ask() && known::notifies() {
         screen.ask_about_alerts();
@@ -3088,10 +3114,10 @@ fn run_in(
                 }
             })?
             .area;
-        if !event::poll(Duration::from_millis(100))? {
+        if !keys.waits() && !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let event = event::read()?;
+        let event = keys.next(event::poll, event::read)?;
         // A key can arrive before the resize it was pressed on.
         if matches!(event, Event::Key(_)) && terminal.size()? != Size::from(drawn) {
             continue;

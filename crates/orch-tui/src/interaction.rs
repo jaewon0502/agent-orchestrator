@@ -3,6 +3,7 @@
 pub mod editor;
 pub(crate) mod external;
 pub mod mouse;
+pub(crate) mod option;
 mod palette;
 pub mod paste;
 pub mod terminal;
