@@ -196,6 +196,11 @@ fn content(v: &View) -> Value {
         .filter(|c| c.goal_id == v.goal.goal_id && c.state == CardState::Merged)
         .map(|c| &c.card_id)
         .collect();
+    // An answer to such a hold can change its row alone.
+    let (s, goal) = (v.snapshot, &v.goal.goal_id);
+    let holds: Vec<_> = (s.todo.decide_now.iter())
+        .filter_map(|row| running::undone_hold(s, goal, &row.item_id))
+        .collect();
     json!({
         "briefing": v.goal.briefing_id,
         "cards": [v.goal.cards_merged, v.goal.cards_total],
@@ -204,6 +209,7 @@ fn content(v: &View) -> Value {
         "unread": unread(v),
         "banner": goal_banner(v),
         "undone": undone(v),
+        "holds": holds,
         "found": v.json(),
         "failed": v.failed,
     })

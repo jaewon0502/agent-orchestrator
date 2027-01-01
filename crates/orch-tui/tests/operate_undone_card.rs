@@ -362,6 +362,47 @@ fn an_unknown_answer_is_not_sent_again() {
 }
 
 #[test]
+fn a_hold_that_changed_ends_the_doubt_about_a_lost_answer() {
+    // A running goal says so too, and its list comes before the diagnosis.
+    for (phase, enters) in [("done", 1), ("running", 2)] {
+        let data = undone(phase, &[LAST, EARLIER]);
+        let mut r = home(&data);
+        for _ in 0..enters {
+            r.enter();
+            r.settle();
+        }
+        shows_hold(&mut r, LAST);
+        r.wire.fate.store(DROP, SeqCst);
+        r.key('3');
+        r.until("the end of the wait", |r| !r.screen.busy());
+        assert_eq!(r.screen.notice(), Some(T::NoAnswer));
+        // The lost answer may be why the row is another one now.
+        news(&mut r, &data, &[newer(LAST)]);
+        assert_eq!(r.screen.notice(), Some(T::NewState), "{phase}");
+        assert!(r.none_sent());
+    }
+}
+
+/// As on the page of a running goal: what is new about a held card is read before a key acts.
+#[test]
+fn a_hold_that_changed_behind_the_briefing_stops_one_key() {
+    let data = undone("done", &[LAST]);
+    let mut r = home(&data);
+    r.key('g');
+    shows_briefing(&mut r);
+    news(&mut r, &data, &[newer(LAST)]);
+    r.key('x');
+    assert!(r.none_sent());
+    // The briefing is read again, and the key can come before or after that answer.
+    let told = r.screen.notice();
+    assert!(matches!(told, Some(T::Loading | T::Changed)), "{told:?}");
+    shows_briefing(&mut r);
+    r.key('x');
+    r.idle();
+    assert_eq!(r.kinds(), [ActionKind::BriefingMarkRead]);
+}
+
+#[test]
 fn the_home_counts_the_undone_card_as_a_decision_here() {
     // Only the row of the undone card is there to decide.
     let none = ko_with(T::HomeOnlyView, &[("n", "1")]);
