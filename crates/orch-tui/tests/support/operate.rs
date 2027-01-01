@@ -41,6 +41,8 @@ pub const DROP: u8 = 2;
 pub const BUSY: u8 = 3;
 /// The engine takes it and has done nothing yet.
 pub const ACCEPT: u8 = 4;
+/// The client cannot hand it over: the engine never gets it.
+pub const UNSENT: u8 = 5;
 
 #[derive(Default)]
 pub struct Wire {
@@ -84,6 +86,19 @@ impl Client {
     }
 }
 
+impl Client {
+    fn wait(&self, request: &ActionRequest) {
+        if request.action() != ActionKind::Stop {
+            let end = Instant::now() + LIMIT;
+            while self.wire.hold_answer.load(SeqCst) {
+                self.wire.waiting.store(true, SeqCst);
+                assert!(Instant::now() < end, "the answer was never released");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
 impl EngineClient for Client {
     fn hello(&mut self) -> Result<String, ClientError> {
         self.wire.hellos.fetch_add(1, SeqCst);
@@ -103,15 +118,19 @@ impl EngineClient for Client {
         self.wire.polls.fetch_add(1, SeqCst);
         events
     }
-    fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
-        if request.action() != ActionKind::Stop {
-            let end = Instant::now() + LIMIT;
-            while self.wire.hold_answer.load(SeqCst) {
-                self.wire.waiting.store(true, SeqCst);
-                assert!(Instant::now() < end, "the answer was never released");
-                thread::sleep(Duration::from_millis(1));
-            }
+    fn try_act(
+        &mut self,
+        request: &ActionRequest,
+    ) -> Result<Result<ActionResponse, ClientError>, ClientError> {
+        self.wait(request);
+        let unsent = self.wire.fate.compare_exchange(UNSENT, RUN, SeqCst, SeqCst);
+        if unsent.is_ok() {
+            return Err(ClientError::Offline("no greeting".into()));
         }
+        Ok(self.act(request))
+    }
+    fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
+        self.wait(request);
         let silent = |why: &str| Err(ClientError::Offline(why.into()));
         match self.wire.fate.swap(RUN, SeqCst) {
             LATE => {
@@ -120,6 +139,8 @@ impl EngineClient for Client {
             }
             DROP => return silent("timed out"),
             BUSY => return silent("engine busy"),
+            // As the real client: `act` alone does not tell it from a lost answer.
+            UNSENT => return silent("no greeting"),
             ACCEPT => {
                 return Ok(ActionResponse {
                     request_id: request.request_id.clone(),

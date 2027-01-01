@@ -244,6 +244,8 @@ struct Sent {
     basis: Basis,
     /// The page the request was made from, to notice when its effect arrives.
     before: Option<Content>,
+    /// The result of the request before it, if nobody knew that when this one went out.
+    doubted: Option<(Basis, Option<String>)>,
 }
 
 /// What only the engine can change: no page the person opens and no answer it reads is part.
@@ -371,6 +373,8 @@ pub struct Operate {
     asker: Option<String>,
     /// What that request was about, for the person's answer to the engine's question.
     asked: Option<String>,
+    /// The result that nobody knew when the action of that question went out.
+    asked_in_doubt: Option<(Basis, Option<String>)>,
     /// The route or the held change of the last request. The engine's question does not name it.
     named: Option<String>,
     draft: RefCell<Option<Draft>>,
@@ -395,6 +399,8 @@ pub struct Operate {
     settling: Option<Settling>,
     /// The state before a request whose result is unknown, and what the request was about.
     unsure: Option<(Basis, Option<String>)>,
+    /// The word that a full stop was not sent is set aside while news comes in.
+    stop_unsent: bool,
     /// The engine process of the last frame.
     run: Option<String>,
     /// The language of the last frame. A lost connection does not change it.
@@ -618,6 +624,7 @@ impl Operate {
             landed: None,
             asker: None,
             asked: None,
+            asked_in_doubt: None,
             named: None,
             draft: RefCell::new(None),
             dialog: None,
@@ -635,6 +642,7 @@ impl Operate {
             stop: None,
             settling: None,
             unsure: None,
+            stop_unsent: false,
             run: None,
             locale: Locale::Ko,
             state_dir: None,
@@ -816,9 +824,18 @@ impl Operate {
         };
         if self.basis_now(&old) == old {
             self.unsure = Some((old, about));
-        } else {
+        } else if !self.told_stop_unsent() {
             self.report(T::NewState, about);
         }
+    }
+
+    /// The person hears that a full stop was not sent. It sent nothing and changed nothing.
+    fn told_stop_unsent(&self) -> bool {
+        self.stop_unsent
+            || self
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.text == T::StopUnsent)
     }
 
     fn opened(&self) -> Option<String> {
@@ -1264,10 +1281,11 @@ impl Operate {
         self.run = Some(run.clone());
         self.locale = frame.snapshot.modes.locale;
         self.history.follow(&frame.snapshot);
-        if !self
-            .notice
-            .as_ref()
-            .is_some_and(|n| matches!(n.text, T::Unknown | T::NoAnswer))
+        if !self.told_stop_unsent()
+            && !self
+                .notice
+                .as_ref()
+                .is_some_and(|n| matches!(n.text, T::Unknown | T::NoAnswer))
         {
             // The person has moved on from it.
             self.unsure = None;
@@ -1429,7 +1447,9 @@ impl Operate {
             )
         };
         let stop = self.notice.take_if(|n| about_stop(n));
+        self.stop_unsent = stop.as_ref().is_some_and(|n| n.text == T::StopUnsent);
         run(self);
+        self.stop_unsent = false;
         if stop.is_some() && !self.notice.as_ref().is_some_and(about_stop) {
             self.notice = stop;
         }
@@ -1444,7 +1464,7 @@ impl Operate {
                     self.tell(T::StopDone);
                 }
                 // The link says so only of a request that it never handed over.
-                Ok(Err(LinkError::Offline)) => {
+                Ok(Err(LinkError::Offline | LinkError::Late)) => {
                     self.stop = None;
                     self.tell(T::StopUnsent);
                 }
@@ -1493,6 +1513,10 @@ impl Operate {
                 match error {
                     LinkError::ReadOnly => self.report(T::NoRights, about),
                     LinkError::InvalidAction => self.report(T::NotNow, about),
+                    // The one before may have been carried out, so nobody is told to try again.
+                    LinkError::Late if let Some((basis, about)) = sent.doubted => {
+                        self.doubt(T::NoAnswer, basis, about);
+                    }
                     LinkError::Late => self.report(T::Late, about),
                     LinkError::StaleSkills => self.report(T::Stale, about),
                     LinkError::NoConfirmation => self.report(T::Changed, about),
@@ -1565,7 +1589,10 @@ impl Operate {
                     fetch.again = true;
                 }
             }
-            ActionStatus::NeedsConfirm => self.notice = None,
+            ActionStatus::NeedsConfirm => {
+                self.asked_in_doubt = sent.doubted;
+                self.notice = None;
+            }
             _ => {
                 let locale = self.locale();
                 self.notice = Some(Notice {
@@ -2247,6 +2274,7 @@ impl Operate {
                     settles,
                     basis,
                     before,
+                    doubted: self.unsure.take(),
                 });
                 self.result = None;
                 self.refusals.clear();
@@ -2325,6 +2353,7 @@ impl Operate {
                     settles: !self.at_home() && self.session().is_some(),
                     basis: self.basis(Some(&self.here())),
                     before: self.current(),
+                    doubted: self.asked_in_doubt.take(),
                 });
                 self.notice = None;
             }

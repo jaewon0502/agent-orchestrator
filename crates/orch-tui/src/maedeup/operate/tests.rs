@@ -520,6 +520,7 @@ fn a_receipt_ends_the_wait_for_its_request() {
             settles: false,
             basis: Basis::Goals(Vec::new()),
             before: r.screen.current(),
+            doubted: None,
         });
         let response = json!({"request_id": "x", "status": "accepted", "receipt": receipt});
         done.send(Ok(serde_json::from_value(response).unwrap()))
@@ -756,6 +757,7 @@ fn an_answer_behind_the_loss_is_taken_in_the_same_turn() {
                 from_draft: false,
                 settles: false,
                 before: r.screen.current(),
+                doubted: None,
             });
         }
         r.screen.link = Link::Live(ForegroundWatch::lost_before(move || {
@@ -792,6 +794,7 @@ fn a_result_is_kept_only_for_the_item_that_asked() {
             settles: false,
             basis: Basis::Goals(Vec::new()),
             before: None,
+            doubted: None,
         });
         let response = json!({"request_id": "x", "status": "done",
             "result": {"kind": "workspace_path", "path": "/work/C1"}});
@@ -807,7 +810,7 @@ fn a_result_is_kept_only_for_the_item_that_asked() {
 #[test]
 fn a_request_that_failed_names_its_goal_unless_its_page_is_open() {
     use LinkError::{
-        Expired, InvalidAction, NoAnswer, NoConfirmation, Offline, ReadOnly, StaleSkills,
+        Expired, InvalidAction, Late, NoAnswer, NoConfirmation, Offline, ReadOnly, StaleSkills,
     };
     for (error, told) in [
         (Expired, T::Expired),
@@ -815,6 +818,7 @@ fn a_request_that_failed_names_its_goal_unless_its_page_is_open() {
         (InvalidAction, T::NotNow),
         (StaleSkills, T::Stale),
         (ReadOnly, T::NoRights),
+        (Late, T::Late),
         (NoAnswer, T::NoAnswer),
         (Offline, T::Unknown),
     ] {
@@ -831,6 +835,7 @@ fn a_request_that_failed_names_its_goal_unless_its_page_is_open() {
                 settles: false,
                 basis: r.screen.basis(None),
                 before: None,
+                doubted: None,
             });
             done.send(Err(error)).unwrap();
             r.draw();

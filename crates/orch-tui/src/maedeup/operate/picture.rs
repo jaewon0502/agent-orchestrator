@@ -96,6 +96,7 @@ impl Operate {
                 Ok(Ok(ProofOpen::NotOpened(_))) => self.tell(T::Rejected),
                 Ok(Err(LinkError::ReadOnly)) => self.tell(T::NoRights),
                 Ok(Err(LinkError::InvalidAction)) => self.tell(T::NotNow),
+                Ok(Err(LinkError::Late)) => self.tell(T::Late),
                 // Nothing was opened, so asking again is safe.
                 Ok(Err(LinkError::Offline)) | Err(TryRecvError::Disconnected) => {
                     self.tell(self.away);

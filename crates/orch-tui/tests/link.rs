@@ -319,7 +319,21 @@ impl EngineClient for Faults {
         self.mock.events(seq)
     }
 
+    fn try_act(
+        &mut self,
+        req: &ActionRequest,
+    ) -> Result<Result<ActionResponse, ClientError>, ClientError> {
+        match self.fault {
+            "unsent" => Err(ClientError::Offline("no greeting".into())),
+            "unreadable greeting" => Err(ClientError::Protocol("test".into())),
+            _ => Ok(self.act(req)),
+        }
+    }
+
     fn act(&mut self, req: &ActionRequest) -> Result<ActionResponse, ClientError> {
+        if matches!(self.fault, "unsent" | "unreadable greeting") {
+            return self.try_act(req)?;
+        }
         let mut response = self.mock.act(req)?;
         // The engine handled the request, but its reply never reached the screen.
         let lost = match self.fault {
@@ -537,6 +551,40 @@ fn a_lost_reply_is_not_resent_and_restores_no_dialog() {
             assert_eq!(link.client_mut().mock.requests().len(), sent, "{fault}");
         }
     }
+}
+
+#[test]
+fn an_action_that_was_not_handed_over_voids_the_consent_and_only_the_person_repeats_it() {
+    let mut link = with_fault("");
+    let now = link.client_mut().mock.now();
+    let request = resume(link.snapshot().unwrap());
+    link.client_mut().fault = "unsent";
+    assert_eq!(link.act(&request), Err(LinkError::Late));
+    assert_eq!(link.stop_all("stop".into()), Err(LinkError::Late));
+    assert!(link.client_mut().mock.requests().is_empty());
+    // The subscription is as before, so the same key works again.
+    link.client_mut().fault = "";
+    assert!(matches!(link.poll(), Ok(Sync::Events(_))) && link.writable());
+    let id = link.act(&request).unwrap().challenge.unwrap().challenge_id;
+    link.client_mut().fault = "unsent";
+    assert_eq!(link.confirm(&id, "enter".into(), now), Err(LinkError::Late));
+    link.client_mut().fault = "";
+    assert!(link.challenge().is_none());
+    assert_eq!(
+        link.confirm(&id, "again".into(), now),
+        Err(LinkError::NoConfirmation)
+    );
+    assert_eq!(link.client_mut().mock.requests().len(), 1);
+    assert_eq!(link.client_mut().snapshots, 1);
+}
+
+#[test]
+fn a_greeting_that_cannot_be_read_ends_the_session() {
+    let mut link = with_fault("unreadable greeting");
+    let request = resume(link.snapshot().unwrap());
+    assert_eq!(link.act(&request), Err(LinkError::Protocol));
+    assert!(link.snapshot().is_none() && !link.writable());
+    assert!(link.client_mut().mock.requests().is_empty());
 }
 
 #[test]
