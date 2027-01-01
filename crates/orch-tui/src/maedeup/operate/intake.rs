@@ -36,7 +36,7 @@ pub(super) struct Compose {
     /// The finished goal that this one goes on from (§25.6). Esc leads back to its page.
     pub from: Option<String>,
     /// The engine has opened the draft that goes on from it.
-    drafted: bool,
+    pub drafted: Option<String>,
     /// The sentence that goes out once it has.
     start: Option<Request>,
     /// Where this terminal is, or the folder of a draft. The engine can run somewhere else.
@@ -56,7 +56,7 @@ impl Compose {
     /// What goes out first for this start. The engine opens a draft that goes on from the
     /// finished goal, and the sentence then fills it. Without a sentence nothing is opened.
     pub fn first(&mut self, start: Request) -> Request {
-        let from = self.from.clone().filter(|_| !self.drafted);
+        let from = self.from.clone().filter(|_| self.drafted.is_none());
         let Some(goal_id) = from.filter(|_| matches!(start.params, P::Phase0Start { .. })) else {
             return start;
         };
@@ -97,7 +97,7 @@ impl Operate {
         };
         self.compose_in(path, now);
         if let Some(compose) = &mut self.compose {
-            compose.drafted = true;
+            compose.drafted = Some(goal.to_owned());
         }
     }
 
@@ -122,7 +122,7 @@ impl Operate {
         self.compose = Some(Compose {
             line: canvas::Typing::default(),
             from: None,
-            drafted: false,
+            drafted: None,
             start: None,
             path,
             choosing: false,
@@ -218,7 +218,7 @@ impl Operate {
         let (Some(s), Some(compose)) = (self.snapshot(), &self.compose) else {
             return false;
         };
-        if compose.from.is_some() || compose.drafted {
+        if compose.from.is_some() || compose.drafted.is_some() {
             return false;
         }
         let l = s.modes.locale;
@@ -409,14 +409,14 @@ impl Operate {
     }
 
     /// The answer to the draft that a sentence waits for. True if the sentence went out after it.
-    pub(super) fn fill_draft(&mut self, opened: bool, now: Instant) -> bool {
+    pub(super) fn fill_draft(&mut self, opened: Option<String>, now: Instant) -> bool {
         let Some(compose) = &mut self.compose else {
             return false;
         };
-        let Some(start) = compose.start.take().filter(|_| opened) else {
+        let (Some(start), Some(draft)) = (compose.start.take(), opened) else {
             return false;
         };
-        compose.drafted = true;
+        compose.drafted = Some(draft);
         self.submit_request(start, true, now);
         true
     }

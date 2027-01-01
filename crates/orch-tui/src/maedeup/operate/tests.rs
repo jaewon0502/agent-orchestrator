@@ -518,7 +518,7 @@ fn a_receipt_ends_the_wait_for_its_request() {
             question: None,
             from_draft: false,
             settles: false,
-            basis: Basis::Goals(Vec::new()),
+            basis: Basis::Goals(Vec::new(), None),
             before: r.screen.current(),
             doubted: None,
         });
@@ -792,7 +792,7 @@ fn a_result_is_kept_only_for_the_item_that_asked() {
             question: None,
             from_draft: false,
             settles: false,
-            basis: Basis::Goals(Vec::new()),
+            basis: Basis::Goals(Vec::new(), None),
             before: None,
             doubted: None,
         });

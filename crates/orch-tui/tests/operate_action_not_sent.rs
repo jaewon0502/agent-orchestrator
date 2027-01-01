@@ -228,7 +228,12 @@ fn follow_up() -> Rig {
     data["queries"]["folder"] = open["events"][1]["session"]["folder"].clone();
     let mut again = open.clone();
     again["events"] = json!([]);
-    data["responses"].as_array_mut().unwrap().push(again);
+    let mut filled = open["events"][1].clone();
+    filled["session"]["input_text"]["text"] = json!("mapapp");
+    let start = json!({"match": {"action": "phase0_start"}, "events": [filled], "response": {
+        "request_id": "", "status": "accepted", "result": {"kind": "goal", "goal_id": "G4"}}});
+    let responses = data["responses"].as_array_mut().unwrap();
+    responses.extend([again, start]);
     let mut r = Rig::start(&data, 35.0, OPERATE);
     r.key('g');
     r.settle();
@@ -241,9 +246,9 @@ fn follow_up() -> Rig {
     r
 }
 
-/// Send the follow-up without its sentence. That goes out only when the screen takes in that the
+/// Send the follow-up, and let `lost` become of its sentence. That goes out only when the screen takes in that the
 /// draft is open, which it does only while it is drawn. Nothing draws it before the fate is set.
-fn open_only(r: &mut Rig) {
+fn open_only(r: &mut Rig, lost: u8) {
     let asked = r.sent().len();
     r.enter();
     let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -251,10 +256,9 @@ fn open_only(r: &mut Rig) {
         assert!(std::time::Instant::now() < end, "no follow-up");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    fate(r, UNSENT);
+    fate(r, lost);
     r.until("the end of the wait", |r| !r.screen.busy());
     assert!(r.draw().contains("mapapp"));
-    assert!(!r.kinds().contains(&ActionKind::Phase0Start));
 }
 
 /// The answer that the draft is open also settles the try before, and the sentence did not go out
@@ -267,8 +271,9 @@ fn a_follow_up_whose_sentence_did_not_go_out_fills_the_one_draft() {
         r.enter();
         r.until("the end of the wait", |r| !r.screen.busy());
         r.settle();
-        open_only(&mut r);
+        open_only(&mut r, UNSENT);
         assert_eq!(r.screen.notice(), Some(T::Late));
+        assert!(!r.kinds().contains(&ActionKind::Phase0Start));
         r.settle();
         let asked = r.sent().len();
         r.enter();
@@ -278,6 +283,115 @@ fn a_follow_up_whose_sentence_did_not_go_out_fills_the_one_draft() {
         let drafts = mock.state().goals.iter().filter(|g| g.goal_id != "G3");
         assert_eq!(drafts.count(), 1);
     }
+}
+
+/// A finished goal with a screenshot. Something else in orch changes after a minute.
+fn with_picture(opens: bool) -> Rig {
+    let mut data = scenario("s5_proof_web");
+    if !opens {
+        data["responses"][0]["response"] = json!({"request_id": "", "status": "rejected",
+            "error": {"code": "refused", "message": {"key": "error.refused"}}});
+    }
+    let script = data["script"].as_array_mut().unwrap();
+    let mut other = script.iter().find(|e| e["event"]["kind"] == "counters");
+    let mut other = other.take().unwrap().clone();
+    other["after_s"] = json!(60);
+    script.push(other);
+    let mut r = Rig::start(&data, 35.0, OPERATE);
+    r.screen.set_state_dir("/work/orch-state".into());
+    r.screen.set_viewer(|_| true);
+    r.key('g');
+    r.settle();
+    r
+}
+
+#[test]
+fn a_picture_that_was_answered_says_nothing_about_the_action_before_it() {
+    for opens in [true, false] {
+        let mut r = with_picture(opens);
+        fate(&r, DROP);
+        r.key('x');
+        r.until("the end of the wait", |r| !r.screen.busy());
+        assert_eq!(r.screen.notice(), Some(T::NoAnswer));
+        r.settle();
+        r.key('o');
+        r.until("the picture", |r| !r.screen.busy());
+        let told = if opens { T::PictureOpened } else { T::Rejected };
+        assert_eq!(r.screen.notice(), Some(told));
+        r.settle();
+        fate(&r, UNSENT);
+        r.key('x');
+        r.until("the end of the wait", |r| !r.screen.busy());
+        assert_eq!(r.screen.notice(), Some(T::NoAnswer), "{opens}");
+    }
+}
+
+#[test]
+fn news_during_the_wait_for_a_picture_does_not_end_the_doubt() {
+    let mut r = with_picture(true);
+    fate(&r, DROP);
+    r.key('x');
+    r.until("the end of the wait", |r| !r.screen.busy());
+    r.settle();
+    r.wire.hold_answer.store(true, SeqCst);
+    r.key('o');
+    r.until("the request", |r| r.wire.waiting.load(SeqCst));
+    r.advance(60.0);
+    for _ in 0..50 {
+        r.draw();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    fate(&r, UNSENT);
+    r.wire.hold_answer.store(false, SeqCst);
+    r.until("the end of the wait", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(T::NoAnswer));
+}
+
+/// The draft that the follow-up itself opened is no news about the sentence that came after it.
+#[test]
+fn a_follow_up_whose_sentence_got_no_answer_stays_unknown() {
+    // Whether the screen knows the draft before the sentence goes out, or only later.
+    for known in [true, false] {
+        let mut r = follow_up();
+        if known {
+            fate(&r, LATE);
+            r.enter();
+            r.until("the end of the wait", |r| !r.screen.busy());
+            r.until("the draft", |r| {
+                r.mock.lock().unwrap().state().goals.len() > 1
+            });
+            go_on(&mut r);
+            r.settle();
+        } else {
+            r.wire.hold_events.store(true, SeqCst);
+        }
+        open_only(&mut r, DROP);
+        assert_eq!(r.screen.notice(), Some(T::NoAnswer), "{known}");
+        r.wire.hold_events.store(false, SeqCst);
+        go_on(&mut r);
+        assert_eq!(r.screen.notice(), Some(T::NoAnswer), "{known}");
+        r.settle();
+        fate(&r, UNSENT);
+        r.enter();
+        r.until("the end of the wait", |r| !r.screen.busy());
+        assert_eq!(r.screen.notice(), Some(T::NoAnswer), "{known}");
+        assert!(!r.kinds().contains(&ActionKind::Phase0Start));
+    }
+}
+
+/// Once the engine has written the sentence into that draft, there is something to look at.
+#[test]
+fn a_draft_that_was_filled_is_a_new_state() {
+    let mut r = follow_up();
+    r.wire.hold_events.store(true, SeqCst);
+    open_only(&mut r, LATE);
+    assert_eq!(r.screen.notice(), Some(T::NoAnswer));
+    assert_eq!(
+        r.kinds(),
+        [ActionKind::GoalFollowup, ActionKind::Phase0Start]
+    );
+    r.wire.hold_events.store(false, SeqCst);
+    r.until("the new state", |r| r.screen.notice() == Some(T::NewState));
 }
 
 /// What waited behind it was meant for a state that did not come.

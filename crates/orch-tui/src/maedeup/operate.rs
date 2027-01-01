@@ -252,8 +252,9 @@ struct Sent {
 #[derive(Clone, PartialEq)]
 enum Basis {
     Goal(String, Option<Content>),
-    /// A request that starts a goal has none yet.
-    Goals(Vec<String>),
+    /// A request that starts a goal has none yet. The draft that this screen opened for it is no
+    /// news while nobody has written its goal.
+    Goals(Vec<String>, Option<String>),
 }
 
 /// A page that waits for the effect of its last request.
@@ -774,8 +775,7 @@ impl Operate {
     fn basis(&self, goal: Option<&str>) -> Basis {
         let s = self.snapshot();
         let Some(goal) = goal else {
-            let goals = s.map(|s| s.goals.iter().map(|g| g.goal_id.clone()).collect());
-            return Basis::Goals(goals.unwrap_or_default());
+            return self.goals_but(self.compose.as_ref().and_then(|c| c.drafted.clone()));
         };
         let content = s.and_then(|s| {
             if goal.is_empty() {
@@ -799,11 +799,28 @@ impl Operate {
         Basis::Goal(goal.to_owned(), content)
     }
 
+    fn goals_but(&self, own: Option<String>) -> Basis {
+        let mut goals = Vec::new();
+        if let Some(s) = self.snapshot() {
+            let empty = |goal: &str| {
+                let mut all = s.phase0.iter();
+                all.find(|p| p.goal_id == goal).is_none_or(intake::draft)
+            };
+            for goal in &s.goals {
+                let id = &goal.goal_id;
+                if own.as_ref() != Some(id) || goal.phase != Phase::Intake || !empty(id) {
+                    goals.push(id.clone());
+                }
+            }
+        }
+        Basis::Goals(goals, own)
+    }
+
     /// The same as `old`, read from the newest frame.
     fn basis_now(&self, old: &Basis) -> Basis {
         match old {
             Basis::Goal(goal, _) => self.basis(Some(goal)),
-            Basis::Goals(_) => self.basis(None),
+            Basis::Goals(_, draft) => self.goals_but(draft.clone()),
         }
     }
 
@@ -1361,7 +1378,10 @@ impl Operate {
         self.note_questions(chosen);
         if self.goal_page && after.is_none() && asks.is_none() {
             self.goal_page = false;
-            self.tell(T::MovedOn);
+            // A line written from that page has left it, and no goal moved.
+            if self.compose.is_none() {
+                self.tell(T::MovedOn);
+            }
         }
         self.show_started(now);
         if restarted {
@@ -1490,9 +1510,12 @@ impl Operate {
         let took =
             |r: &ActionResponse| matches!(r.status, ActionStatus::Done | ActionStatus::Accepted);
         self.hand.answered(result.as_ref().is_ok_and(took));
-        let opened =
-            |r: &ActionResponse| took(r) && matches!(r.result, Some(ActionResult::Goal { .. }));
-        if self.fill_draft(result.as_ref().is_ok_and(opened), now) {
+        let opened = result.as_ref().ok().filter(|r| took(r));
+        let opened = opened.and_then(|r| match &r.result {
+            Some(ActionResult::Goal { goal_id }) => Some(goal_id.clone()),
+            _ => None,
+        });
+        if self.fill_draft(opened, now) {
             return;
         }
         let asks = |r: &ActionResponse| r.status == ActionStatus::NeedsConfirm;
