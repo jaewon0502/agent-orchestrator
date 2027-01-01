@@ -189,6 +189,97 @@ fn a_picture_that_was_not_asked_for_is_called_unsent() {
     assert!(r.none_sent());
 }
 
+/// Opening a picture changes nothing, so that it did not go out is no news about the action before.
+#[test]
+fn an_unsent_picture_does_not_hide_that_the_action_before_is_unknown() {
+    let mut data = scenario("s5_proof_web");
+    let read = scenario("s5_web")["responses"][0].clone();
+    assert_eq!(read["match"]["action"], "briefing_mark_read");
+    data["responses"].as_array_mut().unwrap().push(read);
+    let mut r = Rig::start(&data, 35.0, OPERATE);
+    r.screen.set_state_dir("/work/orch-state".into());
+    r.screen.set_viewer(|_| panic!("nothing to show"));
+    r.key('g');
+    r.settle();
+    // The engine carries it out, but neither its answer nor the new state has come.
+    r.wire.hold_events.store(true, SeqCst);
+    fate(&r, LATE);
+    r.key('x');
+    r.until("the end of the wait", |r| !r.screen.busy());
+    assert_eq!(r.screen.notice(), Some(T::NoAnswer));
+    for key in ['o', 'x', 'o'] {
+        r.settle();
+        fate(&r, UNSENT);
+        r.key(key);
+        r.until("the end of the wait", |r| !r.screen.busy());
+        says(&mut r, T::NoAnswer, Locale::Ko);
+    }
+    assert_eq!(r.kinds(), [ActionKind::BriefingMarkRead]);
+    r.wire.hold_events.store(false, SeqCst);
+    r.until("the new state", |r| r.screen.notice() == Some(T::NewState));
+}
+
+/// A follow-up of a finished goal with its sentence written. The engine opens one draft for it and
+/// gives the same one when it is asked again.
+fn follow_up() -> Rig {
+    let mut data = scenario("s5_web");
+    let open = data["responses"][1].clone();
+    assert_eq!(open["match"]["action"], "goal_followup");
+    data["queries"]["folder"] = open["events"][1]["session"]["folder"].clone();
+    let mut again = open.clone();
+    again["events"] = json!([]);
+    data["responses"].as_array_mut().unwrap().push(again);
+    let mut r = Rig::start(&data, 35.0, OPERATE);
+    r.key('g');
+    r.settle();
+    r.key('3');
+    r.until_shown("/work/demo");
+    for c in "mapapp".chars() {
+        r.key(c);
+    }
+    r.settle();
+    r
+}
+
+/// Send the follow-up without its sentence. That goes out only when the screen takes in that the
+/// draft is open, which it does only while it is drawn. Nothing draws it before the fate is set.
+fn open_only(r: &mut Rig) {
+    let asked = r.sent().len();
+    r.enter();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while r.sent().len() == asked {
+        assert!(std::time::Instant::now() < end, "no follow-up");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    fate(r, UNSENT);
+    r.until("the end of the wait", |r| !r.screen.busy());
+    assert!(r.draw().contains("mapapp"));
+    assert!(!r.kinds().contains(&ActionKind::Phase0Start));
+}
+
+/// The answer that the draft is open also settles the try before, and the sentence did not go out
+/// in either of them: nothing is made twice.
+#[test]
+fn a_follow_up_whose_sentence_did_not_go_out_fills_the_one_draft() {
+    for lost in [DROP, LATE] {
+        let mut r = follow_up();
+        fate(&r, lost);
+        r.enter();
+        r.until("the end of the wait", |r| !r.screen.busy());
+        r.settle();
+        open_only(&mut r);
+        assert_eq!(r.screen.notice(), Some(T::Late));
+        r.settle();
+        let asked = r.sent().len();
+        r.enter();
+        r.until("the sentence", |r| r.sent().len() > asked);
+        assert_eq!(r.kinds()[asked..], [ActionKind::Phase0Start]);
+        let mock = r.mock.lock().unwrap();
+        let drafts = mock.state().goals.iter().filter(|g| g.goal_id != "G3");
+        assert_eq!(drafts.count(), 1);
+    }
+}
+
 /// What waited behind it was meant for a state that did not come.
 #[test]
 fn an_unsent_action_voids_the_writes_and_the_screen_before_it() {

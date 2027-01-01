@@ -1,6 +1,6 @@
 //! Opening a screenshot of the proof (DESIGN.md §25.6, §27.5). The engine checks the file and the
 //! link checks the path. Only that path is given to the system's viewer, without a shell.
-use super::{LinkError, Notice, Operate, T, request_id};
+use super::{Basis, LinkError, Notice, Operate, T, request_id};
 use crate::link::ProofOpen;
 use orch_contract::{ActionStatus, ProofBundle};
 use std::{
@@ -18,7 +18,11 @@ use std::{
 pub(super) type Viewer = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 pub(super) enum Picture {
-    Asked(Receiver<Result<ProofOpen, LinkError>>),
+    /// With the result that nobody knew when it was asked for.
+    Asked(
+        Receiver<Result<ProofOpen, LinkError>>,
+        Option<(Basis, Option<String>)>,
+    ),
     Opening(PathBuf, Receiver<bool>),
 }
 
@@ -69,7 +73,7 @@ impl Operate {
         });
         match asked {
             Ok(reply) => {
-                self.picture = Some(Picture::Asked(reply));
+                self.picture = Some(Picture::Asked(reply, self.unsure.take()));
                 self.notice = None;
             }
             Err(LinkError::ReadOnly) => self.tell(T::NoRights),
@@ -81,8 +85,8 @@ impl Operate {
     pub(super) fn show_picture(&mut self) {
         match self.picture.take() {
             None => {}
-            Some(Picture::Asked(reply)) => match reply.try_recv() {
-                Err(TryRecvError::Empty) => self.picture = Some(Picture::Asked(reply)),
+            Some(Picture::Asked(reply, doubted)) => match reply.try_recv() {
+                Err(TryRecvError::Empty) => self.picture = Some(Picture::Asked(reply, doubted)),
                 Ok(Ok(ProofOpen::File(path))) => {
                     let (done, shown) = mpsc::channel();
                     let (path, viewer) = (path.as_path().to_owned(), Arc::clone(&self.viewer));
@@ -96,7 +100,11 @@ impl Operate {
                 Ok(Ok(ProofOpen::NotOpened(_))) => self.tell(T::Rejected),
                 Ok(Err(LinkError::ReadOnly)) => self.tell(T::NoRights),
                 Ok(Err(LinkError::InvalidAction)) => self.tell(T::NotNow),
-                Ok(Err(LinkError::Late)) => self.tell(T::Late),
+                // The action before may have been carried out, so nobody is told to try again.
+                Ok(Err(LinkError::Late)) => match doubted {
+                    Some((basis, about)) => self.doubt(T::NoAnswer, basis, about),
+                    None => self.tell(T::Late),
+                },
                 // Nothing was opened, so asking again is safe.
                 Ok(Err(LinkError::Offline)) | Err(TryRecvError::Disconnected) => {
                     self.tell(self.away);
