@@ -157,10 +157,29 @@ fn each_decision_opens_its_own_card() {
     }
 }
 
-/// Answers of the engine to one action, which then does this.
-fn answers_with(data: &mut Value, action: &str, events: &[Value]) {
+/// The engine asks about the action, as its menu says, and does this once that is confirmed.
+fn asks_then(data: &mut Value, action: &str, events: &[Value]) {
+    let label = json!({"key": format!("action.{action}.label"), "args": {}});
     let done = json!({"request_id": "", "status": "done"});
-    data["responses"] = json!([{"match": {"action": action}, "response": done, "events": events}]);
+    data["responses"] = json!([
+        {"match": {"action": action}, "response": {
+            "request_id": "", "status": "needs_confirm", "challenge": {
+                "challenge_id": "ch-1", "op": action, "op_label": label,
+                "human_only": action == "hold_retry_hint", "expires_at": 1_999_999_999.0}}},
+        {"match": {"action": "confirm"}, "response": done, "events": events},
+    ]);
+}
+
+/// Answer the engine's question with yes. The connection that it came on is still there.
+#[track_caller]
+fn confirms(r: &mut Rig) {
+    r.idle();
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::KeysDialog)), "{shown}");
+    assert_eq!(r.sent().len(), 1);
+    r.enter();
+    r.idle();
+    assert_eq!(r.wire.hellos.load(SeqCst), 1);
 }
 
 fn gone(card: Card) -> Value {
@@ -177,7 +196,7 @@ fn card_in(card: Card, state: &str) -> Value {
 #[track_caller]
 fn sent_once(r: &Rig, kind: ActionKind, card: Card) {
     let sent = r.sent();
-    assert_eq!(r.kinds(), [kind]);
+    assert_eq!(r.kinds(), [kind, ActionKind::Confirm]);
     let target = sent[0].target.as_ref().unwrap();
     assert_eq!(target.id, card.0);
     let item = format!("unhold:{}", card.0);
@@ -189,12 +208,12 @@ fn sent_once(r: &Rig, kind: ActionKind, card: Card) {
 fn a_skip_goes_out_once_and_leaves_the_goal_finished() {
     let mut data = undone("done", &[LAST, EARLIER]);
     let after = [card_in(LAST, "cancelled"), gone(LAST)];
-    answers_with(&mut data, "hold_skip_card", &after);
+    asks_then(&mut data, "hold_skip_card", &after);
     let mut r = home(&data);
     r.enter();
     shows_hold(&mut r, LAST);
     r.key('3');
-    r.idle();
+    confirms(&mut r);
     sent_once(&r, ActionKind::HoldSkipCard, LAST);
     let params = &r.sent()[0].params;
     assert!(matches!(params, ActionParams::HoldSkipCard { card_id } if card_id == LAST.0));
@@ -211,7 +230,7 @@ fn a_skip_goes_out_once_and_leaves_the_goal_finished() {
 fn a_hint_goes_out_once_and_the_goal_runs_again() {
     let mut data = undone("done", &[LAST, EARLIER]);
     let after = [card_in(LAST, "ready"), gone(LAST), moved("done", "running")];
-    answers_with(&mut data, "hold_retry_hint", &after);
+    asks_then(&mut data, "hold_retry_hint", &after);
     let mut r = home(&data);
     r.enter();
     shows_hold(&mut r, LAST);
@@ -222,7 +241,7 @@ fn a_hint_goes_out_once_and_the_goal_runs_again() {
     }
     r.settle();
     r.enter();
-    r.idle();
+    confirms(&mut r);
     sent_once(&r, ActionKind::HoldRetryHint, LAST);
     let params = &r.sent()[0].params;
     assert!(
@@ -237,7 +256,7 @@ fn a_hint_goes_out_once_and_the_goal_runs_again() {
     r.key('3');
     r.key('1');
     r.idle();
-    assert_eq!(r.sent().len(), 1);
+    sent_once(&r, ActionKind::HoldRetryHint, LAST);
 }
 
 /// Send these events to the screen behind the person's back.
