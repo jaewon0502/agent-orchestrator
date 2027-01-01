@@ -1789,12 +1789,12 @@ impl Operate {
         if self.palette.is_some() {
             return self.palette_key(key, now);
         }
-        if self.finding() {
-            self.find_key(key, now);
-            return false;
-        }
         if typing && modifiers == KeyModifiers::CONTROL && key.code == Char('e') {
             self.edit_paste();
+            return false;
+        }
+        if self.finding() {
+            self.find_key(key, now);
             return false;
         }
         let latin = match key.code {
