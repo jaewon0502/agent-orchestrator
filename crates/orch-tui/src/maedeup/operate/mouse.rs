@@ -129,8 +129,10 @@ impl Operate {
             return;
         }
         if wheel {
-            if self.draft.get_mut().is_some() {
+            if self.draft.get_mut().is_some() || self.finding() {
                 // The arrows belong to the input, the wheel to the page above it.
+                let follows = self.follow.get() && !self.finding();
+                self.follow.set(follows);
                 let at = self.scroll.get();
                 self.scroll.set(if up {
                     at.saturating_sub(1)
@@ -167,8 +169,24 @@ impl Operate {
         }
     }
 
+    /// Whether the text of the page waits for `Ctrl+C`.
+    pub(super) fn page_selected(&self) -> bool {
+        let picked = self.mouse.borrow().selection();
+        picked.is_some_and(|(pane, _)| pane == Focus::LivePeek)
+    }
+
+    pub(super) fn drop_page_selection(&mut self) {
+        if self.page_selected() {
+            self.mouse.get_mut().clear_selection();
+        }
+    }
+
     /// `Ctrl+C` on a selection. False without one.
     pub(super) fn copy_selection(&mut self) -> bool {
+        if !self.painted.get() {
+            // The page that was selected is not on the screen now.
+            self.drop_page_selection();
+        }
         let locale = self.locale();
         let mouse = self.mouse.get_mut();
         let picked = match (mouse.selection(), self.draft.get_mut()) {
@@ -177,6 +195,8 @@ impl Operate {
                 let behind = Folded::new(locale, &draft.editor).behind(shown);
                 draft.editor.text().get(behind)
             }
+            // All of the page is marked, with what came in since.
+            (Some((Focus::LivePeek, _)), _) => mouse.text(Focus::LivePeek),
             _ => mouse.selected(),
         };
         let Some(text) = picked.map(paste::plain) else {
