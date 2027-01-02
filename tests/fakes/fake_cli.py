@@ -125,9 +125,10 @@ def main() -> int:
     if not stderr_first:
         _write_stderr()
 
-    sleep = float(env("FAKE_SLEEP", "0"))
-    if sleep:
-        time.sleep(sleep)
+    # In naps: a signal that comes just as a sleep begins is handled only after that sleep.
+    end = time.monotonic() + float(env("FAKE_SLEEP", "0"))
+    while (left := end - time.monotonic()) > 0:
+        time.sleep(min(left, 0.05))
     return int(env("FAKE_EXIT", "0"))
 
 

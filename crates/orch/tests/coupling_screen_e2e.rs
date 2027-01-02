@@ -762,6 +762,8 @@ fn press_until(
 /// the keys. The last page stays, or gives way to `END` once a second key came.
 struct Pages {
     pages: Vec<(String, usize)>,
+    /// How long one look takes.
+    slow: Duration,
     looks: Cell<usize>,
     keys: Cell<usize>,
 }
@@ -774,6 +776,7 @@ impl Pages {
     fn new(pages: &[(&str, usize)]) -> Self {
         Self {
             pages: pages.iter().map(|(p, n)| ((*p).to_owned(), *n)).collect(),
+            slow: Duration::ZERO,
             looks: Cell::new(0),
             keys: Cell::new(0),
         }
@@ -782,6 +785,7 @@ impl Pages {
 
 impl Terminal for Pages {
     fn page(&self) -> String {
+        thread::sleep(self.slow);
         let mut look = self.looks.replace(self.looks.get() + 1);
         if self.keys.get() > 1 {
             return END.to_owned();
@@ -808,6 +812,16 @@ fn pressed(pages: &[(&str, usize)]) -> usize {
     // Every look after the first counts as one that came late.
     press_until(&at, "\r", |page| page == END, AT_ONCE).unwrap();
     at.keys.get()
+}
+
+/// The page on which one key ends, and how often it was pressed by then. The end comes after a
+/// number of looks and not after a time, so a slow machine sees the last page as often as a fast
+/// one, and no run has to be done again.
+fn left(at: &Pages) -> (String, usize) {
+    let enough = 4 * at.pages.len();
+    let done = |page: &str| page == END || at.looks.get() > enough;
+    let page = press_until(at, "\r", done, AT_ONCE).unwrap();
+    (page, at.keys.get())
 }
 
 #[test]
@@ -841,7 +855,6 @@ fn a_key_that_the_engine_never_answered_is_not_pressed_again() {
     let silent = text("ui.operate.result.no_answer");
     let unknown = text("ui.operate.result.unknown");
     let offline = format!("{}\n{unknown}", text("ui.operate.offline"));
-    let times = (Duration::ZERO, Duration::ZERO, Duration::from_millis(50));
     let (old, loading) = (text("ui.operate.old_again"), text("ui.operate.loading"));
     // The same, once something else came from the engine. It says nothing about the key.
     let new_state = text("ui.operate.result.new_state");
@@ -860,11 +873,32 @@ fn a_key_that_the_engine_never_answered_is_not_pressed_again() {
         pages.extend(between.iter().map(|page| (page.as_str(), 1)));
         pages.push((last, 1));
         let at = Pages::new(&pages);
-        let page = press_until(&at, "\r", |page| page == END, times);
-        assert_eq!((page, at.keys.get()), (Err(last.clone()), 1), "{between:?}");
+        assert_eq!(left(&at), (last.clone(), 1), "{between:?}");
     }
+    // Once the time is over, the page it ended on is the error.
+    let at = Pages::new(&[(&silent, 1)]);
+    let none = Duration::ZERO;
+    let page = press_until(&at, "\r", |_| false, (none, none, none));
+    assert_eq!((page, at.keys.get()), (Err(silent.clone()), 1));
     // What an earlier key left there is about that key.
     assert_eq!(pressed(&[(&silent, 9)]), 2);
+}
+
+#[test]
+fn a_key_sent_twice_is_told_from_a_page_that_comes_late() {
+    let old = fixed(&KO, "ui.operate.old_again");
+    let silent = fixed(&KO, "ui.operate.result.no_answer");
+    let pages = [("a question", 1), (old.as_str(), 1), (silent.as_str(), 1)];
+    // One key went out before, so the key of this step is the second one.
+    let twice = Pages::new(&pages);
+    twice.keys.set(1);
+    assert_eq!(left(&twice), (END.to_owned(), 2));
+    // This machine takes longer than 50 ms to get to the last page.
+    let late = Pages {
+        slow: Duration::from_millis(30),
+        ..Pages::new(&pages)
+    };
+    assert_eq!(left(&late), (silent, 1));
 }
 
 #[test]

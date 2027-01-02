@@ -208,16 +208,21 @@ fn codex_worker_snapshots_only_completed_turns() {
             .map(|o| serde_json::from_str::<serde_json::Value>(&o.line).unwrap())
             .map(|line| line["type"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(
-            kinds,
-            [
-                "thread.started",
-                "turn.started",
-                "item.completed",
-                "turn.completed"
-            ],
-            "{attempt}"
-        );
+        // The worker checked its paths twice: a file that is not its own ends the first with 1,
+        // which does not fail the turn.
+        let checks = if mode == "FAKE_CHECK" { 2 } else { 0 };
+        let mut told = vec!["thread.started", "turn.started"];
+        told.extend(["item.started", "item.completed"].repeat(checks));
+        told.extend(["item.completed", "turn.completed"]);
+        assert_eq!(kinds, told, "{attempt}");
+        let events = heard.iter().flat_map(|o| &o.events);
+        let failed: Vec<_> = events
+            .filter_map(|e| match &e.body {
+                EventBody::ToolResult(result) => Some(result.is_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, [true, false][..checks], "{attempt}");
         assert!(
             heard
                 .iter()
