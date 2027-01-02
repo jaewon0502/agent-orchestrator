@@ -1326,7 +1326,10 @@ impl Operate {
             self.picking = false;
             self.at_input = false;
             self.refusals.clear();
-            self.scroll.set(0);
+            // A page that grows is read on at its line (§26.3). It stands for no request.
+            if !self.follows() {
+                self.scroll.set(0);
+            }
             if let Some(s) = self.session().filter(|_| !self.stopping()) {
                 self.row = s
                     .questions
