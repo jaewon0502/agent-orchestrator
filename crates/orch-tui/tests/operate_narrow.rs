@@ -250,7 +250,10 @@ fn a_reason_that_does_not_fit_is_marked() {
     let shown = r.draw();
     assert!(!squash(&shown).contains(end), "{shown}");
     let rows: Vec<_> = shown.lines().collect();
-    let foot = rows.iter().rposition(|row| row.contains(ko(T::StopKey)));
+    // The sentence is still on its line, so `!` is a letter of it.
+    let foot = rows
+        .iter()
+        .rposition(|row| row.contains(ko(T::StopKeyText)));
     let last = rows[foot.unwrap() - 1].trim_end();
     assert!(last.ends_with('…'), "{shown}");
     r.size = (100, 50);

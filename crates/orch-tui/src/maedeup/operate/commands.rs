@@ -2,7 +2,7 @@
 //! runs the same key as on the home. The typed words are never run themselves.
 use super::{HomePage, Operate, T, over, running};
 use crate::{
-    interaction::{Command, MISSING_PAGES, Palette, paste},
+    interaction::{Command, MISSING_PAGES, Palette, editor::Editor, paste},
     maedeup::theme::*,
 };
 use orch_contract::Locale;
@@ -10,9 +10,10 @@ use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Position, Rect},
-    text::Line,
 };
 use std::time::Instant;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) fn name(command: Command) -> T {
     match command {
@@ -35,11 +36,10 @@ pub(super) fn name(command: Command) -> T {
 }
 
 impl Operate {
-    pub(super) fn open_palette(&mut self, now: Instant) {
-        if self.canvas_blank() {
-            self.close_compose(now);
-        }
-        if self.draft.get_mut().is_some() {
+    pub(super) fn open_palette(&mut self) {
+        // An empty line waits below the search. A text is not given up for it.
+        let (sent, draft) = (self.sent.is_some(), self.draft.get_mut().as_ref());
+        if draft.is_some_and(|d| sent || !d.editor.text().is_empty()) {
             return self.tell(T::PaletteBusy);
         }
         // The log belongs to the attempt that is being watched.
@@ -78,9 +78,17 @@ impl Operate {
             KeyCode::Char(c) if plain && paste::printable(c) => {
                 palette.paste(c.encode_utf8(&mut [0; 4]));
             }
-            KeyCode::Char(_) => {}
-            code if plain => palette.navigate(code),
-            _ => {}
+            KeyCode::Char(c @ ('n' | 'p' | 'j' | 'k'))
+                if key.modifiers == KeyModifiers::CONTROL =>
+            {
+                palette.navigate(if matches!(c, 'n' | 'j') {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Up
+                });
+            }
+            code if plain && !matches!(code, KeyCode::Char(_)) => palette.navigate(code),
+            _ => palette.chord(key),
         }
         false
     }
@@ -90,6 +98,15 @@ impl Operate {
             Command::ToggleMouse => {
                 self.toggle_mouse();
                 return false;
+            }
+            _ if self.draft.get_mut().is_some() => {
+                // The empty line that the search was opened over.
+                if self.compose.is_some() {
+                    self.close_compose(now);
+                } else {
+                    self.draft.replace(None);
+                }
+                return self.run_command(command, now);
             }
             Command::Quit => return self.quit(now),
             Command::RawLog => {}
@@ -130,8 +147,20 @@ impl Operate {
         background(a, b);
         let inner = panel(b, a, format!(" {} ", T::Palette.text(l)), GOLD);
         let query = palette.query();
-        line(b, inner, 0, format!("> {}", query.text()), WHITE);
-        let at = Line::from(&query.text()[..query.cursor()]).width() as u16 + 2;
+        // Words that are longer than the window move with the caret.
+        let mut words = Editor::default();
+        words.insert(query.text());
+        words.set_cursor(query.cursor());
+        let view = words.viewport(inner.width.saturating_sub(2).into(), 1);
+        let (mut shown, mut column) = (String::from("> "), 0);
+        for g in query.text().graphemes(true) {
+            if column >= view.left {
+                shown.push_str(g);
+            }
+            column += g.width();
+        }
+        line(b, inner, 0, shown, WHITE);
+        let at = (view.column - view.left) as u16 + 2;
         let at = Position::new(inner.x + at, inner.y);
         if inner.contains(at) {
             self.cursor.set(Some(at));
