@@ -23,6 +23,11 @@ enum Act {
         row: Option<String>,
         press: bool,
     },
+    /// Open the diagnosis of this undone card's row on the page of its finished goal.
+    Hold {
+        goal: String,
+        row: String,
+    },
     Run(Step),
     Over(Page),
     /// Nothing here can act on it: only its text can be read.
@@ -137,17 +142,29 @@ impl Operate {
         Some((goal, listed.then(|| row.item_id.clone())))
     }
 
-    fn act_of(&self, s: &Snapshot, row: &TodoItem, key: &str) -> Option<Act> {
-        let page = self.page_of(s, row);
-        if key == "enter"
-            && let Some((goal, row)) = page
-        {
-            return Some(Act::Page {
-                goal,
-                row,
-                press: false,
-            });
+    /// What Enter on this row opens. The page of a finished goal has no list with the row of an
+    /// undone card in it, so its diagnosis opens at once.
+    fn open_of(&self, s: &Snapshot, row: &TodoItem) -> Option<Act> {
+        let (goal, listed) = self.page_of(s, row)?;
+        let ended = s.goals.iter().any(|g| g.goal_id == goal && finished(g));
+        if ended && running::undone_hold(s, &goal, &row.item_id).is_some() {
+            let row = row.item_id.clone();
+            return Some(Act::Hold { goal, row });
         }
+        Some(Act::Page {
+            goal,
+            row: listed,
+            press: false,
+        })
+    }
+
+    fn act_of(&self, s: &Snapshot, row: &TodoItem, key: &str) -> Option<Act> {
+        if key == "enter"
+            && let Some(act) = self.open_of(s, row)
+        {
+            return Some(act);
+        }
+        let page = self.page_of(s, row);
         if key == "enter"
             && row.kind == TodoKind::BriefingUnread
             && let Some(target) = &row.target
@@ -361,6 +378,11 @@ impl Operate {
                     self.act_on_page(code, now);
                 }
             }
+            Act::Hold { goal, row } => {
+                self.show(goal, now);
+                // It was opened from no row of that page.
+                self.open.push((row, NO_ROW, None));
+            }
             Act::Run(step) => self.run_step(step, now),
             Act::Over(page) => self.open_over(page, now),
         }
@@ -385,13 +407,7 @@ impl Operate {
                 && target.is_some_and(|t| t.kind == Kind::Card && t.id == *id)
         };
         let row = s.todo.decide_now.iter().chain(&s.todo.fyi).find(holds);
-        let page = row.and_then(|row| self.page_of(s, row));
-        let (goal, row) = page.ok_or(T::PeekNone)?;
-        Ok(Act::Page {
-            goal,
-            row,
-            press: false,
-        })
+        row.and_then(|row| self.open_of(s, row)).ok_or(T::PeekNone)
     }
 
     fn enter_on_card(&self) -> Option<String> {
@@ -484,7 +500,9 @@ impl Operate {
             let spec = row.actions.iter().find(|a| a.key == name);
             let text = match (&act, spec) {
                 (Act::Read, _) => T::RowRead.text(l).into(),
-                (Act::Page { press: false, .. } | Act::Over(_), _) => T::RowOpen.text(l).into(),
+                (Act::Page { press: false, .. } | Act::Hold { .. } | Act::Over(_), _) => {
+                    T::RowOpen.text(l).into()
+                }
                 (_, Some(spec)) => running::act_name(l, spec),
                 (_, None) => continue,
             };

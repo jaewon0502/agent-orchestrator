@@ -1899,6 +1899,14 @@ impl Operate {
             Char('g') if self.answering() => self.leave_page(now),
             Esc if !self.open.is_empty() => {
                 if let Some((_, row, name)) = self.open.pop() {
+                    if row == NO_ROW {
+                        // The home opened it, so that is where the person came from.
+                        self.row = 0;
+                        self.refusals.clear();
+                        self.notice = None;
+                        self.leave_page(now);
+                        return false;
+                    }
                     (self.row, self.picked) = (row, name);
                 }
                 self.result = None;
