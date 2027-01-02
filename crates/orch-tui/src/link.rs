@@ -87,7 +87,8 @@ pub enum LinkError {
     Expired,
     /// The request went out and no answer came. It may have been carried out. Never sent again.
     NoAnswer,
-    /// A lookup got no answer in time. Nothing was sent that changes anything.
+    /// A lookup got no answer in time, or an action could not be handed over at all. Nothing
+    /// was sent that changes anything, so the person may try again.
     Late,
 }
 
@@ -608,7 +609,15 @@ impl<C: EngineClient> EngineLink<C> {
         if issued.is_some_and(|old| !old.ptr_eq(&grant)) {
             return Err(LinkError::NoConfirmation);
         }
-        let reply = self.client.act(request);
+        let reply = match self.client.try_act(request) {
+            Ok(reply) => reply,
+            // Nothing was written. Consent is void all the same: only the person tries again.
+            Err(ClientError::Offline(_)) if request.action != ActionKind::ExitChoice => {
+                self.retire_input();
+                return Err(LinkError::Late);
+            }
+            Err(e) => Err(e),
+        };
         // An action has a connection of its own, so silence there says nothing about the
         // subscription: the next poll tells whether that is alive. A busy engine is no
         // different, because it can also say so after it started. Consent given before is

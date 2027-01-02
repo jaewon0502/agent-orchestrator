@@ -244,14 +244,17 @@ struct Sent {
     basis: Basis,
     /// The page the request was made from, to notice when its effect arrives.
     before: Option<Content>,
+    /// The result of the request before it, if nobody knew that when this one went out.
+    doubted: Option<(Basis, Option<String>)>,
 }
 
 /// What only the engine can change: no page the person opens and no answer it reads is part.
 #[derive(Clone, PartialEq)]
 enum Basis {
     Goal(String, Option<Content>),
-    /// A request that starts a goal has none yet.
-    Goals(Vec<String>),
+    /// A request that starts a goal has none yet. The draft that this screen opened for it is no
+    /// news while nobody has written its goal.
+    Goals(Vec<String>, Option<String>),
 }
 
 /// A page that waits for the effect of its last request.
@@ -371,6 +374,8 @@ pub struct Operate {
     asker: Option<String>,
     /// What that request was about, for the person's answer to the engine's question.
     asked: Option<String>,
+    /// The result that nobody knew when the action of that question went out.
+    asked_in_doubt: Option<(Basis, Option<String>)>,
     /// The route or the held change of the last request. The engine's question does not name it.
     named: Option<String>,
     draft: RefCell<Option<Draft>>,
@@ -395,6 +400,10 @@ pub struct Operate {
     settling: Option<Settling>,
     /// The state before a request whose result is unknown, and what the request was about.
     unsure: Option<(Basis, Option<String>)>,
+    /// What a picture was told with while that result was unknown.
+    picture_word: Option<T>,
+    /// The word that a full stop was not sent is set aside while news comes in.
+    stop_unsent: bool,
     /// The engine process of the last frame.
     run: Option<String>,
     /// The language of the last frame. A lost connection does not change it.
@@ -618,6 +627,7 @@ impl Operate {
             landed: None,
             asker: None,
             asked: None,
+            asked_in_doubt: None,
             named: None,
             draft: RefCell::new(None),
             dialog: None,
@@ -635,6 +645,8 @@ impl Operate {
             stop: None,
             settling: None,
             unsure: None,
+            picture_word: None,
+            stop_unsent: false,
             run: None,
             locale: Locale::Ko,
             state_dir: None,
@@ -766,8 +778,7 @@ impl Operate {
     fn basis(&self, goal: Option<&str>) -> Basis {
         let s = self.snapshot();
         let Some(goal) = goal else {
-            let goals = s.map(|s| s.goals.iter().map(|g| g.goal_id.clone()).collect());
-            return Basis::Goals(goals.unwrap_or_default());
+            return self.goals_but(self.compose.as_ref().and_then(|c| c.drafted.clone()));
         };
         let content = s.and_then(|s| {
             if goal.is_empty() {
@@ -791,11 +802,28 @@ impl Operate {
         Basis::Goal(goal.to_owned(), content)
     }
 
+    fn goals_but(&self, own: Option<String>) -> Basis {
+        let mut goals = Vec::new();
+        if let Some(s) = self.snapshot() {
+            let empty = |goal: &str| {
+                let mut all = s.phase0.iter();
+                all.find(|p| p.goal_id == goal).is_none_or(intake::draft)
+            };
+            for goal in &s.goals {
+                let id = &goal.goal_id;
+                if own.as_ref() != Some(id) || goal.phase != Phase::Intake || !empty(id) {
+                    goals.push(id.clone());
+                }
+            }
+        }
+        Basis::Goals(goals, own)
+    }
+
     /// The same as `old`, read from the newest frame.
     fn basis_now(&self, old: &Basis) -> Basis {
         match old {
             Basis::Goal(goal, _) => self.basis(Some(goal)),
-            Basis::Goals(_) => self.basis(None),
+            Basis::Goals(_, draft) => self.goals_but(draft.clone()),
         }
     }
 
@@ -804,6 +832,7 @@ impl Operate {
     fn doubt(&mut self, text: T, basis: Basis, about: Option<String>) {
         self.report(text, about.clone());
         self.unsure = Some((basis, about));
+        self.picture_word = None;
         self.look_again();
     }
 
@@ -816,9 +845,24 @@ impl Operate {
         };
         if self.basis_now(&old) == old {
             self.unsure = Some((old, about));
-        } else {
+        } else if !self.told_stop_unsent() {
             self.report(T::NewState, about);
         }
+    }
+
+    /// The person hears that a full stop was not sent. It sent nothing and changed nothing.
+    fn told_stop_unsent(&self) -> bool {
+        self.stop_unsent
+            || self
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.text == T::StopUnsent)
+    }
+
+    /// The word on a picture still stands. It says nothing about the action before it.
+    fn told_picture(&self) -> bool {
+        let told = self.notice.as_ref().map(|n| n.text);
+        self.picture_word.is_some() && self.picture_word == told
     }
 
     fn opened(&self) -> Option<String> {
@@ -1264,10 +1308,12 @@ impl Operate {
         self.run = Some(run.clone());
         self.locale = frame.snapshot.modes.locale;
         self.history.follow(&frame.snapshot);
-        if !self
-            .notice
-            .as_ref()
-            .is_some_and(|n| matches!(n.text, T::Unknown | T::NoAnswer))
+        if !self.told_stop_unsent()
+            && !self.told_picture()
+            && !self
+                .notice
+                .as_ref()
+                .is_some_and(|n| matches!(n.text, T::Unknown | T::NoAnswer))
         {
             // The person has moved on from it.
             self.unsure = None;
@@ -1343,7 +1389,10 @@ impl Operate {
         self.note_questions(chosen);
         if self.goal_page && after.is_none() && asks.is_none() {
             self.goal_page = false;
-            self.tell(T::MovedOn);
+            // A line written from that page has left it, and no goal moved.
+            if self.compose.is_none() {
+                self.tell(T::MovedOn);
+            }
         }
         self.show_started(now);
         if restarted {
@@ -1429,7 +1478,9 @@ impl Operate {
             )
         };
         let stop = self.notice.take_if(|n| about_stop(n));
+        self.stop_unsent = stop.as_ref().is_some_and(|n| n.text == T::StopUnsent);
         run(self);
+        self.stop_unsent = false;
         if stop.is_some() && !self.notice.as_ref().is_some_and(about_stop) {
             self.notice = stop;
         }
@@ -1444,7 +1495,7 @@ impl Operate {
                     self.tell(T::StopDone);
                 }
                 // The link says so only of a request that it never handed over.
-                Ok(Err(LinkError::Offline)) => {
+                Ok(Err(LinkError::Offline | LinkError::Late)) => {
                     self.stop = None;
                     self.tell(T::StopUnsent);
                 }
@@ -1470,9 +1521,12 @@ impl Operate {
         let took =
             |r: &ActionResponse| matches!(r.status, ActionStatus::Done | ActionStatus::Accepted);
         self.hand.answered(result.as_ref().is_ok_and(took));
-        let opened =
-            |r: &ActionResponse| took(r) && matches!(r.result, Some(ActionResult::Goal { .. }));
-        if self.fill_draft(result.as_ref().is_ok_and(opened), now) {
+        let opened = result.as_ref().ok().filter(|r| took(r));
+        let opened = opened.and_then(|r| match &r.result {
+            Some(ActionResult::Goal { goal_id }) => Some(goal_id.clone()),
+            _ => None,
+        });
+        if self.fill_draft(opened, now) {
             return;
         }
         let asks = |r: &ActionResponse| r.status == ActionStatus::NeedsConfirm;
@@ -1493,6 +1547,10 @@ impl Operate {
                 match error {
                     LinkError::ReadOnly => self.report(T::NoRights, about),
                     LinkError::InvalidAction => self.report(T::NotNow, about),
+                    // The one before may have been carried out, so nobody is told to try again.
+                    LinkError::Late if let Some((basis, about)) = sent.doubted => {
+                        self.doubt(T::NoAnswer, basis, about);
+                    }
                     LinkError::Late => self.report(T::Late, about),
                     LinkError::StaleSkills => self.report(T::Stale, about),
                     LinkError::NoConfirmation => self.report(T::Changed, about),
@@ -1565,7 +1623,10 @@ impl Operate {
                     fetch.again = true;
                 }
             }
-            ActionStatus::NeedsConfirm => self.notice = None,
+            ActionStatus::NeedsConfirm => {
+                self.asked_in_doubt = sent.doubted;
+                self.notice = None;
+            }
             _ => {
                 let locale = self.locale();
                 self.notice = Some(Notice {
@@ -2247,6 +2308,7 @@ impl Operate {
                     settles,
                     basis,
                     before,
+                    doubted: self.unsure.take(),
                 });
                 self.result = None;
                 self.refusals.clear();
@@ -2325,6 +2387,7 @@ impl Operate {
                     settles: !self.at_home() && self.session().is_some(),
                     basis: self.basis(Some(&self.here())),
                     before: self.current(),
+                    doubted: self.asked_in_doubt.take(),
                 });
                 self.notice = None;
             }
