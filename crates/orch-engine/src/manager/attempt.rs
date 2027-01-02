@@ -16,7 +16,8 @@ use super::claim::{self, Claim, Inputs, StopKind};
 use super::cli::Usage;
 use super::end_mark::{EndMark, Source};
 use super::engine::{
-    Engine, Error, LOCK, Result, event, key, last_success, state, test_ids, tree_paths,
+    Engine, Error, LOCK, Result, event, key, last_success, required_ids, state, test_ids,
+    tree_paths,
 };
 use super::holds::{hold, strike};
 use super::judging::single::{self, Judged};
@@ -42,6 +43,8 @@ pub(super) const INFRA_LIMIT: u32 = 5;
 struct Completion<'a> {
     result: Result<CheckResult>,
     evidence: Option<Evidence>,
+    /// What the counterexamples of earlier reviews say of the change.
+    earlier: String,
     paths: Option<&'a crate::state::StatePaths>,
 }
 
@@ -801,6 +804,7 @@ impl Engine<'_> {
                     Completion {
                         result: Ok(fail),
                         evidence: None,
+                        earlier: String::new(),
                         paths: Some(checks.paths),
                     },
                 )?;
@@ -880,6 +884,7 @@ impl Engine<'_> {
             // Hand over the earlier FAIL's findings: the worker repeated that change (DN-01).
             let mut feedback = self.handoff(c, a, "verifier_fail")?;
             feedback.verdict(&fail.verdict, &fail.findings, &fail.repro_tests);
+            feedback.counterexamples(&super::repro::load(self.conn, &fail.id)?);
             write(self.conn, |tx| {
                 if local.is_some_and(|checks| super::runtime::pending_stop(checks.paths)) {
                     return Ok(());
@@ -898,11 +903,7 @@ impl Engine<'_> {
             return Ok(());
         }
         let (paths, ids) = goal_inputs(c, cards);
-        let required = if c.spec.kind == CardKind::Test {
-            rules::test_card_ids(c, cards)
-        } else {
-            test_ids(c).to_vec()
-        };
+        let required = required_ids(c, cards);
         let red_base = if matches!(c.spec.kind, CardKind::Test | CardKind::Chore) {
             self.red_base(c, cards, &a.base_sha)?
         } else {
@@ -932,16 +933,26 @@ impl Engine<'_> {
             required_test_ids: &required,
             proofs: proofs.as_ref(),
         };
+        let mut told = String::new();
         let (result, evidence) = if let Some(checks) = local {
             let Some(place) = checks.place.as_ref() else {
                 return Ok(());
             };
             let builds = rules::red_check_builds(c, cards);
             checks.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
+            let earlier = match blocked {
+                None => self.earlier_counterexamples(c, cards, checks)?,
+                Some(_) => None,
+            };
             // Local checks run aside while the manager thread answers people.
             let outcome = super::ports::aside(self.pump.as_deref_mut(), self.conn, || {
                 checks.run(&job, place, &builds)
             });
+            if let Some(earlier) = earlier
+                && matches!(&outcome, Ok(Some(r)) if r.result == CheckResult::Pass)
+            {
+                told = self.run_again(c, earlier, tree);
+            }
             let now = self.now();
             checks.save_baselines(self.conn, &c.repo_id, now)?;
             // A stop of the card (or of everything) answered while the checks ran leaves the
@@ -988,6 +999,7 @@ impl Engine<'_> {
             Completion {
                 result,
                 evidence,
+                earlier: told,
                 paths: local.map(|checks| checks.paths),
             },
         )
@@ -1117,6 +1129,7 @@ impl Engine<'_> {
         let Completion {
             result: report,
             evidence,
+            earlier,
             paths,
         } = completion;
         let now = self.now();
@@ -1191,6 +1204,7 @@ impl Engine<'_> {
                     if mark.is_some_and(|m| m.worker_status.is_none()) {
                         summary.push_str(" The worker did not provide a structured status.");
                     }
+                    summary.push_str(&earlier);
                     kv_set(tx, &key(c, "check_summary"), &json!(summary), now)?;
                 }
             }

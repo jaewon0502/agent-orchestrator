@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -13,7 +13,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_contract::MockBoundary;
@@ -38,7 +39,7 @@ pub(super) use stacks::run_in_worktree;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
-pub(super) const TAIL: usize = 8 * 1024;
+pub(crate) const TAIL: usize = 8 * 1024;
 /// Preflight results by the hash of the interpreter and its installed
 /// modules, so that a manager does not repeat the pytest runs every tick.
 type Probe = (Vec<String>, String);
@@ -188,6 +189,10 @@ pub struct Local {
     shadows: Vec<String>,
     tools: Tools,
     stop: Option<StatePaths>,
+    /// Set once nobody waits for what the runs say.
+    pub(super) over: Option<Arc<AtomicBool>>,
+    /// When the runs have to be over, with the copy and the packages that each needs first.
+    pub(super) by: Option<Instant>,
     source: Option<PathBuf>,
     /// How long one run may take.
     pub(super) timeout: Duration,
@@ -287,6 +292,19 @@ impl CopyDir {
         // repository, so none is built and then removed.
         git.write_files(tree, &self.work)
             .map_err(|_| Problem::Infra)?;
+        Ok(())
+    }
+
+    /// Write a file that is in no tree. It never replaces one that is.
+    fn add(&self, path: &str, text: &str) -> Result<(), Problem> {
+        let path = self.work.join(path);
+        let folder = path.parent().ok_or(Problem::Invalid)?;
+        fs::create_dir_all(folder)?;
+        // The tree may hold a link that leads out of the copy.
+        if !folder.canonicalize()?.starts_with(&self.work) {
+            return Err(Problem::Invalid);
+        }
+        File::create_new(&path)?.write_all(text.as_bytes())?;
         Ok(())
     }
 
@@ -469,7 +487,7 @@ fn mark(path: &Path) -> Option<Mark> {
     ))
 }
 
-pub(super) struct Output {
+pub(crate) struct Output {
     pub exit: i32,
     pub stdout: Vec<u8>,
 }
@@ -478,7 +496,7 @@ pub(super) struct Output {
 /// Its end by the time or by a signal that orch did not send is told apart.
 /// `limit` bounds what it may print: above [`TAIL`] a longer answer is no answer. With
 /// `merged`, standard error is part of that, in the order it was written.
-pub(super) fn execute(
+pub(crate) fn execute(
     mut cmd: Command,
     timeout: Duration,
     limit: usize,
@@ -617,6 +635,16 @@ impl Local {
     /// # Errors
     /// Returns a refusal for a relative interpreter or an unusable environment.
     pub fn new(python: &Path) -> Result<Self, Problem> {
+        Self::ended_by(python, None, None, None)
+    }
+
+    /// As [`Self::new`], with what ends the look at the environment.
+    fn ended_by(
+        python: &Path,
+        stop: Option<StatePaths>,
+        over: Option<Arc<AtomicBool>>,
+        by: Option<Instant>,
+    ) -> Result<Self, Problem> {
         if !python.is_absolute() {
             return Err(Problem::Invalid);
         }
@@ -635,7 +663,9 @@ impl Local {
             identity: String::new(),
             shadows: vec![],
             tools: Tools::from_env(),
-            stop: None,
+            stop,
+            over,
+            by,
             source: None,
             timeout: CHECK_TIMEOUT,
             cache: None,
@@ -686,6 +716,11 @@ impl Local {
     #[must_use]
     pub fn interrupted(&self) -> bool {
         self.stop.as_ref().is_some_and(super::runtime::pending_stop)
+            || (self.over.as_ref()).is_some_and(|over| over.load(Ordering::Relaxed))
+    }
+
+    fn late(&self) -> bool {
+        self.by.is_some_and(|by| by <= Instant::now())
     }
 
     #[must_use]
@@ -710,6 +745,8 @@ impl Local {
     }
 
     fn execute(&self, cmd: Command, timeout: Duration, limit: usize) -> Result<Output, Problem> {
+        let left = |by: Instant| by.saturating_duration_since(Instant::now()).min(timeout);
+        let timeout = self.by.map_or(timeout, left);
         execute(cmd, timeout, limit, false, &|| self.interrupted())
     }
 
@@ -726,13 +763,31 @@ impl Local {
         criterion: &DoneCriterion,
         baseline: bool,
     ) -> Result<Run, Problem> {
+        self.run_with(git, tree, criterion, baseline, None)
+    }
+
+    /// As [`Self::run`], with one more file in the copy: its path and its text.
+    pub(super) fn run_with(
+        &self,
+        git: &Canonical,
+        tree: &str,
+        criterion: &DoneCriterion,
+        baseline: bool,
+        extra: Option<(&str, &str)>,
+    ) -> Result<Run, Problem> {
         let stack = Stack::of(&criterion.runner).ok_or(Problem::Invalid)?;
         if !cards::criterion_problems(criterion, CardKind::Chore).is_empty() {
             return Err(Problem::Invalid);
         }
+        if self.late() {
+            return Err(Problem::Infra);
+        }
         let dir = CopyDir::new()?;
+        dir.export(git, tree)?;
+        if let Some((path, text)) = extra {
+            dir.add(path, text)?;
+        }
         if stack != Stack::Pytest {
-            dir.export(git, tree)?;
             let found = self.packages(stack, &dir.work);
             let lacking = matches!(found, Some(Err(_)));
             if lacking && matches!(stack, Stack::Vitest | Stack::Jest) {
@@ -752,10 +807,10 @@ impl Local {
             Some("python" | "python3") => 3,
             _ => return Err(Problem::Invalid),
         };
-        dir.export(git, tree)?;
-        let found = self
-            .packages(stack, &dir.work)
-            .map(|made| Self::new(&made.ok()?.python()?).ok());
+        let found = self.packages(stack, &dir.work).map(|made| {
+            let python = made.ok()?.python()?;
+            Self::ended_by(&python, self.stop.clone(), self.over.clone(), self.by).ok()
+        });
         // Where the packages of the lock file cannot be had, the person's Python may have them.
         let lacking = matches!(found, Some(None));
         let python = found
@@ -777,6 +832,9 @@ impl Local {
             fs::create_dir(&site)?;
             fs::write(site.join("sitecustomize.py"), paths + FROM_COPY)?;
             cmd.env("PYTHONPATH", &site);
+        }
+        if self.late() {
+            return Err(Problem::Infra);
         }
         let run = self.execute(cmd, self.timeout, TAIL).and_then(|output| {
             if site.join("outside").exists() {
@@ -805,7 +863,8 @@ impl Local {
         if recipe.installer() == Installer::Uv {
             self.tools.find("uv")?;
         }
-        Some(self.install(&recipe, work, &|| self.interrupted()))
+        let stopped = || self.interrupted() || self.late();
+        Some(self.install(&recipe, work, &stopped))
     }
 
     /// Make the environment of `recipe`, read from `folder`, when there is none.
@@ -1153,6 +1212,8 @@ mod tests {
             shadows: Vec::new(),
             tools: Tools::from_env(),
             stop: None,
+            over: None,
+            by: None,
             source: None,
             timeout: CHECK_TIMEOUT,
             cache: None,
@@ -1587,6 +1648,8 @@ printf '<testsuites><testsuite name="a.test.js" tests="1" failures="0" errors="0
             shadows: Vec::new(),
             tools: Tools::new(bin.into()),
             stop: None,
+            over: None,
+            by: None,
             source: None,
             timeout: CHECK_TIMEOUT,
             cache: None,

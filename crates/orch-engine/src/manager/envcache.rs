@@ -592,7 +592,8 @@ impl Cache {
         stopped: &dyn Fn() -> bool,
     ) -> Result<Environment, Failure> {
         let none = |_| Failure { log: Vec::new() };
-        let key = self.key(recipe, base).ok_or(Failure { log: Vec::new() })?;
+        let key = self.key(recipe, base, stopped);
+        let key = key.ok_or(Failure { log: Vec::new() })?;
         fs::create_dir_all(&self.root).map_err(none)?;
         let dir = self.root.join(&key);
         if !dir.join("ready").is_file() {
@@ -642,7 +643,7 @@ impl Cache {
     }
 
     /// The lock file, the versions of what reads it, and this machine's kind.
-    fn key(&self, recipe: &Recipe, base: Base<'_>) -> Option<String> {
+    fn key(&self, recipe: &Recipe, base: Base<'_>, stopped: &dyn Fn() -> bool) -> Option<String> {
         let mut parts = vec![
             recipe.digest(),
             std::env::consts::OS.to_owned(),
@@ -652,7 +653,7 @@ impl Cache {
             parts.push(base.identity.to_owned());
         }
         for program in recipe.installer.programs() {
-            parts.push(base.tools.version(program)?);
+            parts.push(base.tools.version(program, stopped)?);
         }
         Some(crate::hex::sha256(parts.join("\n")))
     }

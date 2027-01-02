@@ -538,7 +538,7 @@ fn evaluate(
     }
 }
 
-fn file(id: &str) -> &str {
+pub(super) fn file(id: &str) -> &str {
     id.split_once("::").map_or(id, |(f, _)| f)
 }
 

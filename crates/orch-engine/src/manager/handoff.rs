@@ -13,6 +13,7 @@ use super::checker::Tests;
 use super::codec::enum_text;
 use super::end_mark::EndMark;
 use super::engine::{Engine, Result, key};
+use super::repro::Counterexample;
 use super::worker_status::clean_text;
 use crate::criteria::DoneCriterion;
 use crate::gitops::{NumStat, WIP_PREFIX, glob_text};
@@ -30,7 +31,7 @@ const HISTORY_TEXT_CHARS: usize = 200;
 const HISTORY_FINDINGS: usize = 2;
 /// Caps on one entry of `checks`: the reason, and the required test ids and commands.
 const DETAIL_MAX_CHARS: usize = 1000;
-const NAMES_MAX: usize = 20;
+pub(super) const NAMES_MAX: usize = 20;
 const NAME_MAX_CHARS: usize = 200;
 /// Why required tests did not run, in the manager's own words.
 const NOT_LOADED: &str = "A test file could not be loaded, so not every test ran.";
@@ -347,6 +348,13 @@ impl Handoff {
             .collect();
         self.data["last_verdict"] =
             json!({"verdict":verdict, "findings":texts, "repro_tests":repro});
+    }
+
+    /// What the counterexamples of that decision showed when the manager ran them.
+    pub fn counterexamples(&mut self, tests: &[Counterexample]) {
+        if !tests.is_empty() {
+            self.data["last_verdict"]["counterexamples"] = super::repro::for_worker(tests);
+        }
     }
 
     /// The next attempt is the one fix of a conditional pass, for these findings alone.

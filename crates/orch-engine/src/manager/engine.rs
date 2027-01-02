@@ -697,6 +697,15 @@ pub(super) fn test_ids(card: &Card) -> &[String] {
     card.spec.acceptance.as_ref().map_or(&[], |a| &a.test_ids)
 }
 
+/// The tests that the check of `card` needs: for a test card those of its builds too.
+pub(super) fn required_ids(card: &Card, cards: &[Card]) -> Vec<String> {
+    if card.spec.kind == CardKind::Test {
+        super::rules::test_card_ids(card, cards)
+    } else {
+        test_ids(card).to_vec()
+    }
+}
+
 /// A completed check or counted failure ends infra avoidance. Vendor
 /// refusals and outstanding verifier exclusions have separate lifetimes.
 pub(super) fn reset_infra(

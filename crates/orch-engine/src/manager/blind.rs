@@ -32,7 +32,7 @@ use crate::router::same_model;
 
 use WorkerFailure::{Drift, Killed, Transient, VerifierError};
 
-/// Cleaned findings and reproductions. Reproductions are evidence only.
+/// Cleaned findings, and reproductions as the judge wrote them: the manager runs them.
 pub type Details = (Vec<Value>, Vec<String>);
 
 /// What a finding may be about. Two failures in a row of one kind are two at the same gate
@@ -54,7 +54,7 @@ The diff may be cut to fit this prompt, and may come without the unchanged lines
 Return one JSON object only, with exactly three fields:
 - "verdict" is "PASS" if nothing should block the merge. It is "PASS_CONDITIONAL" if the change only needs a few narrow and clear corrections, every one of them in a file under the card's owns_paths and none in an acceptance test or a protected file: the change then goes back once, for exactly the corrections you list as findings. Otherwise it is "FAIL".
 - "findings" is an array of at most 100 objects. Each requires "text" (1-4000 characters) and "severity" ("high", "medium" or "low"). Optional "path" is repository-relative (1-1000 characters). Optional "kind" is the one of "spec", "edge_case", "regression", "security", "test_manipulation", "secret" and "symptom_patch" (the symptom is hidden and its cause stays) that fits: name it for a FAIL when one does. A PASS_CONDITIONAL or a FAIL requires a finding and a PASS cannot have a high finding.
-- "repro_tests" is an array of at most 20 nonempty strings of up to 20000 characters containing test code for defects, or [].
+- "repro_tests" is an array of at most 20 nonempty strings of up to 20000 characters, or []. Each is one complete pytest file that shows a defect behind a FAIL or a PASS_CONDITIONAL. Whatever the rubric says of them, the manager runs the first five itself, in the folder of the card's own tests: three times on this change and once on main. A file proves its defect if a test in it fails every time on this change and passes on main. If main does not have the code yet, it proves one as far as the goal or the card asks for what it expects. If it fails on main too, it shows only that this change may not do what was asked. It proves nothing if its result changes from run to run, or if it gives none: call code that may hang or end the process in a subprocess with a timeout. It also proves nothing without a comment line `# promise: ` followed by two or more consecutive words, copied exactly from the goal, the card's title or its instructions, that ask for what it tests. Import the product as the card's own tests do, fix every random seed, use no network and replace no part of the product under test.
 "#;
 
 /// Added for the judge of the one fix of a conditional pass (§5, §8.5).
@@ -432,7 +432,7 @@ fn parse(text: &str, root: &Path) -> Result<(VerdictValue, Details), WorkerFailu
     let tests = parsed
         .repro_tests
         .iter()
-        .map(|s| checked(s, 20_000))
+        .map(|s| checked(s, 20_000).map(|_| s.clone()))
         .collect::<Result<_, _>>()?;
     Ok((value, (findings, tests)))
 }
@@ -694,14 +694,15 @@ mod tests {
         ] {
             assert_eq!(parse(text, root), Err(VerifierError));
         }
-        let decision = r#"{"verdict":"FAIL","findings":[{"severity":"high","text":"bad\u202e case","path":"/snapshot/notes.txt"}],"repro_tests":["assert False"]}"#;
+        let decision = r#"{"verdict":"FAIL","findings":[{"severity":"high","text":"bad\u202e case","path":"/snapshot/notes.txt"}],"repro_tests":["def test_a():\n\tassert 1 > 2"]}"#;
         let (value, (findings, tests)) = parse(decision, root).unwrap();
         assert_eq!(value, VerdictValue::Fail);
         assert_eq!(
             findings[0],
             json!({"severity":"high","text":"bad case","path":"notes.txt"})
         );
-        assert_eq!(tests, ["assert False"]);
+        // The manager runs it, so it stays as it was written.
+        assert_eq!(tests, ["def test_a():\n\tassert 1 > 2"]);
         let kind = decision.replace(r#""severity""#, r#""kind":"regression","severity""#);
         let (_, (findings, _)) = parse(&kind, root).unwrap();
         assert_eq!(findings[0]["kind"], "regression");

@@ -225,18 +225,25 @@ fn criterion() -> DoneCriterion {
 }
 
 pub(super) fn pair() -> Registered {
+    pair_with("test_calc.py")
+}
+
+/// [`pair`] with this file for its tests.
+fn pair_with(file: &str) -> Registered {
+    let mut criterion = criterion();
+    criterion.argv[1] = file.into();
     let mut test = CardSpec::new(CARD, CardKind::Test, "Addition test", "Specify addition");
-    test.owns_paths = vec!["test_calc.py".into()];
-    test.done_criteria.push(criterion());
+    test.owns_paths = vec![file.into()];
+    test.done_criteria.push(criterion.clone());
     let mut build = CardSpec::new(SIBLING, CardKind::Build, "Addition", "Implement addition");
     build.size_planned = Size::Standard;
     build.owns_paths = vec!["calc.py".into()];
     build.acceptance = Some(Acceptance {
         card: CARD.into(),
         paths: test.owns_paths.clone(),
-        test_ids: vec!["test_calc.py::test_add".into()],
+        test_ids: vec![format!("{file}::test_add")],
     });
-    build.done_criteria.push(criterion());
+    build.done_criteria.push(criterion);
     let f = Registered::with_cards(test, build);
     let base = one_file(&f.git, "calc.py", b"def add(a, b):\n    return 0\n");
     f.git
@@ -1345,7 +1352,7 @@ fn pinned(python: &Path, more: &[(&str, &str)], full: bool) -> Registered {
     f
 }
 
-fn add_to_main(f: &Registered, files: &[(&str, &str)]) {
+pub(super) fn add_to_main(f: &Registered, files: &[(&str, &str)]) {
     for (name, body) in files {
         let main = f.git.rev_parse(MAIN).unwrap();
         let over = one_file(&f.git, name, body.as_bytes());
@@ -1572,4 +1579,293 @@ fn a_red_check_names_a_test_that_passed_before_the_work() {
             "{check}"
         );
     }
+}
+
+/// A verifier that fails every change with these counterexamples, and keeps the check summaries
+/// it was shown.
+struct Disproves {
+    tests: Vec<String>,
+    summaries: Vec<String>,
+}
+
+impl LiveJudge for Disproves {
+    fn try_judge(&mut self, _: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+        self.summaries.push(summary.to_owned());
+        Ok(Verdict::new(VerdictValue::Fail, Some("other-model".into())))
+    }
+
+    fn details(&self) -> (Vec<Value>, Vec<String>) {
+        (vec![note()], self.tests.clone())
+    }
+}
+
+const WITH_NEG: &str = "def add(a, b):\n    return 0\n\n\ndef neg(a, less=False):\n    return -a\n";
+/// Adds up, but breaks what main does and adds a function that is wrong.
+const BREAKS_NEG: &str = "def add(a, b):\n    return a + b\n\n\n\
+     def neg(a, less=False):\n    return a if less < 1 else -a\n\n\ndef sub(a, b):\n    return a\n";
+
+fn counterexample(promise: &str, name: &str, body: &str) -> String {
+    format!("{promise}\nimport calc\n\n\ndef {name}():\n    {body}\n")
+}
+
+#[test]
+fn the_manager_runs_the_counterexamples_of_a_fail_and_tells_the_next_worker_what_they_show() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[("calc.py", WITH_NEG)], false);
+    let main = f.git.rev_parse(MAIN).unwrap();
+    let seen = tempfile::tempdir().unwrap();
+    let asked = "# promise: Implement addition";
+    let flips = format!(
+        "import os; p = {:?}; n = os.path.exists(p); open(p, 'w').close(); assert n",
+        seen.path().join("ran")
+    );
+    let mut judge = Disproves {
+        tests: vec![
+            counterexample(asked, "test_neg", "assert calc.neg(2) < 0")
+                + "\n\ndef test_nine():\n    assert calc.neg(9) < 0\n",
+            counterexample(asked, "test_sub", "assert calc.sub(3, 2) == 1"),
+            counterexample("", "test_own_idea", "assert calc.neg(2) == -2"),
+            counterexample(asked, "test_both", "assert calc.add(2, 3) == 6"),
+            counterexample(asked, "test_flips", &flips),
+        ],
+        summaries: Vec::new(),
+    };
+    let build = Action::Change("calc.py", BREAKS_NEG, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, build).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(
+        finish(&f, &python, SIBLING, &mut judge).unwrap(),
+        Turn::Retry
+    );
+    let handoff = build_handoff(&f);
+    let told = &handoff["last_verdict"]["counterexamples"];
+    let told: Vec<_> = (0..5).map(|i| told[i].as_str().unwrap()).collect();
+    for (line, (name, says)) in told.iter().zip([
+        ("test_neg", "passes on main. It proves a defect"),
+        (
+            "test_sub",
+            "It proves a defect if what it expects is what the words it quotes ask for",
+        ),
+        ("test_own_idea", "ask for what it tests. It proves nothing"),
+        (
+            "test_both",
+            "the change may not do what the words it quotes ask for",
+        ),
+        ("test_flips", "and not in others. It proves nothing"),
+    ]) {
+        assert!(line.contains(name) && line.contains(says), "{line}");
+    }
+    // How it failed, cleaned like every text of a test.
+    assert!(told[0].contains("assert 2 \u{2039} 0"), "{}", told[0]);
+    let saved = work::latest_verdict_for_card(&f.conn, SIBLING).unwrap();
+    let saved = &saved.unwrap().repro_tests[0];
+    assert!(saved.contains("calc.neg(2) \u{2039} 0"), "{saved}");
+    // The handoff kept for a premise review says the same.
+    let kept = format!("attempt:{}:handoff", attempt(&f, SIBLING));
+    let kept = read::kv_get(&f.conn, &kept).unwrap().unwrap();
+    assert_eq!(kept["last_verdict"], handoff["last_verdict"]);
+    assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
+
+    // The stand-in worker knows one effort, which failures in a row raise.
+    let once_more = "DELETE FROM lineage_strikes; UPDATE lineages SET strikes = 0;";
+    f.conn.execute_batch(once_more).unwrap();
+    // Another change with two of the three defects: its judge is told what each test says of it.
+    let mended = Action::Change(
+        "calc.py",
+        "def add(a, b):\n    return b + a\n\n\n\
+         def neg(a, less=False):\n    return a if a == 9 else -a\n\n\n\
+         def sub(a, b):\n    return a\n",
+        false,
+    );
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, mended).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(
+        finish(&f, &python, SIBLING, &mut judge).unwrap(),
+        Turn::Retry
+    );
+    // The person rewrites the card: it no longer asks for what the tests quote.
+    f.conn.execute_batch(once_more).unwrap();
+    let rewritten =
+        "UPDATE cards SET spec = json_set(spec, '$.instructions', 'Sum up') WHERE id = ?";
+    assert_eq!(f.conn.execute(rewritten, [SIBLING]).unwrap(), 1);
+    let build = Action::Change("calc.py", "def add(a, b):\n    return a + b\n", false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, build).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(
+        finish(&f, &python, SIBLING, &mut judge).unwrap(),
+        Turn::Retry
+    );
+    let [first, second, third] = &judge.summaries[..] else {
+        panic!("three reviews: {:?}", judge.summaries);
+    };
+    assert!(!third.contains("Counterexample"), "{third}");
+    assert!(!first.contains("Counterexample"), "{first}");
+    for says in [
+        ": test_neg passes on this change",
+        ": test_nine still fails in 3 of 3 runs on this change.",
+        "test_sub still fails in 3 of 3 runs on this change. Main did not have the code it \
+         tests, so the test itself may be wrong",
+    ] {
+        assert!(second.contains(says), "{second}");
+    }
+    assert!(!told[3].contains("nothing"), "{}", told[3]);
+    // Only what proved a defect is asked again.
+    assert!(!second.contains("test_both"), "{second}");
+}
+
+/// One file, and even one test with parameters, can prove a defect in two ways, and only one case
+/// of a test may do so. Each is told, and the next change is asked about those cases alone.
+#[test]
+fn a_counterexample_is_asked_again_by_the_cases_that_proved_a_defect() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[("calc.py", WITH_NEG)], false);
+    let file = "# promise: Implement addition\nimport calc, pytest\n\n\n\
+                @pytest.mark.parametrize('n', [2, 9])\ndef test_neg(n):\n    \
+                if n == 2 and hasattr(calc, 'mul'):\n        pytest.skip('not here')\n    \
+                assert calc.neg(n) < 0\n\n\n\
+                def test_sub():\n    assert calc.sub(3, 2) == 1\n\n\n\
+                @pytest.mark.parametrize('name', ['neg', 'sub'])\ndef test_math(name):\n    \
+                assert getattr(calc, name)(3, 3) in (-3, 0)\n";
+    let mut judge = Disproves {
+        tests: vec![file.into()],
+        summaries: Vec::new(),
+    };
+    let change = "def add(a, b):\n    return a + b\n\n\n\
+                  def neg(a, less=False):\n    return a if a < 4 else -a\n\n\n\
+                  def sub(a, b):\n    return a\n";
+    let next = "def add(a, b):\n    return b + a\n\n\n\
+                def neg(a, less=False):\n    return a if a == 2 else -a\n\n\n\
+                def sub(a, b):\n    return a\n\n\ndef mul(a, b):\n    return a * b\n";
+    let mut told = Vec::new();
+    for change in [change, next] {
+        assert_eq!(
+            local_worker(
+                &f,
+                &python,
+                SIBLING,
+                Action::Change("calc.py", change, false)
+            )
+            .unwrap(),
+            Turn::Checking
+        );
+        assert_eq!(
+            finish(&f, &python, SIBLING, &mut judge).unwrap(),
+            Turn::Retry
+        );
+        told.push(build_handoff(&f)["last_verdict"]["counterexamples"].to_string());
+        let once_more = "DELETE FROM lineage_strikes; UPDATE lineages SET strikes = 0;";
+        f.conn.execute_batch(once_more).unwrap();
+    }
+    let (told, asked) = (&told[0], &judge.summaries[1]);
+    for (text, says) in [
+        (
+            told,
+            " test_math, test_neg: fails in 3 of 3 runs on this change and passes on main.",
+        ),
+        (
+            told,
+            " test_math, test_sub: fails in 3 of 3 runs on this change, and main does not have",
+        ),
+        (asked, ": test_neg gave no result on this change."),
+        (
+            asked,
+            ": test_math, test_sub still fails in 3 of 3 runs on this change. Main did not have",
+        ),
+    ] {
+        assert!(text.contains(says), "{says}: {told}\n{asked}");
+    }
+    // One of the two cases of `test_math` does pass now.
+    assert!(!asked.contains("passes on this change"), "{asked}");
+}
+
+/// A test card can leave the names of its tests to its build. A counterexample runs in their
+/// folder all the same, where it finds their fixtures.
+#[test]
+fn a_counterexample_of_a_test_card_runs_beside_the_tests_that_its_build_names() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    const FILE: &str = "tests/test_calc.py";
+    let f = pair_with(FILE);
+    let fixture = "import pytest\n\n@pytest.fixture\ndef two():\n    return 2\n";
+    let files = tempfile::tempdir().unwrap();
+    fs::create_dir(files.path().join("tests")).unwrap();
+    fs::write(files.path().join("tests/conftest.py"), fixture).unwrap();
+    fs::write(files.path().join("calc.py"), WITH_NEG).unwrap();
+    let tree = f.git.collect_tree(files.path(), &Default::default());
+    let main = f.git.commit_for_tree(&tree.unwrap(), None).unwrap();
+    f.git.set_ref(MAIN, &main).unwrap();
+    let mut judge = Disproves {
+        tests: vec![
+            "# promise: Specify addition\nimport calc\n\n\ndef test_two(two):\n    \
+             assert calc.add(two, 2) == 4\n"
+                .into(),
+        ],
+        summaries: Vec::new(),
+    };
+    assert_eq!(
+        local_worker(&f, &python, CARD, Action::Change(FILE, TEST, false)).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+    let left = read::kv_get(&f.conn, &format!("card:{CARD}:handoff")).unwrap();
+    let left = left.unwrap();
+    let told = left["last_verdict"]["counterexamples"][0].as_str().unwrap();
+    assert!(told.contains("test_two: fails in 3 of 3 runs"), "{told}");
+}
+
+/// The verdict is saved before its counterexamples run, so what ends them changes nothing of it.
+/// The next worker is told which of them have not run.
+#[test]
+fn a_stop_during_the_counterexamples_keeps_the_fail_and_its_strike() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[("calc.py", WITH_NEG)], false);
+    let stop = f.paths.stop_request();
+    let stops = format!("open({stop:?}, 'w').close(); import time; time.sleep(60)");
+    let mut judge = Disproves {
+        tests: vec![
+            counterexample(
+                "# promise: Implement addition",
+                "test_neg",
+                "assert calc.neg(2) < 0",
+            ),
+            counterexample("", "test_stops", &stops),
+            counterexample("", "test_after", "assert False"),
+        ],
+        summaries: Vec::new(),
+    };
+    let build = Action::Change("calc.py", BREAKS_NEG, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, build).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(
+        finish(&f, &python, SIBLING, &mut judge).unwrap(),
+        Turn::Retry
+    );
+    assert!(stop.exists());
+    let left = build_handoff(&f);
+    assert_eq!(left["last_verdict"]["verdict"], "FAIL");
+    let told = left["last_verdict"]["counterexamples"].as_array().unwrap();
+    assert_eq!(told.len(), 2, "{told:?}");
+    for (line, says) in told
+        .iter()
+        .zip(["It proves a defect", "has not run to its end"])
+    {
+        assert!(line.as_str().unwrap().contains(says), "{line}");
+    }
+    assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
 }

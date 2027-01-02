@@ -16,8 +16,10 @@ use super::holds::{hold, reset_answered, strike};
 use super::line_checks;
 use super::ports::{Review, WorkerFailure};
 use super::readiness::Place;
+use super::repro;
 use super::rules;
 use super::worker_failure::CONTENT_REFUSED;
+use super::worker_status::clean_text;
 use crate::acceptance::{self, PinError, PinInput};
 use crate::decisions;
 use crate::events::Level;
@@ -470,6 +472,8 @@ impl Engine<'_> {
             if !self.may_start_worker(&c.id, peak, peak)?
                 || self.interrupted()
                 || crate::control::paused(self.conn)?
+                // The person gave the goal up while the checks ran.
+                || super::cancel::cancelled(self.conn, &c.goal_id)?
             {
                 return Ok(false);
             }
@@ -725,6 +729,9 @@ impl Engine<'_> {
             .map(|b| format!("{b:02x}"))
             .collect();
         let value = enum_text(&v.value);
+        let turned_down = matches!(v.value, VerdictValue::Fail | VerdictValue::PassConditional);
+        let counterexamples = repro::of_verdict(if turned_down { &repro_tests } else { &[] });
+        let repro_tests: Vec<_> = repro_tests.iter().map(|text| clean_text(text)).collect();
         let verdict = NewVerdict {
             card_id: &c.id,
             attempt_id: &a.id,
@@ -774,6 +781,8 @@ impl Engine<'_> {
                 };
                 let mut h = self.handoff(c, a, outcome)?;
                 h.verdict(&value, &findings, &repro_tests);
+                // Until they have run it says so: the manager may end before that.
+                h.counterexamples(&counterexamples);
                 if matches!(next, Next::Fix) {
                     h.must_fix(&findings);
                 }
@@ -798,6 +807,9 @@ impl Engine<'_> {
                 &json!({"model_vendor":o.model_vendor, "model":o.model}),
                 now,
             )?;
+            if !counterexamples.is_empty() {
+                repro::save(tx, &id, &counterexamples, now)?;
+            }
             let mut payload = json!({"verdict":verdict.verdict,"diversity":verdict.diversity});
             for problem in &v.problems {
                 let problem = JudgeProblem {
@@ -877,6 +889,12 @@ impl Engine<'_> {
         if v.value == VerdictValue::Pass && c.spec.kind == CardKind::Test && counts {
             self.pin_pass(c, cards, a, t, &id)?;
         }
+        if !counterexamples.is_empty() {
+            // The verdict stands whatever they show, so it is saved first (§8.5).
+            let sources = repro::sources(&brief, c);
+            let trees = (t.from.as_str(), t.tree.as_str());
+            self.run_counterexamples(c, &a.id, trees, &id, counterexamples, &sources)?;
+        }
         Ok(true)
     }
 
@@ -934,6 +952,7 @@ impl Engine<'_> {
         {
             let mut feedback = self.handoff(c, a, "verifier_fail")?;
             feedback.verdict(&fail.verdict, &fail.findings, &fail.repro_tests);
+            feedback.counterexamples(&repro::load(self.conn, &fail.id)?);
             write(self.conn, |tx| {
                 feedback.save(tx, "cannot pin tests with a failed verdict", now)?;
                 strike(

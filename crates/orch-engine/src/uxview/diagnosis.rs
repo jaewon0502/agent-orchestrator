@@ -21,6 +21,7 @@ use serde_json::Value;
 use super::shown;
 use crate::diff::{MAX_FILES, valid_relative_path};
 use crate::manager::pytest_collect::path_args;
+use crate::manager::repro;
 use crate::router::Offering;
 
 /// Inputs needed to synthesize one [`FailureDiagnosis`] for a held card.
@@ -771,6 +772,9 @@ struct VerdictSummary {
     finding_kind: Option<String>,
     notes: Vec<String>,
     findings_count: i64,
+    /// The tests of its counterexamples that prove a defect, and how many more do.
+    proved: Vec<String>,
+    proved_left_out: i64,
 }
 
 /// The verdict `verdict_id`, or else the latest one on the attempt.
@@ -843,8 +847,23 @@ fn load_verdict(
         }
     }
 
+    let id: String = row.get(5)?;
+    let counterexamples = repro::load(conn, &id)?;
+    notes.extend(repro::told(&counterexamples));
+    let (mut proved, mut left_out) = (Vec::new(), 0);
+    for found in counterexamples.into_iter().flat_map(|c| c.found) {
+        if found.shows.proves() {
+            proved.extend(found.tests);
+            left_out += found.left_out;
+        }
+    }
+    left_out += proved.len().saturating_sub(AttemptBrief::FAILED_TESTS_MAX);
+    proved.truncate(AttemptBrief::FAILED_TESTS_MAX);
+
     Ok(Some(VerdictSummary {
-        id: row.get(5)?,
+        id,
+        proved,
+        proved_left_out: i64::try_from(left_out).unwrap_or(i64::MAX),
         verdict,
         verdict_model,
         diversity,
@@ -943,6 +962,11 @@ fn load_attempt(
     let (mode, reported, premise) = load_attempt_v4_meta(conn, &row.id, has_v4);
     let cause = cause(conn, card, row, attempts.get(i + 1).map(|a| a.started_at))?;
     let verdict = load_verdict(conn, &row.id, cause.verdict.as_deref(), offerings, routes)?;
+    // A FAIL names no check. What its counterexamples showed failed all the same.
+    let (failed_tests, left_out) = match &verdict {
+        Some(v) if cause.verdict.is_some() => (&v.proved, v.proved_left_out),
+        _ => (&cause.tests, cause.left_out),
+    };
     let row_reason = row.reason.as_deref().map_or("", str::trim);
     let mut log = Vec::new();
     if !row_reason.is_empty() {
@@ -1003,12 +1027,11 @@ fn load_attempt(
         ),
         outcome,
         check_stage,
-        failed_tests: cause
-            .tests
+        failed_tests: failed_tests
             .iter()
             .map(|t| shown(t, TextOrigin::Worker))
             .collect(),
-        failed_tests_left_out: (cause.left_out > 0).then_some(cause.left_out),
+        failed_tests_left_out: (left_out > 0).then_some(left_out),
         verdict: verdict.as_ref().and_then(|v| v.verdict),
         verdict_model: verdict.as_ref().and_then(|v| v.verdict_model.clone()),
         diversity: verdict.as_ref().and_then(|v| v.diversity),
@@ -1872,6 +1895,44 @@ mod tests {
         assert_eq!(notes, ["Missing edge case"]);
         let ends = |r: &FailureDiagnosis| r.attempts.iter().map(|a| a.outcome).collect::<Vec<_>>();
         assert_eq!(ends(&report), [Outcome::VerifierFail; 2]);
+        assert!(report.attempts[0].failed_tests.is_empty());
+
+        // The manager ran the counterexamples that came with it: one proves the defect.
+        let test = |shows: &str, name: &str| serde_json::json!({"text":"", "found":[{"shows":shows, "tests":[name], "cases":[[]], "left_out":0, "error":"assert 1 == 2"}]});
+        conn.execute(
+            "INSERT INTO kv (key, value, updated_at) VALUES ('verdict:V1:repros', ?1, 1)",
+            [serde_json::json!([test("broke", "test_a"), test("flips", "test_b")]).to_string()],
+        )
+        .unwrap();
+        let report = load();
+        let failed = |a: &AttemptBrief| texts(&a.failed_tests).join(" ");
+        assert_eq!(failed(&report.attempts[0]), "test_a");
+        assert_eq!(report.judge_notes.len(), 3, "said once for both attempts");
+        for (note, says) in [(1, "test_a: fails in 3 of 3"), (2, "test_b: fails in some")] {
+            let note = &report.judge_notes[note].text;
+            assert!(
+                note.contains(says) && note.ends_with("assert 1 == 2"),
+                "{note}"
+            );
+        }
+
+        // Two of them prove 11 tests each, and one of these did not keep all of its names.
+        let many = |file: &str| {
+            let names: Vec<_> = (0..11).map(|n| format!("test_{file}{n}")).collect();
+            serde_json::json!({"text":"", "found":[{"shows":"broke", "tests":names, "cases":[], "left_out":0, "error":""}]})
+        };
+        let mut both = [many("a"), many("b")];
+        for (left_out, all) in [(0, 2), (3, 5)] {
+            both[1]["found"][0]["left_out"] = left_out.into();
+            conn.execute(
+                "UPDATE kv SET value = ?1 WHERE key = 'verdict:V1:repros'",
+                [serde_json::json!(both).to_string()],
+            )
+            .unwrap();
+            let first = &load().attempts[0];
+            assert_eq!(first.failed_tests.len(), 20);
+            assert_eq!(first.failed_tests_left_out, Some(all));
+        }
 
         // Then the acceptance tests failed twice.
         for id in ["A3", "A4"] {
