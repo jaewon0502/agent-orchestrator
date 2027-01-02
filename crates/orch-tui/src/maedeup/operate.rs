@@ -1685,6 +1685,18 @@ impl Operate {
         self.frame.as_ref().is_some_and(|f| f.challenge().is_some())
     }
 
+    /// Whether a key counts although the window has another size than the last drawing. Any other
+    /// key could be meant for what is no longer there, but the emergency stop needs no page. The
+    /// screen hears of the new size first, for what it drew is not what the person sees.
+    fn counts_unseen(&mut self, key: KeyEvent, size: ratatui::layout::Size, now: Instant) -> bool {
+        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+        let stops = plain && key.kind == KeyEventKind::Press && key.code == KeyCode::Char('!');
+        if stops {
+            let _ = self.handle(Event::Resize(size.width, size.height), now);
+        }
+        stops
+    }
+
     fn key(&mut self, key: KeyEvent, now: Instant) -> bool {
         use KeyCode::{BackTab, Char, Down, End, Enter, Esc, PageDown, PageUp, Tab, Up};
         if key.kind == KeyEventKind::Release {
@@ -3093,8 +3105,11 @@ fn run_in(
         }
         let event = event::read()?;
         // A key can arrive before the resize it was pressed on.
-        if matches!(event, Event::Key(_)) && terminal.size()? != Size::from(drawn) {
-            continue;
+        if let Event::Key(key) = event {
+            let size = terminal.size()?;
+            if size != Size::from(drawn) && !screen.counts_unseen(key, size, Instant::now()) {
+                continue;
+            }
         }
         let animated = screen.home.preferences().animate;
         if screen.handle(event, Instant::now()) {

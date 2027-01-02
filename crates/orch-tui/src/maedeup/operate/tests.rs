@@ -689,6 +689,55 @@ fn questions() -> Rig {
     r
 }
 
+/// The terminal loop drops a key from a window that changed since the last drawing. `!` must
+/// stop everything there too, once, and nothing else may act on what the person did not see.
+#[test]
+fn only_the_full_stop_counts_in_a_window_that_just_changed() {
+    use KeyCode::{Char, Enter, Esc};
+    let key = |code, with| KeyEvent::new(code, with);
+    let (none, shift) = (KeyModifiers::NONE, KeyModifiers::SHIFT);
+    let size = ratatui::layout::Size::new(40, 10);
+    for stop in [key(Char('!'), none), key(Char('!'), shift)] {
+        for writing in [false, true] {
+            let mut r = questions();
+            if writing {
+                r.press(Char('4'));
+                r.press(Char('a'));
+                r.draw();
+            }
+            assert!(r.screen.counts_unseen(stop, size, r.now));
+            assert!(!r.screen.handle(Event::Key(stop), r.now));
+            // The terminal tells of the new size later, and that is no second stop.
+            let resize = Event::Resize(size.width, size.height);
+            assert!(!r.screen.handle(resize, r.now));
+            r.until(|r| r.acts() > 0);
+            r.settle();
+            let engine = r.engine.lock().unwrap();
+            let acts: Vec<_> = engine.acts.iter().map(ActionRequest::action).collect();
+            assert_eq!(acts, [ActionKind::Stop]);
+        }
+    }
+    let held = |kind| {
+        let mut key = key(Char('!'), none);
+        key.kind = kind;
+        key
+    };
+    let mut r = questions();
+    for other in [
+        key(Char('!'), KeyModifiers::ALT),
+        key(Char('!'), KeyModifiers::CONTROL),
+        held(KeyEventKind::Repeat),
+        held(KeyEventKind::Release),
+        key(Enter, none),
+        key(Esc, none),
+        key(Char('1'), none),
+        key(Char('q'), none),
+    ] {
+        assert!(!r.screen.counts_unseen(other, size, r.now), "{other:?}");
+    }
+    assert_eq!(r.acts(), 0);
+}
+
 fn first_answer(r: &Rig) -> Request {
     let session = r.screen.session().unwrap();
     let params = P::Phase0Answer {
