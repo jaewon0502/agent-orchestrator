@@ -92,7 +92,8 @@ impl Operate {
                 return false;
             }
             Command::Quit => return self.quit(now),
-            Command::RawLog => {}
+            // Its key is not one more letter of what is looked for.
+            Command::RawLog => self.stop_typing(),
             // It is about the whole queue, so it needs no other page.
             Command::PauseResume => {
                 match self.snapshot().map(running::pause) {

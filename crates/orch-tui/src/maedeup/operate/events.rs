@@ -3,9 +3,10 @@
 use super::{
     Operate, T,
     draw::{Sheet, labelled},
+    find::{Entry, label_len},
     over::{Move, Page, Side, reload},
     page::{Lines, Look, Step},
-    peek::log_lines,
+    peek::{line_entries, log_lines},
     summaries::ago,
 };
 use crate::{
@@ -129,7 +130,7 @@ pub(super) fn sheet(v: &Side, part: &Part) -> Sheet {
         let first = lines.len();
         lines.push(Line::from(vec![
             span(if picked { "▸ " } else { "  " }, WHITE),
-            span(format!("{}  ", ago(l, v.s.at - row.at)), MUTED),
+            span(format!("{}  ", ago(l, v.at - row.at)), MUTED),
             span(format!("{kind}  "), color(row.level)),
             span(text, if picked { WHITE } else { TEXT }),
         ]));
@@ -154,6 +155,32 @@ pub(super) fn sheet(v: &Side, part: &Part) -> Sheet {
         lines,
         focus,
     }
+}
+
+/// What was recorded in each row: what happened, and its facts.
+pub(super) fn entries(v: &Side) -> Option<Vec<Entry>> {
+    let (page, mut line) = (read(v)?, 0);
+    let entry = |(n, row): (usize, &EventRow)| {
+        let label = match row.text.origin {
+            TextOrigin::Engine => 0,
+            origin => label_len(v.l, origin),
+        };
+        let own = Entry {
+            id: row.n,
+            line,
+            parts: vec![(2, 0), (3, label)],
+        };
+        // The selected row names its Enter on a line of its own.
+        line += 1 + usize::from(n == v.row && attempt(row).is_some());
+        own
+    };
+    Some(page.rows.iter().enumerate().map(entry).collect())
+}
+
+/// Whether there are older rows than on this page, and newer ones.
+pub(super) fn beyond(v: &Side, part: &Part) -> (bool, bool) {
+    let older = read(v).is_some_and(|page| page.before.is_some());
+    (older, !part.before.is_empty())
 }
 
 pub(super) fn key(v: &Side, part: &Part, code: KeyCode) -> Move {
@@ -224,6 +251,16 @@ pub(super) fn log_sheet(v: &Side, ended: &Ended) -> Sheet {
     }
 }
 
+pub(super) fn ended_entries(v: &Side, ended: &Ended) -> Option<Vec<Entry>> {
+    log(v, ended).map(|log| line_entries(&log))
+}
+
+pub(super) fn ended_beyond(v: &Side, ended: &Ended) -> (bool, bool) {
+    log(v, ended).map_or((false, false), |log| {
+        (log.page > 0, log.page + 1 < log.pages)
+    })
+}
+
 pub(super) fn log_key(v: &Side, ended: &Ended, code: KeyCode) -> Move {
     let by = match code {
         KeyCode::Left => -1,
@@ -240,8 +277,12 @@ pub(super) fn log_key(v: &Side, ended: &Ended, code: KeyCode) -> Move {
 }
 
 impl Operate {
-    /// Whether the page shows the newest events with the last one selected, or none yet.
+    /// Whether the page shows the newest events with the last one selected, or none yet. A row
+    /// that was found, or a text that waits for Ctrl+C, stays as it is.
     pub(super) fn at_last_event(&self) -> bool {
+        if self.at_found_row() || self.page_selected() {
+            return false;
+        }
         let newest = |page: &Page| matches!(page, Page::Events(part) if part.before.is_empty());
         self.over.last().is_some_and(|over| newest(&over.page))
             && (self.over_rows()).is_some_and(|rows| self.row >= rows.len().saturating_sub(1))

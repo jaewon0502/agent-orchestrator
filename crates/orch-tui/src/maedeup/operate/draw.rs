@@ -1160,16 +1160,18 @@ impl Operate {
             Some(purpose) if purpose.one_line() => 3,
             Some(_) => 5,
         };
+        let find_height = self.find_height();
         let status = self.status(l);
         let status_rows = status.as_ref().map_or(1, |(text, color)| {
             // The page keeps its head, a few lines and the mark that more follows.
-            let room = r.height.saturating_sub(foot + draft_height + 6 + about);
+            let used = foot + draft_height + find_height + 6 + about;
+            let room = r.height.saturating_sub(used);
             let height = Self::status_height(text, inner.width, room.min(r.height / 3));
             let a = area(inner, 0, r.height - foot - height, inner.width, height);
             wrapped(b, a, text, *color);
             height
         });
-        let below = foot + status_rows + draft_height;
+        let below = foot + status_rows + draft_height + find_height;
         let height = r.height.saturating_sub(below + 3 + about);
         let body = area(inner, 0, 2 + about, inner.width, height);
 
@@ -1185,11 +1187,13 @@ impl Operate {
         let whole = self.mouse_on.then(|| whole_text(&lines));
         let grows = self.follows();
         let mut offset = (base + usize::from(self.scroll.get())).min(end);
+        // What was found stays in view, also when a new line comes in below it.
+        let held = self.find_view(&lines, body, end, &mut offset);
         if grows {
             if self.follow.get() {
                 offset = end;
             }
-            self.follow.set(offset == end);
+            self.follow.set(offset == end && !held);
         }
         let height = usize::from(body.height);
         let rows = |(first, last): (usize, usize)| {
@@ -1262,6 +1266,10 @@ impl Operate {
             let top = r.height - below;
             self.draw_draft(l, area(inner, 0, top, inner.width, draft_height), b);
         }
+        if find_height > 0 {
+            let top = r.height - below;
+            self.draw_find(l, area(inner, 0, top, inner.width, find_height), b);
+        }
         // A question that needs more than the text leaves the head and what is told below it.
         let most = r.height.saturating_sub(1 + foot + status_rows);
         self.draw_modal(l, body, area(inner, 0, 1, inner.width, most), b);
@@ -1330,7 +1338,7 @@ impl Operate {
     /// Whether the next key is a command or a letter (§26.8).
     fn focus_mark(&self, l: Locale) -> Span<'static> {
         let asks = self.asking() || self.dialog.is_some() || self.leaving.is_some();
-        let writes = self.palette.is_some() || self.draft.borrow().is_some();
+        let writes = self.palette.is_some() || self.draft.borrow().is_some() || self.finding();
         let (mark, color) = if writes && !asks {
             (T::FocusText, GOLD)
         } else {

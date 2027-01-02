@@ -3,7 +3,9 @@
 use super::{
     Content, Operate, SETTLE, T, control, doctor,
     draw::Sheet,
-    events, makeup,
+    events,
+    find::{Entry, Finder},
+    makeup,
     page::{Found, Look, Step},
     peek, settings, skills, stop, summaries,
 };
@@ -17,7 +19,7 @@ use ratatui::{
     text::Line,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Instant};
+use std::{cell::Cell, collections::BTreeSet, time::Instant};
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Page {
@@ -51,12 +53,18 @@ pub(super) struct Over {
     name: Option<String>,
     scroll: u16,
     follow: bool,
+    /// What the person looks for on this page.
+    pub find: Option<Finder>,
+    /// The engine's time in the last drawing. The ages stand still while the page is selected.
+    drawn_at: Cell<f64>,
 }
 
 /// What such a page is drawn from.
 pub(super) struct Side<'a> {
     pub s: &'a Snapshot,
     pub l: Locale,
+    /// The engine's time that ages are counted from.
+    pub at: f64,
     pub row: usize,
     /// The answer to [`Page::look`].
     pub found: Option<&'a Found>,
@@ -153,7 +161,7 @@ impl Page {
         }
     }
 
-    fn sheet(&self, v: &Side) -> Option<Sheet> {
+    pub fn sheet(&self, v: &Side) -> Option<Sheet> {
         match self {
             Self::Summaries => Some(summaries::list_sheet(v)),
             Self::Summary(id) => Some(summaries::sheet(v, id)),
@@ -168,6 +176,42 @@ impl Page {
             Self::Ended(ended) => Some(events::log_sheet(v, ended)),
             Self::Stop => Some(stop::sheet(v)),
             Self::Makeup => Some(makeup::sheet(v)),
+        }
+    }
+
+    /// Whether `/` looks for a text on this page.
+    pub fn searchable(&self) -> bool {
+        matches!(
+            self,
+            Self::Peek(..) | Self::Log | Self::Events(_) | Self::Ended(_)
+        )
+    }
+
+    /// The recorded lines on the sheet, if any were read.
+    pub fn entries(&self, v: &Side) -> Option<Vec<Entry>> {
+        match self {
+            Self::Peek(..) => peek::entries(v),
+            Self::Log => peek::log_entries(v),
+            Self::Events(_) => events::entries(v),
+            Self::Ended(ended) => events::ended_entries(v, ended),
+            _ => None,
+        }
+    }
+
+    /// Whether there is more of the record than the page has read.
+    fn scope(&self, v: &Side) -> T {
+        let (older, newer) = match self {
+            Self::Peek(..) if peek::cut(v) => return T::FindRecent,
+            Self::Log => peek::log_beyond(v),
+            Self::Events(part) => events::beyond(v, part),
+            Self::Ended(ended) => events::ended_beyond(v, ended),
+            _ => (false, false),
+        };
+        match (older, newer) {
+            (true, true) => T::FindBoth,
+            (true, false) => T::FindOlder,
+            (false, true) => T::FindNewer,
+            (false, false) => T::FindAll,
         }
     }
 
@@ -195,6 +239,7 @@ impl Operate {
         Side {
             s,
             l: s.modes.locale,
+            at: s.at,
             row: self.row,
             found: answer.and_then(|a| a.as_ref().ok()),
             failed: matches!(answer, Some(Err(()))),
@@ -220,7 +265,16 @@ impl Operate {
 
     pub(super) fn over_sheet(&self) -> Option<Sheet> {
         let over = self.over.last()?;
-        over.page.sheet(&self.side(self.snapshot()?))
+        let mut side = self.side(self.snapshot()?);
+        if self.page_selected() {
+            side.at = over.drawn_at.get();
+        }
+        over.drawn_at.set(side.at);
+        let mut sheet = over.page.sheet(&side)?;
+        if let Some(finder) = &over.find {
+            finder.mark(&mut sheet, over.page.entries(&side), over.page.scope(&side));
+        }
+        Some(sheet)
     }
 
     pub(super) fn open_over(&mut self, page: Page, now: Instant) {
@@ -236,6 +290,8 @@ impl Operate {
             name: self.row_name(),
             scroll: self.scroll.get(),
             follow: self.follow.get(),
+            find: None,
+            drawn_at: Cell::new(0.0),
         });
         self.start_watching(now);
         self.row = row;
@@ -243,8 +299,11 @@ impl Operate {
         self.turn_page(now);
     }
 
-    /// Return to the page below, at the row it was left on.
+    /// End the search, or else return to the page below, at the row it was left on.
     pub(super) fn close_over(&mut self, now: Instant) {
+        if self.end_find() {
+            return;
+        }
         let Some(over) = self.over.pop() else { return };
         self.known.read = false;
         self.stop_watching(&over.page);
@@ -268,6 +327,9 @@ impl Operate {
         self.open_over(page.clone(), now);
         if let Some(new) = self.over.last_mut() {
             *new = Over { page, ..old };
+            if let Some(finder) = &mut new.find {
+                finder.forget();
+            }
         }
     }
 
@@ -279,6 +341,8 @@ impl Operate {
     }
 
     fn turn_page(&mut self, now: Instant) {
+        // Its text leaves the screen, so Ctrl+C must not find it later.
+        self.drop_page_selection();
         (self.gone_at, self.landed) = (None, None);
         self.picked = None;
         self.fetch = None;
@@ -289,6 +353,9 @@ impl Operate {
     }
 
     pub(super) fn act_over(&mut self, code: KeyCode, now: Instant) {
+        if self.find_command(code) {
+            return;
+        }
         self.press(code, self.row, now);
         let (Some(over), Some(s)) = (self.over.last(), self.snapshot()) else {
             return;

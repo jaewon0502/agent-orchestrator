@@ -3,6 +3,7 @@
 use super::{
     Link, Operate, T,
     draw::{Sheet, labelled},
+    find::{Entry, label_len},
     over::{Move, Page, Side},
     page::{Lines, Look, Step},
 };
@@ -320,7 +321,7 @@ pub(super) fn sheet(v: &Side, attempt: &str) -> Option<Sheet> {
     let info = watched.view().and_then(|view| view.model.as_ref());
     let info = info.or(row.and_then(|c| c.model.as_ref()));
     let mut lines = Lines::new();
-    lines.extend(watched.entries.iter().map(|e| entry(l, v.s.at, e)));
+    lines.extend(watched.entries.iter().map(|e| entry(l, v.at, e)));
     // An attempt that ended is not read again, also when its last reading failed.
     if watched.ended {
         lines.push(Line::from(span(T::PeekEnded.text(l), GOLD)));
@@ -338,6 +339,52 @@ pub(super) fn sheet(v: &Side, attempt: &str) -> Option<Sheet> {
         keys,
         lines,
         focus: None,
+    })
+}
+
+/// What was recorded of each step: its name and its summary.
+pub(super) fn entries(v: &Side) -> Option<Vec<Entry>> {
+    let watched = v.peek?;
+    let entry = |(line, e): (usize, &PeekEntry)| Entry {
+        id: e.index,
+        line,
+        parts: vec![(1, 0), (2, label_len(v.l, e.summary.origin))],
+    };
+    let read = watched.live.is_some() || !watched.entries.is_empty();
+    read.then(|| watched.entries.iter().enumerate().map(entry).collect())
+}
+
+/// Whether the attempt did more before the first step that is here.
+pub(super) fn cut(v: &Side) -> bool {
+    let first = v.peek.and_then(|watched| watched.entries.first());
+    first.is_some_and(|e| e.index > 0)
+}
+
+/// The lines of a page of a log, each named by the page too.
+pub(super) fn line_entries(page: &RawLogPage) -> Vec<Entry> {
+    let first = page.page.saturating_mul(1 << 20);
+    let ids = (first..).take(page.lines.len()).enumerate();
+    ids.map(|(line, id)| Entry {
+        id,
+        line,
+        parts: vec![(0, 0)],
+    })
+    .collect()
+}
+
+pub(super) fn log_entries(v: &Side) -> Option<Vec<Entry>> {
+    let log = v.peek?.log.as_ref()?;
+    let shown = log.shown.as_ref().filter(|p| p.page == log.page)?;
+    Some(line_entries(shown))
+}
+
+/// Whether the log has older pages than this one, and newer ones.
+pub(super) fn log_beyond(v: &Side) -> (bool, bool) {
+    let Some(watched) = v.peek else {
+        return (false, false);
+    };
+    watched.log.as_ref().map_or((false, false), |log| {
+        (log.page > 0, log.page + 1 < watched.log_pages())
     })
 }
 
@@ -422,10 +469,19 @@ impl Operate {
 
     /// Take in what the attempt did since, once a second.
     pub(super) fn watch_attempt(&mut self, now: Instant) {
+        if self.frame.is_none() {
+            // Nothing from a lost connection stays on the page.
+            self.drop_page_selection();
+            if let Some(finder) = self.over.last().and_then(|over| over.find.as_ref()) {
+                finder.come_back();
+            }
+        }
+        // The steps stand still while the person takes them for Ctrl+C.
+        let follow = self.follow.get() && !self.page_selected();
         if let (Some(watched), Link::Live(watch), Some(frame)) =
             (&mut self.peek, &self.link, &self.frame)
         {
-            watched.turn(watch, &frame.snapshot, self.follow.get(), now);
+            watched.turn(watch, &frame.snapshot, follow, now);
         }
     }
 
@@ -469,6 +525,10 @@ impl Operate {
                 log.newest = page + 1 >= pages;
                 log.failed = false;
                 self.follow.set(true);
+                self.drop_page_selection();
+                if let Some(finder) = self.over.last_mut().and_then(|o| o.find.as_mut()) {
+                    finder.forget();
+                }
             }
         }
     }

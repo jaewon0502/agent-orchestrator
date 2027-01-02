@@ -16,6 +16,7 @@ mod draw;
 mod estimate;
 mod events;
 mod evidence;
+mod find;
 mod finish;
 mod home;
 mod intake;
@@ -1634,6 +1635,9 @@ impl Operate {
         if choosing {
             return;
         }
+        if self.paste_to_find(text) {
+            return;
+        }
         if self.dialog.is_some() || self.asking() || self.draft.get_mut().is_none() {
             return self.drop_paste(text, now);
         }
@@ -1703,7 +1707,7 @@ impl Operate {
             return false;
         }
         let movement = matches!(key.code, Up | Down | PageUp | PageDown);
-        let writes = typing || self.palette.is_some();
+        let writes = typing || self.palette.is_some() || self.finding();
         if key.kind == KeyEventKind::Repeat && !movement && !(writes && key.code != Enter) {
             return false;
         }
@@ -1787,6 +1791,10 @@ impl Operate {
         }
         if typing && modifiers == KeyModifiers::CONTROL && key.code == Char('e') {
             self.edit_paste();
+            return false;
+        }
+        if self.finding() {
+            self.find_key(key, now);
             return false;
         }
         let latin = match key.code {
