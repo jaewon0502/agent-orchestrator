@@ -286,7 +286,7 @@ fn rev_list_stdin(dir: &Path, args: &[&str], revs: &[String]) -> Option<Vec<u8>>
         .chain(args.iter().copied())
         .chain(["--stdin"])
         .collect();
-    run_git_input(dir, true, &args, Some(input.as_bytes()))
+    run_git_with(dir, true, &args, Some(input.as_bytes()), &[])
 }
 
 /// The listed commits of `shas` that exist in `dir`, in one read-only git rev-list.
@@ -842,17 +842,18 @@ const SOURCE_CONFIG: &[&str] = &["core.alternateRefsCommand="];
 /// it exits 0; `None` when the hooks cannot be listed or turned off, or git cannot be found or
 /// started, is older than gitops accepts, exits non-zero or runs past its deadline.
 pub(super) fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
-    run_git_input(dir, read_only, args, None)
+    run_git_with(dir, read_only, args, None, &[])
 }
 
-/// [`run_git`] with `input` on git's stdin.
-fn run_git_input(
+/// [`run_git`] with `input` on git's stdin and `env` over its environment.
+fn run_git_with(
     dir: &Path,
     read_only: bool,
     args: &[&str],
     input: Option<&[u8]>,
+    env: &[(&str, &str)],
 ) -> Option<Vec<u8>> {
-    ask_git(dir, read_only, args, input, "git failed")
+    ask_git_with(dir, read_only, args, input, env, "git failed")
         .ok()?
         .ok()
 }
@@ -895,6 +896,18 @@ fn ask_git(
     input: Option<&[u8]>,
     step: &'static str,
 ) -> Result<Result<Vec<u8>, i32>, LandingError> {
+    ask_git_with(dir, read_only, args, input, &[], step)
+}
+
+/// [`ask_git`] with `env` over git's environment.
+pub(super) fn ask_git_with(
+    dir: &Path,
+    read_only: bool,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(&str, &str)],
+    step: &'static str,
+) -> Result<Result<Vec<u8>, i32>, LandingError> {
     let unended = |unended: Unended| LandingError::NoAnswer {
         step,
         why: unended.why(),
@@ -908,6 +921,7 @@ fn ask_git(
     let run = Run {
         config: &config,
         input,
+        env,
         ..Run::default()
     };
     match git.run(&argv, &run) {
@@ -974,7 +988,7 @@ pub(super) fn is_work_tree(dir: &Path) -> Result<bool, LandingError> {
     Ok(String::from_utf8_lossy(&out).trim() == "true")
 }
 
-fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
+pub(super) fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
     ref_commit(dir, rev).ok()?
 }
 

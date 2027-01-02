@@ -44,10 +44,6 @@ pub const REPOSITORY_CHANGED_REASON: &str = "repo_changed";
 /// The reason a full stop from the human socket records.
 pub const HUMAN_STOP_REASON: &str = "human";
 
-/// Seconds the socket waits for the main loop to record a stop before it writes the
-/// stop-request file instead (`STOP_ANSWER_S`).
-pub const STOP_ANSWER_S: f64 = 2.0;
-
 /// Why a stop or pause was not recorded.
 #[derive(Debug)]
 pub enum ControlError {
@@ -698,7 +694,7 @@ fn subjects_of(scope: &str) -> BTreeMap<String, String> {
 }
 
 /// The stop-request file the socket writes when the main loop does not record a full stop
-/// within [`STOP_ANSWER_S`]: created only if absent (`O_EXCL`), never through a symlink,
+/// in time: created only if absent (`O_EXCL`), never through a symlink,
 /// mode 0600, holding `stop <unix time>`. Returns `false` when the file was already there.
 ///
 /// # Errors

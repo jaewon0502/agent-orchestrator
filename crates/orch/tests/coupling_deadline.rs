@@ -135,8 +135,16 @@ fn the_managers_stop_reaches_the_cli() {
     // The first step of a stop goes to the leader alone, which is the wrapper.
     let mut child = turn(&root.0, 60_000, 60_000, &script).spawn().unwrap();
     marked(&root.0, "ready");
-    assert!(signal(pid(&child), libc::SIGINT));
-    assert_eq!(child.wait().unwrap().code(), Some(3));
+    // The shell of macOS loses a signal that comes just as it starts the next `sleep`, so one
+    // that ends nothing within a second is sent again.
+    let ended = until("the end of the turn", || {
+        assert!(signal(pid(&child), libc::SIGINT));
+        (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            child.try_wait().unwrap()
+        })
+    });
+    assert_eq!(ended.code(), Some(3));
 
     // An end by a signal is that signal for the manager too.
     let mut child = turn(&root.0, 60_000, 60_000, "sleep 60").spawn().unwrap();

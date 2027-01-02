@@ -133,7 +133,7 @@ use crate::uxview::{autocomplete, card_spec, event_log};
 
 /// How long an action waits for the manager thread (the reference's `HUMAN_TIMEOUT_S`).
 pub const HUMAN_WAIT: Duration = Duration::from_secs(4);
-/// How long a stop waits for the manager thread to record it (`STOP_ANSWER_S`).
+/// How long a stop waits for the manager thread to record it.
 pub const STOP_WAIT: Duration = Duration::from_secs(2);
 /// How much longer than [`HUMAN_WAIT`] a client waits for its answer.
 const CLIENT_MARGIN: Duration = Duration::from_secs(1);
@@ -868,11 +868,6 @@ impl Board {
         self
     }
 
-    /// Replace the cached onboarding [`DetectReport`] returned by `ux_query("detect")`.
-    pub fn set_detect(&self, report: DetectReport) {
-        *lock(&self.detect) = Some(report);
-    }
-
     /// Attach a CLI probe invoked by `ActionParams::CliRecheck`.
     #[must_use]
     pub fn with_cli_probe(
@@ -919,13 +914,6 @@ impl Board {
     #[must_use]
     pub fn with_lease_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
-        self
-    }
-
-    /// Attach a shared [`PeekStore`] served by `ux_query("peek")` and `ux_query("raw_log")`.
-    #[must_use]
-    pub fn with_peek_store(mut self, store: Arc<Mutex<PeekStore>>) -> Self {
-        self.peek_store = store;
         self
     }
 

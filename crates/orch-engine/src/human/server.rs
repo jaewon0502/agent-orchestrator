@@ -32,7 +32,6 @@
 //! change that gives `error.denied` a text argument.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -1410,12 +1409,6 @@ fn subscribe_args(args: &Map<String, Value>) -> Result<(Option<i64>, bool), Wire
     Ok((since_seq, lease))
 }
 
-/// The socket path as text for messages (lossy).
-#[must_use]
-pub fn display_path(path: &Path) -> std::borrow::Cow<'_, str> {
-    OsStr::to_string_lossy(path.as_os_str())
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
@@ -1699,7 +1692,9 @@ mod tests {
 
         fn connect(&self) -> (UnixStream, BufReader<UnixStream>) {
             let c = UnixStream::connect(&self.path).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // Only bounds a test that hangs. macOS refuses it (EINVAL) once a busy server has
+            // answered and closed.
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
             let r = BufReader::new(c.try_clone().unwrap());
             (c, r)
         }

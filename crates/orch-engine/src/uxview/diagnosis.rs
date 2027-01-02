@@ -1187,6 +1187,19 @@ pub fn load_diagnosis(
         folder_open: crate::hold_actions::folder_open(conn, card_id)?,
     });
     report.cause_ask = crate::cause_ask::load(conn, card_id)?;
+    // No failure holds a card whose merge a person undid.
+    if hold_kind == HoldKind::HumanUndo
+        && let Some(merge) = last_undone_merge(conn, card_id)?
+    {
+        let args = [("merge_id", Scalar::Str(merge))];
+        let undone = msg(MessageKey::DiagnosisHumanUndo, &args, Vec::new());
+        let (cause, judged, size) = &mut report.summary;
+        for line in [cause, judged, size] {
+            if line.key == MessageKey::BriefItemUnhold {
+                line.clone_from(&undone);
+            }
+        }
+    }
     if dependency_skipped {
         let last_attempt = report
             .attempts
@@ -1349,6 +1362,13 @@ fn turned_down(num: i64, attempt: &AttemptBrief, findings: i64) -> Option<Messag
         (Some(stage), _) => Some(check_failed(stage)),
         _ => None,
     }
+}
+
+/// The merge of `card_id` that was undone last.
+fn last_undone_merge(conn: &Connection, card_id: &str) -> Result<Option<String>, StoreError> {
+    let sql = "SELECT (SELECT revert_of FROM merges WHERE card_id = ?1 AND status = 'merged' \
+               AND revert_of IS NOT NULL ORDER BY merged_at DESC, rowid DESC LIMIT 1)";
+    Ok(conn.query_row(sql, [card_id], |row| row.get(0))?)
 }
 
 fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRef) {
@@ -2140,6 +2160,29 @@ mod tests {
             let (held, _, size) = rows.load("C00001").summary;
             assert_eq!(held.key, key);
             assert_eq!(size, held, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_card_whose_merge_a_person_undid_names_that_merge_and_no_streak() {
+        let rows = Rows::new("human_undo", T1);
+        rows.attempt("C00001", 1, "one");
+        rows.verdict("C00001", 1, "PASS");
+        // Undone, built again, and undone once more.
+        for (id, undoes) in [
+            ("M9", None),
+            ("M10", Some("M9")),
+            ("M11", None),
+            ("M12", Some("M11")),
+        ] {
+            let sql = "INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at, merged_at, revert_of)
+                       SELECT ?1, 'R1', 'C00001', 'merged', n, n, n, ?2 FROM (SELECT count(*) AS n FROM merges)";
+            rows.conn.execute(sql, (id, undoes)).unwrap();
+        }
+        let (cause, judged, size) = rows.load("C00001").summary;
+        for line in [cause, judged, size] {
+            assert_eq!(line.key, MessageKey::DiagnosisHumanUndo);
+            assert_eq!(line.args["merge_id"], Scalar::Str("M11".into()));
         }
     }
 

@@ -172,21 +172,6 @@ pub fn decode_raw_briefing(row: &v4::RawBriefingRow) -> Option<Briefing> {
     )
 }
 
-/// Decode and validate a parsed [`v4::BriefingRow`].
-#[must_use]
-pub fn decode_briefing(row: &v4::BriefingRow) -> Option<Briefing> {
-    parse_canonical_id(&row.id, Some(Kind::Briefing)).ok()?;
-    let briefing: Briefing = serde_json::from_value(row.payload.clone()).ok()?;
-    validate_briefing_fields(
-        briefing,
-        &row.id,
-        &row.scope,
-        row.goal_id.as_deref(),
-        row.period_from,
-        row.period_to,
-    )
-}
-
 /// Load up to [`MAX_CACHED_BRIEFINGS`] valid recent briefings newest-first from schema 4,
 /// skipping corrupt rows without failing the query, together with the highest published
 /// `rowid` for bounded read-only point-lookup fallback.
@@ -288,51 +273,6 @@ pub fn unread_banners(unread: &[UnreadBriefingEntry]) -> Vec<Banner> {
         });
     }
     banners
-}
-
-/// Validate and persist a [`Briefing`] into schema 4 `briefings` (`v4::insert_briefing`).
-///
-/// # Errors
-/// Returns [`StoreError::Invalid`] on schema < 4, non-finite `now`, or contract-invalid fields,
-/// or propagates SQLite errors.
-pub fn save_briefing(
-    conn: &mut Connection,
-    briefing: &Briefing,
-    now: f64,
-) -> Result<(), StoreError> {
-    if !now.is_finite() {
-        return Err(StoreError::Invalid("now must be finite"));
-    }
-    if orch_store::user_version(conn)? < 4 {
-        return Err(StoreError::Invalid("briefings require schema version 4"));
-    }
-    parse_canonical_id(&briefing.briefing_id, Some(Kind::Briefing))
-        .map_err(|_| StoreError::Invalid("invalid briefing_id"))?;
-    if validate_briefing_fields(
-        briefing.clone(),
-        &briefing.briefing_id,
-        briefing.scope.as_str(),
-        briefing.goal_id.as_deref(),
-        briefing.period_from,
-        briefing.period_to,
-    )
-    .is_none()
-    {
-        return Err(StoreError::Invalid("briefing failed contract validation"));
-    }
-    let payload = serde_json::to_value(briefing)
-        .map_err(|_| StoreError::Invalid("failed to serialize briefing"))?;
-    let row = v4::BriefingRow {
-        id: briefing.briefing_id.clone(),
-        scope: briefing.scope.as_str().to_owned(),
-        goal_id: briefing.goal_id.clone(),
-        period_from: briefing.period_from,
-        period_to: briefing.period_to,
-        payload,
-        read_at: None,
-        created_at: now,
-    };
-    orch_store::write(conn, |tx| v4::insert_briefing(tx, &row))
 }
 
 /// Generate and persist a Screen 5 `goal_done` [`Briefing`] for `goal_id`, capturing merged/held

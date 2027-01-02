@@ -234,6 +234,7 @@ pub(crate) mod testing {
     thread_local! {
         pub(super) static DEADLINE_CAP: Cell<Option<Duration>> = const { Cell::new(None) };
         static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+        static LOST: Cell<Option<&'static str>> = const { Cell::new(None) };
     }
 
     /// What happens to the gits of this thread whose arguments contain `words`.
@@ -258,8 +259,18 @@ pub(crate) mod testing {
         }));
     }
 
+    /// As [`kill_after`] for the git that moves `full_ref`, and no later one can read that ref.
+    pub(crate) fn kill_after_moving(full_ref: &'static str) {
+        LOST.set(Some(full_ref));
+        kill_after("update-ref ");
+    }
+
     pub(crate) fn killed_after(args: &[&str]) -> bool {
-        (FAULT.get()).is_some_and(|f| f.after && args.join(" ").contains(f.words))
+        let killed = (FAULT.get()).is_some_and(|f| f.after && args.join(" ").contains(f.words));
+        if killed && let Some(full_ref) = LOST.take() {
+            end_with(full_ref, 128);
+        }
+        killed
     }
 
     /// From now on no git answers this thread in time when its arguments contain `words`, on a

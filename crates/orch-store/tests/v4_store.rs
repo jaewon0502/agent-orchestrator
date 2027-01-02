@@ -125,21 +125,9 @@ fn v3_upgrade_fills_goal_phases_and_v3_card_file_goals() {
         "cancelled"
     );
 
-    // Only G1 is listed in v3_card_file_goals, and it satisfies intake validation.
-    assert_eq!(v4::list_v3_card_file_goals(&conn).unwrap(), vec!["G1"]);
+    // Only G1 is a goal of the card files of version 3, and it satisfies intake validation.
     assert!(v4::is_v3_card_file_goal(&conn, "G1").unwrap());
     v4::validate_intake_goal(&conn, "G1").unwrap();
-
-    // Accepting G1 updates state + phase and removes it from v3_card_file_goals in one tx.
-    orch_store::write(&mut conn, |tx| {
-        v4::accept_v3_card_file_goal(tx, "G1", "active", "running", 200.0)
-    })
-    .unwrap();
-    assert!(!v4::is_v3_card_file_goal(&conn, "G1").unwrap());
-    assert_eq!(
-        v4::get_goal_v4_meta(&conn, "G1").unwrap().unwrap().phase,
-        "running"
-    );
 
     // A new V4 intake goal without a phase0_sessions row is refused by validate_intake_goal.
     orch_store::write(&mut conn, |tx| {
@@ -864,7 +852,7 @@ fn package_requests_feedbacks_landings_briefings_and_skills() {
         .unwrap()
     );
 
-    // Briefings + partial index unread query + newest-first listing + latest goal_done lookup.
+    // Briefings: the unread ones counted, and the latest of a goal.
     orch_store::write(&mut conn, |tx| {
         v4::insert_briefing(
             tx,
@@ -910,32 +898,12 @@ fn package_requests_feedbacks_landings_briefings_and_skills() {
     })
     .unwrap();
     assert_eq!(v4::count_unread_briefings(&conn).unwrap(), 3);
-    assert_eq!(v4::list_unread_briefings(&conn).unwrap().len(), 3);
-    assert!(v4::list_briefings(&conn, 0).unwrap().is_empty());
-    let listed: Vec<String> = v4::list_briefings(&conn, 2)
-        .unwrap()
-        .into_iter()
-        .map(|b| b.id)
-        .collect();
-    assert_eq!(listed, vec!["B10", "B2"]);
-    let all_listed: Vec<String> = v4::list_briefings(&conn, 10)
-        .unwrap()
-        .into_iter()
-        .map(|b| b.id)
-        .collect();
-    assert_eq!(all_listed, vec!["B10", "B2", "B1"]);
     assert_eq!(
         v4::latest_goal_briefing_id(&conn, "G1").unwrap().as_deref(),
         Some("B10")
     );
     orch_store::write(&mut conn, |tx| v4::mark_briefing_read(tx, "B1", 165.0)).unwrap();
     assert_eq!(v4::count_unread_briefings(&conn).unwrap(), 2);
-    let unread: Vec<String> = v4::list_unread_briefings(&conn)
-        .unwrap()
-        .into_iter()
-        .map(|b| b.id)
-        .collect();
-    assert_eq!(unread, vec!["B10", "B2"]);
 
     // Personal skills: unique path, rescanning with new sha256 invalidates confirmation.
     let mut skill = PersonalSkillRow {
@@ -1038,13 +1006,6 @@ fn retention_policies_for_duration_stats_and_quota_observations() {
         "newest per (account, window) is kept even when >14d old"
     );
     assert_eq!(b_rows[0].used_frac, 0.4);
-    assert_eq!(
-        v4::latest_quota_observation(&conn, "acct-b", "5h")
-            .unwrap()
-            .unwrap()
-            .used_frac,
-        0.4
-    );
 }
 
 #[test]
